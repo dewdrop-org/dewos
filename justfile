@@ -43,6 +43,11 @@ prove-strict:
         "${rv_files[@]}" "{{DEWDROP_ROOT}}/runtime/foundation/per_hart_scratch.dew"
     echo "  [ok] riscv64 kernel (${#rv_files[@]} files) passed --prove-strict"
 
+    echo "==> Proving full aarch64 kernel (--target=aarch64 --os=none --profile=kernel --prove-strict)"
+    mapfile -t arm_files < <(grep -v '^[[:space:]]*#' kernel/sources_aarch64.txt | grep -v '^[[:space:]]*$')
+    {{DEWDROP}} --target=aarch64 --os=none --profile=kernel --prove-only --prove-strict "${arm_files[@]}"
+    echo "  [ok] aarch64 kernel (${#arm_files[@]} files) passed --prove-strict"
+
 # Enforce Proof Hardness Tiers (ban vacuous/checkbox proofs and unannotated Zone-1 loops).
 audit-proofs:
     {{PYTHON}} tools/audit_proof_hardness.py
@@ -117,7 +122,21 @@ build-riscv64:
     {{OBJCOPY}} -O binary build/dewos-riscv64.elf build/dewos-riscv64.bin
     {{PYTHON}} tools/check_elf_kernel.py --arch riscv64 --obj build/riscv64/kernel_dew.o --elf build/dewos-riscv64.elf
 
-build-all: build-x86_64 build-riscv64
+# Build AArch64 EL1 QEMU virt ELF64 kernel and audit binary invariants.
+build-aarch64:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/aarch64
+    mapfile -t arm_files < <(grep -v '^[[:space:]]*#' kernel/sources_aarch64.txt | grep -v '^[[:space:]]*$')
+    {{DEWDROP}} --target=aarch64 --os=none --profile=kernel --prove-strict "${arm_files[@]}" > build/aarch64/kernel_dew.o
+    {{CLANG}} --target=aarch64-none-elf -ffreestanding -c kernel/10_arch/aarch64/boot.S -o build/aarch64/boot.o
+    {{CLANG}} --target=aarch64-none-elf -ffreestanding -c kernel/10_arch/aarch64/uaccess.S -o build/aarch64/uaccess.o
+    {{LD_LLD}} -T kernel/10_arch/aarch64/linker.ld --nostdlib --gc-sections \
+        build/aarch64/boot.o build/aarch64/uaccess.o build/aarch64/kernel_dew.o \
+        -o build/dewos-aarch64.elf
+    {{PYTHON}} tools/check_elf_kernel.py --arch aarch64 --obj build/aarch64/kernel_dew.o --elf build/dewos-aarch64.elf
+
+build-all: build-x86_64 build-riscv64 build-aarch64
 
 # Tier 2: Boot kernels in QEMU (requires qemu-system-x86_64 / qemu-system-riscv64).
 test-qemu arch="all": build-all
