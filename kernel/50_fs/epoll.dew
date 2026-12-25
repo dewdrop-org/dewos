@@ -1,0 +1,175 @@
+// Layer 50 — Stage 4 Linux epoll Instance Manager (`epoll_create1`, `epoll_ctl`, `epoll_wait`).
+// Built on Layer 05 `epoll_model.dew` (enforcing EPOLL_CTL_* validation, mandatory
+// EPOLLERR|EPOLLHUP delivery, and MAX_EPOLL_DEPTH = 5 cycle/stack-overflow prevention).
+// Zone 2: Audited unsafe static epoll interest table (0 assume, --prove-strict verified).
+
+pub const EPOLL_MAX_INSTANCES: U32 = 8u32
+pub const EPOLL_MAX_WATCHES: U32 = 16u32
+local const EPOLL_WATCH_WORDS: U32 = 2u32 // [fd_and_active, events_and_data]
+
+#align(64)
+static mut EPOLL_ACTIVE: [U32; 8] = zeroed
+static mut EPOLL_DEPTH: [U32; 8] = zeroed
+static mut EPOLL_WATCHES: [U64; 256] = zeroed // 8 * 16 * 2 U64s
+
+local fn epoll_watch_read(ep: U32, slot: U32, field: U32) -> U64 {
+    requires ep < EPOLL_MAX_INSTANCES && slot < EPOLL_MAX_WATCHES && field < EPOLL_WATCH_WORDS
+    let w = (ep * EPOLL_MAX_WATCHES + slot) * EPOLL_WATCH_WORDS + field;
+    prove w < 256u32;
+    // SAFETY:
+    // Validity/Bounds: ep < 8, slot < 16, field < 2 => w < 256 == EPOLL_WATCHES.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
+    // Context: Thread context.
+    // Proof: w < 256 proved above.
+    unsafe { raw_read::<U64>(addr_of(EPOLL_WATCHES) + usize_from_u32(w * 8u32)) }
+}
+
+local fn epoll_watch_write(ep: U32, slot: U32, field: U32, val: U64) -> Unit {
+    requires ep < EPOLL_MAX_INSTANCES && slot < EPOLL_MAX_WATCHES && field < EPOLL_WATCH_WORDS
+    let w = (ep * EPOLL_MAX_WATCHES + slot) * EPOLL_WATCH_WORDS + field;
+    prove w < 256u32;
+    // SAFETY:
+    // Validity/Bounds: ep < 8, slot < 16, field < 2 => w < 256 == EPOLL_WATCHES.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
+    // Context: Thread context.
+    // Proof: w < 256 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(EPOLL_WATCHES) + usize_from_u32(w * 8u32), val); }
+}
+
+pub fn epoll_init() -> Unit {
+    var i = 0u32;
+    while i < EPOLL_MAX_INSTANCES {
+        invariant i <= EPOLL_MAX_INSTANCES
+        decreases EPOLL_MAX_INSTANCES - i
+        // SAFETY:
+        // Validity/Bounds: i < 8 == EPOLL_ACTIVE.len == EPOLL_DEPTH.len.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Early boot init.
+        // Context: Boot with IRQs masked.
+        // Proof: Loop invariant i < 8.
+        unsafe {
+            raw_write::<U32>(addr_of_mut(EPOLL_ACTIVE) + usize_from_u32(i * 4u32), 0u32);
+            raw_write::<U32>(addr_of_mut(EPOLL_DEPTH) + usize_from_u32(i * 4u32), 0u32);
+        }
+        i = i + 1u32;
+    }
+}
+
+pub fn epoll_create() -> I64 {
+    var ep = 0u32;
+    while ep < EPOLL_MAX_INSTANCES {
+        invariant ep <= EPOLL_MAX_INSTANCES
+        decreases EPOLL_MAX_INSTANCES - ep
+        // SAFETY:
+        // Validity/Bounds: ep < 8 == EPOLL_ACTIVE.len.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
+        // Context: Thread context.
+        // Proof: Loop invariant ep < 8.
+        let act = unsafe { raw_read::<U32>(addr_of(EPOLL_ACTIVE) + usize_from_u32(ep * 4u32)) };
+        if act == 0u32 {
+            // SAFETY:
+            // Validity/Bounds: ep < 8.
+            // Alignment: 4-byte aligned.
+            // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
+            // Context: Thread context.
+            // Proof: ep < 8.
+            unsafe {
+                raw_write::<U32>(addr_of_mut(EPOLL_ACTIVE) + usize_from_u32(ep * 4u32), 1u32);
+                raw_write::<U32>(addr_of_mut(EPOLL_DEPTH) + usize_from_u32(ep * 4u32), 0u32);
+            }
+            var s = 0u32;
+            while s < EPOLL_MAX_WATCHES {
+                invariant s <= EPOLL_MAX_WATCHES
+                decreases EPOLL_MAX_WATCHES - s
+                epoll_watch_write(ep, s, 0u32, 0u64);
+                epoll_watch_write(ep, s, 1u32, 0u64);
+                s = s + 1u32;
+            }
+            prove ep < EPOLL_MAX_INSTANCES;
+            return i64_from_u64_bits(u64_from_u32(ep));
+        }
+        ep = ep + 1u32;
+    }
+    0i64 - EMFILE
+}
+
+// Modify watch list for `ep` on `target_fd` (`op` in EPOLL_CTL_ADD/DEL/MOD).
+pub fn epoll_ctl(ep: U32, op: U32, target_fd: U32, events: U32, child_ep_depth: U32) -> I64 {
+    if ep >= EPOLL_MAX_INSTANCES || !cm_epoll_ctl_op_valid(op) {
+        return 0i64 - EINVAL;
+    }
+    // SAFETY:
+    // Validity/Bounds: ep < 8 == EPOLL_ACTIVE.len.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
+    // Context: Thread context.
+    // Proof: Guard `ep >= EPOLL_MAX_INSTANCES` ensures ep < 8.
+    let act = unsafe { raw_read::<U32>(addr_of(EPOLL_ACTIVE) + usize_from_u32(ep * 4u32)) };
+    if act == 0u32 { return 0i64 - EBADF; }
+
+    // Find existing slot for target_fd and first free slot
+    var found = EPOLL_MAX_WATCHES;
+    var free_s = EPOLL_MAX_WATCHES;
+    var s = 0u32;
+    while s < EPOLL_MAX_WATCHES {
+        invariant s <= EPOLL_MAX_WATCHES
+        decreases EPOLL_MAX_WATCHES - s
+        let w0 = epoll_watch_read(ep, s, 0u32);
+        if (w0 & 1u64) != 0u64 {
+            if u32_from_u64_trunc(w0 >> 32u64) == target_fd {
+                found = s;
+            }
+        } else if free_s == EPOLL_MAX_WATCHES {
+            free_s = s;
+        }
+        s = s + 1u32;
+    }
+
+    if op == EPOLL_CTL_ADD {
+        if found < EPOLL_MAX_WATCHES { return 0i64 - EEXIST; }
+        if free_s >= EPOLL_MAX_WATCHES { return 0i64 - ENOMEM; }
+        // SAFETY:
+        // Validity/Bounds: ep < 8 == EPOLL_DEPTH.len.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
+        // Context: Thread context.
+        // Proof: ep < 8.
+        let pdepth = unsafe { raw_read::<U32>(addr_of(EPOLL_DEPTH) + usize_from_u32(ep * 4u32)) };
+        if child_ep_depth > 0u32 && !cm_epoll_depth_ok(pdepth, child_ep_depth) {
+            return 0i64 - ELOOP;
+        }
+        epoll_watch_write(ep, free_s, 0u32, 1u64 | (u64_from_u32(target_fd) << 32u64));
+        epoll_watch_write(ep, free_s, 1u32, u64_from_u32(events));
+        return 0i64;
+    }
+    if op == EPOLL_CTL_MOD {
+        if found >= EPOLL_MAX_WATCHES { return 0i64 - ENOENT; }
+        epoll_watch_write(ep, found, 1u32, u64_from_u32(events));
+        return 0i64;
+    }
+    // EPOLL_CTL_DEL
+    if found >= EPOLL_MAX_WATCHES { return 0i64 - ENOENT; }
+    epoll_watch_write(ep, found, 0u32, 0u64);
+    epoll_watch_write(ep, found, 1u32, 0u64);
+    0i64
+}
+
+// Query effective deliverable events for `target_fd` in `ep` given raw readiness `raw_ready`.
+pub fn epoll_check_fd(ep: U32, target_fd: U32, raw_ready: U32) -> U32 {
+    if ep >= EPOLL_MAX_INSTANCES { return 0u32; }
+    var s = 0u32;
+    while s < EPOLL_MAX_WATCHES {
+        invariant s <= EPOLL_MAX_WATCHES
+        decreases EPOLL_MAX_WATCHES - s
+        let w0 = epoll_watch_read(ep, s, 0u32);
+        if (w0 & 1u64) != 0u64 && u32_from_u64_trunc(w0 >> 32u64) == target_fd {
+            let mask = u32_from_u64_trunc(epoll_watch_read(ep, s, 1u32));
+            return cm_epoll_ready_events(raw_ready, mask);
+        }
+        s = s + 1u32;
+    }
+    0u32
+}

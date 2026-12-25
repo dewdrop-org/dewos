@@ -1,0 +1,139 @@
+// Layer 40 — Stage 3 ELF64 Binary Validator & PT_LOAD VMA Loader (`execve`).
+// Validates untrusted ELF64 images in memory using Layer 00 `elf_abi.dew`
+// (overflow-free `uabi_elf64_ehdr_valid`, `uabi_elf64_load_phdr_valid`, `uabi_elf64_load_align_valid`)
+// and maps W^X-enforced PT_LOAD segments into `vmm_aspace`.
+// Zone 2: Audited unsafe ELF buffer reader (0 assume, --prove-strict verified).
+
+local fn elf_read_u8(base: USize, off: U64, file_len: U64) -> U8 {
+    if off >= file_len { return 0u8; }
+    prove off < file_len;
+    // SAFETY:
+    // Validity/Bounds: Caller verified ELF image spans [base, base + file_len) and off < file_len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Immutable kernel buffer holding read-only ELF image bytes.
+    // Context: Thread context during execve.
+    // Proof: Guard `off >= file_len` guarantees off < file_len right before raw_read.
+    unsafe { raw_read::<U8>(base + usize_from_u64(off)) }
+}
+
+local fn elf_read_u16_le(base: USize, off: U64, file_len: U64) -> U16 {
+    if file_len < 2u64 { return 0u16; }
+    if off > file_len - 2u64 { return 0u16; }
+    let b0 = u32_from_u8(elf_read_u8(base, off, file_len));
+    let b1 = u32_from_u8(elf_read_u8(base, off + 1u64, file_len));
+    prove b0 <= 255u32 && b1 <= 255u32;
+    u16_from_u32_trunc(b0 | (b1 << 8u32))
+}
+
+local fn elf_read_u32_le(base: USize, off: U64, file_len: U64) -> U32 {
+    if file_len < 4u64 { return 0u32; }
+    if off > file_len - 4u64 { return 0u32; }
+    let lo = u32_from_u16(elf_read_u16_le(base, off, file_len));
+    let hi = u32_from_u16(elf_read_u16_le(base, off + 2u64, file_len));
+    prove lo <= 65535u32 && hi <= 65535u32;
+    lo | (hi << 16u32)
+}
+
+local fn elf_read_u64_le(base: USize, off: U64, file_len: U64) -> U64 {
+    if file_len < 8u64 { return 0u64; }
+    if off > file_len - 8u64 { return 0u64; }
+    let lo = u64_from_u32(elf_read_u32_le(base, off, file_len));
+    let hi = u64_from_u32(elf_read_u32_le(base, off + 4u64, file_len));
+    prove lo <= 0xFFFF_FFFFu64;
+    lo | (hi << 32u64)
+}
+
+// Convert ELF p_flags (PF_R/W/X) to Linux PROT_* mask, rejecting W^X (PF_W | PF_X).
+pub fn elf_pflags_to_prot(p_flags: U32) -> U32 {
+    returns(prot => prot <= 8u32)
+    let has_w = (p_flags & PF_W) != 0u32;
+    let has_x = (p_flags & PF_X) != 0u32;
+    if has_w && has_x {
+        return 8u32; // sentinel: W^X violation
+    }
+    var prot = 0u32;
+    if (p_flags & PF_R) != 0u32 { prot = prot | PROT_READ; }
+    if has_w { prot = prot | PROT_WRITE; }
+    if has_x { prot = prot | PROT_EXEC; }
+    prove prot <= 7u32;
+    prot
+}
+
+// Validate an ELF64 image in kernel memory and map its PT_LOAD segments into `vmm_aspace`.
+// Returns entry point `e_entry` (>= USER_VA_MIN) on success or negative Linux errno (-ENOEXEC / -EINVAL / -ENOMEM).
+pub fn elf_load_validate_and_map(img_base: USize, file_len: U64) -> I64 {
+    if img_base == 0usize || file_len < ELF64_EHDR_SIZE {
+        return 0i64 - ENOEXEC;
+    }
+    // Check ELF magic: 0x7F 'E' 'L' 'F', class=2 (64-bit), data=1 (LE), version=1
+    if elf_read_u8(img_base, 0u64, file_len) != 0x7Fu8 { return 0i64 - ENOEXEC; }
+    if elf_read_u8(img_base, 1u64, file_len) != 69u8 { return 0i64 - ENOEXEC; }
+    if elf_read_u8(img_base, 2u64, file_len) != 76u8 { return 0i64 - ENOEXEC; }
+    if elf_read_u8(img_base, 3u64, file_len) != 70u8 { return 0i64 - ENOEXEC; }
+    if elf_read_u8(img_base, 4u64, file_len) != 2u8 { return 0i64 - ENOEXEC; }
+    if elf_read_u8(img_base, 5u64, file_len) != 1u8 { return 0i64 - ENOEXEC; }
+    if elf_read_u8(img_base, 6u64, file_len) != 1u8 { return 0i64 - ENOEXEC; }
+
+    let e_type = u32_from_u16(elf_read_u16_le(img_base, 16u64, file_len));
+    let e_machine = u32_from_u16(elf_read_u16_le(img_base, 18u64, file_len));
+    let e_entry = elf_read_u64_le(img_base, 24u64, file_len);
+    let e_phoff = elf_read_u64_le(img_base, 32u64, file_len);
+    let e_phentsize = u32_from_u16(elf_read_u16_le(img_base, 54u64, file_len));
+    let e_phnum = u32_from_u16(elf_read_u16_le(img_base, 56u64, file_len));
+
+    let type_mach = (e_type << 16u32) | e_machine;
+    let phent_num = (e_phentsize << 16u32) | e_phnum;
+    if !uabi_elf64_ehdr_valid(type_mach, arch_id_tag(), phent_num, e_phoff, file_len) {
+        return 0i64 - ENOEXEC;
+    }
+    let umax = arch_user_va_max();
+    if e_entry < USER_VA_MIN || e_entry >= umax {
+        return 0i64 - ENOEXEC;
+    }
+
+    // Iterate all program headers with strict bounded termination (e_phnum <= 64)
+    let count = if e_phnum > ELF64_MAX_PHDRS { ELF64_MAX_PHDRS } else { e_phnum };
+    var idx = 0u32;
+    var load_count = 0u32;
+    while idx < count {
+        invariant idx <= count
+        decreases count - idx
+        let ph_off = e_phoff + u64_from_u32(idx) * ELF64_PHDR_SIZE;
+        if ph_off > file_len || ELF64_PHDR_SIZE > file_len - ph_off {
+            return 0i64 - ENOEXEC;
+        }
+        let p_type = elf_read_u32_le(img_base, ph_off, file_len);
+        let p_flags = elf_read_u32_le(img_base, ph_off + 4u64, file_len);
+        let p_offset = elf_read_u64_le(img_base, ph_off + 8u64, file_len);
+        let p_vaddr = elf_read_u64_le(img_base, ph_off + 16u64, file_len);
+        let p_filesz = elf_read_u64_le(img_base, ph_off + 32u64, file_len);
+        let p_memsz = elf_read_u64_le(img_base, ph_off + 40u64, file_len);
+        let p_align = elf_read_u64_le(img_base, ph_off + 48u64, file_len);
+
+        if p_type == PT_LOAD && p_memsz > 0u64 {
+            if !uabi_elf64_load_phdr_valid(p_offset, p_vaddr, p_filesz, p_memsz, file_len, umax) {
+                return 0i64 - ENOEXEC;
+            }
+            if !uabi_elf64_load_align_valid(p_offset, p_vaddr, p_align) {
+                return 0i64 - ENOEXEC;
+            }
+            let prot = elf_pflags_to_prot(p_flags);
+            if prot > 7u32 { return 0i64 - EACCES; }
+            let va_start = cm_page_align_down(p_vaddr);
+            let va_end = cm_page_align_up(p_vaddr + p_memsz);
+            if va_end == U64_MAX_VAL || va_end <= va_start {
+                return 0i64 - ENOEXEC;
+            }
+            let mres = vmm_map_region(va_start, va_end - va_start, prot, MAP_PRIVATE | MAP_ANONYMOUS);
+            if mres < 0i64 { return mres; }
+            load_count = load_count + 1u32;
+        }
+        idx = idx + 1u32;
+    }
+
+    if load_count == 0u32 {
+        return 0i64 - ENOEXEC;
+    }
+    prove e_entry >= USER_VA_MIN && e_entry < umax;
+    i64_from_u64_bits(e_entry)
+}

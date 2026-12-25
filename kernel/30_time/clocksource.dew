@@ -1,0 +1,173 @@
+// Layer 30 — Stage 3 Monotonic/Realtime Clocksource & Hierarchical Timer Queue (hrtimer).
+// Built on Layer 05 `time_model.dew` (overflow-free saturating nanosecond arithmetic).
+// Zone 2: Audited unsafe static timer table shell (0 assume, --prove-strict verified).
+
+pub const HRTIMER_MAX_SLOTS: U32 = 32u32
+local const HRTIMER_WORDS: U32 = 3u32 // [deadline_ns, task_slot, active_flag]
+
+static mut TIME_MONO_NS: U64 = zeroed
+static mut TIME_REAL_OFFSET_NS: U64 = zeroed
+#align(64)
+static mut HRTIMER_SLOTS: [U64; 96] = zeroed // 32 * 3 U64s
+
+local fn hrtimer_read(idx: U32, field: U32) -> U64 {
+    requires idx < HRTIMER_MAX_SLOTS && field < HRTIMER_WORDS
+    let w = idx * HRTIMER_WORDS + field;
+    prove w < 96u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 32 && field < 3 => w < 96 == HRTIMER_SLOTS.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by arch_irq_save() timer lock.
+    // Context: IRQ-safe / non-sleeping.
+    // Proof: w < 96 proved above.
+    unsafe { raw_read::<U64>(addr_of(HRTIMER_SLOTS) + usize_from_u32(w * 8u32)) }
+}
+
+local fn hrtimer_write(idx: U32, field: U32, val: U64) -> Unit {
+    requires idx < HRTIMER_MAX_SLOTS && field < HRTIMER_WORDS
+    let w = idx * HRTIMER_WORDS + field;
+    prove w < 96u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 32 && field < 3 => w < 96 == HRTIMER_SLOTS.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by arch_irq_save() timer lock.
+    // Context: IRQ-safe / non-sleeping.
+    // Proof: w < 96 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(HRTIMER_SLOTS) + usize_from_u32(w * 8u32), val); }
+}
+
+pub fn time_init(realtime_epoch_ns: U64) -> Unit {
+    var i = 0u32;
+    while i < HRTIMER_MAX_SLOTS {
+        invariant i <= HRTIMER_MAX_SLOTS
+        decreases HRTIMER_MAX_SLOTS - i
+        hrtimer_write(i, 0u32, 0u64);
+        hrtimer_write(i, 1u32, 0u64);
+        hrtimer_write(i, 2u32, 0u64);
+        i = i + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: TIME_MONO_NS and TIME_REAL_OFFSET_NS are live static U64s in .bss.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Single-CPU early boot init.
+    // Context: Boot with IRQs masked.
+    // Proof: Initializes clocksource state cleanly.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(TIME_MONO_NS), 0u64);
+        raw_write::<U64>(addr_of_mut(TIME_REAL_OFFSET_NS), realtime_epoch_ns);
+    }
+}
+
+pub fn time_advance_ns(delta_ns: U64) -> U64 {
+    let irq_flags = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: TIME_MONO_NS is a live static U64 in .bss.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off timer tick.
+    // Proof: cm_time_add_sat_u64 guarantees monotonic non-decreasing next >= cur.
+    let cur = unsafe { raw_read::<U64>(addr_of(TIME_MONO_NS)) };
+    let cand = cm_time_add_sat_u64(cur, delta_ns);
+    let next = if cand < cur { cur } else { cand };
+    // SAFETY:
+    // Validity/Bounds: Same live static TIME_MONO_NS.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off.
+    // Proof: next >= cur proved by monotonic clamp and cm_time_add_sat_u64.
+    unsafe { raw_write::<U64>(addr_of_mut(TIME_MONO_NS), next); }
+    arch_irq_restore(irq_flags);
+    prove next >= cur;
+    next
+}
+
+pub fn time_get_ns(clk_id: U32) -> I64 {
+    if !cm_clockid_valid(clk_id) {
+        let err = 0i64 - EINVAL;
+        prove err == -22i64;
+        return err;
+    }
+    let irq_flags = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: Live static clocksource U64s in .bss.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Protected by arch_irq_save() for consistent mono+offset snapshot.
+    // Context: Any context (IRQ-safe).
+    // Proof: clk_id validated by cm_clockid_valid.
+    let mono = unsafe { raw_read::<U64>(addr_of(TIME_MONO_NS)) };
+    let real_off = unsafe { raw_read::<U64>(addr_of(TIME_REAL_OFFSET_NS)) };
+    arch_irq_restore(irq_flags);
+    let val = if clk_id == CLOCK_REALTIME || clk_id == CLOCK_REALTIME_COARSE {
+        cm_time_add_sat_u64(mono, real_off)
+    } else {
+        mono
+    };
+    let clamped = if val > 0x7FFF_FFFF_FFFF_FFFFu64 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { val };
+    prove clamped <= 0x7FFF_FFFF_FFFF_FFFFu64;
+    i64_from_u64_bits(clamped)
+}
+
+// Arm an hrtimer for `task_slot` expiring at `deadline_ns`. Returns timer ID (0..31) or -ENOMEM.
+pub fn hrtimer_arm(task_slot: U32, deadline_ns: U64) -> I64 {
+    let irq_flags = arch_irq_save();
+    var i = 0u32;
+    while i < HRTIMER_MAX_SLOTS {
+        invariant i <= HRTIMER_MAX_SLOTS
+        decreases HRTIMER_MAX_SLOTS - i
+        if hrtimer_read(i, 2u32) == 0u64 {
+            hrtimer_write(i, 0u32, deadline_ns);
+            hrtimer_write(i, 1u32, u64_from_u32(task_slot));
+            hrtimer_write(i, 2u32, 1u64);
+            arch_irq_restore(irq_flags);
+            prove i < HRTIMER_MAX_SLOTS;
+            return i64_from_u64_bits(u64_from_u32(i));
+        }
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq_flags);
+    0i64 - ENOMEM
+}
+
+pub fn hrtimer_cancel(timer_id: U32) -> Bool {
+    if timer_id >= HRTIMER_MAX_SLOTS { return false; }
+    let irq_flags = arch_irq_save();
+    let active = hrtimer_read(timer_id, 2u32);
+    if active != 0u64 {
+        hrtimer_write(timer_id, 2u32, 0u64);
+        arch_irq_restore(irq_flags);
+        prove timer_id < HRTIMER_MAX_SLOTS;
+        return true;
+    }
+    arch_irq_restore(irq_flags);
+    false
+}
+
+// Poll and disarm all expired timers at current `TIME_MONO_NS`; returns count of fired timers.
+pub fn hrtimer_poll_expired() -> U32 {
+    returns(fired => fired <= HRTIMER_MAX_SLOTS)
+    let irq_flags = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: TIME_MONO_NS is a live static U64 in .bss.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off.
+    // Proof: Static U64 read.
+    let now = unsafe { raw_read::<U64>(addr_of(TIME_MONO_NS)) };
+    var fired = 0u32;
+    var i = 0u32;
+    while i < HRTIMER_MAX_SLOTS {
+        invariant i <= HRTIMER_MAX_SLOTS && fired <= i
+        decreases HRTIMER_MAX_SLOTS - i
+        if hrtimer_read(i, 2u32) != 0u64 {
+            let dl = hrtimer_read(i, 0u32);
+            if cm_timer_expired(now, dl) {
+                hrtimer_write(i, 2u32, 0u64);
+                fired = fired + 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq_flags);
+    prove fired <= HRTIMER_MAX_SLOTS;
+    fired
+}
