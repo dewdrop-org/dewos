@@ -1,10 +1,10 @@
 // Layer 80 — Stage 6 Linux Namespaces (`CLONE_NEW*`) & Cgroup v2 Resource Controller.
 // Built on Layer 05 `cgroup_model.dew` (hierarchy depth <= 16, cpu.weight [1..10000],
-// overflow-free `pids.max` / `memory.max` charge & underflow-free uncharge).
+// overflow-free `pids.max` / `memory.max` hierarchical ancestor charge & uncharge).
 // Zone 2: Audited unsafe static cgroup/namespace table shell (0 assume, --prove-strict verified).
 
 pub const SEC_MAX_CGROUPS: U32 = 16u32
-local const SEC_CG_WORDS: U32 = 6u32 // [active_depth, cpu_weight, mem_cur, mem_max, pids_cur, pids_max]
+local const SEC_CG_WORDS: U32 = 6u32 // [active|(depth<<16)|(parent<<32), cpu_weight, mem_cur, mem_max, pids_cur, pids_max]
 
 pub const CLONE_NEWNS: U64 = 0x0002_0000u64
 pub const CLONE_NEWCGROUP: U64 = 0x0200_0000u64
@@ -44,6 +44,20 @@ local fn sec_cg_write(cg: U32, field: U32, val: U64) -> Unit {
     unsafe { raw_write::<U64>(addr_of_mut(SEC_CGROUPS) + usize_from_u32(w * 8u32), val); }
 }
 
+local fn sec_cg_depth(w0: U64) -> U32 {
+    returns(d => d <= 0xFFFFu32)
+    let d = u32_from_u64_trunc((w0 >> 16u64) & 0xFFFFu64);
+    prove d <= 0xFFFFu32;
+    d
+}
+
+local fn sec_cg_parent(w0: U64) -> U32 {
+    let p = u32_from_u64_trunc(w0 >> 32u64);
+    let masked = p & 0xFFFF_FFFFu32;
+    prove masked == p;
+    p
+}
+
 pub fn sec_cgroup_init() -> Unit {
     var i = 0u32;
     while i < SEC_MAX_CGROUPS {
@@ -57,7 +71,7 @@ pub fn sec_cgroup_init() -> Unit {
         sec_cg_write(i, 5u32, U64_MAX_VAL);
         i = i + 1u32;
     }
-    // Root cgroup 0: active=1, depth=0
+    // Root cgroup 0: active=1, depth=0, parent=0
     sec_cg_write(0u32, 0u32, 1u64);
 }
 
@@ -68,7 +82,7 @@ pub fn sec_cgroup_create(parent: U32, mem_max: U64, pids_max: U64, cpu_weight: U
     }
     let p0 = sec_cg_read(parent, 0u32);
     if (p0 & 1u64) == 0u64 { return 0i64 - ENOENT; }
-    let pdepth = u32_from_u64_trunc(p0 >> 32u64);
+    let pdepth = sec_cg_depth(p0);
     if !cm_cgroup_child_depth_ok(pdepth) { return 0i64 - ELOOP; }
 
     var i = 1u32;
@@ -76,7 +90,8 @@ pub fn sec_cgroup_create(parent: U32, mem_max: U64, pids_max: U64, cpu_weight: U
         invariant i >= 1u32 && i <= SEC_MAX_CGROUPS
         decreases SEC_MAX_CGROUPS - i
         if (sec_cg_read(i, 0u32) & 1u64) == 0u64 {
-            sec_cg_write(i, 0u32, 1u64 | (u64_from_u32(pdepth + 1u32) << 32u64));
+            let meta = 1u64 | (u64_from_u32(pdepth + 1u32) << 16u64) | (u64_from_u32(parent) << 32u64);
+            sec_cg_write(i, 0u32, meta);
             sec_cg_write(i, 1u32, u64_from_u32(cpu_weight));
             sec_cg_write(i, 2u32, 0u64);
             sec_cg_write(i, 3u32, mem_max);
@@ -90,42 +105,182 @@ pub fn sec_cgroup_create(parent: U32, mem_max: U64, pids_max: U64, cpu_weight: U
     0i64 - ENOSPC
 }
 
-// Charge `bytes` against cgroup `cg`'s `memory.max`. Returns 0 or -ENOMEM.
+// Hierarchically charge `bytes` against `cg` and ALL ancestors up to root 0.
+// Pass 1 checks every ancestor BEFORE mutating any state; Pass 2 charges every ancestor.
 pub fn sec_cgroup_charge_mem(cg: U32, bytes: U64) -> I64 {
     if cg >= SEC_MAX_CGROUPS { return 0i64 - EINVAL; }
-    if (sec_cg_read(cg, 0u32) & 1u64) == 0u64 { return 0i64 - ENOENT; }
-    let cur = sec_cg_read(cg, 2u32);
-    let lim = sec_cg_read(cg, 3u32);
-    if !cm_cgroup_can_charge(cur, bytes, lim) { return 0i64 - ENOMEM; }
-    sec_cg_write(cg, 2u32, cur + bytes);
+    let max_hops = CGROUP_MAX_DEPTH + 1u32;
+
+    // Pass 1: verify every ancestor up to root 0 is active and has headroom
+    var cur_cg = cg;
+    var steps = 0u32;
+    var reached_root = false;
+    while steps < max_hops {
+        invariant steps <= max_hops
+        decreases max_hops - steps
+        if cur_cg >= SEC_MAX_CGROUPS { return 0i64 - EINVAL; }
+        let w0 = sec_cg_read(cur_cg, 0u32);
+        if (w0 & 1u64) == 0u64 { return 0i64 - ENOENT; }
+        let cur = sec_cg_read(cur_cg, 2u32);
+        let lim = sec_cg_read(cur_cg, 3u32);
+        if !cm_cgroup_can_charge(cur, bytes, lim) { return 0i64 - ENOMEM; }
+        if cur_cg == 0u32 {
+            reached_root = true;
+            break;
+        }
+        let par = sec_cg_parent(w0);
+        if par >= SEC_MAX_CGROUPS || par == cur_cg { return 0i64 - EINVAL; }
+        cur_cg = par;
+        steps = steps + 1u32;
+    }
+    if !reached_root { return 0i64 - ELOOP; }
+
+    // Pass 2: all ancestors verified — atomically charge every ancestor up to root 0
+    cur_cg = cg;
+    steps = 0u32;
+    while steps < max_hops {
+        invariant steps <= max_hops
+        decreases max_hops - steps
+        if cur_cg >= SEC_MAX_CGROUPS { break; }
+        let w0 = sec_cg_read(cur_cg, 0u32);
+        let cur = sec_cg_read(cur_cg, 2u32);
+        sec_cg_write(cur_cg, 2u32, cur + bytes);
+        if cur_cg == 0u32 { break; }
+        cur_cg = sec_cg_parent(w0);
+        steps = steps + 1u32;
+    }
     prove cg < SEC_MAX_CGROUPS;
     0i64
 }
 
 pub fn sec_cgroup_uncharge_mem(cg: U32, bytes: U64) -> I64 {
     if cg >= SEC_MAX_CGROUPS { return 0i64 - EINVAL; }
-    let cur = sec_cg_read(cg, 2u32);
-    let rem = cm_cgroup_uncharge(cur, bytes);
-    sec_cg_write(cg, 2u32, rem);
+    if (sec_cg_read(cg, 0u32) & 1u64) == 0u64 { return 0i64 - ENOENT; }
+    let max_hops = CGROUP_MAX_DEPTH + 1u32;
+    var cur_cg = cg;
+    var steps = 0u32;
+    while steps < max_hops {
+        invariant steps <= max_hops
+        decreases max_hops - steps
+        if cur_cg >= SEC_MAX_CGROUPS { break; }
+        let w0 = sec_cg_read(cur_cg, 0u32);
+        if (w0 & 1u64) == 0u64 { break; }
+        let cur = sec_cg_read(cur_cg, 2u32);
+        sec_cg_write(cur_cg, 2u32, cm_cgroup_uncharge(cur, bytes));
+        if cur_cg == 0u32 { break; }
+        let par = sec_cg_parent(w0);
+        if par == cur_cg { break; }
+        cur_cg = par;
+        steps = steps + 1u32;
+    }
     prove cg < SEC_MAX_CGROUPS;
     0i64
 }
 
-// Charge 1 PID against cgroup `cg`'s `pids.max`. Returns 0 or -EAGAIN (Linux fork pids.max errno).
+// Hierarchically charge 1 PID against `cg` and ALL ancestors up to root 0.
+// Returns 0 or -EAGAIN (Linux fork pids.max errno) without partial mutation.
 pub fn sec_cgroup_charge_pid(cg: U32) -> I64 {
     if cg >= SEC_MAX_CGROUPS { return 0i64 - EINVAL; }
-    if (sec_cg_read(cg, 0u32) & 1u64) == 0u64 { return 0i64 - ENOENT; }
-    let cur = sec_cg_read(cg, 4u32);
-    let lim = sec_cg_read(cg, 5u32);
-    if !cm_cgroup_can_charge(cur, 1u64, lim) { return 0i64 - EAGAIN; }
-    sec_cg_write(cg, 4u32, cur + 1u64);
+    let max_hops = CGROUP_MAX_DEPTH + 1u32;
+
+    // Pass 1: verify every ancestor up to root 0 is active and has headroom
+    var cur_cg = cg;
+    var steps = 0u32;
+    var reached_root = false;
+    while steps < max_hops {
+        invariant steps <= max_hops
+        decreases max_hops - steps
+        if cur_cg >= SEC_MAX_CGROUPS { return 0i64 - EINVAL; }
+        let w0 = sec_cg_read(cur_cg, 0u32);
+        if (w0 & 1u64) == 0u64 { return 0i64 - ENOENT; }
+        let cur = sec_cg_read(cur_cg, 4u32);
+        let lim = sec_cg_read(cur_cg, 5u32);
+        if !cm_cgroup_can_charge(cur, 1u64, lim) { return 0i64 - EAGAIN; }
+        if cur_cg == 0u32 {
+            reached_root = true;
+            break;
+        }
+        let par = sec_cg_parent(w0);
+        if par >= SEC_MAX_CGROUPS || par == cur_cg { return 0i64 - EINVAL; }
+        cur_cg = par;
+        steps = steps + 1u32;
+    }
+    if !reached_root { return 0i64 - ELOOP; }
+
+    // Pass 2: all ancestors verified — charge 1 PID across chain up to root 0
+    cur_cg = cg;
+    steps = 0u32;
+    while steps < max_hops {
+        invariant steps <= max_hops
+        decreases max_hops - steps
+        if cur_cg >= SEC_MAX_CGROUPS { break; }
+        let w0 = sec_cg_read(cur_cg, 0u32);
+        let cur = sec_cg_read(cur_cg, 4u32);
+        sec_cg_write(cur_cg, 4u32, cur + 1u64);
+        if cur_cg == 0u32 { break; }
+        cur_cg = sec_cg_parent(w0);
+        steps = steps + 1u32;
+    }
     prove cg < SEC_MAX_CGROUPS;
+    0i64
+}
+
+pub fn sec_cgroup_uncharge_pid(cg: U32) -> I64 {
+    if cg >= SEC_MAX_CGROUPS { return 0i64 - EINVAL; }
+    if (sec_cg_read(cg, 0u32) & 1u64) == 0u64 { return 0i64 - ENOENT; }
+    let max_hops = CGROUP_MAX_DEPTH + 1u32;
+    var cur_cg = cg;
+    var steps = 0u32;
+    while steps < max_hops {
+        invariant steps <= max_hops
+        decreases max_hops - steps
+        if cur_cg >= SEC_MAX_CGROUPS { break; }
+        let w0 = sec_cg_read(cur_cg, 0u32);
+        if (w0 & 1u64) == 0u64 { break; }
+        let cur = sec_cg_read(cur_cg, 4u32);
+        sec_cg_write(cur_cg, 4u32, cm_cgroup_uncharge(cur, 1u64));
+        if cur_cg == 0u32 { break; }
+        let par = sec_cg_parent(w0);
+        if par == cur_cg { break; }
+        cur_cg = par;
+        steps = steps + 1u32;
+    }
+    prove cg < SEC_MAX_CGROUPS;
+    0i64
+}
+
+// Destroy an empty non-root cgroup (`cg >= 1`) with no active child cgroups or charged resources.
+pub fn sec_cgroup_destroy(cg: U32) -> I64 {
+    if cg == 0u32 || cg >= SEC_MAX_CGROUPS { return 0i64 - EINVAL; }
+    let w0 = sec_cg_read(cg, 0u32);
+    if (w0 & 1u64) == 0u64 { return 0i64 - ENOENT; }
+    if sec_cg_read(cg, 2u32) != 0u64 || sec_cg_read(cg, 4u32) != 0u64 {
+        return 0i64 - EBUSY;
+    }
+    var i = 1u32;
+    while i < SEC_MAX_CGROUPS {
+        invariant i >= 1u32 && i <= SEC_MAX_CGROUPS
+        decreases SEC_MAX_CGROUPS - i
+        let cw0 = sec_cg_read(i, 0u32);
+        if (cw0 & 1u64) != 0u64 && sec_cg_parent(cw0) == cg {
+            return 0i64 - EBUSY;
+        }
+        i = i + 1u32;
+    }
+    sec_cg_write(cg, 0u32, 0u64);
+    sec_cg_write(cg, 1u32, u64_from_u32(CGROUP_CPU_WEIGHT_DEFAULT));
+    sec_cg_write(cg, 2u32, 0u64);
+    sec_cg_write(cg, 3u32, U64_MAX_VAL);
+    sec_cg_write(cg, 4u32, 0u64);
+    sec_cg_write(cg, 5u32, U64_MAX_VAL);
+    prove cg >= 1u32 && cg < SEC_MAX_CGROUPS;
     0i64
 }
 
 // Validate `unshare`/`clone` namespace flags: unprivileged caller must hold CAP_SYS_ADMIN (bit 21)
 // unless creating a new user namespace (`CLONE_NEWUSER`).
 pub fn sec_ns_clone_allowed(slot: U32, ns_flags: U64) -> Bool {
+    if slot >= SEC_MAX_CRED_SLOTS { return false; }
     let unknown = ns_flags & (U64_MAX_VAL ^ CLONE_NEW_ALL_MASK);
     if unknown != 0u64 { return false; }
     if ns_flags == 0u64 {

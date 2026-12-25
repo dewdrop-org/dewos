@@ -15,7 +15,7 @@ local const TASK_WORDS: U32 = 8u32
 //   7: uid_gid (uid in low 32, gid in high 32)
 
 #align(64)
-static mut TASK_TABLE: [U64; 512] = zeroed   // 64 * 8 U64s = 4096 bytes
+static mut TASK_TABLE: [U64; 512] = zeroed // 64 * 8 U64s = 4096 bytes
 static mut TASK_CURRENT_SLOT: U32 = zeroed
 static mut TASK_NEXT_PID: U32 = zeroed
 
@@ -45,6 +45,20 @@ local fn task_write_word(slot: U32, field: U32, val: U64) -> Unit {
     unsafe { raw_write::<U64>(addr_of_mut(TASK_TABLE) + usize_from_u32(idx * 8u32), val); }
 }
 
+local fn task_pid_in_use(pid: U32) -> Bool {
+    var i = 0u32;
+    while i < TASK_MAX_SLOTS {
+        invariant i <= TASK_MAX_SLOTS
+        decreases TASK_MAX_SLOTS - i
+        if task_read_word(i, 0u32) == u64_from_u32(pid) {
+            prove i < TASK_MAX_SLOTS;
+            return true;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
 // Initialize task subsystem with PID 1 (init) in slot 0, FDs 0/1/2 pre-opened.
 pub fn task_init() -> Unit {
     var i = 0u32;
@@ -60,14 +74,14 @@ pub fn task_init() -> Unit {
         unsafe { raw_write::<U64>(addr_of_mut(TASK_TABLE) + usize_from_u32(i * 8u32), 0u64); }
         i = i + 1u32;
     }
-    task_write_word(0u32, 0u32, 1u64);                          // PID 1
+    task_write_word(0u32, 0u32, 1u64); // PID 1
     task_write_word(0u32, 1u32, u64_from_u32(TASK_STATE_RUNNING));
-    task_write_word(0u32, 2u32, 0u64);                          // nice 0
-    task_write_word(0u32, 3u32, 0u64);                          // vruntime 0
-    task_write_word(0u32, 4u32, 0u64);                          // pending 0
-    task_write_word(0u32, 5u32, 0u64);                          // blocked 0
-    task_write_word(0u32, 6u32, 7u64);                          // stdin(0), stdout(1), stderr(2)
-    task_write_word(0u32, 7u32, 0u64);                          // root uid=0, gid=0
+    task_write_word(0u32, 2u32, 0u64); // nice 0
+    task_write_word(0u32, 3u32, 0u64); // vruntime 0
+    task_write_word(0u32, 4u32, 0u64); // pending 0
+    task_write_word(0u32, 5u32, 0u64); // blocked 0
+    task_write_word(0u32, 6u32, 7u64); // stdin(0), stdout(1), stderr(2)
+    task_write_word(0u32, 7u32, 0u64); // root uid=0, gid=0
     // SAFETY:
     // Validity/Bounds: Live static U32s in .bss.
     // Alignment: 4-byte aligned.
@@ -99,8 +113,49 @@ pub fn task_current_pid() -> U64 {
     task_read_word(slot, 0u32)
 }
 
-// Allocate a new runnable task slot (clone/fork primitive). Returns PID or -EAGAIN.
+// Find active task slot (0..63) matching `pid`, or return -ESRCH.
+pub fn task_find_by_pid(pid: U32) -> I64 {
+    if pid == 0u32 { return 0i64 - ESRCH; }
+    var slot = 0u32;
+    while slot < TASK_MAX_SLOTS {
+        invariant slot <= TASK_MAX_SLOTS
+        decreases TASK_MAX_SLOTS - slot
+        if task_read_word(slot, 0u32) == u64_from_u32(pid) {
+            let st = u32_from_u64_trunc(task_read_word(slot, 1u32));
+            if st != TASK_STATE_DEAD {
+                prove slot < TASK_MAX_SLOTS;
+                return i64_from_u64_bits(u64_from_u32(slot));
+            }
+        }
+        slot = slot + 1u32;
+    }
+    0i64 - ESRCH
+}
+
+// Reap a TASK_STATE_ZOMBIE child slot (`slot >= 1`), releasing it for reuse.
+pub fn task_reap(slot: U32) -> I64 {
+    if slot == 0u32 || slot >= TASK_MAX_SLOTS { return 0i64 - EINVAL; }
+    if task_read_word(slot, 0u32) == 0u64 { return 0i64 - ESRCH; }
+    let st = u32_from_u64_trunc(task_read_word(slot, 1u32));
+    if st != TASK_STATE_ZOMBIE { return 0i64 - ECHILD; }
+    var f = 0u32;
+    while f < TASK_WORDS {
+        invariant f <= TASK_WORDS
+        decreases TASK_WORDS - f
+        task_write_word(slot, f, 0u64);
+        f = f + 1u32;
+    }
+    prove slot >= 1u32 && slot < TASK_MAX_SLOTS;
+    0i64
+}
+
+// Allocate a new runnable task slot (clone/fork primitive). Scans for a unique unused PID
+// on wraparound and inherits parent's uid_gid and sig_blocked mask. Returns PID or -EAGAIN.
 pub fn task_spawn(nice: I32) -> I64 {
+    let parent = task_current_slot();
+    let p_blocked = cm_sig_sanitize_mask(task_read_word(parent, 5u32));
+    let p_ug = task_read_word(parent, 7u32);
+
     var slot = 0u32;
     while slot < TASK_MAX_SLOTS {
         invariant slot <= TASK_MAX_SLOTS
@@ -111,10 +166,23 @@ pub fn task_spawn(nice: I32) -> I64 {
             // Alignment: 4-byte aligned.
             // Aliasing: Protected by task lock.
             // Context: Thread context.
-            // Proof: Clamped to cm_pid_valid range 1..SCHED_PID_MAX.
+            // Proof: Clamped to cm_pid_valid range 2..SCHED_PID_MAX.
             let raw_pid = unsafe { raw_read::<U32>(addr_of(TASK_NEXT_PID)) };
-            var pid = if raw_pid == 0u32 { 2u32 } else { raw_pid };
-            if pid > SCHED_PID_MAX { pid = 2u32; }
+            var cand = if raw_pid < 2u32 || raw_pid > SCHED_PID_MAX { 2u32 } else { raw_pid };
+            var pid = 0u32;
+            var tries = 0u32;
+            let max_tries = TASK_MAX_SLOTS + 1u32;
+            while tries < max_tries {
+                invariant tries <= max_tries
+                decreases max_tries - tries
+                if !task_pid_in_use(cand) {
+                    pid = cand;
+                    break;
+                }
+                cand = if cand >= SCHED_PID_MAX { 2u32 } else { cand + 1u32 };
+                tries = tries + 1u32;
+            }
+            if pid == 0u32 { return 0i64 - EAGAIN; }
             let next_pid = if pid >= SCHED_PID_MAX { 2u32 } else { pid + 1u32 };
             // SAFETY:
             // Validity/Bounds: TASK_NEXT_PID is a live static U32 in .bss.
@@ -128,9 +196,9 @@ pub fn task_spawn(nice: I32) -> I64 {
             task_write_word(slot, 2u32, u64_from_u32(u32_from_i32_bits(nice)));
             task_write_word(slot, 3u32, 0u64);
             task_write_word(slot, 4u32, 0u64);
-            task_write_word(slot, 5u32, 0u64);
+            task_write_word(slot, 5u32, p_blocked);
             task_write_word(slot, 6u32, 7u64);
-            task_write_word(slot, 7u32, 0u64);
+            task_write_word(slot, 7u32, p_ug);
             prove pid >= 1u32;
             return i64_from_u64_bits(u64_from_u32(pid));
         }
@@ -142,6 +210,7 @@ pub fn task_spawn(nice: I32) -> I64 {
 // Transition task state using verified `cm_task_transition_valid`.
 pub fn task_set_state(slot: U32, next_state: U32) -> Bool {
     if slot >= TASK_MAX_SLOTS { return false; }
+    if task_read_word(slot, 0u32) == 0u64 { return false; }
     let cur = u32_from_u64_trunc(task_read_word(slot, 1u32));
     if !cm_task_transition_valid(cur, next_state) { return false; }
     task_write_word(slot, 1u32, u64_from_u32(next_state));
@@ -149,7 +218,7 @@ pub fn task_set_state(slot: U32, next_state: U32) -> Bool {
     true
 }
 
-// Account `delta_ns` of CPU runtime to `slot`'s vruntime using zero-division EEVDF scaling.
+// Account `delta_ns` of CPU runtime to `slot`'s vruntime using saturating zero-division EEVDF scaling.
 pub fn task_account_runtime(slot: U32, delta_ns: U64) -> U64 {
     if slot >= TASK_MAX_SLOTS {
         prove slot >= TASK_MAX_SLOTS;
@@ -158,15 +227,26 @@ pub fn task_account_runtime(slot: U32, delta_ns: U64) -> U64 {
     let nice = i32_from_u32_bits(u32_from_u64_trunc(task_read_word(slot, 2u32)));
     let cur_vr = task_read_word(slot, 3u32);
     let dv = cm_sched_vruntime_delta(delta_ns, nice);
-    let next_vr = cur_vr + dv;
+    let next_vr = cm_time_add_sat_u64(cur_vr, dv);
     task_write_word(slot, 3u32, next_vr);
+    prove slot < TASK_MAX_SLOTS;
     next_vr
 }
 
-// Send signal `sig` (1..64) to `slot`; returns 0 or -EINVAL.
+// Send signal `sig` (0=existence probe, 1..64=deliver) to active `slot`; returns 0, -ESRCH, or -EINVAL.
 pub fn task_send_signal(slot: U32, sig: U32) -> I64 {
-    if slot >= TASK_MAX_SLOTS || !cm_sig_valid(sig) {
+    if sig == 0u32 {
+        if slot >= TASK_MAX_SLOTS || task_read_word(slot, 0u32) == 0u64 {
+            return 0i64 - ESRCH;
+        }
+        prove slot < TASK_MAX_SLOTS;
+        return 0i64;
+    }
+    if !cm_sig_valid(sig) {
         return 0i64 - EINVAL;
+    }
+    if slot >= TASK_MAX_SLOTS || task_read_word(slot, 0u32) == 0u64 {
+        return 0i64 - ESRCH;
     }
     let pend = task_read_word(slot, 4u32);
     task_write_word(slot, 4u32, pend | cm_sig_bit(sig));

@@ -5,11 +5,23 @@
 
 local const SLAB_SLOTS_PER_CLASS: U32 = 64u32
 local const SLAB_EARLY_POOL_BYTES: U32 = 65536u32  // 64 KiB early static slab arena
+local const SLAB_USABLE_POOL_BYTES: U32 = 61440u32 // 60 KiB usable after up to 4 KiB 8K-align pad
 
-#align(64)
+#align(4096)
 static mut SLAB_ARENA: [U8; 65536] = zeroed
 static mut SLAB_CLASS_BITMAP: [U64; 10] = zeroed
 static mut SLAB_ALLOC_COUNT: U32 = zeroed
+
+// Return an 8192-byte-aligned base inside the 4096-byte-aligned SLAB_ARENA.
+// Leaves at least SLAB_USABLE_POOL_BYTES (61440 >= 56832 used) inside SLAB_ARENA.
+local fn slab_arena_base_8k() -> USize {
+    prove SLAB_USABLE_POOL_BYTES + 4096u32 == SLAB_EARLY_POOL_BYTES;
+    let raw = addr_of_mut(SLAB_ARENA);
+    if (raw & 4096usize) != 0usize {
+        return raw + 4096usize;
+    }
+    raw
+}
 
 // Per-class arena offset inside SLAB_ARENA (64 KiB total):
 // classes 0..5 (16..512B) get 64 slots; classes 6..9 (1024..8192B) get bounded slot counts.
@@ -24,19 +36,21 @@ pub fn slab_class_slot_cap(cls: U32) -> U32 {
     1u32
 }
 
+// Largest-first arena layout (8192 -> 4096 -> ... -> 16) inside 8192-byte-aligned SLAB_ARENA
+// guarantees every slot of every class is 100% naturally aligned to `obj_sz`.
 local fn slab_class_arena_offset(cls: U32) -> U32 {
     requires cls < SLAB_NUM_CLASSES
     returns(off => off <= 57344u32)
-    if cls == 0u32 { return 0u32; }      // 32 * 16   = 512
-    if cls == 1u32 { return 512u32; }    // 32 * 32   = 1024
-    if cls == 2u32 { return 1536u32; }   // 32 * 64   = 2048
-    if cls == 3u32 { return 3584u32; }   // 32 * 128  = 4096
-    if cls == 4u32 { return 7680u32; }   // 32 * 256  = 8192
-    if cls == 5u32 { return 15872u32; }  // 16 * 512  = 8192
-    if cls == 6u32 { return 24064u32; }  // 8 * 1024  = 8192
-    if cls == 7u32 { return 32256u32; }  // 4 * 2048  = 8192
-    if cls == 8u32 { return 40448u32; }  // 2 * 4096  = 8192
-    48640u32                             // 1 * 8192  = 8192 -> end 56832 <= 65536
+    if cls == 9u32 { return 0u32; }      // 1  * 8192 = 8192  (0..8192)
+    if cls == 8u32 { return 8192u32; }   // 2  * 4096 = 8192  (8192..16384)
+    if cls == 7u32 { return 16384u32; }  // 4  * 2048 = 8192  (16384..24576)
+    if cls == 6u32 { return 24576u32; }  // 8  * 1024 = 8192  (24576..32768)
+    if cls == 5u32 { return 32768u32; }  // 16 * 512  = 8192  (32768..40960)
+    if cls == 4u32 { return 40960u32; }  // 32 * 256  = 8192  (40960..49152)
+    if cls == 3u32 { return 49152u32; }  // 32 * 128  = 4096  (49152..53248)
+    if cls == 2u32 { return 53248u32; }  // 32 * 64   = 2048  (53248..55296)
+    if cls == 1u32 { return 55296u32; }  // 32 * 32   = 1024  (55296..56320)
+    56320u32                             // 32 * 16   = 512   (56320..56832 <= 65536)
 }
 
 pub fn slab_init() -> Unit {
@@ -88,24 +102,24 @@ pub fn kmalloc(bytes: U64) -> USize {
         return 0usize;
     }
     let byte_off = base_off + slot * obj_sz;
-    if byte_off >= SLAB_EARLY_POOL_BYTES {
+    if byte_off + obj_sz > SLAB_USABLE_POOL_BYTES {
         arch_irq_restore(irq_flags);
         return 0usize;
     }
     let next_bm = cm_fd_word_set(bm, slot);
     // SAFETY:
-    // Validity/Bounds: bm_addr and SLAB_ALLOC_COUNT are live static .bss cells; byte_off < 65536.
-    // Alignment: Naturally aligned U64/U32.
-    // Aliasing: Protected by arch_irq_save().
+    // Validity/Bounds: bm_addr and SLAB_ALLOC_COUNT are live static .bss cells; byte_off + obj_sz <= 61440 => inside 65536-byte SLAB_ARENA.
+    // Alignment: Naturally aligned U64/U32; returned object aligned to obj_sz via slab_arena_base_8k().
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_SLAB).
     // Context: IRQ-off.
-    // Proof: slot < cap <= 64 and byte_off < SLAB_EARLY_POOL_BYTES.
+    // Proof: slot < cap <= 64 and byte_off + obj_sz <= SLAB_USABLE_POOL_BYTES.
     unsafe {
         raw_write::<U64>(bm_addr, next_bm);
         let cur = raw_read::<U32>(addr_of(SLAB_ALLOC_COUNT));
         raw_write::<U32>(addr_of_mut(SLAB_ALLOC_COUNT), cur + 1u32);
     }
     arch_irq_restore(irq_flags);
-    addr_of_mut(SLAB_ARENA) + usize_from_u32(byte_off)
+    slab_arena_base_8k() + usize_from_u32(byte_off)
 }
 
 // Free an object previously allocated via `kmalloc(bytes)`. Rejects double-free & bad pointers.
@@ -116,9 +130,17 @@ pub fn kfree(ptr: USize, bytes: U64) -> Bool {
     }
     let cap = slab_class_slot_cap(cls);
     let obj_sz = u32_from_u64_trunc(cm_slab_class_bytes(cls));
-    let arena_base = addr_of_mut(SLAB_ARENA);
-    let cls_base = arena_base + usize_from_u32(slab_class_arena_offset(cls));
-    let cls_bytes = usize_from_u32(cap * obj_sz);
+    if obj_sz < 16u32 || obj_sz > 8192u32 {
+        return false;
+    }
+    let arena_base = slab_arena_base_8k();
+    let cls_off = slab_class_arena_offset(cls);
+    let cls_span = cap * obj_sz;
+    if cls_off + cls_span > SLAB_USABLE_POOL_BYTES {
+        return false;
+    }
+    let cls_base = arena_base + usize_from_u32(cls_off);
+    let cls_bytes = usize_from_u32(cls_span);
     if ptr < cls_base || ptr - cls_base >= cls_bytes {
         return false;
     }
@@ -138,7 +160,7 @@ pub fn kfree(ptr: USize, bytes: U64) -> Bool {
     // SAFETY:
     // Validity/Bounds: cls < 10 => bm_addr inside SLAB_CLASS_BITMAP.
     // Alignment: 8-byte aligned.
-    // Aliasing: Protected by arch_irq_save().
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_SLAB).
     // Context: IRQ-off.
     // Proof: cls < 10 and slot < cap <= 32.
     let bm = unsafe { raw_read::<U64>(bm_addr) };
@@ -147,6 +169,20 @@ pub fn kfree(ptr: USize, bytes: U64) -> Bool {
         // Double-free rejected!
         arch_irq_restore(irq_flags);
         return false;
+    }
+    // Zero freed slab slot before returning it to the free bitmap (prevents stale heap info leaks).
+    var z = 0u32;
+    while z + 8u32 <= obj_sz {
+        invariant z <= obj_sz
+        decreases obj_sz - z
+        // SAFETY:
+        // Validity/Bounds: ptr in [cls_base, cls_base + cls_bytes), aligned to obj_sz, so ptr + z + 8 <= arena_base + 65536.
+        // Alignment: SLAB_ARENA is 8192-byte aligned and ptr is naturally aligned to obj_sz >= 16, so ptr + z is 8-byte aligned.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_SLAB) before bitmap bit is cleared.
+        // Context: IRQ-off.
+        // Proof: z + 8 <= obj_sz <= 8192 and cls_off + cls_span <= SLAB_EARLY_POOL_BYTES.
+        unsafe { raw_write::<U64>(ptr + usize_from_u32(z), 0u64); }
+        z = z + 8u32;
     }
     let next_bm = cm_fd_word_clear(bm, slot);
     // SAFETY:

@@ -1,6 +1,6 @@
 // Layer 50 — Stage 5 Linux `io_uring` Submission/Completion Ring Engine.
 // Built on Layer 05 `io_uring_model.dew` (power-of-2 ring size, wraparound capping,
-// opcode & flags validation). Executes IORING_OP_NOP / READ / WRITE / CLOSE into CQE ring.
+// opcode & flags validation). Checks CQ capacity BEFORE executing side-effecting SQEs.
 // Zone 2: Audited unsafe static SQ/CQ ring shell (0 assume, --prove-strict verified).
 
 pub const IORING_RING_SIZE: U32 = 16u32
@@ -10,6 +10,7 @@ local const IORING_CQE_WORDS: U32 = 2u32 // [user_data, res_i64_bits]
 static mut IORING_CQ_DATA: [U64; 32] = zeroed // 16 * 2 U64s
 static mut IORING_CQ_HEAD: U32 = zeroed
 static mut IORING_CQ_TAIL: U32 = zeroed
+static mut IORING_ENTRIES: U32 = zeroed
 static mut IORING_ACTIVE: U32 = zeroed
 
 local fn ioring_cq_read(slot: U32, field: U32) -> U64 {
@@ -38,6 +39,21 @@ local fn ioring_cq_write(slot: U32, field: U32, val: U64) -> Unit {
     unsafe { raw_write::<U64>(addr_of_mut(IORING_CQ_DATA) + usize_from_u32(w * 8u32), val); }
 }
 
+local fn ioring_effective_entries() -> U32 {
+    returns(e => e >= 1u32 && e <= IORING_RING_SIZE)
+    // SAFETY:
+    // Validity/Bounds: IORING_ENTRIES is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
+    // Context: Thread context.
+    // Proof: Clamped into [1, IORING_RING_SIZE].
+    let raw_e = unsafe { raw_read::<U32>(addr_of(IORING_ENTRIES)) };
+    if raw_e == 0u32 || raw_e > IORING_RING_SIZE {
+        return IORING_RING_SIZE;
+    }
+    raw_e
+}
+
 pub fn vfs_iouring_setup(entries: U32) -> I64 {
     if !cm_iouring_entries_valid(entries) || entries > IORING_RING_SIZE {
         return 0i64 - EINVAL;
@@ -51,23 +67,36 @@ pub fn vfs_iouring_setup(entries: U32) -> I64 {
     unsafe {
         raw_write::<U32>(addr_of_mut(IORING_CQ_HEAD), 0u32);
         raw_write::<U32>(addr_of_mut(IORING_CQ_TAIL), 0u32);
+        raw_write::<U32>(addr_of_mut(IORING_ENTRIES), entries);
         raw_write::<U32>(addr_of_mut(IORING_ACTIVE), 1u32);
     }
-    prove entries <= IORING_RING_SIZE;
+    prove entries >= 1u32 && entries <= IORING_RING_SIZE;
     0i64
 }
 
 // Submit one SQE (`opcode`, `flags`, `fd`, `user_data`) and post its CQE result.
+// Checks CQ capacity BEFORE executing side-effecting ops (e.g. IORING_OP_CLOSE).
 pub fn vfs_iouring_submit_sqe(opcode: U8, flags: U8, fd: U32, user_data: U64) -> I64 {
     // SAFETY:
     // Validity/Bounds: IORING_ACTIVE, CQ_HEAD, CQ_TAIL are live static U32s in .bss.
     // Alignment: 4-byte aligned.
     // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
     // Context: Syscall io_uring_enter().
-    // Proof: Validated opcode, flags, and CQ ring capacity before posting CQE.
+    // Proof: Validated opcode, flags, and CQ ring capacity before executing SQE.
     let active = unsafe { raw_read::<U32>(addr_of(IORING_ACTIVE)) };
     if active == 0u32 { return 0i64 - EBADF; }
     if !cm_iouring_sqe_flags_valid(flags) { return 0i64 - EINVAL; }
+
+    let entries = ioring_effective_entries();
+    // SAFETY:
+    // Validity/Bounds: Live static CQ cursors in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
+    // Context: io_uring capacity pre-check before SQE side effects.
+    // Proof: Wrapping (tail - head) checked strictly < entries <= 16.
+    let head = unsafe { raw_read::<U32>(addr_of(IORING_CQ_HEAD)) };
+    let tail = unsafe { raw_read::<U32>(addr_of(IORING_CQ_TAIL)) };
+    if tail - head >= entries { return 0i64 - EAGAIN; }
 
     let res: I64 = if !cm_iouring_opcode_supported(opcode) {
         0i64 - EINVAL
@@ -79,16 +108,7 @@ pub fn vfs_iouring_submit_sqe(opcode: U8, flags: U8, fd: U32, user_data: U64) ->
         0i64 - ENOSYS
     };
 
-    // SAFETY:
-    // Validity/Bounds: Live static CQ cursors in .bss.
-    // Alignment: 4-byte aligned.
-    // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
-    // Context: io_uring completion post.
-    // Proof: cm_iouring_slot guarantees slot < 16.
-    let head = unsafe { raw_read::<U32>(addr_of(IORING_CQ_HEAD)) };
-    let tail = unsafe { raw_read::<U32>(addr_of(IORING_CQ_TAIL)) };
-    if tail - head >= IORING_RING_SIZE { return 0i64 - EAGAIN; }
-    let slot = cm_iouring_slot(tail, IORING_RING_SIZE) & (IORING_RING_SIZE - 1u32);
+    let slot = cm_iouring_slot(tail, entries) & (IORING_RING_SIZE - 1u32);
     prove slot < IORING_RING_SIZE;
     ioring_cq_write(slot, 0u32, user_data);
     ioring_cq_write(slot, 1u32, u64_from_i64_bits(res));
@@ -105,15 +125,24 @@ pub fn vfs_iouring_submit_sqe(opcode: U8, flags: U8, fd: U32, user_data: U64) ->
 // Reap next CQE result (`res`), or return -EAGAIN if CQ ring is empty.
 pub fn vfs_iouring_reap_cqe() -> I64 {
     // SAFETY:
+    // Validity/Bounds: Live static CQ cursors and active flag in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
+    // Context: io_uring CQ reap.
+    // Proof: cm_iouring_slot guarantees slot < entries <= 16.
+    let active = unsafe { raw_read::<U32>(addr_of(IORING_ACTIVE)) };
+    if active == 0u32 { return 0i64 - EBADF; }
+    let entries = ioring_effective_entries();
+    // SAFETY:
     // Validity/Bounds: Live static CQ cursors in .bss.
     // Alignment: 4-byte aligned.
     // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
     // Context: io_uring CQ reap.
-    // Proof: cm_iouring_slot guarantees slot < 16.
+    // Proof: head == tail empty check before slot read.
     let head = unsafe { raw_read::<U32>(addr_of(IORING_CQ_HEAD)) };
     let tail = unsafe { raw_read::<U32>(addr_of(IORING_CQ_TAIL)) };
     if head == tail { return 0i64 - EAGAIN; }
-    let slot = cm_iouring_slot(head, IORING_RING_SIZE) & (IORING_RING_SIZE - 1u32);
+    let slot = cm_iouring_slot(head, entries) & (IORING_RING_SIZE - 1u32);
     prove slot < IORING_RING_SIZE;
     let res = i64_from_u64_bits(ioring_cq_read(slot, 1u32));
     // SAFETY:

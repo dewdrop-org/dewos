@@ -9,12 +9,28 @@ local const ARM64_PT_TOTAL_ENTRIES: U32 = 4096u32
 
 local const ARM64_DESC_VALID: U64 = 1u64
 local const ARM64_DESC_TABLE_OR_PAGE: U64 = 2u64
+local const ARM64_DESC_SH_INNER: U64 = 3u64 << 8u64
 local const ARM64_DESC_AF: U64 = 1u64 << 10u64
 local const ARM64_DESC_AP_USER: U64 = 1u64 << 6u64
 local const ARM64_DESC_AP_RO: U64 = 1u64 << 7u64
 local const ARM64_DESC_PXN: U64 = 1u64 << 53u64
 local const ARM64_DESC_UXN: U64 = 1u64 << 54u64
+// Software-only bit (VALID == 0) representing a PROT_NONE mapping that faults on all HW access.
+local const ARM64_DESC_SW_PROT_NONE: U64 = 1u64 << 55u64
 local const ARM64_DESC_ADDR_MASK: U64 = 0x0000_FFFF_FFFF_F000u64
+
+local fn arm64_va_is_canonical(va: U64) -> Bool {
+    let top = va >> 47u64;
+    if top == 0u64 {
+        prove top == 0u64;
+        return true;
+    }
+    if top == 0x1FFFFu64 {
+        prove top == 0x1FFFFu64;
+        return true;
+    }
+    false
+}
 
 #align(4096)
 static mut ARM64_PT_POOL: [U64; 4096] = zeroed
@@ -27,8 +43,8 @@ local fn arm64_pt_read(page_idx: U32, entry: U32) -> U64 {
     // SAFETY:
     // Validity/Bounds: page_idx < 8 && entry < 512 => idx < 4096 == ARM64_PT_POOL.len.
     // Alignment: 4096-byte aligned pool, 8-byte aligned U64 descriptor.
-    // Aliasing: Protected by LOCK_RANK_MM_PGTABLE.
-    // Context: EL1 page-table walk.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: EL1 IRQ-off page-table walk.
     // Proof: idx < 4096 proved above.
     unsafe { raw_read::<U64>(addr_of(ARM64_PT_POOL) + usize_from_u32(idx * 8u32)) }
 }
@@ -40,8 +56,8 @@ local fn arm64_pt_write(page_idx: U32, entry: U32, desc: U64) -> Unit {
     // SAFETY:
     // Validity/Bounds: page_idx < 8 && entry < 512 => idx < 4096 == ARM64_PT_POOL.len.
     // Alignment: 8-byte aligned U64 descriptor.
-    // Aliasing: Exclusive LOCK_RANK_MM_PGTABLE.
-    // Context: EL1 page-table update.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: EL1 IRQ-off page-table update.
     // Proof: idx < 4096 proved above.
     unsafe { raw_write::<U64>(addr_of_mut(ARM64_PT_POOL) + usize_from_u32(idx * 8u32), desc); }
 }
@@ -51,16 +67,16 @@ local fn arm64_pt_alloc_page() -> U32 {
     // SAFETY:
     // Validity/Bounds: ARM64_PT_NEXT_PAGE is a live static U32 in .bss.
     // Alignment: 4-byte aligned.
-    // Aliasing: Exclusive LOCK_RANK_MM_PGTABLE.
-    // Context: Page-table allocation.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: EL1 IRQ-off page-table allocation.
     // Proof: Bounded by ARM64_PT_POOL_PAGES (8).
     let cur = unsafe { raw_read::<U32>(addr_of(ARM64_PT_NEXT_PAGE)) };
     if cur >= ARM64_PT_POOL_PAGES { return ARM64_PT_POOL_PAGES; }
     // SAFETY:
     // Validity/Bounds: ARM64_PT_NEXT_PAGE is a live static U32 in .bss.
     // Alignment: 4-byte aligned.
-    // Aliasing: Exclusive LOCK_RANK_MM_PGTABLE.
-    // Context: Page-table allocation.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: EL1 IRQ-off page-table allocation.
     // Proof: cur < 8 => cur + 1 <= 8.
     unsafe { raw_write::<U32>(addr_of_mut(ARM64_PT_NEXT_PAGE), cur + 1u32); }
     var e = 0u32;
@@ -100,6 +116,7 @@ local fn arm64_pt_ensure_child(parent: U32, entry: U32) -> U32 {
 }
 
 pub fn arch_pt_init() -> Unit {
+    let irq_flags = arch_irq_save();
     var i = 0u32;
     while i < ARM64_PT_ENTRIES_PER_PAGE {
         invariant i <= ARM64_PT_ENTRIES_PER_PAGE
@@ -110,52 +127,95 @@ pub fn arch_pt_init() -> Unit {
     // SAFETY:
     // Validity/Bounds: ARM64_PT_NEXT_PAGE is a live static U32 in .bss.
     // Alignment: 4-byte aligned.
-    // Aliasing: Early boot init.
-    // Context: Boot with DAIF masked.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: IRQ-off page-table initialization.
     // Proof: Page 0 is root L0; next allocatable page is 1.
     unsafe { raw_write::<U32>(addr_of_mut(ARM64_PT_NEXT_PAGE), 1u32); }
+    arch_irq_restore(irq_flags);
 }
 
 pub fn arch_pt_map_4k(va: U64, phys: U64, prot: U32, user: Bool) -> I64 {
-    if !cm_is_page_aligned(va) || !cm_is_page_aligned(phys) { return 0i64 - EINVAL; }
+    if !arm64_va_is_canonical(va) || !cm_is_page_aligned(va) || !cm_is_page_aligned(phys) {
+        return 0i64 - EINVAL;
+    }
     if phys > ARM64_DESC_ADDR_MASK { return 0i64 - EINVAL; }
     if !uabi_prot_valid(prot) { return 0i64 - EINVAL; }
     if !uabi_prot_is_wx_safe(prot) { return 0i64 - EACCES; }
 
-    var leaf = (phys & ARM64_DESC_ADDR_MASK) | ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE | ARM64_DESC_AF;
-    if (prot & PROT_WRITE) == 0u32 { leaf = leaf | ARM64_DESC_AP_RO; }
-    if (prot & PROT_EXEC) == 0u32 { leaf = leaf | ARM64_DESC_PXN | ARM64_DESC_UXN; }
-    if user { leaf = leaf | ARM64_DESC_AP_USER | ARM64_DESC_PXN; }
+    var leaf = 0u64;
+    if prot == PROT_NONE {
+        // Software-only non-valid sentinel (VALID=0) so hardware faults on any read/write/exec.
+        leaf = (phys & ARM64_DESC_ADDR_MASK) | ARM64_DESC_SW_PROT_NONE;
+    } else {
+        leaf = (phys & ARM64_DESC_ADDR_MASK) | ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE | ARM64_DESC_AF | ARM64_DESC_SH_INNER;
+        if (prot & PROT_WRITE) == 0u32 { leaf = leaf | ARM64_DESC_AP_RO; }
+        if (prot & PROT_EXEC) == 0u32 { leaf = leaf | ARM64_DESC_PXN | ARM64_DESC_UXN; }
+        if user {
+            leaf = leaf | ARM64_DESC_AP_USER | ARM64_DESC_PXN;
+        } else {
+            leaf = leaf | ARM64_DESC_UXN;
+        }
+    }
 
     let i3 = cm_x86_va_level_index(va, 3u32) & 511u32;
     let i2 = cm_x86_va_level_index(va, 2u32) & 511u32;
     let i1 = cm_x86_va_level_index(va, 1u32) & 511u32;
     let i0 = cm_x86_va_level_index(va, 0u32) & 511u32;
 
+    let irq_flags = arch_irq_save();
     let l1 = arm64_pt_ensure_child(0u32, i3);
-    if l1 >= ARM64_PT_POOL_PAGES { return 0i64 - ENOMEM; }
+    if l1 >= ARM64_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOMEM;
+    }
     let l2 = arm64_pt_ensure_child(l1, i2);
-    if l2 >= ARM64_PT_POOL_PAGES { return 0i64 - ENOMEM; }
+    if l2 >= ARM64_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOMEM;
+    }
     let l3 = arm64_pt_ensure_child(l2, i1);
-    if l3 >= ARM64_PT_POOL_PAGES { return 0i64 - ENOMEM; }
+    if l3 >= ARM64_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOMEM;
+    }
 
+    // ARMv8 Break-Before-Make: invalidate any live leaf before replacing it.
+    let old_desc = arm64_pt_read(l3, i0);
+    if (old_desc & ARM64_DESC_VALID) != 0u64 {
+        arm64_pt_write(l3, i0, 0u64);
+        arch_tlb_flush_page(usize_from_u64(va));
+    }
     arm64_pt_write(l3, i0, leaf);
+    arch_tlb_flush_page(usize_from_u64(va));
+    arch_irq_restore(irq_flags);
     prove i0 < 512u32 && l3 < ARM64_PT_POOL_PAGES;
     0i64
 }
 
 pub fn arch_pt_translate(va: U64) -> U64 {
+    if !arm64_va_is_canonical(va) { return 0u64; }
     let i3 = cm_x86_va_level_index(va, 3u32) & 511u32;
-    let l1 = arm64_pt_decode_branch(arm64_pt_read(0u32, i3));
-    if l1 >= ARM64_PT_POOL_PAGES { return 0u64; }
     let i2 = cm_x86_va_level_index(va, 2u32) & 511u32;
-    let l2 = arm64_pt_decode_branch(arm64_pt_read(l1, i2));
-    if l2 >= ARM64_PT_POOL_PAGES { return 0u64; }
     let i1 = cm_x86_va_level_index(va, 1u32) & 511u32;
-    let l3 = arm64_pt_decode_branch(arm64_pt_read(l2, i1));
-    if l3 >= ARM64_PT_POOL_PAGES { return 0u64; }
     let i0 = cm_x86_va_level_index(va, 0u32) & 511u32;
+    let irq_flags = arch_irq_save();
+    let l1 = arm64_pt_decode_branch(arm64_pt_read(0u32, i3));
+    if l1 >= ARM64_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0u64;
+    }
+    let l2 = arm64_pt_decode_branch(arm64_pt_read(l1, i2));
+    if l2 >= ARM64_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0u64;
+    }
+    let l3 = arm64_pt_decode_branch(arm64_pt_read(l2, i1));
+    if l3 >= ARM64_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0u64;
+    }
     let desc = arm64_pt_read(l3, i0);
+    arch_irq_restore(irq_flags);
     if (desc & (ARM64_DESC_VALID | ARM64_DESC_TABLE_OR_PAGE)) != 3u64 { return 0u64; }
     let phys = desc & ARM64_DESC_ADDR_MASK;
     prove i0 < 512u32 && l3 < ARM64_PT_POOL_PAGES;
@@ -163,20 +223,37 @@ pub fn arch_pt_translate(va: U64) -> U64 {
 }
 
 pub fn arch_pt_unmap_4k(va: U64) -> I64 {
-    if !cm_is_page_aligned(va) { return 0i64 - EINVAL; }
+    if !arm64_va_is_canonical(va) || !cm_is_page_aligned(va) { return 0i64 - EINVAL; }
     let i3 = cm_x86_va_level_index(va, 3u32) & 511u32;
-    let l1 = arm64_pt_decode_branch(arm64_pt_read(0u32, i3));
-    if l1 >= ARM64_PT_POOL_PAGES { return 0i64 - ENOENT; }
     let i2 = cm_x86_va_level_index(va, 2u32) & 511u32;
-    let l2 = arm64_pt_decode_branch(arm64_pt_read(l1, i2));
-    if l2 >= ARM64_PT_POOL_PAGES { return 0i64 - ENOENT; }
     let i1 = cm_x86_va_level_index(va, 1u32) & 511u32;
-    let l3 = arm64_pt_decode_branch(arm64_pt_read(l2, i1));
-    if l3 >= ARM64_PT_POOL_PAGES { return 0i64 - ENOENT; }
     let i0 = cm_x86_va_level_index(va, 0u32) & 511u32;
-    if (arm64_pt_read(l3, i0) & ARM64_DESC_VALID) == 0u64 { return 0i64 - ENOENT; }
+    let irq_flags = arch_irq_save();
+    let l1 = arm64_pt_decode_branch(arm64_pt_read(0u32, i3));
+    if l1 >= ARM64_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOENT;
+    }
+    let l2 = arm64_pt_decode_branch(arm64_pt_read(l1, i2));
+    if l2 >= ARM64_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOENT;
+    }
+    let l3 = arm64_pt_decode_branch(arm64_pt_read(l2, i1));
+    if l3 >= ARM64_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOENT;
+    }
+    let desc = arm64_pt_read(l3, i0);
+    let is_hw_leaf = (desc & 3u64) == 3u64;
+    let is_sw_none = (desc & ARM64_DESC_VALID) == 0u64 && (desc & ARM64_DESC_SW_PROT_NONE) != 0u64;
+    if !is_hw_leaf && !is_sw_none {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOENT;
+    }
     arm64_pt_write(l3, i0, 0u64);
     arch_tlb_flush_page(usize_from_u64(va));
+    arch_irq_restore(irq_flags);
     prove i0 < 512u32;
     0i64
 }

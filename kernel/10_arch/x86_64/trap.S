@@ -80,6 +80,7 @@ arch_x86_trap_common:
     movq 72(%rsp), %rdi
     movq 80(%rsp), %rsi
     movq 88(%rsp), %rdx
+    cld
     call k_x86_trap_handler
     /* If handler returns non-zero fixup RIP (e.g., .dew_extable), patch saved RIP */
     testq %rax, %rax
@@ -97,3 +98,12 @@ arch_x86_trap_common:
     popq %rax
     addq $16, %rsp      /* pop vector + error code */
     iretq
+
+/* Terminal halt shim: masks IRQs and halts forever (never returns). */
+.global arch_x86_halt_forever
+.type arch_x86_halt_forever, @function
+arch_x86_halt_forever:
+    cli
+1:
+    hlt
+    jmp 1b

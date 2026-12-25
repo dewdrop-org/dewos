@@ -1,15 +1,18 @@
 // Layer 50 — Stage 4 In-Memory tmpfs Inode & File-Data Store.
-// Enforces Layer 05 POSIX DAC (`cm_dac_effective_bits`, `cm_dac_may_access`) and
-// sticky-bit unlink protection (`cm_sticky_unlink_ok`).
+// Enforces Layer 05 POSIX DAC (`cm_dac_effective_bits`, `cm_dac_may_access`),
+// parent-directory write+exec + sticky-bit unlink protection (`cm_sticky_unlink_ok`),
+// S_ISUID/S_ISGID clearing on unprivileged writes, sparse-gap zeroing, and recycled-inode scrub.
 // Zone 2: Audited unsafe static tmpfs backing pool (0 assume, --prove-strict verified).
 
 pub const TMPFS_MAX_INODES: U32 = 32u32
 pub const TMPFS_MAX_FILE_BYTES: U32 = 1024u32
 local const TMPFS_META_WORDS: U32 = 4u32 // [used_and_mode, uid_gid, size_bytes, nlink]
+local const TMPFS_SUID_SGID_MASK: U32 = 0xC00u32 // S_ISUID (04000) | S_ISGID (02000)
+local const CAP_FSETID_BIT: U64 = 1u64 << 4u64
 
 #align(64)
-static mut TMPFS_META: [U64; 128] = zeroed     // 32 * 4 U64s
-static mut TMPFS_DATA: [U8; 32768] = zeroed    // 32 * 1024 bytes
+static mut TMPFS_META: [U64; 128] = zeroed // 32 * 4 U64s
+static mut TMPFS_DATA: [U8; 32768] = zeroed // 32 * 1024 bytes
 
 local fn tmpfs_meta_read(ino: U32, field: U32) -> U64 {
     requires ino < TMPFS_MAX_INODES && field < TMPFS_META_WORDS
@@ -37,6 +40,25 @@ local fn tmpfs_meta_write(ino: U32, field: U32, val: U64) -> Unit {
     unsafe { raw_write::<U64>(addr_of_mut(TMPFS_META) + usize_from_u32(w * 8u32), val); }
 }
 
+local fn tmpfs_zero_inode_data(ino: U32) -> Unit {
+    requires ino < TMPFS_MAX_INODES
+    var off = 0u32;
+    while off < TMPFS_MAX_FILE_BYTES {
+        invariant off <= TMPFS_MAX_FILE_BYTES
+        decreases TMPFS_MAX_FILE_BYTES - off
+        let byte_off = ino * TMPFS_MAX_FILE_BYTES + off;
+        prove byte_off < 32768u32;
+        // SAFETY:
+        // Validity/Bounds: ino < 32 && off < 1024 => byte_off < 32768 == TMPFS_DATA.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive LOCK_RANK_INODE_MUTEX.
+        // Context: Thread context during inode create/unlink scrub.
+        // Proof: byte_off < 32768 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(TMPFS_DATA) + usize_from_u32(byte_off), 0u8); }
+        off = off + 1u32;
+    }
+}
+
 pub fn tmpfs_init() -> Unit {
     var i = 0u32;
     while i < TMPFS_MAX_INODES {
@@ -46,6 +68,7 @@ pub fn tmpfs_init() -> Unit {
         tmpfs_meta_write(i, 1u32, 0u64);
         tmpfs_meta_write(i, 2u32, 0u64);
         tmpfs_meta_write(i, 3u32, 0u64);
+        tmpfs_zero_inode_data(i);
         i = i + 1u32;
     }
     // Inode 0: root directory "/" (mode 0755 = 0x1ED, uid=0, gid=0, nlink=2)
@@ -53,13 +76,26 @@ pub fn tmpfs_init() -> Unit {
     tmpfs_meta_write(0u32, 3u32, 2u64);
 }
 
-// Create a regular file inode with `mode`, `uid`, `gid`. Returns inode number (1..31) or -ENOSPC.
+// Query 12-bit mode of active inode `ino`, or 0 if invalid/inactive.
+pub fn tmpfs_get_mode(ino: U32) -> U32 {
+    returns(m => m <= 0xFFFu32)
+    if ino >= TMPFS_MAX_INODES { return 0u32; }
+    let meta0 = tmpfs_meta_read(ino, 0u32);
+    if (meta0 & 1u64) == 0u64 { return 0u32; }
+    let m = u32_from_u64_trunc(meta0 >> 32u64) & 0xFFFu32;
+    prove m <= 0xFFFu32;
+    m
+}
+
+// Create a regular file inode with `mode`, `uid`, `gid`. Scrubs data block to prevent
+// recycled-inode disclosure. Returns inode number (1..31) or -ENOSPC.
 pub fn tmpfs_create_file(mode: U32, uid: U32, gid: U32) -> I64 {
     var i = 1u32;
     while i < TMPFS_MAX_INODES {
         invariant i >= 1u32 && i <= TMPFS_MAX_INODES
         decreases TMPFS_MAX_INODES - i
         if tmpfs_meta_read(i, 0u32) == 0u64 {
+            tmpfs_zero_inode_data(i);
             tmpfs_meta_write(i, 0u32, 1u64 | (u64_from_u32(mode & 0xFFFu32) << 32u64));
             tmpfs_meta_write(i, 1u32, u64_from_u32(uid) | (u64_from_u32(gid) << 32u64));
             tmpfs_meta_write(i, 2u32, 0u64);
@@ -73,12 +109,13 @@ pub fn tmpfs_create_file(mode: U32, uid: U32, gid: U32) -> I64 {
 }
 
 // Write one byte at `off` into tmpfs file `ino` after checking POSIX DAC write permission.
+// Zero-fills any sparse gap `[cur_sz, off)` and clears S_ISUID|S_ISGID unless caller holds CAP_FSETID.
 pub fn tmpfs_write_byte(ino: U32, off: U32, val: U8, fsuid: U32, fsgid: U32, cap_eff: U64) -> I64 {
     if ino == 0u32 || ino >= TMPFS_MAX_INODES { return 0i64 - ENOENT; }
     if off >= TMPFS_MAX_FILE_BYTES { return 0i64 - EFBIG; }
     let meta0 = tmpfs_meta_read(ino, 0u32);
     if (meta0 & 1u64) == 0u64 { return 0i64 - ENOENT; }
-    let mode = u32_from_u64_trunc(meta0 >> 32u64);
+    let mode = u32_from_u64_trunc(meta0 >> 32u64) & 0xFFFu32;
     let ug = tmpfs_meta_read(ino, 1u32);
     let iuid = u32_from_u64_trunc(ug);
     let igid = u32_from_u64_trunc(ug >> 32u64);
@@ -86,6 +123,27 @@ pub fn tmpfs_write_byte(ino: U32, off: U32, val: U8, fsuid: U32, fsgid: U32, cap
     if !cm_dac_may_access(eff, cap_eff, mode, PERM_WRITE) {
         return 0i64 - EACCES;
     }
+
+    // Zero-fill sparse gap [cur_sz, off) if writing beyond current EOF
+    let cur_sz = u32_from_u64_trunc(tmpfs_meta_read(ino, 2u32));
+    if off > cur_sz {
+        var z = cur_sz;
+        while z < off {
+            invariant z <= off
+            decreases off - z
+            let z_off = ino * TMPFS_MAX_FILE_BYTES + z;
+            prove z_off < 32768u32;
+            // SAFETY:
+            // Validity/Bounds: ino < 32 && z < off < 1024 => z_off < 32768 == TMPFS_DATA.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Protected by LOCK_RANK_INODE_MUTEX.
+            // Context: Thread context sparse write zero-fill.
+            // Proof: z_off < 32768 proved above.
+            unsafe { raw_write::<U8>(addr_of_mut(TMPFS_DATA) + usize_from_u32(z_off), 0u8); }
+            z = z + 1u32;
+        }
+    }
+
     let byte_off = ino * TMPFS_MAX_FILE_BYTES + off;
     prove byte_off < 32768u32;
     // SAFETY:
@@ -95,7 +153,13 @@ pub fn tmpfs_write_byte(ino: U32, off: U32, val: U8, fsuid: U32, fsgid: U32, cap
     // Context: Thread context.
     // Proof: byte_off < 32768 proved above; DAC write permission checked via cm_dac_may_access.
     unsafe { raw_write::<U8>(addr_of_mut(TMPFS_DATA) + usize_from_u32(byte_off), val); }
-    let cur_sz = u32_from_u64_trunc(tmpfs_meta_read(ino, 2u32));
+
+    // Clear S_ISUID | S_ISGID (0xC00) on write unless caller holds CAP_FSETID (bit 4)
+    if (mode & TMPFS_SUID_SGID_MASK) != 0u32 && (cap_eff & CAP_FSETID_BIT) == 0u64 {
+        let clean_mode = mode & (0xFFFu32 ^ TMPFS_SUID_SGID_MASK);
+        tmpfs_meta_write(ino, 0u32, 1u64 | (u64_from_u32(clean_mode) << 32u64));
+    }
+
     if off + 1u32 > cur_sz {
         tmpfs_meta_write(ino, 2u32, u64_from_u32(off + 1u32));
     }
@@ -107,7 +171,7 @@ pub fn tmpfs_read_byte(ino: U32, off: U32, fsuid: U32, fsgid: U32, cap_eff: U64)
     if ino == 0u32 || ino >= TMPFS_MAX_INODES { return 0i64 - ENOENT; }
     let meta0 = tmpfs_meta_read(ino, 0u32);
     if (meta0 & 1u64) == 0u64 { return 0i64 - ENOENT; }
-    let mode = u32_from_u64_trunc(meta0 >> 32u64);
+    let mode = u32_from_u64_trunc(meta0 >> 32u64) & 0xFFFu32;
     let ug = tmpfs_meta_read(ino, 1u32);
     let iuid = u32_from_u64_trunc(ug);
     let igid = u32_from_u64_trunc(ug >> 32u64);
@@ -131,16 +195,24 @@ pub fn tmpfs_read_byte(ino: U32, off: U32, fsuid: U32, fsgid: U32, cap_eff: U64)
     i64_from_u64_bits(u64_from_u8(b))
 }
 
-// Unlink file `ino` from parent dir with `(dir_mode, dir_uid)` enforcing sticky-bit rules.
+// Unlink file `ino` from parent dir `(dir_mode, dir_uid)` enforcing parent-dir WRITE|EXEC DAC
+// BEFORE sticky-bit rules, and scrubbing file data to prevent recycled-inode disclosure.
 pub fn tmpfs_unlink(ino: U32, dir_mode: U32, dir_uid: U32, fsuid: U32, cap_eff: U64) -> I64 {
     if ino == 0u32 || ino >= TMPFS_MAX_INODES { return 0i64 - ENOENT; }
     let meta0 = tmpfs_meta_read(ino, 0u32);
     if (meta0 & 1u64) == 0u64 { return 0i64 - ENOENT; }
+    // Parent directory must grant WRITE + EXEC permission (or CAP_DAC_OVERRIDE with any X bit)
+    let dir_eff = cm_dac_effective_bits(fsuid, fsuid, dir_uid, dir_uid, dir_mode);
+    if !cm_dac_may_access(dir_eff, cap_eff, dir_mode, PERM_WRITE | PERM_EXEC) {
+        return 0i64 - EACCES;
+    }
     let target_uid = u32_from_u64_trunc(tmpfs_meta_read(ino, 1u32));
     if !cm_sticky_unlink_ok(dir_mode, dir_uid, target_uid, fsuid, cap_eff) {
         return 0i64 - EPERM;
     }
+    tmpfs_zero_inode_data(ino);
     tmpfs_meta_write(ino, 0u32, 0u64);
+    tmpfs_meta_write(ino, 1u32, 0u64);
     tmpfs_meta_write(ino, 2u32, 0u64);
     tmpfs_meta_write(ino, 3u32, 0u64);
     prove ino < TMPFS_MAX_INODES;

@@ -10,17 +10,54 @@ pub const PMM_ALLOC_FAIL: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
 // 1 bit per frame: 1 = allocated/reserved, 0 = free.
 #align(64)
 static mut PMM_USED_BITMAP: [U64; 64] = zeroed
+// Per-frame order tag: stores `order + 1` at the head frame of each allocated block, 0 when free/tail.
+#align(64)
+static mut PMM_FRAME_ORDER: [U8; 4096] = zeroed
 static mut PMM_TOTAL_FRAMES: U32 = zeroed
 static mut PMM_FREE_FRAMES: U32 = zeroed
 static mut PMM_BASE_PHYS: U64 = zeroed
 
-// Initialize PMM pool covering `frame_count` frames (clamped to PMM_POOL_MAX_FRAMES)
-// starting at page-aligned physical address `base_phys`.
+local fn pmm_frame_order_read(idx: U32) -> U8 {
+    requires idx < PMM_POOL_MAX_FRAMES
+    prove idx < 4096u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 4096 == PMM_FRAME_ORDER.len.
+    // Alignment: 1-byte aligned U8 element inside 64-byte aligned array.
+    // Aliasing: Caller holds arch_irq_save() PMM lock (LOCK_RANK_PMM).
+    // Context: IRQ-off.
+    // Proof: Precondition idx < PMM_POOL_MAX_FRAMES (4096) guarantees in-bounds access.
+    unsafe { raw_read::<U8>(addr_of(PMM_FRAME_ORDER) + usize_from_u32(idx)) }
+}
+
+local fn pmm_frame_order_write(idx: U32, tag: U8) -> Unit {
+    requires idx < PMM_POOL_MAX_FRAMES
+    prove idx < 4096u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 4096 == PMM_FRAME_ORDER.len.
+    // Alignment: 1-byte aligned U8 element inside 64-byte aligned array.
+    // Aliasing: Exclusive arch_irq_save() PMM lock (LOCK_RANK_PMM).
+    // Context: IRQ-off.
+    // Proof: Precondition idx < PMM_POOL_MAX_FRAMES (4096) guarantees in-bounds access.
+    unsafe { raw_write::<U8>(addr_of_mut(PMM_FRAME_ORDER) + usize_from_u32(idx), tag); }
+}
+
+// Initialize PMM pool covering `frame_count` frames (clamped to PMM_POOL_MAX_FRAMES and
+// non-overflowing U64 physical address range) starting at page-aligned `base_phys`.
 pub fn pmm_init(base_phys: U64, frame_count: U32) -> U32 {
     returns(actual => actual <= PMM_POOL_MAX_FRAMES)
     let aligned_base = cm_page_align_down(base_phys);
-    let actual = if frame_count > PMM_POOL_MAX_FRAMES { PMM_POOL_MAX_FRAMES } else { frame_count };
+    let cap0 = if frame_count > PMM_POOL_MAX_FRAMES { PMM_POOL_MAX_FRAMES } else { frame_count };
+    // Clamp actual so `aligned_base + (actual << 12)` can never overflow U64.
+    let avail_pages_u64 = (0xFFFF_FFFF_FFFF_FFFFu64 - aligned_base) >> UABI_PAGE_SHIFT;
+    let max_fit = if avail_pages_u64 > u64_from_u32(PMM_POOL_MAX_FRAMES) {
+        PMM_POOL_MAX_FRAMES
+    } else {
+        u32_from_u64_trunc(avail_pages_u64)
+    };
+    let actual = if cap0 > max_fit { max_fit } else { cap0 };
     prove actual <= PMM_POOL_MAX_FRAMES;
+
+    let irq_flags = arch_irq_save();
     var w = 0u32;
     while w < PMM_BITMAP_WORDS {
         invariant w <= PMM_BITMAP_WORDS
@@ -28,23 +65,31 @@ pub fn pmm_init(base_phys: U64, frame_count: U32) -> U32 {
         // SAFETY:
         // Validity/Bounds: w < 64 == PMM_BITMAP_WORDS, stride 8 bytes inside [U64; 64].
         // Alignment: 64-byte aligned array of 8-byte U64 words.
-        // Aliasing: Early boot / caller holds exclusive PMM init context.
-        // Context: Boot initialization with IRQs masked.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PMM).
+        // Context: IRQ-off initialization.
         // Proof: Loop invariant proves w < 64 before indexing.
         unsafe { raw_write::<U64>(addr_of_mut(PMM_USED_BITMAP) + usize_from_u32(w * 8u32), 0u64); }
         w = w + 1u32;
     }
+    var fi = 0u32;
+    while fi < PMM_POOL_MAX_FRAMES {
+        invariant fi <= PMM_POOL_MAX_FRAMES
+        decreases PMM_POOL_MAX_FRAMES - fi
+        pmm_frame_order_write(fi, 0u8);
+        fi = fi + 1u32;
+    }
     // SAFETY:
     // Validity/Bounds: Live static scalars in .bss.
     // Alignment: Naturally aligned U64/U32 statics.
-    // Aliasing: Exclusive boot initialization.
-    // Context: IRQs masked.
-    // Proof: aligned_base page-aligned by cm_page_align_down; actual <= 4096.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PMM).
+    // Context: IRQ-off.
+    // Proof: aligned_base page-aligned by cm_page_align_down; actual <= 4096 and non-wrapping.
     unsafe {
         raw_write::<U64>(addr_of_mut(PMM_BASE_PHYS), aligned_base);
         raw_write::<U32>(addr_of_mut(PMM_TOTAL_FRAMES), actual);
         raw_write::<U32>(addr_of_mut(PMM_FREE_FRAMES), actual);
     }
+    arch_irq_restore(irq_flags);
     actual
 }
 
@@ -138,8 +183,12 @@ pub fn pmm_alloc_order(order: U32) -> U64 {
                 let fidx = start + m;
                 if fidx < PMM_POOL_MAX_FRAMES {
                     pmm_frame_set_used(fidx, true);
+                    pmm_frame_order_write(fidx, 0u8);
                 }
                 m = m + 1u32;
+            }
+            if start < PMM_POOL_MAX_FRAMES {
+                pmm_frame_order_write(start, u8_from_u32_trunc(order + 1u32));
             }
             // SAFETY:
             // Validity/Bounds: PMM_FREE_FRAMES is a live static U32 in .bss.
@@ -193,7 +242,14 @@ pub fn pmm_free_order(phys: U64, order: U32) -> Bool {
         return false;
     }
 
-    // Verify every frame in the block is currently allocated (reject double-free!)
+    // Verify head frame's recorded order matches `order + 1` (rejects cross-order / interior frees!)
+    let expected_tag = u8_from_u32_trunc(order + 1u32);
+    if start >= PMM_POOL_MAX_FRAMES || pmm_frame_order_read(start) != expected_tag {
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+
+    // Verify every frame in the block is currently allocated (reject double-free / partial overlap!)
     var c = 0u32;
     while c < pages {
         invariant c <= pages
@@ -203,9 +259,14 @@ pub fn pmm_free_order(phys: U64, order: U32) -> Bool {
             arch_irq_restore(irq_flags);
             return false;
         }
+        if c > 0u32 && pmm_frame_order_read(fidx) != 0u8 {
+            arch_irq_restore(irq_flags);
+            return false;
+        }
         c = c + 1u32;
     }
 
+    pmm_frame_order_write(start, 0u8);
     var m = 0u32;
     while m < pages {
         invariant m <= pages

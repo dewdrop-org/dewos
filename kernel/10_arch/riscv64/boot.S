@@ -47,9 +47,12 @@ _start:
     call kmain
 
 .globl _rv64_halt
+.type _rv64_halt, @function
 _rv64_halt:
+    csrci sstatus, 2
+1:
     wfi
-    j _rv64_halt
+    j 1b
 
 .section .text, "ax"
 .balign 4
@@ -75,6 +78,9 @@ _rv64_trap_entry:
     sd a7, 120(sp)
     csrr t0, sstatus
     sd t0, 128(sp)
+    /* Clear sstatus.SUM (bit 18) immediately so trap handlers cannot touch user pages */
+    li t0, (1 << 18)
+    csrc sstatus, t0
 
     csrr a0, scause
     csrr a1, sepc

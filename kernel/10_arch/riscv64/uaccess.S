@@ -79,3 +79,14 @@ __uaccess_zero:
     csrc sstatus, t1
     li a0, NEG_EFAULT
     ret
+
+/* Exception fixup table: pairs of (fault_ip: U64, fixup_ip: U64) */
+.section .dew_extable, "a"
+.balign 8
+.globl __start_dew_extable
+__start_dew_extable:
+    .quad .Lrv_copy_in_fault,  .Lrv_copy_in_fixup
+    .quad .Lrv_copy_out_fault, .Lrv_copy_out_fixup
+    .quad .Lrv_zero_fault,     .Lrv_zero_fixup
+.globl __stop_dew_extable
+__stop_dew_extable:

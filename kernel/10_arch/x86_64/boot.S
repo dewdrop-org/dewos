@@ -120,7 +120,7 @@ _start:
 boot_gdt:
     .quad 0x0000000000000000        /* 0x00: null */
     .quad 0x00AF9A000000FFFF        /* 0x08: 64-bit kernel code (L=1, DPL=0) */
-    .quad 0x00AF92000000FFFF        /* 0x10: 64-bit kernel data (DPL=0) */
+    .quad 0x00CF92000000FFFF        /* 0x10: 64-bit kernel data (DPL=0, L=0) */
 boot_gdt_end:
 
 boot_gdt_ptr:

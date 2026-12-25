@@ -7,6 +7,21 @@
 local const SV39_PT_POOL_PAGES: U32 = 8u32
 local const SV39_PT_ENTRIES_PER_PAGE: U32 = 512u32
 local const SV39_PT_TOTAL_ENTRIES: U32 = 4096u32
+// Software-only RSW bit (V == 0) representing a PROT_NONE mapping that faults on all HW access.
+local const SV39_PTE_SW_PROT_NONE: U64 = 1u64 << 8u64
+
+local fn sv39_va_is_canonical(va: U64) -> Bool {
+    let top = va >> 38u64;
+    if top == 0u64 {
+        prove top == 0u64;
+        return true;
+    }
+    if top == 0x3FF_FFFFu64 {
+        prove top == 0x3FF_FFFFu64;
+        return true;
+    }
+    false
+}
 
 #align(4096)
 static mut SV39_PT_POOL: [U64; 4096] = zeroed
@@ -19,8 +34,8 @@ local fn sv39_pt_read(page_idx: U32, entry: U32) -> U64 {
     // SAFETY:
     // Validity/Bounds: page_idx < 8 && entry < 512 => idx < 4096 == SV39_PT_POOL.len.
     // Alignment: 4096-byte aligned pool, 8-byte aligned U64 Sv39 PTE.
-    // Aliasing: Protected by LOCK_RANK_MM_PGTABLE.
-    // Context: S-mode page-table walk.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: S-mode IRQ-off page-table walk.
     // Proof: idx < 4096 proved above.
     unsafe { raw_read::<U64>(addr_of(SV39_PT_POOL) + usize_from_u32(idx * 8u32)) }
 }
@@ -32,8 +47,8 @@ local fn sv39_pt_write(page_idx: U32, entry: U32, pte: U64) -> Unit {
     // SAFETY:
     // Validity/Bounds: page_idx < 8 && entry < 512 => idx < 4096 == SV39_PT_POOL.len.
     // Alignment: 8-byte aligned U64 Sv39 PTE.
-    // Aliasing: Exclusive LOCK_RANK_MM_PGTABLE.
-    // Context: S-mode page-table update.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: S-mode IRQ-off page-table update.
     // Proof: idx < 4096 proved above.
     unsafe { raw_write::<U64>(addr_of_mut(SV39_PT_POOL) + usize_from_u32(idx * 8u32), pte); }
 }
@@ -43,16 +58,16 @@ local fn sv39_pt_alloc_page() -> U32 {
     // SAFETY:
     // Validity/Bounds: SV39_PT_NEXT_PAGE is a live static U32 in .bss.
     // Alignment: 4-byte aligned.
-    // Aliasing: Exclusive LOCK_RANK_MM_PGTABLE.
-    // Context: S-mode page-table allocation.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: S-mode IRQ-off page-table allocation.
     // Proof: Bounded by SV39_PT_POOL_PAGES (8).
     let cur = unsafe { raw_read::<U32>(addr_of(SV39_PT_NEXT_PAGE)) };
     if cur >= SV39_PT_POOL_PAGES { return SV39_PT_POOL_PAGES; }
     // SAFETY:
     // Validity/Bounds: SV39_PT_NEXT_PAGE is a live static U32 in .bss.
     // Alignment: 4-byte aligned.
-    // Aliasing: Exclusive LOCK_RANK_MM_PGTABLE.
-    // Context: S-mode page-table allocation.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: S-mode IRQ-off page-table allocation.
     // Proof: cur < 8 => cur + 1 <= 8.
     unsafe { raw_write::<U32>(addr_of_mut(SV39_PT_NEXT_PAGE), cur + 1u32); }
     var e = 0u32;
@@ -85,6 +100,7 @@ local fn sv39_pt_decode_branch(pte: U64) -> U32 {
 }
 
 pub fn arch_pt_init() -> Unit {
+    let irq_flags = arch_irq_save();
     var i = 0u32;
     while i < SV39_PT_ENTRIES_PER_PAGE {
         invariant i <= SV39_PT_ENTRIES_PER_PAGE
@@ -95,10 +111,11 @@ pub fn arch_pt_init() -> Unit {
     // SAFETY:
     // Validity/Bounds: SV39_PT_NEXT_PAGE is a live static U32 in .bss.
     // Alignment: 4-byte aligned.
-    // Aliasing: Early single-hart boot init.
-    // Context: Boot with SIE=0.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: IRQ-off page-table initialization.
     // Proof: Page 0 is root L2; next allocatable page is 1.
     unsafe { raw_write::<U32>(addr_of_mut(SV39_PT_NEXT_PAGE), 1u32); }
+    arch_irq_restore(irq_flags);
 }
 
 local fn sv39_pt_ensure_child(parent: U32, entry: U32) -> U32 {
@@ -116,18 +133,26 @@ local fn sv39_pt_ensure_child(parent: U32, entry: U32) -> U32 {
     fresh
 }
 
-// Map a 4 KiB Sv39 page `va -> phys` with Linux `prot` and `user` bit. Enforces W^X.
+// Map a 4 KiB Sv39 page `va -> phys` with Linux `prot` and `user` bit. Enforces canonical VA & W^X.
 pub fn arch_pt_map_4k(va: U64, phys: U64, prot: U32, user: Bool) -> I64 {
-    if !cm_is_page_aligned(va) || !cm_is_page_aligned(phys) { return 0i64 - EINVAL; }
+    if !sv39_va_is_canonical(va) || !cm_is_page_aligned(va) || !cm_is_page_aligned(phys) {
+        return 0i64 - EINVAL;
+    }
     if phys > 0x00FF_FFFF_FFFF_F000u64 { return 0i64 - EINVAL; }
     if !uabi_prot_valid(prot) { return 0i64 - EINVAL; }
     if !uabi_prot_is_wx_safe(prot) { return 0i64 - EACCES; }
 
-    var leaf_flags = SV39_PTE_V | SV39_PTE_A;
-    if (prot & PROT_READ) != 0u32 { leaf_flags = leaf_flags | SV39_PTE_R; }
-    if (prot & PROT_WRITE) != 0u32 { leaf_flags = leaf_flags | SV39_PTE_R | SV39_PTE_W | SV39_PTE_D; }
-    if (prot & PROT_EXEC) != 0u32 { leaf_flags = leaf_flags | SV39_PTE_X; }
-    if user { leaf_flags = leaf_flags | SV39_PTE_U; }
+    var leaf_flags = 0u64;
+    if prot == PROT_NONE {
+        // Software-only non-valid sentinel (V=0) so hardware faults on any read/write/exec.
+        leaf_flags = SV39_PTE_SW_PROT_NONE;
+    } else {
+        leaf_flags = SV39_PTE_V | SV39_PTE_A;
+        if (prot & PROT_READ) != 0u32 { leaf_flags = leaf_flags | SV39_PTE_R; }
+        if (prot & PROT_WRITE) != 0u32 { leaf_flags = leaf_flags | SV39_PTE_R | SV39_PTE_W | SV39_PTE_D; }
+        if (prot & PROT_EXEC) != 0u32 { leaf_flags = leaf_flags | SV39_PTE_X; }
+        if user { leaf_flags = leaf_flags | SV39_PTE_U; }
+    }
     let leaf_pte = cm_sv39_pte_make(phys, leaf_flags);
     if cm_sv39_pte_is_wx_violation(leaf_pte) { return 0i64 - EACCES; }
 
@@ -135,43 +160,77 @@ pub fn arch_pt_map_4k(va: U64, phys: U64, prot: U32, user: Bool) -> I64 {
     let i1 = cm_sv39_va_vpn(va, 1u32) & 511u32;
     let i0 = cm_sv39_va_vpn(va, 0u32) & 511u32;
 
+    let irq_flags = arch_irq_save();
     let l1 = sv39_pt_ensure_child(0u32, i2);
-    if l1 >= SV39_PT_POOL_PAGES { return 0i64 - ENOMEM; }
+    if l1 >= SV39_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOMEM;
+    }
     let l0 = sv39_pt_ensure_child(l1, i1);
-    if l0 >= SV39_PT_POOL_PAGES { return 0i64 - ENOMEM; }
+    if l0 >= SV39_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOMEM;
+    }
 
     sv39_pt_write(l0, i0, leaf_pte);
+    arch_tlb_flush_page(usize_from_u64(va));
+    arch_irq_restore(irq_flags);
     prove i0 < 512u32 && l0 < SV39_PT_POOL_PAGES;
     0i64
 }
 
 pub fn arch_pt_translate(va: U64) -> U64 {
+    if !sv39_va_is_canonical(va) { return 0u64; }
     let i2 = cm_sv39_va_vpn(va, 2u32) & 511u32;
-    let l1 = sv39_pt_decode_branch(sv39_pt_read(0u32, i2));
-    if l1 >= SV39_PT_POOL_PAGES { return 0u64; }
     let i1 = cm_sv39_va_vpn(va, 1u32) & 511u32;
-    let l0 = sv39_pt_decode_branch(sv39_pt_read(l1, i1));
-    if l0 >= SV39_PT_POOL_PAGES { return 0u64; }
     let i0 = cm_sv39_va_vpn(va, 0u32) & 511u32;
+    let irq_flags = arch_irq_save();
+    let l1 = sv39_pt_decode_branch(sv39_pt_read(0u32, i2));
+    if l1 >= SV39_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0u64;
+    }
+    let l0 = sv39_pt_decode_branch(sv39_pt_read(l1, i1));
+    if l0 >= SV39_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0u64;
+    }
     let pte = sv39_pt_read(l0, i0);
-    if (pte & SV39_PTE_V) == 0u64 { return 0u64; }
+    arch_irq_restore(irq_flags);
+    if (pte & SV39_PTE_V) == 0u64 || (pte & (SV39_PTE_R | SV39_PTE_W | SV39_PTE_X)) == 0u64 {
+        return 0u64;
+    }
     let phys = cm_sv39_pte_phys(pte);
     prove i0 < 512u32;
     phys | (va & UABI_PAGE_MASK)
 }
 
 pub fn arch_pt_unmap_4k(va: U64) -> I64 {
-    if !cm_is_page_aligned(va) { return 0i64 - EINVAL; }
+    if !sv39_va_is_canonical(va) || !cm_is_page_aligned(va) { return 0i64 - EINVAL; }
     let i2 = cm_sv39_va_vpn(va, 2u32) & 511u32;
-    let l1 = sv39_pt_decode_branch(sv39_pt_read(0u32, i2));
-    if l1 >= SV39_PT_POOL_PAGES { return 0i64 - ENOENT; }
     let i1 = cm_sv39_va_vpn(va, 1u32) & 511u32;
-    let l0 = sv39_pt_decode_branch(sv39_pt_read(l1, i1));
-    if l0 >= SV39_PT_POOL_PAGES { return 0i64 - ENOENT; }
     let i0 = cm_sv39_va_vpn(va, 0u32) & 511u32;
-    if (sv39_pt_read(l0, i0) & SV39_PTE_V) == 0u64 { return 0i64 - ENOENT; }
+    let irq_flags = arch_irq_save();
+    let l1 = sv39_pt_decode_branch(sv39_pt_read(0u32, i2));
+    if l1 >= SV39_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOENT;
+    }
+    let l0 = sv39_pt_decode_branch(sv39_pt_read(l1, i1));
+    if l0 >= SV39_PT_POOL_PAGES {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOENT;
+    }
+    let pte = sv39_pt_read(l0, i0);
+    let is_hw_leaf = (pte & SV39_PTE_V) != 0u64 && (pte & (SV39_PTE_R | SV39_PTE_W | SV39_PTE_X)) != 0u64;
+    let is_sw_none = (pte & SV39_PTE_V) == 0u64 && (pte & SV39_PTE_SW_PROT_NONE) != 0u64;
+    if !is_hw_leaf && !is_sw_none {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOENT;
+    }
     sv39_pt_write(l0, i0, 0u64);
     arch_tlb_flush_page(usize_from_u64(va));
+    arch_irq_restore(irq_flags);
     prove i0 < 512u32;
     0i64
 }

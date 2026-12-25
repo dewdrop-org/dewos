@@ -11,6 +11,7 @@ KERNEL_VMA = 0xFFFFFFFF80000000;
 PHDRS
 {
     boot    PT_LOAD FLAGS(5); /* R | X */
+    boot_rw PT_LOAD FLAGS(6); /* R | W */
     note    PT_NOTE FLAGS(4); /* R */
     text    PT_LOAD FLAGS(5); /* R | X */
     rodata  PT_LOAD FLAGS(4); /* R */
@@ -36,7 +37,7 @@ SECTIONS
     .boot.bss ALIGN(4096) (NOLOAD) : AT(ADDR(.boot.bss))
     {
         *(.bss.boot_pt)
-    } :boot
+    } :boot_rw
 
     __boot_end_phys = ALIGN(4096);
 
