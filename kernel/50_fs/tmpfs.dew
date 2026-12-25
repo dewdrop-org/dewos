@@ -1,61 +1,70 @@
-// Layer 50 — Stage 4 In-Memory tmpfs Inode & File-Data Store.
-// Enforces Layer 05 POSIX DAC (`cm_dac_effective_bits`, `cm_dac_may_access`),
-// parent-directory write+exec + sticky-bit unlink protection (`cm_sticky_unlink_ok`),
+// Layer 50 — Stage 4 In-Memory tmpfs Inode, Filename & File-Data Store.
+// Holds up to 16 inodes x 16 KiB (256 KiB total, 64-byte aligned per inode so ELF64 images
+// unpacked from CPIO initramfs can be read directly via typed `raw_read_field::<Elf64Ehdr>`).
+// Enforces Layer 05 POSIX DAC, parent-directory write+exec + sticky-bit unlink protection,
 // S_ISUID/S_ISGID clearing on unprivileged writes, sparse-gap zeroing, and recycled-inode scrub.
 // Zone 2: Audited unsafe static tmpfs backing pool (0 assume, --prove-strict verified).
 
-pub const TMPFS_MAX_INODES: U32 = 32u32
-pub const TMPFS_MAX_FILE_BYTES: U32 = 1024u32
+pub const TMPFS_MAX_INODES: U32 = 16u32
+pub const TMPFS_MAX_FILE_BYTES: U32 = 16384u32
+local const TMPFS_TOTAL_BYTES: U32 = 262144u32 // 16 * 16384
+local const TMPFS_FILE_U64S: U32 = 2048u32 // 16384 / 8
+pub const TMPFS_MAX_NAME_BYTES: U32 = 32u32
 local const TMPFS_META_WORDS: U32 = 4u32 // [used_and_mode, uid_gid, size_bytes, nlink]
 local const TMPFS_SUID_SGID_MASK: U32 = 0xC00u32 // S_ISUID (04000) | S_ISGID (02000)
 local const CAP_FSETID_BIT: U64 = 1u64 << 4u64
 
 #align(64)
-static mut TMPFS_META: [U64; 128] = zeroed // 32 * 4 U64s
-static mut TMPFS_DATA: [U8; 32768] = zeroed // 32 * 1024 bytes
+static mut TMPFS_META: [U64; 64] = zeroed // 16 * 4 U64s
+#align(64)
+static mut TMPFS_DATA: [U8; 262144] = zeroed // 16 * 16384 bytes (each inode 64-byte aligned)
+#align(64)
+static mut TMPFS_NAMES: [U8; 512] = zeroed // 16 * 32 bytes
+static mut TMPFS_NAME_LENS: [U32; 16] = zeroed
 
 local fn tmpfs_meta_read(ino: U32, field: U32) -> U64 {
     requires ino < TMPFS_MAX_INODES && field < TMPFS_META_WORDS
     let w = ino * TMPFS_META_WORDS + field;
-    prove w < 128u32;
+    prove w < 64u32;
     // SAFETY:
-    // Validity/Bounds: ino < 32 && field < 4 => w < 128 == TMPFS_META.len.
+    // Validity/Bounds: ino < 16 && field < 4 => w < 64 == TMPFS_META.len.
     // Alignment: 8-byte aligned U64.
     // Aliasing: Protected by LOCK_RANK_INODE_MUTEX.
     // Context: Thread context.
-    // Proof: w < 128 proved above.
+    // Proof: w < 64 proved above.
     unsafe { raw_read::<U64>(addr_of(TMPFS_META) + usize_from_u32(w * 8u32)) }
 }
 
 local fn tmpfs_meta_write(ino: U32, field: U32, val: U64) -> Unit {
     requires ino < TMPFS_MAX_INODES && field < TMPFS_META_WORDS
     let w = ino * TMPFS_META_WORDS + field;
-    prove w < 128u32;
+    prove w < 64u32;
     // SAFETY:
-    // Validity/Bounds: ino < 32 && field < 4 => w < 128 == TMPFS_META.len.
+    // Validity/Bounds: ino < 16 && field < 4 => w < 64 == TMPFS_META.len.
     // Alignment: 8-byte aligned U64.
     // Aliasing: Exclusive LOCK_RANK_INODE_MUTEX.
     // Context: Thread context.
-    // Proof: w < 128 proved above.
+    // Proof: w < 64 proved above.
     unsafe { raw_write::<U64>(addr_of_mut(TMPFS_META) + usize_from_u32(w * 8u32), val); }
 }
 
 local fn tmpfs_zero_inode_data(ino: U32) -> Unit {
     requires ino < TMPFS_MAX_INODES
-    var off = 0u32;
-    while off < TMPFS_MAX_FILE_BYTES {
-        invariant off <= TMPFS_MAX_FILE_BYTES
-        decreases TMPFS_MAX_FILE_BYTES - off
-        let byte_off = ino * TMPFS_MAX_FILE_BYTES + off;
-        prove byte_off < 32768u32;
+    let base_off = ino * TMPFS_MAX_FILE_BYTES;
+    var w = 0u32;
+    while w < TMPFS_FILE_U64S {
+        invariant w <= TMPFS_FILE_U64S
+        decreases TMPFS_FILE_U64S - w
+        let byte_off = base_off + w * 8u32;
+        prove byte_off + 8u32 <= TMPFS_TOTAL_BYTES;
         // SAFETY:
-        // Validity/Bounds: ino < 32 && off < 1024 => byte_off < 32768 == TMPFS_DATA.len.
-        // Alignment: 1-byte U8 store.
+        // Validity/Bounds: ino < 16 && w < 2048 => byte_off + 8 <= 262144 == TMPFS_DATA.len.
+        // Alignment: TMPFS_DATA is #align(64), base_off is 16384-byte aligned, w*8 is 8-byte aligned.
         // Aliasing: Exclusive LOCK_RANK_INODE_MUTEX.
         // Context: Thread context during inode create/unlink scrub.
-        // Proof: byte_off < 32768 proved above.
-        unsafe { raw_write::<U8>(addr_of_mut(TMPFS_DATA) + usize_from_u32(byte_off), 0u8); }
-        off = off + 1u32;
+        // Proof: byte_off + 8 <= TMPFS_TOTAL_BYTES proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(TMPFS_DATA) + usize_from_u32(byte_off), 0u64); }
+        w = w + 1u32;
     }
 }
 
@@ -68,6 +77,13 @@ pub fn tmpfs_init() -> Unit {
         tmpfs_meta_write(i, 1u32, 0u64);
         tmpfs_meta_write(i, 2u32, 0u64);
         tmpfs_meta_write(i, 3u32, 0u64);
+        // SAFETY:
+        // Validity/Bounds: i < 16 == TMPFS_NAME_LENS.len.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Boot/reset init.
+        // Context: Thread context.
+        // Proof: Loop invariant i < 16.
+        unsafe { raw_write::<U32>(addr_of_mut(TMPFS_NAME_LENS) + usize_from_u32(i * 4u32), 0u32); }
         tmpfs_zero_inode_data(i);
         i = i + 1u32;
     }
@@ -87,8 +103,145 @@ pub fn tmpfs_get_mode(ino: U32) -> U32 {
     m
 }
 
+// Query byte size of active inode `ino`, or 0 if invalid/inactive.
+pub fn tmpfs_file_size(ino: U32) -> U32 {
+    returns(sz => sz <= TMPFS_MAX_FILE_BYTES)
+    if ino == 0u32 || ino >= TMPFS_MAX_INODES { return 0u32; }
+    if (tmpfs_meta_read(ino, 0u32) & 1u64) == 0u64 { return 0u32; }
+    let sz = u32_from_u64_trunc(tmpfs_meta_read(ino, 2u32));
+    if sz > TMPFS_MAX_FILE_BYTES { return TMPFS_MAX_FILE_BYTES; }
+    prove sz <= TMPFS_MAX_FILE_BYTES;
+    sz
+}
+
+// Return 64-byte-aligned backing buffer address for active inode `ino` (or 0 if invalid).
+pub fn tmpfs_file_data_addr(ino: U32) -> USize {
+    if ino == 0u32 || ino >= TMPFS_MAX_INODES { return 0usize; }
+    if (tmpfs_meta_read(ino, 0u32) & 1u64) == 0u64 { return 0usize; }
+    let off = ino * TMPFS_MAX_FILE_BYTES;
+    prove off < TMPFS_TOTAL_BYTES;
+    addr_of(TMPFS_DATA) + usize_from_u32(off)
+}
+
+// Attach a normalized relative path name (stripping leading '/') to active inode `ino`.
+pub fn tmpfs_set_name(ino: U32, src: USize, raw_len: U32) -> I64 {
+    if ino == 0u32 || ino >= TMPFS_MAX_INODES || src == 0usize || raw_len == 0u32 {
+        return 0i64 - EINVAL;
+    }
+    if (tmpfs_meta_read(ino, 0u32) & 1u64) == 0u64 { return 0i64 - ENOENT; }
+    // SAFETY:
+    // Validity/Bounds: Caller verified [src, src + raw_len) is readable and raw_len >= 1.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Immutable path string buffer.
+    // Context: Thread context.
+    // Proof: raw_len >= 1 checked above.
+    let first = unsafe { raw_read::<U8>(src) };
+    let start_off = if first == 47u8 { 1u32 } else { 0u32 };
+    if raw_len <= start_off { return 0i64 - EINVAL; }
+    let nlen = raw_len - start_off;
+    if nlen >= TMPFS_MAX_NAME_BYTES { return 0i64 - ENAMETOOLONG; }
+    var k = 0u32;
+    while k < nlen {
+        invariant k <= nlen
+        decreases nlen - k
+        let dst_off = ino * TMPFS_MAX_NAME_BYTES + k;
+        prove dst_off < 512u32;
+        // SAFETY:
+        // Validity/Bounds: start_off + k < raw_len; ino < 16 && k < 31 => dst_off < 512 == TMPFS_NAMES.len.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Exclusive LOCK_RANK_INODE_MUTEX.
+        // Context: Thread context.
+        // Proof: dst_off < 512 proved above.
+        let ch = unsafe { raw_read::<U8>(src + usize_from_u32(start_off + k)) };
+        // SAFETY:
+        // Validity/Bounds: dst_off < 512 == TMPFS_NAMES.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive LOCK_RANK_INODE_MUTEX.
+        // Context: Thread context.
+        // Proof: dst_off < 512 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(TMPFS_NAMES) + usize_from_u32(dst_off), ch); }
+        k = k + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: ino < 16 == TMPFS_NAME_LENS.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive LOCK_RANK_INODE_MUTEX.
+    // Context: Thread context.
+    // Proof: ino < 16 checked at entry.
+    unsafe { raw_write::<U32>(addr_of_mut(TMPFS_NAME_LENS) + usize_from_u32(ino * 4u32), nlen); }
+    prove nlen < TMPFS_MAX_NAME_BYTES;
+    0i64
+}
+
+local fn tmpfs_name_matches(ino: U32, src: USize, nlen: U32) -> Bool {
+    requires ino < TMPFS_MAX_INODES && nlen < TMPFS_MAX_NAME_BYTES
+    // SAFETY:
+    // Validity/Bounds: ino < 16 == TMPFS_NAME_LENS.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by LOCK_RANK_INODE_MUTEX.
+    // Context: Thread context.
+    // Proof: Precondition ino < 16.
+    let stored_len = unsafe { raw_read::<U32>(addr_of(TMPFS_NAME_LENS) + usize_from_u32(ino * 4u32)) };
+    if stored_len != nlen { return false; }
+    var k = 0u32;
+    while k < nlen {
+        invariant k <= nlen
+        decreases nlen - k
+        let off = ino * TMPFS_MAX_NAME_BYTES + k;
+        prove off < 512u32;
+        // SAFETY:
+        // Validity/Bounds: off < 512 == TMPFS_NAMES.len; k < nlen inside caller's validated path buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Immutable comparison.
+        // Context: Thread context.
+        // Proof: off < 512 proved above.
+        let a = unsafe { raw_read::<U8>(addr_of(TMPFS_NAMES) + usize_from_u32(off)) };
+        // SAFETY:
+        // Validity/Bounds: k < nlen inside validated path buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Immutable comparison.
+        // Context: Thread context.
+        // Proof: k < nlen.
+        let b = unsafe { raw_read::<U8>(src + usize_from_u32(k)) };
+        if a != b { return false; }
+        k = k + 1u32;
+    }
+    true
+}
+
+// Look up an active tmpfs regular file by path (strips optional leading '/').
+// Returns inode number (1..15) or -ENOENT.
+pub fn tmpfs_lookup_name(src: USize, raw_len: U32) -> I64 {
+    if src == 0usize || raw_len == 0u32 { return 0i64 - ENOENT; }
+    // SAFETY:
+    // Validity/Bounds: raw_len >= 1 verified above.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Immutable path buffer.
+    // Context: Thread context.
+    // Proof: raw_len >= 1.
+    let first = unsafe { raw_read::<U8>(src) };
+    let start_off = if first == 47u8 { 1u32 } else { 0u32 };
+    if raw_len <= start_off { return 0i64 - ENOENT; }
+    let nlen = raw_len - start_off;
+    if nlen >= TMPFS_MAX_NAME_BYTES { return 0i64 - ENOENT; }
+    let norm_src = src + usize_from_u32(start_off);
+    var i = 1u32;
+    while i < TMPFS_MAX_INODES {
+        invariant i >= 1u32 && i <= TMPFS_MAX_INODES
+        decreases TMPFS_MAX_INODES - i
+        if (tmpfs_meta_read(i, 0u32) & 1u64) != 0u64 {
+            if tmpfs_name_matches(i, norm_src, nlen) {
+                prove i < TMPFS_MAX_INODES;
+                return i64_from_u64_bits(u64_from_u32(i));
+            }
+        }
+        i = i + 1u32;
+    }
+    0i64 - ENOENT
+}
+
 // Create a regular file inode with `mode`, `uid`, `gid`. Scrubs data block to prevent
-// recycled-inode disclosure. Returns inode number (1..31) or -ENOSPC.
+// recycled-inode disclosure. Returns inode number (1..15) or -ENOSPC.
 pub fn tmpfs_create_file(mode: U32, uid: U32, gid: U32) -> I64 {
     var i = 1u32;
     while i < TMPFS_MAX_INODES {
@@ -100,6 +253,13 @@ pub fn tmpfs_create_file(mode: U32, uid: U32, gid: U32) -> I64 {
             tmpfs_meta_write(i, 1u32, u64_from_u32(uid) | (u64_from_u32(gid) << 32u64));
             tmpfs_meta_write(i, 2u32, 0u64);
             tmpfs_meta_write(i, 3u32, 1u64);
+            // SAFETY:
+            // Validity/Bounds: i < 16 == TMPFS_NAME_LENS.len.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Exclusive LOCK_RANK_INODE_MUTEX.
+            // Context: Thread context.
+            // Proof: Loop invariant i < 16.
+            unsafe { raw_write::<U32>(addr_of_mut(TMPFS_NAME_LENS) + usize_from_u32(i * 4u32), 0u32); }
             prove i < TMPFS_MAX_INODES;
             return i64_from_u64_bits(u64_from_u32(i));
         }
@@ -132,26 +292,26 @@ pub fn tmpfs_write_byte(ino: U32, off: U32, val: U8, fsuid: U32, fsgid: U32, cap
             invariant z <= off
             decreases off - z
             let z_off = ino * TMPFS_MAX_FILE_BYTES + z;
-            prove z_off < 32768u32;
+            prove z_off < TMPFS_TOTAL_BYTES;
             // SAFETY:
-            // Validity/Bounds: ino < 32 && z < off < 1024 => z_off < 32768 == TMPFS_DATA.len.
+            // Validity/Bounds: ino < 16 && z < off < 16384 => z_off < 262144 == TMPFS_DATA.len.
             // Alignment: 1-byte U8 store.
             // Aliasing: Protected by LOCK_RANK_INODE_MUTEX.
             // Context: Thread context sparse write zero-fill.
-            // Proof: z_off < 32768 proved above.
+            // Proof: z_off < TMPFS_TOTAL_BYTES proved above.
             unsafe { raw_write::<U8>(addr_of_mut(TMPFS_DATA) + usize_from_u32(z_off), 0u8); }
             z = z + 1u32;
         }
     }
 
     let byte_off = ino * TMPFS_MAX_FILE_BYTES + off;
-    prove byte_off < 32768u32;
+    prove byte_off < TMPFS_TOTAL_BYTES;
     // SAFETY:
-    // Validity/Bounds: ino < 32 && off < 1024 => byte_off < 32768 == TMPFS_DATA.len.
+    // Validity/Bounds: ino < 16 && off < 16384 => byte_off < 262144 == TMPFS_DATA.len.
     // Alignment: 1-byte U8 store.
     // Aliasing: Protected by LOCK_RANK_INODE_MUTEX.
     // Context: Thread context.
-    // Proof: byte_off < 32768 proved above; DAC write permission checked via cm_dac_may_access.
+    // Proof: byte_off < TMPFS_TOTAL_BYTES proved above; DAC write permission checked.
     unsafe { raw_write::<U8>(addr_of_mut(TMPFS_DATA) + usize_from_u32(byte_off), val); }
 
     // Clear S_ISUID | S_ISGID (0xC00) on write unless caller holds CAP_FSETID (bit 4)
@@ -184,13 +344,13 @@ pub fn tmpfs_read_byte(ino: U32, off: U32, fsuid: U32, fsgid: U32, cap_eff: U64)
         return -1i64; // EOF
     }
     let byte_off = ino * TMPFS_MAX_FILE_BYTES + off;
-    prove byte_off < 32768u32;
+    prove byte_off < TMPFS_TOTAL_BYTES;
     // SAFETY:
-    // Validity/Bounds: ino < 32 && off < 1024 => byte_off < 32768 == TMPFS_DATA.len.
+    // Validity/Bounds: ino < 16 && off < 16384 => byte_off < 262144 == TMPFS_DATA.len.
     // Alignment: 1-byte U8 load.
     // Aliasing: Protected by LOCK_RANK_INODE_MUTEX.
     // Context: Thread context.
-    // Proof: byte_off < 32768 proved above; DAC read permission checked.
+    // Proof: byte_off < TMPFS_TOTAL_BYTES proved above; DAC read permission checked.
     let b = unsafe { raw_read::<U8>(addr_of(TMPFS_DATA) + usize_from_u32(byte_off)) };
     i64_from_u64_bits(u64_from_u8(b))
 }
@@ -201,7 +361,6 @@ pub fn tmpfs_unlink(ino: U32, dir_mode: U32, dir_uid: U32, fsuid: U32, cap_eff: 
     if ino == 0u32 || ino >= TMPFS_MAX_INODES { return 0i64 - ENOENT; }
     let meta0 = tmpfs_meta_read(ino, 0u32);
     if (meta0 & 1u64) == 0u64 { return 0i64 - ENOENT; }
-    // Parent directory must grant WRITE + EXEC permission (or CAP_DAC_OVERRIDE with any X bit)
     let dir_eff = cm_dac_effective_bits(fsuid, fsuid, dir_uid, dir_uid, dir_mode);
     if !cm_dac_may_access(dir_eff, cap_eff, dir_mode, PERM_WRITE | PERM_EXEC) {
         return 0i64 - EACCES;
@@ -215,6 +374,13 @@ pub fn tmpfs_unlink(ino: U32, dir_mode: U32, dir_uid: U32, fsuid: U32, cap_eff: 
     tmpfs_meta_write(ino, 1u32, 0u64);
     tmpfs_meta_write(ino, 2u32, 0u64);
     tmpfs_meta_write(ino, 3u32, 0u64);
+    // SAFETY:
+    // Validity/Bounds: ino < 16 == TMPFS_NAME_LENS.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive LOCK_RANK_INODE_MUTEX.
+    // Context: Thread context.
+    // Proof: ino < 16 checked at entry.
+    unsafe { raw_write::<U32>(addr_of_mut(TMPFS_NAME_LENS) + usize_from_u32(ino * 4u32), 0u32); }
     prove ino < TMPFS_MAX_INODES;
     0i64
 }

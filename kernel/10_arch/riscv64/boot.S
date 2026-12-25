@@ -95,11 +95,16 @@ _rv64_trap_entry:
     li t1, 8
     bne t0, t1, .Lrv_non_syscall
 
+    ld t2, 104(sp)                  /* user a5 */
+    la t3, saved_rv64_a5
+    sd t2, 0(t3)
+
     ld a0, 120(sp)                  /* nr = user a7 */
     ld a1,  64(sp)                  /* a0 */
     ld a2,  72(sp)                  /* a1 */
     ld a3,  80(sp)                  /* a2 */
     ld a4,  88(sp)                  /* a3 */
+    ld a5,  96(sp)                  /* a4 */
     call k_syscall_entry
     sd a0,  64(sp)                  /* return value in user a0 */
     csrr t0, sepc
@@ -175,6 +180,13 @@ arch_rv64_enter_userspace:
     fence.i
     sret
 
+.globl arch_rv64_syscall_arg5
+.type arch_rv64_syscall_arg5, @function
+arch_rv64_syscall_arg5:
+    la t0, saved_rv64_a5
+    ld a0, 0(t0)
+    ret
+
 /* I64 sbi_ecall(arg0: U64, arg1: U64, arg2: U64, fid: U64, eid: U64) */
 .globl sbi_ecall
 .type sbi_ecall, @function
@@ -184,26 +196,10 @@ sbi_ecall:
     ecall
     ret
 
-/* Embedded position-independent Linux RV64 userspace /sbin/init payload */
-.section .rodata, "a"
-.balign 8
-.globl _rv64_user_init_start
-.globl _rv64_user_init_end
-_rv64_user_init_start:
-    li a7, 64                       /* SYS_write */
-    li a0, 1                        /* fd = 1 */
-    auipc a1, 0
-    addi a1, a1, 32
-    li a2, 17
-    ecall
-    li a7, 94                       /* SYS_exit_group */
-    li a0, 0
-    ecall
-1:  j 1b
-    .ascii "hello from umode\n"
-_rv64_user_init_end:
-
 .section .bss, "aw", @nobits
+.balign 8
+saved_rv64_a5:
+    .space 8
 .balign 16
 __rv64_trap_stack:
     .space 16384

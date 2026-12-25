@@ -140,6 +140,7 @@ int main(void) {
     P("SYS_X86_RT_SIGRETURN", __NR_rt_sigreturn);
     P("SYS_X86_IOCTL", __NR_ioctl);
     P("SYS_X86_PIPE", __NR_pipe);
+    P("SYS_X86_GETPID", __NR_getpid);
     P("SYS_X86_CLONE", __NR_clone);
     P("SYS_X86_FORK", __NR_fork);
     P("SYS_X86_EXECVE", __NR_execve);

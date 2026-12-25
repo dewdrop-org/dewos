@@ -32,7 +32,7 @@ def run_arch(arch: str, timeout_s: int) -> int:
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-kernel", str(elf),
         ]
-        expected = ["DewOS x86_64", "selftest=ok", "hello from ring3"]
+        expected = ["DewOS x86_64", "selftest=ok", "init: elf64+cpio+auxv+syscalls=ok"]
         ok_codes = {0, 33}  # isa-debug-exit value 0x10 -> (0x10 << 1) | 1 = 33
     elif arch == "riscv64":
         elf = ROOT / "build" / "dewos-riscv64.elf"
@@ -46,7 +46,7 @@ def run_arch(arch: str, timeout_s: int) -> int:
             "-bios", "default",
             "-kernel", str(elf),
         ]
-        expected = ["DewOS RV64", "selftest=ok", "hello from umode"]
+        expected = ["DewOS RV64", "selftest=ok", "init: elf64+cpio+auxv+syscalls=ok"]
         ok_codes = {0}
     elif arch == "aarch64":
         elf = ROOT / "build" / "dewos-aarch64.elf"
@@ -60,7 +60,7 @@ def run_arch(arch: str, timeout_s: int) -> int:
             "-serial", "stdio",
             "-kernel", str(elf),
         ]
-        expected = ["DewOS ARM64", "selftest=ok", "hello from el0"]
+        expected = ["DewOS ARM64", "selftest=ok", "init: elf64+cpio+auxv+syscalls=ok"]
         ok_codes = {0}
     else:
         print(f"run_qemu: unsupported arch {arch}", file=sys.stderr)

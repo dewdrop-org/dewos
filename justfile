@@ -95,13 +95,14 @@ build-x86_64:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p build/x86_64
+    {{PYTHON}} userspace/init/build_initramfs.py --arch x86_64
     mapfile -t x86_files < <(grep -v '^[[:space:]]*#' kernel/sources_x86_64.txt | grep -v '^[[:space:]]*$')
     {{DEWDROP}} --target=x86_64 --os=none --profile=kernel --prove-strict "${x86_files[@]}" > build/x86_64/kernel_dew.o
     {{CLANG}} --target=x86_64-none-elf -ffreestanding -fno-pic -mcmodel=kernel -c kernel/10_arch/x86_64/boot.S -o build/x86_64/boot.o
     {{CLANG}} --target=x86_64-none-elf -ffreestanding -fno-pic -mcmodel=kernel -c kernel/10_arch/x86_64/trap.S -o build/x86_64/trap.o
     {{CLANG}} --target=x86_64-none-elf -ffreestanding -fno-pic -mcmodel=kernel -c kernel/10_arch/x86_64/uaccess.S -o build/x86_64/uaccess.o
     {{LD_LLD}} -T kernel/10_arch/x86_64/linker.ld --nostdlib --gc-sections \
-        build/x86_64/boot.o build/x86_64/trap.o build/x86_64/uaccess.o build/x86_64/kernel_dew.o \
+        build/x86_64/boot.o build/x86_64/trap.o build/x86_64/uaccess.o build/x86_64/initramfs_blob.o build/x86_64/kernel_dew.o \
         -o build/dewos-x86_64.elf
     {{PYTHON}} tools/check_elf_kernel.py --arch x86_64 --obj build/x86_64/kernel_dew.o --elf build/dewos-x86_64.elf
 
@@ -110,6 +111,7 @@ build-riscv64:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p build/riscv64
+    {{PYTHON}} userspace/init/build_initramfs.py --arch riscv64
     mapfile -t rv_files < <(grep -v '^[[:space:]]*#' kernel/sources_riscv64.txt | grep -v '^[[:space:]]*$')
     {{DEWDROP}} --target=riscv64 --os=none --profile=kernel --per-hart=tp --prove-strict \
         "${rv_files[@]}" "{{DEWDROP_ROOT}}/runtime/foundation/per_hart_scratch.dew" > build/riscv64/kernel_dew.o
@@ -117,7 +119,7 @@ build-riscv64:
         -c kernel/10_arch/riscv64/boot.S -o build/riscv64/boot.o
     {{CLANG}} --target=riscv64-linux-gnu -march=rv64imafd_zicsr_zifencei -mabi=lp64d \
         -c kernel/10_arch/riscv64/uaccess.S -o build/riscv64/uaccess.o
-    {{DEWLINK}} build/riscv64/boot.o build/riscv64/uaccess.o build/riscv64/kernel_dew.o \
+    {{DEWLINK}} build/riscv64/boot.o build/riscv64/uaccess.o build/riscv64/initramfs_blob.o build/riscv64/kernel_dew.o \
         -o build/dewos-riscv64.elf --target riscv64 --os none --text-base 0x80200000
     {{OBJCOPY}} -O binary build/dewos-riscv64.elf build/dewos-riscv64.bin
     {{PYTHON}} tools/check_elf_kernel.py --arch riscv64 --obj build/riscv64/kernel_dew.o --elf build/dewos-riscv64.elf
@@ -127,12 +129,13 @@ build-aarch64:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p build/aarch64
+    {{PYTHON}} userspace/init/build_initramfs.py --arch aarch64
     mapfile -t arm_files < <(grep -v '^[[:space:]]*#' kernel/sources_aarch64.txt | grep -v '^[[:space:]]*$')
     {{DEWDROP}} --target=aarch64 --os=none --profile=kernel --prove-strict "${arm_files[@]}" > build/aarch64/kernel_dew.o
     {{CLANG}} --target=aarch64-none-elf -ffreestanding -c kernel/10_arch/aarch64/boot.S -o build/aarch64/boot.o
     {{CLANG}} --target=aarch64-none-elf -ffreestanding -c kernel/10_arch/aarch64/uaccess.S -o build/aarch64/uaccess.o
     {{LD_LLD}} -T kernel/10_arch/aarch64/linker.ld --nostdlib --gc-sections \
-        build/aarch64/boot.o build/aarch64/uaccess.o build/aarch64/kernel_dew.o \
+        build/aarch64/boot.o build/aarch64/uaccess.o build/aarch64/initramfs_blob.o build/aarch64/kernel_dew.o \
         -o build/dewos-aarch64.elf
     {{PYTHON}} tools/check_elf_kernel.py --arch aarch64 --obj build/aarch64/kernel_dew.o --elf build/dewos-aarch64.elf
 

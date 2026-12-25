@@ -69,12 +69,14 @@ arch_x86_halt_forever:
     jmp 1b
 
 /* Ring-3 -> Ring-0 Linux x86_64 `syscall` entry trampoline.
- * Entry regs: RAX=nr, RDI=a0, RSI=a1, RDX=a2, R10=a3, RCX=user RIP, R11=user RFLAGS.
+ * Entry regs: RAX=nr, RDI=a0, RSI=a1, RDX=a2, R10=a3, R8=a4, R9=a5, RCX=user RIP, R11=user RFLAGS.
+ * Preserves all user GPRs except RAX (return), RCX, R11 per Linux x86_64 syscall ABI.
  */
 .global arch_x86_syscall_entry
 .type arch_x86_syscall_entry, @function
 arch_x86_syscall_entry:
     movq %rsp, saved_user_rsp(%rip)
+    movq %r9, saved_user_a5(%rip)
     leaq __syscall_kstack_top(%rip), %rsp
     pushq saved_user_rsp(%rip)
     pushq %rcx                      /* user RIP */
@@ -85,17 +87,30 @@ arch_x86_syscall_entry:
     pushq %r13
     pushq %r14
     pushq %r15
-    subq $8, %rsp                   /* maintain 16-byte stack alignment */
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    subq $8, %rsp                   /* 15 pushes (120B) + 8B = 128B (16-byte aligned) */
 
-    movq %r10, %r8
-    movq %rdx, %rcx
-    movq %rsi, %rdx
-    movq %rdi, %rsi
-    movq %rax, %rdi
+    movq %r8, %r9                   /* a4 -> SysV arg 6 */
+    movq %r10, %r8                  /* a3 -> SysV arg 5 */
+    movq %rdx, %rcx                 /* a2 -> SysV arg 4 */
+    movq %rsi, %rdx                 /* a1 -> SysV arg 3 */
+    movq %rdi, %rsi                 /* a0 -> SysV arg 2 */
+    movq %rax, %rdi                 /* nr -> SysV arg 1 */
     cld
     call k_syscall_entry
 
     addq $8, %rsp
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdx
+    popq %rsi
+    popq %rdi
     popq %r15
     popq %r14
     popq %r13
@@ -106,6 +121,12 @@ arch_x86_syscall_entry:
     popq %rcx
     popq %rsp                       /* restore user RSP directly before sysretq */
     sysretq
+
+.global arch_x86_syscall_arg5
+.type arch_x86_syscall_arg5, @function
+arch_x86_syscall_arg5:
+    movq saved_user_a5(%rip), %rax
+    ret
 
 /* Configure higher-half GDT + 64-bit TSS + MSR_STAR/LSTAR/SFMASK and drop to Ring 3 via iretq.
  * Signature: arch_x86_enter_userspace(entry: rdi, user_sp: rsi)
@@ -178,24 +199,6 @@ arch_x86_enter_userspace:
     pushq %r12
     iretq
 
-/* Embedded position-independent Linux x86_64 userspace /sbin/init payload */
-.section .rodata, "a"
-.balign 8
-.global _x86_user_init_start
-.global _x86_user_init_end
-_x86_user_init_start:
-    movl $1, %eax                   /* SYS_write */
-    movl $1, %edi                   /* fd = 1 (stdout) */
-    leaq 1f(%rip), %rsi
-    movl $17, %edx
-    syscall
-    movl $231, %eax                 /* SYS_exit_group */
-    xorl %edi, %edi
-    syscall
-2:  jmp 2b
-1:  .ascii "hello from ring3\n"
-_x86_user_init_end:
-
 .section .data, "aw"
 .balign 16
 gdt64:
@@ -217,6 +220,8 @@ gdt64_ptr:
 tss64:
     .space 104
 saved_user_rsp:
+    .space 8
+saved_user_a5:
     .space 8
 .balign 16
 __syscall_kstack:

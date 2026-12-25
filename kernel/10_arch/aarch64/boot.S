@@ -169,7 +169,11 @@ _arm64_el0_sync:
     cmp x9, #0x15
     b.ne _arm64_trap_unhandled
 
-    /* Marshal Linux AArch64 ABI (x8=nr, x0..x3=args) -> k_syscall_entry(nr, a0..a3) */
+    /* Save user x5 (a5) and marshal (x8=nr, x0..x4=a0..a4) -> k_syscall_entry */
+    adrp x9, saved_arm64_a5
+    add  x9, x9, :lo12:saved_arm64_a5
+    str  x5, [x9]
+    mov x5, x4
     mov x4, x3
     mov x3, x2
     mov x2, x1
@@ -209,28 +213,21 @@ arch_arm64_enter_userspace:
     isb
     eret
 
+.global arch_arm64_syscall_arg5
+.type arch_arm64_syscall_arg5, @function
+arch_arm64_syscall_arg5:
+    adrp x0, saved_arm64_a5
+    add  x0, x0, :lo12:saved_arm64_a5
+    ldr  x0, [x0]
+    ret
+
 _arm64_trap_unhandled:
     b arch_arm64_psci_off
 
-/* Embedded position-independent Linux AArch64 userspace /sbin/init payload */
-.section .rodata, "a"
-.balign 8
-.global _arm64_user_init_start
-.global _arm64_user_init_end
-_arm64_user_init_start:
-    mov x8, #64                     /* SYS_write */
-    mov x0, #1                      /* fd = 1 */
-    adr x1, 1f
-    mov x2, #15
-    svc #0
-    mov x8, #94                     /* SYS_exit_group */
-    mov x0, #0
-    svc #0
-2:  b 2b
-1:  .ascii "hello from el0\n"
-_arm64_user_init_end:
-
 .section .bss.stack, "aw", @nobits
+.balign 8
+saved_arm64_a5:
+    .space 8
 .balign 16
 __boot_stack:
     .space 65536
