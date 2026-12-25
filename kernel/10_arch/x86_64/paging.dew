@@ -5,6 +5,12 @@
 // so early paging works deterministically with zero external allocator dependency.
 // Zone 2: Audited unsafe page-table memory shell (0 assume, --prove-strict verified).
 
+extern "dew.address" {
+    fn boot_pt_user_phys_addr() -> U64 = "boot_pt_user";
+}
+
+local const X86_USER_WIN_BASE: U64 = 0x0000_0000_0040_0000u64
+local const X86_USER_WIN_END: U64 = 0x0000_0000_0060_0000u64
 local const X86_PT_POOL_PAGES: U32 = 8u32
 local const X86_PT_ENTRIES_PER_PAGE: U32 = 512u32
 local const X86_PT_TOTAL_ENTRIES: U32 = 4096u32 // 8 * 512
@@ -248,4 +254,115 @@ pub fn arch_pt_unmap_4k(va: U64) -> I64 {
     arch_irq_restore(irq_flags);
     prove i0 < 512u32;
     0i64
+}
+
+// Clear all 512 live hardware 4 KiB user PTEs in [0x400000, 0x600000) and flush TLB.
+pub fn arch_hw_reset_user_pt() -> Unit {
+    let pt_vaddr = KERNEL_VA_BASE + boot_pt_user_phys_addr();
+    let irq_flags = arch_irq_save();
+    var i = 0u32;
+    while i < 512u32 {
+        invariant i <= 512u32
+        decreases 512u32 - i
+        // SAFETY:
+        // Validity/Bounds: i < 512 == boot_pt_user entries; accessed via higher-half supervisor alias (U=0).
+        // Alignment: boot_pt_user is 4096-byte aligned; i * 8 is 8-byte aligned.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+        // Context: Ring 0 IRQ-off user page-table reset.
+        // Proof: Loop invariant i < 512.
+        unsafe { raw_write::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(i * 8u32), 0u64); }
+        arch_tlb_flush_page(usize_from_u64(X86_USER_WIN_BASE + (u64_from_u32(i) << 12u64)));
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq_flags);
+}
+
+// Map live hardware 4 KiB user PTEs for `[va, va + len)` with strict W^X (RW=0 for RX, NX=1 for RW) + INVLPG.
+pub fn arch_hw_map_user_range(va: U64, len: U64, prot: U32) -> I64 {
+    if !cm_is_page_aligned(va) || !cm_is_page_aligned(len) { return 0i64 - EINVAL; }
+    if !uabi_prot_valid(prot) { return 0i64 - EINVAL; }
+    if !uabi_prot_is_wx_safe(prot) { return 0i64 - EACCES; }
+    if len == 0u64 { return 0i64; }
+    if va < X86_USER_WIN_BASE || va >= X86_USER_WIN_END || len > X86_USER_WIN_END - va {
+        return 0i64 - ENOMEM;
+    }
+    let pages_u64 = len >> 12u64;
+    if pages_u64 > 512u64 { return 0i64 - ENOMEM; }
+    let start_idx_u64 = (va - X86_USER_WIN_BASE) >> 12u64;
+    if start_idx_u64 >= 512u64 || pages_u64 > 512u64 - start_idx_u64 {
+        return 0i64 - ENOMEM;
+    }
+    let start_idx = u32_from_u64_trunc(start_idx_u64);
+    let pages = u32_from_u64_trunc(pages_u64);
+    if start_idx >= 512u32 || pages > 512u32 { return 0i64 - ENOMEM; }
+    let end_idx = start_idx + pages;
+    if end_idx < start_idx { return 0i64 - ENOMEM; }
+    if end_idx > 512u32 { return 0i64 - ENOMEM; }
+
+    var leaf_flags = 0u64;
+    if prot != PROT_NONE {
+        leaf_flags = X86_PTE_PRESENT | X86_PTE_USER;
+        if (prot & PROT_WRITE) != 0u32 { leaf_flags = leaf_flags | X86_PTE_WRITABLE; }
+        if (prot & PROT_EXEC) == 0u32 { leaf_flags = leaf_flags | X86_PTE_NX; }
+    }
+    let pt_vaddr = KERNEL_VA_BASE + boot_pt_user_phys_addr();
+    let irq_flags = arch_irq_save();
+    var idx = start_idx;
+    while idx < end_idx {
+        invariant idx <= end_idx
+        decreases end_idx - idx
+        if idx >= 512u32 { break; }
+        let page_va = X86_USER_WIN_BASE + (u64_from_u32(idx) << 12u64);
+        let pte = if prot == PROT_NONE { 0u64 } else { cm_x86_pte_make(page_va, leaf_flags) };
+        prove idx < 512u32;
+        // SAFETY:
+        // Validity/Bounds: idx < end_idx <= 512 == boot_pt_user entries; accessed via higher-half supervisor alias (U=0).
+        // Alignment: 8-byte aligned PTE in 4096-byte aligned boot_pt_user.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+        // Context: Ring 0 IRQ-off live hardware PTE update.
+        // Proof: idx < end_idx <= 512 proved above; W^X verified via uabi_prot_is_wx_safe.
+        unsafe { raw_write::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(idx * 8u32), pte); }
+        arch_tlb_flush_page(usize_from_u64(page_va));
+        idx = idx + 1u32;
+    }
+    arch_irq_restore(irq_flags);
+    prove end_idx <= 512u32;
+    0i64
+}
+
+// Unmap live hardware 4 KiB user PTEs for `[va, va + len)` (P=0) and execute INVLPG per page.
+pub fn arch_hw_unmap_user_range(va: U64, len: U64) -> Unit {
+    if !cm_is_page_aligned(va) || !cm_is_page_aligned(len) || len == 0u64 { return; }
+    if va < X86_USER_WIN_BASE || va >= X86_USER_WIN_END || len > X86_USER_WIN_END - va { return; }
+    let pages_u64 = len >> 12u64;
+    if pages_u64 > 512u64 { return; }
+    let start_idx_u64 = (va - X86_USER_WIN_BASE) >> 12u64;
+    if start_idx_u64 >= 512u64 || pages_u64 > 512u64 - start_idx_u64 { return; }
+    let start_idx = u32_from_u64_trunc(start_idx_u64);
+    let pages = u32_from_u64_trunc(pages_u64);
+    if start_idx >= 512u32 || pages > 512u32 { return; }
+    let end_idx = start_idx + pages;
+    if end_idx < start_idx { return; }
+    if end_idx > 512u32 { return; }
+    let pt_vaddr = KERNEL_VA_BASE + boot_pt_user_phys_addr();
+    let irq_flags = arch_irq_save();
+    var idx = start_idx;
+    while idx < end_idx {
+        invariant idx <= end_idx
+        decreases end_idx - idx
+        if idx >= 512u32 { break; }
+        let page_va = X86_USER_WIN_BASE + (u64_from_u32(idx) << 12u64);
+        prove idx < 512u32;
+        // SAFETY:
+        // Validity/Bounds: idx < end_idx <= 512 == boot_pt_user entries; accessed via higher-half supervisor alias (U=0).
+        // Alignment: 8-byte aligned PTE in 4096-byte aligned boot_pt_user.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+        // Context: Ring 0 IRQ-off live hardware PTE unmap.
+        // Proof: idx < end_idx <= 512 proved above.
+        unsafe { raw_write::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(idx * 8u32), 0u64); }
+        arch_tlb_flush_page(usize_from_u64(page_va));
+        idx = idx + 1u32;
+    }
+    arch_irq_restore(irq_flags);
+    prove end_idx <= 512u32;
 }

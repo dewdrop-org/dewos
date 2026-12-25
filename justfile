@@ -145,6 +145,10 @@ build-all: build-x86_64 build-riscv64 build-aarch64
 test-qemu arch="all": build-all
     {{PYTHON}} tools/run_qemu.py --arch {{arch}}
 
+# Benchmark identical static ELF64 syscalls on DewOS (QEMU-KVM -cpu host) vs Host Linux.
+bench: build-x86_64
+    {{PYTHON}} tools/run_bench.py
+
 # Run all host-available verification, proof, audit, unit/sim test, and ELF build gates.
 check-all: check-uabi check-layers prove-strict audit-proofs audit-unsafe audit-locks test-unit test-sim build-all
     @echo "ALL DEWOS CHECKS PASSED"

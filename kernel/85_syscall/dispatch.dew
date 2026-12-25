@@ -1,7 +1,7 @@
 // Layer 85 — Linux UABI 6-Argument Syscall Dispatcher (x86_64 & asm-generic RV64/AArch64).
 // Implements read, write, openat, close, pipe2, mmap, munmap, brk, getpid, uname,
 // clock_gettime, getrandom, rt_sigprocmask, kill, futex, epoll_create1, exit, exit_group.
-// All user buffers cross the `.dew_extable`-protected `uaccess_*` boundary (copy-once, zeroed structs).
+// Uses bulk pipe/tmpfs/ChaCha20/utsname fast paths and `.dew_extable`-protected 64-bit `uaccess_*`.
 // Zone 2: Audited unsafe scratch buffer shell (0 assume, --prove-strict verified).
 
 local const SYS_U32_MAX: U64 = 0xFFFF_FFFFu64
@@ -17,36 +17,13 @@ static mut SYS_IO_SCRATCH: [U8; 256] = zeroed
 static mut SYS_PATH_SCRATCH: [U8; 32] = zeroed
 #align(64)
 static mut SYS_UTS_SCRATCH: [U8; 390] = zeroed
+static mut SYS_UTS_READY: U32 = zeroed
 #align(8)
 static mut SYS_PAIR_SCRATCH: [U32; 2] = zeroed
 #align(8)
 static mut SYS_TS_SCRATCH: [I64; 2] = zeroed
 #align(8)
 static mut SYS_BRK_STATE: [U64; 3] = zeroed // [base, cur, limit]
-
-local fn sys_io_read_u8(idx: U32) -> U8 {
-    requires idx < 256u32
-    prove idx < 256u32;
-    // SAFETY:
-    // Validity/Bounds: idx < 256 == SYS_IO_SCRATCH.len.
-    // Alignment: 1-byte U8 load.
-    // Aliasing: Single-CPU syscall scratch buffer.
-    // Context: Syscall thread context.
-    // Proof: Precondition idx < 256.
-    unsafe { raw_read::<U8>(addr_of(SYS_IO_SCRATCH) + usize_from_u32(idx)) }
-}
-
-local fn sys_io_write_u8(idx: U32, val: U8) -> Unit {
-    requires idx < 256u32
-    prove idx < 256u32;
-    // SAFETY:
-    // Validity/Bounds: idx < 256 == SYS_IO_SCRATCH.len.
-    // Alignment: 1-byte U8 store.
-    // Aliasing: Single-CPU syscall scratch buffer.
-    // Context: Syscall thread context.
-    // Proof: Precondition idx < 256.
-    unsafe { raw_write::<U8>(addr_of_mut(SYS_IO_SCRATCH) + usize_from_u32(idx), val); }
-}
 
 // Configure initial userspace brk window `[base, limit]` for PID 1.
 pub fn sys_brk_init(base: U64, limit: U64) -> Unit {
@@ -77,7 +54,8 @@ local fn sys_handle_write(a0: U64, a1: U64, a2: U64) -> I64 {
     let n = if a2 > SYS_IO_CHUNK_MAX { SYS_IO_CHUNK_MAX } else { a2 };
     let rc = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a1, n);
     if rc < 0i64 { return rc; }
-    let n32 = u32_from_u64_trunc(n);
+    let raw_n32 = u32_from_u64_trunc(n);
+    let n32 = if raw_n32 > 256u32 { 256u32 } else { raw_n32 };
     if kind == FD_KIND_CONSOLE {
         klog_puts(addr_of(SYS_IO_SCRATCH), n32);
         prove n >= 1u64 && n <= SYS_IO_CHUNK_MAX;
@@ -85,83 +63,17 @@ local fn sys_handle_write(a0: U64, a1: U64, a2: U64) -> I64 {
     }
     let oid = fd_obj_id(fd);
     if kind == FD_KIND_PIPE_W {
-        var k = 0u32;
-        while k < n32 {
-            invariant k <= n32
-            decreases n32 - k
-            if k >= 256u32 { break; }
-            let wr = pipe_write_byte(oid, sys_io_read_u8(k));
-            if wr < 0i64 {
-                if k > 0u32 { return i64_from_u64_bits(u64_from_u32(k)); }
-                return wr;
-            }
-            k = k + 1u32;
-        }
-        return i64_from_u64_bits(u64_from_u32(k));
+        return pipe_write_buf(oid, addr_of(SYS_IO_SCRATCH), n32);
     }
     if kind == FD_KIND_TMPFS {
-        var off = fd_obj_off(fd);
-        var k = 0u32;
-        while k < n32 {
-            invariant k <= n32
-            decreases n32 - k
-            if k >= 256u32 { break; }
-            let wr = tmpfs_write_byte(oid, off, sys_io_read_u8(k), 0u32, 0u32, U64_MAX_VAL);
-            if wr < 0i64 {
-                fd_obj_set_off(fd, off);
-                if k > 0u32 { return i64_from_u64_bits(u64_from_u32(k)); }
-                return wr;
-            }
-            off = off + 1u32;
-            k = k + 1u32;
+        let off = fd_obj_off(fd);
+        let wr = tmpfs_write_buf(oid, off, addr_of(SYS_IO_SCRATCH), n32, U64_MAX_VAL);
+        if wr > 0i64 {
+            fd_obj_set_off(fd, off + u32_from_u64_trunc(u64_from_i64_bits(wr)));
         }
-        fd_obj_set_off(fd, off);
-        return i64_from_u64_bits(u64_from_u32(k));
+        return wr;
     }
     0i64 - EBADF
-}
-
-local fn sys_read_pipe_buf(oid: U32, n32: U32) -> I64 {
-    requires n32 <= 256u32
-    returns(r => r <= 256i64)
-    var got = 0u32;
-    while got < n32 {
-        invariant got <= n32 && got <= 256u32
-        decreases n32 - got
-        let r = pipe_read_byte(oid);
-        if r == -1i64 { break; }
-        if r < 0i64 {
-            if got > 0u32 { break; }
-            return r;
-        }
-        sys_io_write_u8(got, u8_from_u32_trunc(u32_from_u64_trunc(u64_from_i64_bits(r))));
-        got = got + 1u32;
-    }
-    prove got <= 256u32;
-    i64_from_u64_bits(u64_from_u32(got))
-}
-
-local fn sys_read_tmpfs_buf(fd: U32, oid: U32, n32: U32) -> I64 {
-    requires n32 <= 256u32
-    returns(r => r <= 256i64)
-    var off = fd_obj_off(fd);
-    var got = 0u32;
-    while got < n32 {
-        invariant got <= n32 && got <= 256u32
-        decreases n32 - got
-        let r = tmpfs_read_byte(oid, off, 0u32, 0u32, U64_MAX_VAL);
-        if r == -1i64 { break; }
-        if r < 0i64 {
-            if got > 0u32 { break; }
-            return r;
-        }
-        sys_io_write_u8(got, u8_from_u32_trunc(u32_from_u64_trunc(u64_from_i64_bits(r))));
-        off = off + 1u32;
-        got = got + 1u32;
-    }
-    fd_obj_set_off(fd, off);
-    prove got <= 256u32;
-    i64_from_u64_bits(u64_from_u32(got))
 }
 
 local fn sys_handle_read(a0: U64, a1: U64, a2: U64) -> I64 {
@@ -180,9 +92,14 @@ local fn sys_handle_read(a0: U64, a1: U64, a2: U64) -> I64 {
     let n32 = if raw_n32 > 256u32 { 256u32 } else { raw_n32 };
     let oid = fd_obj_id(fd);
     let got_i64 = if kind == FD_KIND_PIPE_R {
-        sys_read_pipe_buf(oid, n32)
+        pipe_read_buf(oid, addr_of_mut(SYS_IO_SCRATCH), n32)
     } else {
-        sys_read_tmpfs_buf(fd, oid, n32)
+        let off = fd_obj_off(fd);
+        let r = tmpfs_read_buf(oid, off, addr_of_mut(SYS_IO_SCRATCH), n32, U64_MAX_VAL);
+        if r > 0i64 {
+            fd_obj_set_off(fd, off + u32_from_u64_trunc(u64_from_i64_bits(r)));
+        }
+        r
     };
     if got_i64 < 0i64 { return got_i64; }
     if got_i64 > 256i64 { return 0i64 - EIO; }
@@ -194,38 +111,74 @@ local fn sys_handle_read(a0: U64, a1: U64, a2: U64) -> I64 {
     got_i64
 }
 
+local fn sys_path_scan_nul(limit: U32) -> U32 {
+    requires limit <= TMPFS_MAX_NAME_BYTES
+    returns(pos => pos <= limit)
+    var i = 0u32;
+    while i < limit {
+        invariant i <= limit
+        decreases limit - i
+        // SAFETY:
+        // Validity/Bounds: i < limit <= 32 == SYS_PATH_SCRATCH.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-CPU syscall scratch buffer populated by uaccess_copy_from_user.
+        // Context: Syscall thread context.
+        // Proof: i < limit <= TMPFS_MAX_NAME_BYTES.
+        let ch = unsafe { raw_read::<U8>(addr_of(SYS_PATH_SCRATCH) + usize_from_u32(i)) };
+        if ch == 0u8 {
+            prove i < limit;
+            return i;
+        }
+        i = i + 1u32;
+    }
+    limit
+}
+
 local fn sys_handle_openat(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     let _ = a0;
     let _ = a2;
     if a1 == 0u64 { return 0i64 - EFAULT; }
-    var i = 0u32;
-    var found_nul = false;
-    while i < TMPFS_MAX_NAME_BYTES {
-        invariant i <= TMPFS_MAX_NAME_BYTES
-        decreases TMPFS_MAX_NAME_BYTES - i
-        let uptr = a1 + u64_from_u32(i);
-        if uptr < a1 { return 0i64 - EFAULT; }
-        let dst = addr_of_mut(SYS_PATH_SCRATCH) + usize_from_u32(i);
-        let rc = uaccess_copy_from_user(dst, uptr, 1u64);
+    // Fast page-safe bulk path copy (1 uaccess call for paths not straddling a 4 KiB boundary)
+    let page_rem = UABI_PAGE_SIZE - (a1 & UABI_PAGE_MASK);
+    let max_u64 = u64_from_u32(TMPFS_MAX_NAME_BYTES);
+    let first_u64 = if page_rem < max_u64 { page_rem } else { max_u64 };
+    let first_raw = u32_from_u64_trunc(first_u64);
+    let first_len = if first_raw > TMPFS_MAX_NAME_BYTES { TMPFS_MAX_NAME_BYTES } else { first_raw };
+    if first_len > 0u32 {
+        let rc = uaccess_copy_from_user(addr_of_mut(SYS_PATH_SCRATCH), a1, u64_from_u32(first_len));
         if rc < 0i64 { return rc; }
-        // SAFETY:
-        // Validity/Bounds: i < TMPFS_MAX_NAME_BYTES (32) == SYS_PATH_SCRATCH.len.
-        // Alignment: 1-byte U8 load.
-        // Aliasing: Single-CPU syscall scratch buffer populated by uaccess_copy_from_user above.
-        // Context: Syscall thread context.
-        // Proof: Loop invariant i < 32.
-        let ch = unsafe { raw_read::<U8>(addr_of(SYS_PATH_SCRATCH) + usize_from_u32(i)) };
-        if ch == 0u8 {
-            found_nul = true;
-            break;
-        }
-        i = i + 1u32;
     }
-    if !found_nul || i >= TMPFS_MAX_NAME_BYTES { return 0i64 - ENAMETOOLONG; }
-    if i == 0u32 { return 0i64 - ENOENT; }
-    let ino = tmpfs_lookup_name(addr_of(SYS_PATH_SCRATCH), i);
+    var path_len = sys_path_scan_nul(first_len);
+    var found_nul = path_len < first_len;
+    if !found_nul && first_len < TMPFS_MAX_NAME_BYTES {
+        var i = first_len;
+        while i < TMPFS_MAX_NAME_BYTES {
+            invariant i <= TMPFS_MAX_NAME_BYTES
+            decreases TMPFS_MAX_NAME_BYTES - i
+            let uptr = a1 + u64_from_u32(i);
+            if uptr < a1 { return 0i64 - EFAULT; }
+            let rc = uaccess_copy_from_user(addr_of_mut(SYS_PATH_SCRATCH) + usize_from_u32(i), uptr, 1u64);
+            if rc < 0i64 { return rc; }
+            // SAFETY:
+            // Validity/Bounds: i < 32 == SYS_PATH_SCRATCH.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Single-CPU syscall scratch buffer.
+            // Context: Syscall thread context.
+            // Proof: Loop invariant i < TMPFS_MAX_NAME_BYTES.
+            let ch = unsafe { raw_read::<U8>(addr_of(SYS_PATH_SCRATCH) + usize_from_u32(i)) };
+            if ch == 0u8 {
+                path_len = i;
+                found_nul = true;
+                break;
+            }
+            i = i + 1u32;
+        }
+    }
+    if !found_nul || path_len >= TMPFS_MAX_NAME_BYTES { return 0i64 - ENAMETOOLONG; }
+    if path_len == 0u32 { return 0i64 - ENOENT; }
+    let ino = tmpfs_lookup_name(addr_of(SYS_PATH_SCRATCH), path_len);
     if ino < 0i64 { return ino; }
-    prove i >= 1u32 && i < TMPFS_MAX_NAME_BYTES;
+    prove path_len >= 1u32 && path_len < TMPFS_MAX_NAME_BYTES;
     fd_obj_alloc(cur, FD_KIND_TMPFS, u32_from_u64_trunc(u64_from_i64_bits(ino)))
 }
 
@@ -291,24 +244,23 @@ local fn uts_put_field(field_idx: U32, src: USize, slen: U32) -> Unit {
         // SAFETY:
         // Validity/Bounds: k < slen inside static .rodata byte slice; dst_off < 390 == SYS_UTS_SCRATCH.len.
         // Alignment: 1-byte U8 load/store.
-        // Aliasing: Single-CPU syscall scratch buffer.
-        // Context: Syscall thread context.
+        // Aliasing: Single-CPU utsname init.
+        // Context: Thread context.
         // Proof: field_idx < 6 && k < slen < 65 => base + k < 390.
         let ch = unsafe { raw_read::<U8>(src + usize_from_u32(k)) };
         // SAFETY:
         // Validity/Bounds: dst_off < 390 == SYS_UTS_SCRATCH.len.
         // Alignment: 1-byte U8 store.
-        // Aliasing: Single-CPU syscall scratch buffer.
-        // Context: Syscall thread context.
+        // Aliasing: Single-CPU utsname init.
+        // Context: Thread context.
         // Proof: dst_off < SYS_UTS_TOTAL_LEN proved above.
         unsafe { raw_write::<U8>(addr_of_mut(SYS_UTS_SCRATCH) + usize_from_u32(dst_off), ch); }
         k = k + 1u32;
     }
 }
 
-local fn sys_handle_uname(a0: U64) -> I64 {
-    if a0 == 0u64 { return 0i64 - EFAULT; }
-    // Zero entire 390-byte struct utsname before populating fields (no padding leaks)
+// Pre-populate immutable 390-byte zero-padded `struct utsname` once so `SYS_uname` is a single fast copy-out.
+pub fn sys_uts_init() -> Unit {
     var i = 0u32;
     while i < SYS_UTS_TOTAL_LEN {
         invariant i <= SYS_UTS_TOTAL_LEN
@@ -316,8 +268,8 @@ local fn sys_handle_uname(a0: U64) -> I64 {
         // SAFETY:
         // Validity/Bounds: i < 390 == SYS_UTS_SCRATCH.len.
         // Alignment: 1-byte U8 store.
-        // Aliasing: Single-CPU syscall scratch buffer.
-        // Context: Syscall thread context.
+        // Aliasing: One-time init before userspace entry.
+        // Context: Thread context.
         // Proof: Loop invariant i < 390.
         unsafe { raw_write::<U8>(addr_of_mut(SYS_UTS_SCRATCH) + usize_from_u32(i), 0u8); }
         i = i + 1u32;
@@ -335,6 +287,27 @@ local fn sys_handle_uname(a0: U64) -> I64 {
         uts_put_field(4u32, bytes_ptr(b"riscv64"), 7u32);
     }
     uts_put_field(5u32, bytes_ptr(b"(none)"), 6u32);
+    // SAFETY:
+    // Validity/Bounds: SYS_UTS_READY is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: One-time init.
+    // Context: Thread context.
+    // Proof: Marks pre-zeroed utsname cache ready.
+    unsafe { raw_write::<U32>(addr_of_mut(SYS_UTS_READY), 1u32); }
+}
+
+local fn sys_handle_uname(a0: U64) -> I64 {
+    if a0 == 0u64 { return 0i64 - EFAULT; }
+    // SAFETY:
+    // Validity/Bounds: SYS_UTS_READY is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Monotonic ready flag (0 -> 1).
+    // Context: Syscall thread context.
+    // Proof: Ensures utsname cache is populated before copy-out.
+    if unsafe { raw_read::<U32>(addr_of(SYS_UTS_READY)) } == 0u32 {
+        sys_uts_init();
+    }
+    prove a0 >= 1u64 && SYS_UTS_TOTAL_LEN == 390u32;
     uaccess_copy_to_user(a0, addr_of(SYS_UTS_SCRATCH), u64_from_u32(SYS_UTS_TOTAL_LEN))
 }
 
@@ -353,8 +326,24 @@ local fn sys_handle_brk(a0: U64) -> I64 {
         return i64_from_u64_bits(cur);
     }
     if a0 > cur {
+        let old_end = cm_page_align_up(cur);
+        let new_end = cm_page_align_up(a0);
+        if new_end == U64_MAX_VAL || new_end > lim {
+            return i64_from_u64_bits(cur);
+        }
+        if new_end > old_end {
+            if arch_hw_map_user_range(old_end, new_end - old_end, PROT_READ | PROT_WRITE) < 0i64 {
+                return i64_from_u64_bits(cur);
+            }
+        }
         let zrc = uaccess_zero_user(cur, a0 - cur);
         if zrc < 0i64 { return i64_from_u64_bits(cur); }
+    } else if a0 < cur {
+        let old_end = cm_page_align_up(cur);
+        let new_end = cm_page_align_up(a0);
+        if old_end != U64_MAX_VAL && new_end < old_end {
+            arch_hw_unmap_user_range(new_end, old_end - new_end);
+        }
     }
     // SAFETY:
     // Validity/Bounds: Offset 8 is slot 1 of SYS_BRK_STATE ([U64; 3]).
@@ -458,23 +447,13 @@ local fn sys_handle_getrandom(a0: U64, a1: U64, a2: U64) -> I64 {
     if !cm_access_ok_strict_u64(a0, ret_len, umax) {
         return 0i64 - EFAULT;
     }
-    drv_random_generate_block();
-    let n32 = u32_from_u64_trunc(ret_len);
-    var k = 0u32;
-    while k < n32 {
-        invariant k <= n32
-        decreases n32 - k
-        if k >= 64u32 { break; }
-        let w = drv_random_block_word(k >> 2u32);
-        let shift = (k & 3u32) * 8u32;
-        let b = u8_from_u32_trunc((w >> shift) & 0xFFu32);
-        sys_io_write_u8(k, b);
-        k = k + 1u32;
-    }
-    let rc = uaccess_copy_to_user(a0, addr_of(SYS_IO_SCRATCH), ret_len);
+    let raw_n32 = u32_from_u64_trunc(ret_len);
+    let n32 = if raw_n32 > 64u32 { 64u32 } else { raw_n32 };
+    let filled = drv_random_fill_block(addr_of_mut(SYS_IO_SCRATCH), n32);
+    let rc = uaccess_copy_to_user(a0, addr_of(SYS_IO_SCRATCH), u64_from_u32(filled));
     if rc < 0i64 { return rc; }
-    prove ret_len >= 1u64 && ret_len <= 64u64;
-    i64_from_u64_bits(ret_len)
+    prove filled <= 64u32;
+    i64_from_u64_bits(u64_from_u32(filled))
 }
 
 local fn sys_handle_exit(cur: U32, a0: U64) -> I64 {

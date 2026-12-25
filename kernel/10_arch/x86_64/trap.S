@@ -185,9 +185,9 @@ arch_x86_enter_userspace:
     shrq $32, %rdx
     wrmsr
 
-    /* MSR_SFMASK (0xC0000084) = RFLAGS.IF (0x200) */
+    /* MSR_SFMASK (0xC0000084) = RFLAGS.IF (0x200) | RFLAGS.AC (0x40000) to enforce SMAP on syscall */
     movl $0xC0000084, %ecx
-    movl $0x200, %eax
+    movl $0x40200, %eax
     xorl %edx, %edx
     wrmsr
 

@@ -43,6 +43,9 @@ boot_pdpt_high:
     .space 4096
 boot_pd_0:
     .space 4096
+.global boot_pt_user
+boot_pt_user:
+    .space 4096
 
 .section .text.boot, "ax"
 .code32
@@ -54,9 +57,9 @@ _start:
     movl %eax, %esi
     movl %ebx, %edi
 
-    /* Zero early boot page tables (4 * 4096 bytes) */
+    /* Zero early boot page tables (5 * 4096 bytes = 5120 dwords) */
     movl $boot_pml4, %edx
-    movl $4096, %ecx
+    movl $5120, %ecx
     xorl %eax, %eax
 1:
     movl %eax, (%edx)
@@ -94,8 +97,11 @@ _start:
     cmpl $8, %ecx
     jl 2b
 
-    /* Mark PD[2] (0x400000..0x600000) Ring-3 accessible (P | RW | U | PS = 0x87) for /sbin/init */
-    movl $(0x400000 | 0x87), boot_pd_0 + 2 * 8
+    /* Map PD[2] (0x400000..0x600000) via live 4 KiB page table boot_pt_user (P|RW|U = 0x07).
+     * Individual 4 KiB PTEs start unmapped (P=0) and are mapped with hardware W^X by VMM/ELF loader. */
+    movl $boot_pt_user, %eax
+    orl $0x07, %eax
+    movl %eax, boot_pd_0 + 2 * 8
 
     /* Load CR3 = boot_pml4 */
     movl $boot_pml4, %eax
@@ -167,6 +173,39 @@ _start64_high:
     leaq __stack_top(%rip), %rsp
     andq $-16, %rsp
 
+    /* Enable hardware SSE/SSE2 for Ring-3 Linux x86_64 ABI (kernel stays --no-simd) */
+    movq %cr0, %rax
+    andq $~(1 << 2), %rax           /* clear CR0.EM */
+    orq $(1 << 1), %rax             /* set CR0.MP */
+    movq %rax, %cr0
+    movq %cr4, %rax
+    orq $((1 << 9) | (1 << 10)), %rax /* CR4.OSFXSR | CR4.OSXMMEXCPT */
+    movq %rax, %cr4
+
+    /* Detect & enable hardware SMEP (CR4.20) and SMAP (CR4.21) via CPUID leaf 7 */
+    xorl %eax, %eax
+    cpuid
+    cmpl $7, %eax
+    jb .Lno_smap_smep
+    movl $7, %eax
+    xorl %ecx, %ecx
+    cpuid
+    movq %cr4, %rax
+    testl $(1 << 7), %ebx           /* CPUID.7.0:EBX[7] = SMEP */
+    jz .Lcheck_smap
+    orq $(1 << 20), %rax            /* CR4.SMEP */
+.Lcheck_smap:
+    testl $(1 << 20), %ebx          /* CPUID.7.0:EBX[20] = SMAP */
+    jz .Lapply_cr4
+    orq $(1 << 21), %rax            /* CR4.SMAP */
+    movb $1, x86_has_smap(%rip)
+.Lapply_cr4:
+    movq %rax, %cr4
+    cmpb $0, x86_has_smap(%rip)
+    jz .Lno_smap_smep
+    clac
+.Lno_smap_smep:
+
     /* Call Dew kernel entry: kmain(boot_magic: U64, boot_info_phys: U64) */
     movq %r13, %rdi
     movq %r12, %rsi
@@ -178,3 +217,8 @@ arch_x86_halt_loop:
     cli
     hlt
     jmp arch_x86_halt_loop
+
+.section .bss, "aw", @nobits
+.global x86_has_smap
+x86_has_smap:
+    .space 1
