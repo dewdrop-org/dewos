@@ -89,7 +89,7 @@ _arm64_vectors:
     b _arm64_trap_unhandled
     /* 0x400..0x580: Lower EL using AArch64 */
     .balign 128
-    b _arm64_trap_unhandled
+    b _arm64_el0_sync
     .balign 128
     b _arm64_trap_unhandled
     .balign 128
@@ -145,8 +145,90 @@ _arm64_el1h_sync:
     add sp, sp, #176
     eret
 
+_arm64_el0_sync:
+    sub sp, sp, #192
+    stp x0,  x1,  [sp, #0]
+    stp x2,  x3,  [sp, #16]
+    stp x4,  x5,  [sp, #32]
+    stp x6,  x7,  [sp, #48]
+    stp x8,  x9,  [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    str x18,      [sp, #144]
+    mrs x9,  spsr_el1
+    str x9,       [sp, #152]
+    mrs x10, elr_el1
+    str x10,      [sp, #160]
+    stp x29, x30, [sp, #176]
+
+    /* Verify ESR_EL1.EC == 0x15 (SVC from AArch64 EL0) */
+    mrs x9, esr_el1
+    lsr x9, x9, #26
+    cmp x9, #0x15
+    b.ne _arm64_trap_unhandled
+
+    /* Marshal Linux AArch64 ABI (x8=nr, x0..x3=args) -> k_syscall_entry(nr, a0..a3) */
+    mov x4, x3
+    mov x3, x2
+    mov x2, x1
+    mov x1, x0
+    mov x0, x8
+    bl  k_syscall_entry
+    str x0, [sp, #0]
+
+    ldp x29, x30, [sp, #176]
+    ldr x10,      [sp, #160]
+    msr elr_el1,  x10
+    ldr x9,       [sp, #152]
+    msr spsr_el1, x9
+    ldr x18,      [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8,  x9,  [sp, #64]
+    ldp x6,  x7,  [sp, #48]
+    ldp x4,  x5,  [sp, #32]
+    ldp x2,  x3,  [sp, #16]
+    ldp x0,  x1,  [sp, #0]
+    add sp, sp, #192
+    eret
+
+/* Drop EL1 -> EL0 via eret: arch_arm64_enter_userspace(entry: x0, user_sp: x1) */
+.global arch_arm64_enter_userspace
+.type arch_arm64_enter_userspace, @function
+arch_arm64_enter_userspace:
+    msr sp_el0, x1
+    msr elr_el1, x0
+    mov x2, #0x3c0                  /* EL0t with DAIF masked */
+    msr spsr_el1, x2
+    ic  iallu
+    dsb ish
+    isb
+    eret
+
 _arm64_trap_unhandled:
     b arch_arm64_psci_off
+
+/* Embedded position-independent Linux AArch64 userspace /sbin/init payload */
+.section .rodata, "a"
+.balign 8
+.global _arm64_user_init_start
+.global _arm64_user_init_end
+_arm64_user_init_start:
+    mov x8, #64                     /* SYS_write */
+    mov x0, #1                      /* fd = 1 */
+    adr x1, 1f
+    mov x2, #15
+    svc #0
+    mov x8, #94                     /* SYS_exit_group */
+    mov x0, #0
+    svc #0
+2:  b 2b
+1:  .ascii "hello from el0\n"
+_arm64_user_init_end:
 
 .section .bss.stack, "aw", @nobits
 .balign 16

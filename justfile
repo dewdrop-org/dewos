@@ -145,3 +145,7 @@ test-qemu arch="all": build-all
 # Run all host-available verification, proof, audit, unit/sim test, and ELF build gates.
 check-all: check-uabi check-layers prove-strict audit-proofs audit-unsafe audit-locks test-unit test-sim build-all
     @echo "ALL DEWOS CHECKS PASSED"
+
+# Run everything including Tier-2 live multi-arch QEMU Ring-3/U-mode/EL0 boot & syscall tests.
+check-full: check-all test-qemu
+    @echo "ALL DEWOS CHECKS + TRI-ARCH QEMU USERSPACE BOOT PASSED"

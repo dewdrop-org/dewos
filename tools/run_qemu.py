@@ -26,11 +26,13 @@ def run_arch(arch: str, timeout_s: int) -> int:
             "-cpu", "qemu64,+smap,+smep",
             "-m", "128M",
             "-nographic",
+            "-monitor", "none",
+            "-serial", "stdio",
             "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-kernel", str(elf),
         ]
-        expected = ["DewOS x86_64", "selftest=ok"]
+        expected = ["DewOS x86_64", "selftest=ok", "hello from ring3"]
         ok_codes = {0, 33}  # isa-debug-exit value 0x10 -> (0x10 << 1) | 1 = 33
     elif arch == "riscv64":
         elf = ROOT / "build" / "dewos-riscv64.elf"
@@ -39,10 +41,26 @@ def run_arch(arch: str, timeout_s: int) -> int:
             "-machine", "virt",
             "-m", "128M",
             "-nographic",
+            "-monitor", "none",
+            "-serial", "stdio",
             "-bios", "default",
             "-kernel", str(elf),
         ]
-        expected = ["DewOS RV64", "selftest=ok"]
+        expected = ["DewOS RV64", "selftest=ok", "hello from umode"]
+        ok_codes = {0}
+    elif arch == "aarch64":
+        elf = ROOT / "build" / "dewos-aarch64.elf"
+        cmd = [
+            qemu,
+            "-machine", "virt",
+            "-cpu", "cortex-a72",
+            "-m", "128M",
+            "-nographic",
+            "-monitor", "none",
+            "-serial", "stdio",
+            "-kernel", str(elf),
+        ]
+        expected = ["DewOS ARM64", "selftest=ok", "hello from el0"]
         ok_codes = {0}
     else:
         print(f"run_qemu: unsupported arch {arch}", file=sys.stderr)
@@ -53,7 +71,7 @@ def run_arch(arch: str, timeout_s: int) -> int:
         return 1
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         print(f"run_qemu ({arch}): TIMEOUT after {timeout_s}s\n{exc.stdout or ''}", file=sys.stderr)
         return 1
@@ -73,11 +91,11 @@ def run_arch(arch: str, timeout_s: int) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arch", default="all", choices=["all", "x86_64", "riscv64"])
+    ap.add_argument("--arch", default="all", choices=["all", "x86_64", "riscv64", "aarch64"])
     ap.add_argument("--timeout", type=int, default=20)
     args = ap.parse_args()
 
-    arches = ["x86_64", "riscv64"] if args.arch == "all" else [args.arch]
+    arches = ["x86_64", "riscv64", "aarch64"] if args.arch == "all" else [args.arch]
     rc = 0
     for a in arches:
         r = run_arch(a, args.timeout)

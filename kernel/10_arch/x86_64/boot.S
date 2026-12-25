@@ -64,23 +64,25 @@ _start:
     decl %ecx
     jnz 1b
 
-    /* PML4[0] -> boot_pdpt_low (identity map lower 1 GiB for transition) */
+    /* PML4[0] -> boot_pdpt_low (U=1 so user page at 0x400000 is Ring-3 accessible) */
     movl $boot_pdpt_low, %eax
-    orl $0x03, %eax                 /* P | RW */
+    orl $0x07, %eax                 /* P | RW | U */
     movl %eax, boot_pml4
 
-    /* PML4[511] -> boot_pdpt_high (0xFFFFFFFF80000000 higher-half kernel) */
+    /* PML4[511] -> boot_pdpt_high (0xFFFFFFFF80000000 higher-half kernel, U=0 supervisor-only) */
     movl $boot_pdpt_high, %eax
     orl $0x03, %eax
     movl %eax, boot_pml4 + 511 * 8
 
-    /* PDPT_low[0] -> boot_pd_0; PDPT_high[510] -> boot_pd_0 (0xFFFFFFFF80000000) */
+    /* PDPT_low[0] -> boot_pd_0 (U=1); PDPT_high[510] -> boot_pd_0 (U=0, supervisor-only) */
+    movl $boot_pd_0, %eax
+    orl $0x07, %eax
+    movl %eax, boot_pdpt_low
     movl $boot_pd_0, %eax
     orl $0x03, %eax
-    movl %eax, boot_pdpt_low
     movl %eax, boot_pdpt_high + 510 * 8
 
-    /* Map first 16 MiB using eight 2 MiB huge pages (P | RW | PS = 0x83) */
+    /* Map first 16 MiB using eight 2 MiB huge pages (P | RW | PS = 0x83, supervisor-only) */
     xorl %ecx, %ecx
 2:
     movl %ecx, %eax
@@ -91,6 +93,9 @@ _start:
     incl %ecx
     cmpl $8, %ecx
     jl 2b
+
+    /* Mark PD[2] (0x400000..0x600000) Ring-3 accessible (P | RW | U | PS = 0x87) for /sbin/init */
+    movl $(0x400000 | 0x87), boot_pd_0 + 2 * 8
 
     /* Load CR3 = boot_pml4 */
     movl $boot_pml4, %eax
