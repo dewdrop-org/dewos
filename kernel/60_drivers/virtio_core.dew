@@ -1,0 +1,211 @@
+// Layer 60 — Stage 5 VirtIO 1.2 Split Virtqueue Engine (Descriptor Pool + Avail/Used Rings).
+// Built on Layer 05 `virtio_model.dew` (power-of-2 queue size, wraparound ring slot bounds,
+// non-cycling descriptor chain invariants).
+// Zone 2: Audited unsafe static virtqueue table shell (0 assume, --prove-strict verified).
+
+pub const DRV_VIRTQ_SIZE: U32 = 16u32
+local const DRV_VIRTQ_DESC_WORDS: U32 = 4u32 // [addr, len_and_flags, next_and_inuse, reserved]
+
+#align(64)
+static mut VIRTQ_DESCS: [U64; 64] = zeroed   // 16 * 4 U64s
+static mut VIRTQ_AVAIL: [U16; 16] = zeroed
+static mut VIRTQ_USED_ID: [U32; 16] = zeroed
+static mut VIRTQ_USED_LEN: [U32; 16] = zeroed
+static mut VIRTQ_AVAIL_IDX: U16 = zeroed
+static mut VIRTQ_USED_IDX: U16 = zeroed
+static mut VIRTQ_LAST_USED: U16 = zeroed
+
+local fn virtq_desc_read(idx: U32, field: U32) -> U64 {
+    requires idx < DRV_VIRTQ_SIZE && field < DRV_VIRTQ_DESC_WORDS
+    let w = idx * DRV_VIRTQ_DESC_WORDS + field;
+    prove w < 64u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 16 && field < 4 => w < 64 == VIRTQ_DESCS.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by LOCK_RANK_DRIVER_MMIO.
+    // Context: IRQ-safe driver virtqueue operation.
+    // Proof: w < 64 proved above.
+    unsafe { raw_read::<U64>(addr_of(VIRTQ_DESCS) + usize_from_u32(w * 8u32)) }
+}
+
+local fn virtq_desc_write(idx: U32, field: U32, val: U64) -> Unit {
+    requires idx < DRV_VIRTQ_SIZE && field < DRV_VIRTQ_DESC_WORDS
+    let w = idx * DRV_VIRTQ_DESC_WORDS + field;
+    prove w < 64u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 16 && field < 4 => w < 64 == VIRTQ_DESCS.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Exclusive LOCK_RANK_DRIVER_MMIO.
+    // Context: IRQ-safe driver virtqueue operation.
+    // Proof: w < 64 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(VIRTQ_DESCS) + usize_from_u32(w * 8u32), val); }
+}
+
+pub fn drv_virtq_init() -> Unit {
+    prove cm_virtq_size_valid(DRV_VIRTQ_SIZE);
+    var i = 0u32;
+    while i < DRV_VIRTQ_SIZE {
+        invariant i <= DRV_VIRTQ_SIZE
+        decreases DRV_VIRTQ_SIZE - i
+        virtq_desc_write(i, 0u32, 0u64);
+        virtq_desc_write(i, 1u32, 0u64);
+        virtq_desc_write(i, 2u32, 0u64);
+        virtq_desc_write(i, 3u32, 0u64);
+        // SAFETY:
+        // Validity/Bounds: i < 16 == VIRTQ_AVAIL.len == VIRTQ_USED_ID.len == VIRTQ_USED_LEN.len.
+        // Alignment: 2-byte/4-byte aligned ring arrays.
+        // Aliasing: Early driver init.
+        // Context: Device reset state.
+        // Proof: Loop invariant i < 16.
+        unsafe {
+            raw_write::<U16>(addr_of_mut(VIRTQ_AVAIL) + usize_from_u32(i * 2u32), 0u16);
+            raw_write::<U32>(addr_of_mut(VIRTQ_USED_ID) + usize_from_u32(i * 4u32), 0u32);
+            raw_write::<U32>(addr_of_mut(VIRTQ_USED_LEN) + usize_from_u32(i * 4u32), 0u32);
+        }
+        i = i + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: Live static ring indices in .bss.
+    // Alignment: 2-byte aligned U16s.
+    // Aliasing: Early driver init.
+    // Context: Device reset state.
+    // Proof: Resets all ring cursors to 0.
+    unsafe {
+        raw_write::<U16>(addr_of_mut(VIRTQ_AVAIL_IDX), 0u16);
+        raw_write::<U16>(addr_of_mut(VIRTQ_USED_IDX), 0u16);
+        raw_write::<U16>(addr_of_mut(VIRTQ_LAST_USED), 0u16);
+    }
+}
+
+// Allocate one free descriptor (0..15) or return -ENOSPC.
+pub fn drv_virtq_alloc_desc(buf_dma: U64, buf_len: U32, flags: U16) -> I64 {
+    var i = 0u32;
+    while i < DRV_VIRTQ_SIZE {
+        invariant i <= DRV_VIRTQ_SIZE
+        decreases DRV_VIRTQ_SIZE - i
+        if (virtq_desc_read(i, 2u32) & 1u64) == 0u64 {
+            virtq_desc_write(i, 0u32, buf_dma);
+            virtq_desc_write(i, 1u32, u64_from_u32(buf_len) | (u64_from_u16(flags) << 32u64));
+            virtq_desc_write(i, 2u32, 1u64);
+            prove i < DRV_VIRTQ_SIZE;
+            return i64_from_u64_bits(u64_from_u32(i));
+        }
+        i = i + 1u32;
+    }
+    0i64 - ENOSPC
+}
+
+// Chain descriptor `head` -> `next` (rejects out-of-range or self-cycle).
+pub fn drv_virtq_chain(head: U32, next: U32) -> I64 {
+    if head >= DRV_VIRTQ_SIZE || next >= DRV_VIRTQ_SIZE || head == next {
+        return 0i64 - EINVAL;
+    }
+    if (virtq_desc_read(head, 2u32) & 1u64) == 0u64 || (virtq_desc_read(next, 2u32) & 1u64) == 0u64 {
+        return 0i64 - EINVAL;
+    }
+    let w1 = virtq_desc_read(head, 1u32) | (u64_from_u16(VIRTQ_DESC_F_NEXT) << 32u64);
+    virtq_desc_write(head, 1u32, w1);
+    virtq_desc_write(head, 2u32, 1u64 | (u64_from_u32(next) << 32u64));
+    prove head < DRV_VIRTQ_SIZE && next < DRV_VIRTQ_SIZE;
+    0i64
+}
+
+// Publish descriptor chain head into the Available ring and advance `avail_idx`.
+pub fn drv_virtq_submit(head: U32) -> I64 {
+    if head >= DRV_VIRTQ_SIZE { return 0i64 - EINVAL; }
+    if (virtq_desc_read(head, 2u32) & 1u64) == 0u64 { return 0i64 - EINVAL; }
+    // SAFETY:
+    // Validity/Bounds: VIRTQ_AVAIL_IDX is a live static U16 in .bss.
+    // Alignment: 2-byte aligned.
+    // Aliasing: Exclusive LOCK_RANK_DRIVER_MMIO.
+    // Context: Driver submit path.
+    // Proof: cm_virtq_ring_slot guarantees slot < 16.
+    let aidx = unsafe { raw_read::<U16>(addr_of(VIRTQ_AVAIL_IDX)) };
+    let slot = cm_virtq_ring_slot(u32_from_u16(aidx), DRV_VIRTQ_SIZE) & (DRV_VIRTQ_SIZE - 1u32);
+    prove slot < DRV_VIRTQ_SIZE;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == VIRTQ_AVAIL.len.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive LOCK_RANK_DRIVER_MMIO.
+    // Context: Driver submit path.
+    // Proof: slot < 16 proved above.
+    unsafe {
+        raw_write::<U16>(addr_of_mut(VIRTQ_AVAIL) + usize_from_u32(slot * 2u32), u16_from_u32_trunc(head));
+        raw_write::<U16>(addr_of_mut(VIRTQ_AVAIL_IDX), u16_from_u32_trunc((u32_from_u16(aidx) + 1u32) & 0xFFFFu32));
+    }
+    0i64
+}
+
+// Simulate/record device completion of descriptor chain `head` with `written_len` bytes.
+pub fn drv_virtq_complete(head: U32, written_len: U32) -> I64 {
+    if head >= DRV_VIRTQ_SIZE { return 0i64 - EINVAL; }
+    // SAFETY:
+    // Validity/Bounds: VIRTQ_USED_IDX is a live static U16 in .bss.
+    // Alignment: 2-byte aligned.
+    // Aliasing: Protected by LOCK_RANK_DRIVER_MMIO.
+    // Context: VirtIO IRQ completion / sim device.
+    // Proof: cm_virtq_ring_slot guarantees slot < 16.
+    let uidx = unsafe { raw_read::<U16>(addr_of(VIRTQ_USED_IDX)) };
+    let slot = cm_virtq_ring_slot(u32_from_u16(uidx), DRV_VIRTQ_SIZE) & (DRV_VIRTQ_SIZE - 1u32);
+    prove slot < DRV_VIRTQ_SIZE;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == VIRTQ_USED_ID.len == VIRTQ_USED_LEN.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive LOCK_RANK_DRIVER_MMIO.
+    // Context: Completion handler.
+    // Proof: slot < 16 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VIRTQ_USED_ID) + usize_from_u32(slot * 4u32), head);
+        raw_write::<U32>(addr_of_mut(VIRTQ_USED_LEN) + usize_from_u32(slot * 4u32), written_len);
+        raw_write::<U16>(addr_of_mut(VIRTQ_USED_IDX), u16_from_u32_trunc((u32_from_u16(uidx) + 1u32) & 0xFFFFu32));
+    }
+    0i64
+}
+
+// Reap one completed descriptor chain from Used ring, freeing every descriptor in the chain
+// (strictly bounded by DRV_VIRTQ_SIZE hops to prevent cycles). Returns written_len or -EAGAIN.
+pub fn drv_virtq_reap() -> I64 {
+    // SAFETY:
+    // Validity/Bounds: Live static ring cursors in .bss.
+    // Alignment: 2-byte aligned.
+    // Aliasing: Exclusive LOCK_RANK_DRIVER_MMIO.
+    // Context: IRQ bottom-half / poll.
+    // Proof: cm_virtq_pending bounds pending <= DRV_VIRTQ_SIZE.
+    let uidx = unsafe { raw_read::<U16>(addr_of(VIRTQ_USED_IDX)) };
+    let last = unsafe { raw_read::<U16>(addr_of(VIRTQ_LAST_USED)) };
+    if cm_virtq_pending(u32_from_u16(uidx), u32_from_u16(last), DRV_VIRTQ_SIZE) == 0u32 {
+        return 0i64 - EAGAIN;
+    }
+    let slot = cm_virtq_ring_slot(u32_from_u16(last), DRV_VIRTQ_SIZE) & (DRV_VIRTQ_SIZE - 1u32);
+    prove slot < DRV_VIRTQ_SIZE;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == VIRTQ_USED_ID.len == VIRTQ_USED_LEN.len.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive LOCK_RANK_DRIVER_MMIO.
+    // Context: Reap path.
+    // Proof: slot < 16 proved above.
+    let head = unsafe { raw_read::<U32>(addr_of(VIRTQ_USED_ID) + usize_from_u32(slot * 4u32)) };
+    let wlen = unsafe { raw_read::<U32>(addr_of(VIRTQ_USED_LEN) + usize_from_u32(slot * 4u32)) };
+    unsafe {
+        raw_write::<U16>(addr_of_mut(VIRTQ_LAST_USED), u16_from_u32_trunc((u32_from_u16(last) + 1u32) & 0xFFFFu32));
+    }
+
+    // Free descriptor chain with cycle-proof hop limit <= DRV_VIRTQ_SIZE
+    var cur = head;
+    var hops = 0u32;
+    while hops < DRV_VIRTQ_SIZE {
+        invariant hops <= DRV_VIRTQ_SIZE
+        decreases DRV_VIRTQ_SIZE - hops
+        if cur >= DRV_VIRTQ_SIZE { break; }
+        let w1 = virtq_desc_read(cur, 1u32);
+        let w2 = virtq_desc_read(cur, 2u32);
+        virtq_desc_write(cur, 2u32, 0u64);
+        let flags = u16_from_u32_trunc(u32_from_u64_trunc(w1 >> 32u64));
+        if (flags & VIRTQ_DESC_F_NEXT) == 0u16 { break; }
+        let nxt = u32_from_u64_trunc(w2 >> 32u64);
+        if !cm_virtq_next_valid(nxt, hops, DRV_VIRTQ_SIZE) { break; }
+        cur = nxt;
+        hops = hops + 1u32;
+    }
+    i64_from_u64_bits(u64_from_u32(wlen))
+}

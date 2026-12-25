@@ -1,0 +1,228 @@
+// Layer 60 — Stage 5 Linux N_TTY Line Discipline & Ring Buffer (`termios` ICANON/ECHO/ISIG).
+// Built on Layer 05 `ring_math.dew` (exact ring slot wraparound & conservation).
+// Handles canonical line editing (BS/DEL erase), CR->NL translation, Ctrl-C -> SIGINT, Ctrl-D EOF.
+// Zone 2: Audited unsafe static TTY buffer shell (0 assume, --prove-strict verified).
+
+pub const TTY_BUF_CAP: U32 = 256u32
+pub const TTY_LFLAG_ISIG: U32 = 1u32
+pub const TTY_LFLAG_ICANON: U32 = 2u32
+pub const TTY_LFLAG_ECHO: U32 = 8u32
+pub const TTY_INPUT_OK: I64 = 0i64
+pub const TTY_INPUT_SIGINT: I64 = 2i64 // matches SIGINT
+pub const TTY_INPUT_EOF: I64 = 4i64
+
+#align(64)
+static mut TTY_CANON_BUF: [U8; 256] = zeroed
+static mut TTY_CANON_LEN: U32 = zeroed
+static mut TTY_OUT_RING: [U8; 256] = zeroed
+static mut TTY_OUT_HEAD: U32 = zeroed
+static mut TTY_OUT_TAIL: U32 = zeroed
+static mut TTY_LFLAGS: U32 = zeroed
+
+pub fn drv_tty_init() -> Unit {
+    prove cm_ring_cap_valid(TTY_BUF_CAP);
+    // SAFETY:
+    // Validity/Bounds: Live static TTY metadata U32s in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Early boot init.
+    // Context: Boot with IRQs masked.
+    // Proof: Resets ring and canonical line buffer to empty with standard ICANON|ECHO|ISIG.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(TTY_CANON_LEN), 0u32);
+        raw_write::<U32>(addr_of_mut(TTY_OUT_HEAD), 0u32);
+        raw_write::<U32>(addr_of_mut(TTY_OUT_TAIL), 0u32);
+        raw_write::<U32>(addr_of_mut(TTY_LFLAGS), TTY_LFLAG_ISIG | TTY_LFLAG_ICANON | TTY_LFLAG_ECHO);
+    }
+}
+
+pub fn drv_tty_set_lflags(flags: U32) -> Unit {
+    prove (flags & 0xFFFF_FFFFu32) == flags;
+    // SAFETY:
+    // Validity/Bounds: TTY_LFLAGS is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by LOCK_RANK_TTY.
+    // Context: ioctl(TCSETS).
+    // Proof: Writes 32-bit termios c_lflag mask.
+    unsafe { raw_write::<U32>(addr_of_mut(TTY_LFLAGS), flags); }
+}
+
+local fn tty_out_push(ch: U8) -> Bool {
+    // SAFETY:
+    // Validity/Bounds: Live static TTY ring state in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by LOCK_RANK_TTY.
+    // Context: TTY receive path.
+    // Proof: cm_ring_can_push & cm_ring_slot guarantee slot < 256.
+    let head = unsafe { raw_read::<U32>(addr_of(TTY_OUT_HEAD)) };
+    let tail = unsafe { raw_read::<U32>(addr_of(TTY_OUT_TAIL)) };
+    if head < tail || head - tail >= TTY_BUF_CAP || head == 0xFFFF_FFFFu32 { return false; }
+    let slot = cm_ring_slot(head, TTY_BUF_CAP) & (TTY_BUF_CAP - 1u32);
+    prove slot < TTY_BUF_CAP;
+    // SAFETY:
+    // Validity/Bounds: slot < 256 == TTY_OUT_RING.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Protected by LOCK_RANK_TTY.
+    // Context: TTY receive path.
+    // Proof: slot < 256 proved above.
+    unsafe {
+        raw_write::<U8>(addr_of_mut(TTY_OUT_RING) + usize_from_u32(slot), ch);
+        raw_write::<U32>(addr_of_mut(TTY_OUT_HEAD), head + 1u32);
+    }
+    true
+}
+
+local fn tty_flush_canon() -> Unit {
+    // SAFETY:
+    // Validity/Bounds: TTY_CANON_LEN is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by LOCK_RANK_TTY.
+    // Context: Canonical newline/EOF flush.
+    // Proof: Clamped to TTY_BUF_CAP (256).
+    let raw_len = unsafe { raw_read::<U32>(addr_of(TTY_CANON_LEN)) };
+    let n = if raw_len > TTY_BUF_CAP { TTY_BUF_CAP } else { raw_len };
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        // SAFETY:
+        // Validity/Bounds: i < n <= 256 == TTY_CANON_BUF.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Protected by LOCK_RANK_TTY.
+        // Context: Canonical flush.
+        // Proof: i < n <= 256.
+        let ch = unsafe { raw_read::<U8>(addr_of(TTY_CANON_BUF) + usize_from_u32(i)) };
+        let _ = tty_out_push(ch);
+        i = i + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: TTY_CANON_LEN is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by LOCK_RANK_TTY.
+    // Context: Canonical flush reset.
+    // Proof: Resets canonical buffer length to 0.
+    unsafe { raw_write::<U32>(addr_of_mut(TTY_CANON_LEN), 0u32); }
+}
+
+// Feed one received byte into N_TTY. Returns TTY_INPUT_OK, TTY_INPUT_SIGINT (Ctrl-C), or TTY_INPUT_EOF (Ctrl-D).
+pub fn drv_tty_rx_byte(raw_ch: U8) -> I64 {
+    // SAFETY:
+    // Validity/Bounds: TTY_LFLAGS is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by LOCK_RANK_TTY.
+    // Context: UART IRQ / PTY master write.
+    // Proof: Reads current termios lflags.
+    let lflags = unsafe { raw_read::<U32>(addr_of(TTY_LFLAGS)) };
+
+    // Ctrl-C (0x03) with ISIG -> flush canon line and deliver SIGINT
+    if (lflags & TTY_LFLAG_ISIG) != 0u32 && raw_ch == 3u8 {
+        // SAFETY:
+        // Validity/Bounds: TTY_CANON_LEN is a live static U32 in .bss.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Protected by LOCK_RANK_TTY.
+        // Context: ISIG interrupt flush.
+        // Proof: Clears partial canonical line on Ctrl-C.
+        unsafe { raw_write::<U32>(addr_of_mut(TTY_CANON_LEN), 0u32); }
+        prove raw_ch == 3u8;
+        return TTY_INPUT_SIGINT;
+    }
+
+    // Raw mode (!ICANON): push immediately to readable ring
+    let is_canon = lflags & TTY_LFLAG_ICANON;
+    if is_canon == 0u32 {
+        let _ = tty_out_push(raw_ch);
+        prove is_canon == 0u32;
+        return TTY_INPUT_OK;
+    }
+
+    // Canonical mode: CR -> NL
+    let ch = if raw_ch == 13u8 { 10u8 } else { raw_ch };
+
+    // Ctrl-D (0x04): flush current line as EOF delimiter
+    if ch == 4u8 {
+        tty_flush_canon();
+        prove ch == 4u8;
+        return TTY_INPUT_EOF;
+    }
+
+    // Backspace (0x08) or DEL (0x7F): erase last buffered byte if any
+    if ch == 8u8 || ch == 127u8 {
+        // SAFETY:
+        // Validity/Bounds: TTY_CANON_LEN is a live static U32 in .bss.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Protected by LOCK_RANK_TTY.
+        // Context: Canonical erase.
+        // Proof: Decrements only when clen > 0 (no underflow).
+        let clen = unsafe { raw_read::<U32>(addr_of(TTY_CANON_LEN)) };
+        if clen > 0u32 {
+            prove clen >= 1u32;
+            // SAFETY:
+            // Validity/Bounds: TTY_CANON_LEN is a live static U32 in .bss.
+            // Alignment: 4-byte aligned.
+            // Aliasing: Protected by LOCK_RANK_TTY.
+            // Context: Canonical erase.
+            // Proof: clen >= 1 => clen - 1 >= 0.
+            unsafe { raw_write::<U32>(addr_of_mut(TTY_CANON_LEN), clen - 1u32); }
+        }
+        return TTY_INPUT_OK;
+    }
+
+    // Append to canonical buffer if space remains
+    // SAFETY:
+    // Validity/Bounds: TTY_CANON_LEN is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by LOCK_RANK_TTY.
+    // Context: Canonical line append.
+    // Proof: Checked clen < TTY_BUF_CAP (256) before writing TTY_CANON_BUF[clen].
+    let clen = unsafe { raw_read::<U32>(addr_of(TTY_CANON_LEN)) };
+    if clen < TTY_BUF_CAP {
+        prove clen < TTY_BUF_CAP;
+        // SAFETY:
+        // Validity/Bounds: clen < 256 == TTY_CANON_BUF.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Protected by LOCK_RANK_TTY.
+        // Context: Canonical line append.
+        // Proof: clen < 256 proved above.
+        unsafe {
+            raw_write::<U8>(addr_of_mut(TTY_CANON_BUF) + usize_from_u32(clen), ch);
+            raw_write::<U32>(addr_of_mut(TTY_CANON_LEN), clen + 1u32);
+        }
+    }
+    if ch == 10u8 {
+        tty_flush_canon();
+    }
+    TTY_INPUT_OK
+}
+
+// Read one byte from the TTY output ring, or return -EAGAIN if empty.
+pub fn drv_tty_read_byte() -> I64 {
+    // SAFETY:
+    // Validity/Bounds: Live static TTY ring state in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by LOCK_RANK_TTY.
+    // Context: Thread read(tty_fd).
+    // Proof: cm_ring_can_pop & cm_ring_slot guarantee slot < 256.
+    let head = unsafe { raw_read::<U32>(addr_of(TTY_OUT_HEAD)) };
+    let tail = unsafe { raw_read::<U32>(addr_of(TTY_OUT_TAIL)) };
+    if head <= tail {
+        return 0i64 - EAGAIN;
+    }
+    let slot = cm_ring_slot(tail, TTY_BUF_CAP) & (TTY_BUF_CAP - 1u32);
+    prove slot < TTY_BUF_CAP;
+    // SAFETY:
+    // Validity/Bounds: slot < 256 == TTY_OUT_RING.len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Protected by LOCK_RANK_TTY.
+    // Context: Thread read(tty_fd).
+    // Proof: slot < 256 proved above.
+    let ch = unsafe { raw_read::<U8>(addr_of(TTY_OUT_RING) + usize_from_u32(slot)) };
+    // SAFETY:
+    // Validity/Bounds: Live static TTY ring state in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by LOCK_RANK_TTY.
+    // Context: Thread read(tty_fd).
+    // Proof: tail < head => tail + 1 <= head (no overflow).
+    unsafe {
+        raw_write::<U32>(addr_of_mut(TTY_OUT_TAIL), tail + 1u32);
+    }
+    i64_from_u64_bits(u64_from_u8(ch))
+}

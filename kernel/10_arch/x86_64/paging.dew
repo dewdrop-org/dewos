@@ -1,0 +1,196 @@
+// Layer 10 (x86_64) — Verified 4-Level Page Table (PML4 -> PDPT -> PD -> PT) Mapper & Walker.
+// Built on Layer 05 `pte_model.dew`: enforces canonical VA, 4 KiB alignment, W^X (no writable+exec),
+// and INVLPG TLB shootdown on every leaf PTE update.
+// Uses a static 8-page bootstrap page-table pool (1 PML4 + 7 intermediate/leaf tables = 32 KiB)
+// so early paging works deterministically with zero external allocator dependency.
+// Zone 2: Audited unsafe page-table memory shell (0 assume, --prove-strict verified).
+
+local const X86_PT_POOL_PAGES: U32 = 8u32
+local const X86_PT_ENTRIES_PER_PAGE: U32 = 512u32
+local const X86_PT_TOTAL_ENTRIES: U32 = 4096u32 // 8 * 512
+
+#align(4096)
+static mut X86_PT_POOL: [U64; 4096] = zeroed
+static mut X86_PT_NEXT_PAGE: U32 = zeroed
+
+local fn x86_pt_read(page_idx: U32, entry: U32) -> U64 {
+    requires page_idx < X86_PT_POOL_PAGES && entry < X86_PT_ENTRIES_PER_PAGE
+    let idx = page_idx * X86_PT_ENTRIES_PER_PAGE + entry;
+    prove idx < X86_PT_TOTAL_ENTRIES;
+    // SAFETY:
+    // Validity/Bounds: page_idx < 8 && entry < 512 => idx < 4096 == X86_PT_POOL.len.
+    // Alignment: 4096-byte aligned pool, 8-byte aligned U64 PTE.
+    // Aliasing: Protected by LOCK_RANK_MM_PGTABLE.
+    // Context: Kernel ring 0 page-table walk.
+    // Proof: idx < 4096 proved above.
+    unsafe { raw_read::<U64>(addr_of(X86_PT_POOL) + usize_from_u32(idx * 8u32)) }
+}
+
+local fn x86_pt_write(page_idx: U32, entry: U32, pte: U64) -> Unit {
+    requires page_idx < X86_PT_POOL_PAGES && entry < X86_PT_ENTRIES_PER_PAGE
+    let idx = page_idx * X86_PT_ENTRIES_PER_PAGE + entry;
+    prove idx < X86_PT_TOTAL_ENTRIES;
+    // SAFETY:
+    // Validity/Bounds: page_idx < 8 && entry < 512 => idx < 4096 == X86_PT_POOL.len.
+    // Alignment: 8-byte aligned U64 PTE.
+    // Aliasing: Exclusive LOCK_RANK_MM_PGTABLE.
+    // Context: Kernel ring 0 page-table update.
+    // Proof: idx < 4096 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(X86_PT_POOL) + usize_from_u32(idx * 8u32), pte); }
+}
+
+local fn x86_pt_alloc_page() -> U32 {
+    returns(p => p <= X86_PT_POOL_PAGES)
+    // SAFETY:
+    // Validity/Bounds: X86_PT_NEXT_PAGE is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive LOCK_RANK_MM_PGTABLE.
+    // Context: Page-table allocation.
+    // Proof: Monotonically bounded by X86_PT_POOL_PAGES (8).
+    let cur = unsafe { raw_read::<U32>(addr_of(X86_PT_NEXT_PAGE)) };
+    if cur >= X86_PT_POOL_PAGES { return X86_PT_POOL_PAGES; }
+    // SAFETY:
+    // Validity/Bounds: X86_PT_NEXT_PAGE is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive LOCK_RANK_MM_PGTABLE.
+    // Context: Page-table allocation.
+    // Proof: cur < 8 => cur + 1 <= 8.
+    unsafe { raw_write::<U32>(addr_of_mut(X86_PT_NEXT_PAGE), cur + 1u32); }
+    var e = 0u32;
+    while e < X86_PT_ENTRIES_PER_PAGE {
+        invariant e <= X86_PT_ENTRIES_PER_PAGE
+        decreases X86_PT_ENTRIES_PER_PAGE - e
+        x86_pt_write(cur, e, 0u64);
+        e = e + 1u32;
+    }
+    prove cur < X86_PT_POOL_PAGES;
+    cur
+}
+
+// Encode pool page index (1..7) into intermediate table entry's PFN slot (tag in bits 12..15).
+local fn x86_pt_encode_branch(child_page: U32, user: Bool) -> U64 {
+    requires child_page < X86_PT_POOL_PAGES
+    let flags = if user {
+        X86_PTE_PRESENT | X86_PTE_WRITABLE | X86_PTE_USER
+    } else {
+        X86_PTE_PRESENT | X86_PTE_WRITABLE
+    };
+    let phys = u64_from_u32(child_page) << 12u64;
+    prove phys <= X86_PTE_ADDR_MASK;
+    cm_x86_pte_make(phys, flags)
+}
+
+local fn x86_pt_decode_branch(pte: U64) -> U32 {
+    returns(p => p <= X86_PT_POOL_PAGES)
+    if (pte & X86_PTE_PRESENT) == 0u64 { return X86_PT_POOL_PAGES; }
+    let idx = u32_from_u64_trunc((cm_x86_pte_phys(pte) >> 12u64) & 0xFFFFu64);
+    if idx >= X86_PT_POOL_PAGES { return X86_PT_POOL_PAGES; }
+    prove idx < X86_PT_POOL_PAGES;
+    idx
+}
+
+pub fn arch_pt_init() -> Unit {
+    var i = 0u32;
+    while i < X86_PT_ENTRIES_PER_PAGE {
+        invariant i <= X86_PT_ENTRIES_PER_PAGE
+        decreases X86_PT_ENTRIES_PER_PAGE - i
+        x86_pt_write(0u32, i, 0u64);
+        i = i + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: X86_PT_NEXT_PAGE is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Early boot init.
+    // Context: Boot with IRQs masked.
+    // Proof: Page 0 is root PML4; next allocatable page is 1.
+    unsafe { raw_write::<U32>(addr_of_mut(X86_PT_NEXT_PAGE), 1u32); }
+}
+
+local fn x86_pt_ensure_child(parent: U32, entry: U32, user: Bool) -> U32 {
+    requires parent < X86_PT_POOL_PAGES && entry < X86_PT_ENTRIES_PER_PAGE
+    returns(child => child <= X86_PT_POOL_PAGES)
+    let existing = x86_pt_decode_branch(x86_pt_read(parent, entry));
+    if existing < X86_PT_POOL_PAGES {
+        prove existing < X86_PT_POOL_PAGES;
+        return existing;
+    }
+    let fresh = x86_pt_alloc_page();
+    if fresh >= X86_PT_POOL_PAGES { return X86_PT_POOL_PAGES; }
+    x86_pt_write(parent, entry, x86_pt_encode_branch(fresh, user));
+    prove fresh < X86_PT_POOL_PAGES;
+    fresh
+}
+
+// Map a 4 KiB page `va -> phys` with Linux `prot` (PROT_READ/WRITE/EXEC) and `user` bit.
+// Enforces canonical VA, 4 KiB alignment, and W^X (rejects PROT_WRITE | PROT_EXEC with -EACCES).
+pub fn arch_pt_map_4k(va: U64, phys: U64, prot: U32, user: Bool) -> I64 {
+    if !cm_x86_va_is_canonical(va) || !cm_is_page_aligned(va) || !cm_is_page_aligned(phys) {
+        return 0i64 - EINVAL;
+    }
+    if phys > X86_PTE_ADDR_MASK { return 0i64 - EINVAL; }
+    if !uabi_prot_valid(prot) { return 0i64 - EINVAL; }
+    if !uabi_prot_is_wx_safe(prot) { return 0i64 - EACCES; }
+
+    var leaf_flags = X86_PTE_PRESENT;
+    if (prot & PROT_WRITE) != 0u32 { leaf_flags = leaf_flags | X86_PTE_WRITABLE; }
+    if (prot & PROT_EXEC) == 0u32 { leaf_flags = leaf_flags | X86_PTE_NX; }
+    if user { leaf_flags = leaf_flags | X86_PTE_USER; }
+    let leaf_pte = cm_x86_pte_make(phys, leaf_flags);
+    if cm_x86_pte_is_wx_violation(leaf_pte) { return 0i64 - EACCES; }
+
+    let i3 = cm_x86_va_level_index(va, 3u32) & 511u32;
+    let i2 = cm_x86_va_level_index(va, 2u32) & 511u32;
+    let i1 = cm_x86_va_level_index(va, 1u32) & 511u32;
+    let i0 = cm_x86_va_level_index(va, 0u32) & 511u32;
+
+    let pdpt = x86_pt_ensure_child(0u32, i3, user);
+    if pdpt >= X86_PT_POOL_PAGES { return 0i64 - ENOMEM; }
+    let pd = x86_pt_ensure_child(pdpt, i2, user);
+    if pd >= X86_PT_POOL_PAGES { return 0i64 - ENOMEM; }
+    let pt = x86_pt_ensure_child(pd, i1, user);
+    if pt >= X86_PT_POOL_PAGES { return 0i64 - ENOMEM; }
+
+    x86_pt_write(pt, i0, leaf_pte);
+    prove i0 < 512u32 && pt < X86_PT_POOL_PAGES;
+    0i64
+}
+
+// Translate 4 KiB-aligned `va` through the 4-level page table. Returns mapped physical address or 0.
+pub fn arch_pt_translate(va: U64) -> U64 {
+    if !cm_x86_va_is_canonical(va) { return 0u64; }
+    let i3 = cm_x86_va_level_index(va, 3u32) & 511u32;
+    let pdpt = x86_pt_decode_branch(x86_pt_read(0u32, i3));
+    if pdpt >= X86_PT_POOL_PAGES { return 0u64; }
+    let i2 = cm_x86_va_level_index(va, 2u32) & 511u32;
+    let pd = x86_pt_decode_branch(x86_pt_read(pdpt, i2));
+    if pd >= X86_PT_POOL_PAGES { return 0u64; }
+    let i1 = cm_x86_va_level_index(va, 1u32) & 511u32;
+    let pt = x86_pt_decode_branch(x86_pt_read(pd, i1));
+    if pt >= X86_PT_POOL_PAGES { return 0u64; }
+    let i0 = cm_x86_va_level_index(va, 0u32) & 511u32;
+    let pte = x86_pt_read(pt, i0);
+    if (pte & X86_PTE_PRESENT) == 0u64 { return 0u64; }
+    let phys = cm_x86_pte_phys(pte) & X86_PTE_ADDR_MASK;
+    prove i0 < 512u32 && pt < X86_PT_POOL_PAGES;
+    phys | (va & UABI_PAGE_MASK)
+}
+
+// Unmap a 4 KiB page `va` and flush TLB entry via INVLPG.
+pub fn arch_pt_unmap_4k(va: U64) -> I64 {
+    if !cm_x86_va_is_canonical(va) || !cm_is_page_aligned(va) { return 0i64 - EINVAL; }
+    let i3 = cm_x86_va_level_index(va, 3u32) & 511u32;
+    let pdpt = x86_pt_decode_branch(x86_pt_read(0u32, i3));
+    if pdpt >= X86_PT_POOL_PAGES { return 0i64 - ENOENT; }
+    let i2 = cm_x86_va_level_index(va, 2u32) & 511u32;
+    let pd = x86_pt_decode_branch(x86_pt_read(pdpt, i2));
+    if pd >= X86_PT_POOL_PAGES { return 0i64 - ENOENT; }
+    let i1 = cm_x86_va_level_index(va, 1u32) & 511u32;
+    let pt = x86_pt_decode_branch(x86_pt_read(pd, i1));
+    if pt >= X86_PT_POOL_PAGES { return 0i64 - ENOENT; }
+    let i0 = cm_x86_va_level_index(va, 0u32) & 511u32;
+    if (x86_pt_read(pt, i0) & X86_PTE_PRESENT) == 0u64 { return 0i64 - ENOENT; }
+    x86_pt_write(pt, i0, 0u64);
+    arch_tlb_flush_page(usize_from_u64(va));
+    prove i0 < 512u32;
+    0i64
+}

@@ -1,0 +1,130 @@
+// Layer 50 — Stage 4 Linux initramfs CPIO newc ("070701") Archive Unpacker into tmpfs.
+// Built on Layer 05 `cpio_model.dew` (overflow-free hex decode, 4-byte align, bounded span)
+// and `tmpfs.dew`. Strictly bounded entry count guarantees termination on adversarial archives.
+// Zone 2: Audited unsafe archive buffer reader (0 assume, --prove-strict verified).
+
+local const INITRAMFS_MAX_ENTRIES: U32 = 32u32
+
+local fn cpio_buf_u8(base: USize, off: U64, len: U64) -> U8 {
+    if off >= len { return 0u8; }
+    prove off < len;
+    // SAFETY:
+    // Validity/Bounds: Caller verified archive buffer spans [base, base + len) and off < len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Immutable boot initramfs buffer.
+    // Context: Early init thread context.
+    // Proof: Guard `off >= len` guarantees off < len right before raw_read.
+    unsafe { raw_read::<U8>(base + usize_from_u64(off)) }
+}
+
+// Parse an 8-hex-digit big-endian ASCII field from cpio newc header; returns U64_MAX_VAL on bad digit.
+local fn cpio_parse_hex8(base: USize, off: U64, len: U64) -> U64 {
+    if len < 8u64 || off > len - 8u64 { return U64_MAX_VAL; }
+    var acc = 0u64;
+    var i = 0u32;
+    while i < 8u32 {
+        invariant i <= 8u32
+        decreases 8u32 - i
+        let d = cm_cpio_hex_digit(cpio_buf_u8(base, off + u64_from_u32(i), len));
+        if d >= 16u32 { return U64_MAX_VAL; }
+        acc = (acc << 4u64) | u64_from_u32(d);
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Check if the 6-byte magic at `off` equals ASCII "070701".
+local fn cpio_magic_ok(base: USize, off: U64, len: U64) -> Bool {
+    if len < CPIO_HDR_SIZE { return false; }
+    let lim = len - CPIO_HDR_SIZE;
+    if off > lim { return false; }
+    if cpio_buf_u8(base, off + 0u64, len) != 48u8 { return false; } // '0'
+    if cpio_buf_u8(base, off + 1u64, len) != 55u8 { return false; } // '7'
+    if cpio_buf_u8(base, off + 2u64, len) != 48u8 { return false; } // '0'
+    if cpio_buf_u8(base, off + 3u64, len) != 55u8 { return false; } // '7'
+    if cpio_buf_u8(base, off + 4u64, len) != 48u8 { return false; } // '0'
+    if cpio_buf_u8(base, off + 5u64, len) != 49u8 { return false; } // '1'
+    prove off <= lim;
+    true
+}
+
+// Check if entry name equals "TRAILER!!!" (10 chars + NUL = 11).
+local fn cpio_is_trailer(base: USize, name_off: U64, namesize: U64, len: U64) -> Bool {
+    if namesize < 10u64 { return false; }
+    if cpio_buf_u8(base, name_off + 0u64, len) != 84u8 { return false; } // 'T'
+    if cpio_buf_u8(base, name_off + 1u64, len) != 82u8 { return false; } // 'R'
+    if cpio_buf_u8(base, name_off + 2u64, len) != 65u8 { return false; } // 'A'
+    if cpio_buf_u8(base, name_off + 3u64, len) != 73u8 { return false; } // 'I'
+    if cpio_buf_u8(base, name_off + 4u64, len) != 76u8 { return false; } // 'L'
+    if cpio_buf_u8(base, name_off + 5u64, len) != 69u8 { return false; } // 'E'
+    if cpio_buf_u8(base, name_off + 6u64, len) != 82u8 { return false; } // 'R'
+    if cpio_buf_u8(base, name_off + 7u64, len) != 33u8 { return false; } // '!'
+    if cpio_buf_u8(base, name_off + 8u64, len) != 33u8 { return false; } // '!'
+    if cpio_buf_u8(base, name_off + 9u64, len) != 33u8 { return false; } // '!'
+    prove namesize >= 10u64;
+    true
+}
+
+local fn cpio_copy_file_data(ino: U32, base: USize, data_off: U64, filesize: U64, len: U64) -> Unit {
+    let cap_u64 = u64_from_u32(TMPFS_MAX_FILE_BYTES);
+    let copy_len = if filesize > cap_u64 { TMPFS_MAX_FILE_BYTES } else { u32_from_u64_trunc(filesize) };
+    var k = 0u32;
+    while k < copy_len {
+        invariant k <= copy_len
+        decreases copy_len - k
+        let b = cpio_buf_u8(base, data_off + u64_from_u32(k), len);
+        let _ = tmpfs_write_byte(ino, k, b, 0u32, 0u32, 0xFFFF_FFFF_FFFF_FFFFu64);
+        k = k + 1u32;
+    }
+}
+
+// Unpack a CPIO newc archive in `[base, base + len)` into `tmpfs`.
+// Returns number of regular files unpacked (>= 0) or negative Linux errno (-EINVAL / -ENOSPC).
+pub fn vfs_initramfs_unpack(base: USize, len: U64) -> I64 {
+    if base == 0usize || len < CPIO_HDR_SIZE { return 0i64 - EINVAL; }
+    var off = 0u64;
+    var files_created = 0u32;
+    var step = 0u32;
+    while step < INITRAMFS_MAX_ENTRIES {
+        invariant step <= INITRAMFS_MAX_ENTRIES
+        decreases INITRAMFS_MAX_ENTRIES - step
+        if off >= len { return 0i64 - EINVAL; }
+        let avail = len - off;
+        if avail < CPIO_HDR_SIZE { return 0i64 - EINVAL; }
+        if !cpio_magic_ok(base, off, len) { return 0i64 - EINVAL; }
+
+        let mode_u64 = cpio_parse_hex8(base, off + 14u64, len);
+        let uid_u64 = cpio_parse_hex8(base, off + 22u64, len);
+        let gid_u64 = cpio_parse_hex8(base, off + 30u64, len);
+        let filesize = cpio_parse_hex8(base, off + 54u64, len);
+        let namesize = cpio_parse_hex8(base, off + 94u64, len);
+        if mode_u64 == U64_MAX_VAL || uid_u64 == U64_MAX_VAL || gid_u64 == U64_MAX_VAL ||
+           filesize == U64_MAX_VAL || namesize == U64_MAX_VAL {
+            return 0i64 - EINVAL;
+        }
+        let span = cm_cpio_entry_span(namesize, filesize, avail);
+        if span == 0u64 { return 0i64 - EINVAL; }
+
+        let name_off = off + CPIO_HDR_SIZE;
+        if cpio_is_trailer(base, name_off, namesize, len) {
+            prove step < INITRAMFS_MAX_ENTRIES;
+            return i64_from_u64_bits(u64_from_u32(files_created));
+        }
+
+        // Regular file (S_IFREG == 0100000 == 0x8000): materialize into tmpfs
+        let ftype = u32_from_u64_trunc(mode_u64) & 0xF000u32;
+        if ftype == 0x8000u32 {
+            let ino_i64 = tmpfs_create_file(u32_from_u64_trunc(mode_u64) & 0xFFFu32, u32_from_u64_trunc(uid_u64), u32_from_u64_trunc(gid_u64));
+            if ino_i64 < 0i64 { return ino_i64; }
+            let data_off = cm_cpio_align4(CPIO_HDR_SIZE + namesize);
+            if data_off <= avail && filesize <= avail - data_off {
+                cpio_copy_file_data(u32_from_u64_trunc(u64_from_i64_bits(ino_i64)), base, off + data_off, filesize, len);
+            }
+            files_created = files_created + 1u32;
+        }
+
+        off = off + span;
+        step = step + 1u32;
+    }
+    0i64 - EINVAL
+}
