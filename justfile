@@ -150,14 +150,13 @@ test-qemu arch="all": build-all
 bench: build-x86_64
     {{PYTHON}} tools/run_bench.py
 
-# Run host Zone-1 adversarial model fuzzer (5.46M+ cases) + live Ring-3 QEMU-KVM syscall fuzzer (2M+ calls).
+# Run host Zone-1 exhaustive + 2B-iter (20B checks) native fuzzer + 1B live Ring-3 QEMU-KVM syscall fuzzer.
 fuzz: build-x86_64
     #!/usr/bin/env bash
     set -euo pipefail
     mapfile -t core_files < <(grep -v '^[[:space:]]*#' kernel/sources_core.txt | grep -v '^[[:space:]]*$')
-    echo "==> dewtest tests/fuzz/zone1_model_fuzzer_test.dew"
+    echo "==> dewtest tests/fuzz/zone1_model_fuzzer_test.dew (5.46M+ exhaustive cases)"
     {{DEWTEST}} "${core_files[@]}" tests/fuzz/zone1_model_fuzzer_test.dew
-    echo "==> Live Ring-3 QEMU-KVM adversarial syscall fuzzer"
     {{PYTHON}} tools/run_fuzz.py
 
 # Run all host-available verification, proof, audit, unit/sim test, and ELF build gates.

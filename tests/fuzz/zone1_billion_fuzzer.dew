@@ -1,0 +1,187 @@
+// Billion-Scale Multi-Core Native Zone-1 Adversarial Model Fuzzer.
+// Compiled once as a native host binary and launched across N parallel shards
+// (`DEW_FUZZ_SHARD=0..N-1`, `DEW_FUZZ_ITERS=<per_shard>`).
+// Exercises ALL 25 Layer 00 + Layer 05 kernel models across billions of randomized
+// & boundary-skewed adversarial inputs with zero tolerance for any invariant violation.
+
+local fn parse_env_u64(name: String, fallback: U64) -> U64 {
+    let buf: Array<U8> = [];
+    if !env_get(name, &buf) {
+        return fallback;
+    }
+    let n = buf.length;
+    if n == 0u32 {
+        return fallback;
+    }
+    var acc = 0u64;
+    var i = 0u32;
+    while i < n {
+        let b = buf[i];
+        if b < 48u8 || b > 57u8 {
+            return fallback;
+        }
+        acc = acc * 10u64 + u64_from_u8(b - 48u8);
+        i = i + 1u32;
+    }
+    acc
+}
+
+local fn splitmix(x0: U64) -> U64 {
+    var z = x0;
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64;
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64;
+    z ^ (z >> 31u64)
+}
+
+pub fn main() -> I32 {
+    let shard = parse_env_u64("DEW_FUZZ_SHARD", 0u64);
+    let iters = parse_env_u64("DEW_FUZZ_ITERS", 125_000_000u64);
+
+    var state = splitmix(0xDE05_B111_1045_0001u64 ^ (shard * 0x9E37_79B9_7F4A_7C15u64));
+    var i = 0u64;
+    var checks = 0u64;
+
+    // 10 distinct Zone-1 model checks per iteration => 10 * iters checks per shard!
+    while i < iters {
+        state = state + 0x9E37_79B9_7F4A_7C15u64;
+        let r0 = splitmix(state);
+        state = state + 0x9E37_79B9_7F4A_7C15u64;
+        let r1 = splitmix(state);
+
+        let a = u32_from_u64_trunc(r0);
+        let b = u32_from_u64_trunc(r0 >> 32u64);
+        let c = u32_from_u64_trunc(r1);
+        let d = u32_from_u64_trunc(r1 >> 32u64);
+
+        // 1. Checked arithmetic & strict access_ok (wraparound + NULL-page + kernel-hole)
+        let umax = if (a & 1u32) == 0u32 { USER_VA_MAX_X86_64 } else { 0x0000_003F_FFFF_F000u64 };
+        if cm_access_ok_strict_u64(r0, r1, umax) {
+            if r0 > umax || r1 > umax - r0 { return 10i32; }
+            if r1 > 0u64 && r0 < USER_VA_MIN { return 11i32; }
+        }
+        let sh_a = a & 63u32;
+        let align = 1u64 << u64_from_u32(sh_a);
+        let ad = cm_align_down_u64(r0, align);
+        if (ad & (align - 1u64)) != 0u64 || ad > r0 { return 12i32; }
+
+        // 2. PMM buddy XOR involution & slab size-class monotonicity
+        let order = a % 11u32;
+        let frame = r1 & 0x00FF_FFFF_FFFFu64;
+        let peer = cm_buddy_index(frame, order);
+        if cm_buddy_index(peer, order) != frame { return 13i32; }
+        let pages = r0 & 2047u64;
+        let pord = cm_pages_to_order(pages);
+        if pages >= 1u64 && pages <= 1024u64 {
+            if pord > PMM_MAX_ORDER || cm_order_pages(pord) < pages { return 14i32; }
+        } else {
+            if pord != PMM_NUM_ORDERS { return 15i32; }
+        }
+
+        // 3. Tri-arch PTE codecs (x86_64 + Sv39 + AArch64) W^X & round-trip
+        let phys = r0 & X86_PTE_ADDR_MASK;
+        let xpte = cm_x86_pte_make(phys, r1);
+        if cm_x86_pte_phys(xpte) != phys { return 16i32; }
+        let spte = cm_sv39_pte_make(phys, r1);
+        if cm_sv39_pte_phys(spte) != phys { return 17i32; }
+        let aphys = r0 & ARM64_PTE_ADDR_MASK;
+        let apte = cm_arm64_pte_make(aphys, r1);
+        if cm_arm64_pte_phys(apte) != aphys { return 18i32; }
+
+        // 4. Signal unmaskability (SIGKILL bit 8 & SIGSTOP bit 18 NEVER blocked)
+        let blk = cm_sig_block(r0, r1);
+        let unb = cm_sig_unblock(blk, r1);
+        let stm = cm_sig_setmask(r0 ^ r1);
+        if ((blk | unb | stm) & SIG_UNMASKABLE_MASK) != 0u64 { return 19i32; }
+
+        // 5. POSIX DAC + CAP_DAC_READ_SEARCH non-escalation + sticky-bit unlink
+        let mode = a & 0xFFFu32;
+        let want = b & 7u32;
+        let eff = cm_dac_effective_bits(c & 3u32, d & 3u32, (c >> 2u32) & 3u32, (d >> 2u32) & 3u32, mode);
+        if eff > 7u32 { return 20i32; }
+        // CAP_DAC_READ_SEARCH alone must NEVER grant missing WRITE on files or directories
+        let want_w = want | PERM_WRITE;
+        if (eff & PERM_WRITE) == 0u32 {
+            if cm_dac_may_access(eff, CAP_DAC_READ_SEARCH_BIT, mode, want_w) { return 21i32; }
+            if cm_dac_may_access_dir(eff, CAP_DAC_READ_SEARCH_BIT, want_w) { return 22i32; }
+        }
+        if (mode & MODE_STICKY_BIT) != 0u32 {
+            let fsu = c & 3u32;
+            let du = (c >> 2u32) & 3u32;
+            let tu = (c >> 4u32) & 3u32;
+            if fsu != du && fsu != tu && cm_sticky_unlink_ok(mode, du, tu, fsu, 0u64) { return 23i32; }
+        }
+
+        // 6. Seccomp cBPF verifier & exact strict forward-jump bounds
+        let plen = (a % CBPF_MAX_INSNS) + 1u32;
+        let pc = b % plen;
+        let jt = c & 0x1FFu32;
+        let jf = d & 0x1FFu32;
+        let nxt = cm_cbpf_next_pc(pc, jt, plen);
+        if nxt < pc || nxt >= plen { return 24i32; }
+        if cm_cbpf_cond_jump_safe(pc, jt, jf, plen) {
+            if pc + 1u32 + jt >= plen || pc + 1u32 + jf >= plen { return 25i32; }
+        }
+        let op = a & 0x1FFu32;
+        if (op == 0x3Cu32 || op == 0x9Cu32 || op == 0x8Cu32 || op > 0xFFu32) && cm_cbpf_alu_div_safe(op, c) {
+            return 26i32;
+        }
+
+        // 7. ELF64 PT_LOAD & header bounds + UABI errno round-trip
+        let p_off = r0 & 0xFFFF_FFFFu64;
+        let p_va = r1 & 0x0000_FFFF_FFFF_FFFFu64;
+        let p_fsz = u64_from_u32(c & 0xFFFFu32);
+        let p_msz = u64_from_u32(d & 0xFFFFu32);
+        if uabi_elf64_load_phdr_valid(p_off, p_fsz, p_msz, p_va, 0x10_0000u64, USER_VA_MAX_X86_64) {
+            if p_msz == 0u64 || p_va < USER_VA_MIN || p_fsz > p_msz { return 27i32; }
+        }
+        let eret = 0i64 - i64_from_u64_bits(u64_from_u32(a & 0x1FFFu32));
+        let eabs = uabi_errno_abs(eret);
+        if eret < 0i64 && eret >= -4095i64 && eabs == 0u32 { return 28i32; }
+        if (eret == 0i64 || eret < -4095i64) && eabs != 0u32 { return 29i32; }
+
+        // 8. Ring / io_uring / VirtIO slot bounds & FD bitmap lowest-free
+        let rcap = (a & 255u32) + 2u32;
+        if cm_ring_slot(b, rcap) >= rcap { return 30i32; }
+        if cm_iouring_slot(c, rcap) >= rcap { return 31i32; }
+        if cm_virtq_ring_slot(d, rcap) >= rcap { return 32i32; }
+        let lfree = cm_fd_lowest_free_in_word(r0, 0u32, 64u32);
+        if r0 == U64_MAX_VAL {
+            if lfree != 64u32 { return 33i32; }
+        } else {
+            if lfree >= 64u32 || ((r0 >> u64_from_u32(lfree)) & 1u64) != 0u64 { return 34i32; }
+        }
+
+        // 9. Ext2 1 KiB/2 KiB/4 KiB superblock, CPIO span, cgroup charge/uncharge
+        let lbs = a & 3u32;
+        let bpg = (b & 0x7FFFu32) + 1u32;
+        let ipg = (c & 0x7FFFu32) + 1u32;
+        let bcnt = (d & 0xFFFFu32) + 1u32;
+        let icnt = ((a >> 8u32) & 0xFFFFu32) + 1u32;
+        if cm_ext2_superblock_valid(EXT2_SUPER_MAGIC, lbs, bcnt, icnt, bpg, ipg) {
+            let bs = cm_ext2_block_size(lbs);
+            let fdb = if bs == 1024u32 { 1u64 } else { 0u64 };
+            let bg = (u64_from_u32(bcnt) - fdb + u64_from_u32(bpg) - 1u64) / u64_from_u32(bpg);
+            if u64_from_u32(icnt) != bg * u64_from_u32(ipg) { return 35i32; }
+        }
+        let cg_rem = cm_cgroup_uncharge(r0, r1);
+        if cg_rem > r0 { return 36i32; }
+
+        // 10. Net checksum, EEVDF vruntime, time cycles_to_ns, futex bucket, epoll depth, PCIe ECAM
+        let csum = cm_inet_csum_fold(a);
+        if a == 0u32 && csum != 0xFFFFu16 { return 37i32; }
+        if a == 0xFFFFu32 && csum != 0u16 { return 38i32; }
+        let cns = cm_cycles_to_ns(r0, b, c & 31u32);
+        if b == 0u32 && cns != 0u64 { return 39i32; }
+        if cm_futex_bucket(r0, r1) >= FUTEX_NUM_BUCKETS { return 40i32; }
+        let ecam = cm_pcie_ecam_offset(a & 255u32, b & 31u32, c & 7u32, d & 0xFFCu32);
+        if ecam >= PCIE_ECAM_WINDOW_BYTES || (ecam & 3u64) != 0u64 { return 41i32; }
+
+        checks = checks + 10u64;
+        i = i + 1u64;
+    }
+
+    if checks != iters * 10u64 {
+        return 99i32;
+    }
+    0i32
+}

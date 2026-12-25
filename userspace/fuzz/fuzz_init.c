@@ -141,9 +141,13 @@ static __attribute__((noinline)) void write_u64(u64 v) {
     write_str(&buf[i]);
 }
 
+static u64 g_seed = 0ULL;
+
 static __attribute__((noinline, noreturn)) void fail(u32 code) {
     write_str("FUZZ_FAIL #");
     write_u64(code);
+    write_str(" seed=");
+    write_u64(g_seed);
     write_str("\n");
     (void)sc3(SYS_exit_group, (code & 127) ? (code & 127) : 1, 0, 0);
     for (;;) {}
@@ -224,7 +228,7 @@ static __attribute__((noinline)) void check_page_zero(u64 va, u32 code) {
 }
 
 static u64 g_rng = 0xDE05C0FFEE123456ULL;
-static u64 next_u64(void) {
+static __attribute__((noinline)) u64 next_u64(void) {
     g_rng += 0x9E3779B97F4A7C15ULL;
     u64 z = g_rng;
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -694,7 +698,15 @@ void fuzz_main(void) {
     test_pipes_and_rollback();
     test_open_epoll_futex_sig();
 
-    /* FUZZ_ITERS (default 2,000,000) randomized mutated Ring-3 syscall fuzz iterations */
+    /* Draw an independent hardware-backed 64-bit seed per VM via DewOS getrandom (RDRAND+ChaCha20) + RDTSC */
+    (void)sc3(SYS_getrandom, (u64)&g_seed, 8, 0);
+    u32 tsc_lo = 0U, tsc_hi = 0U;
+    __asm__ volatile("rdtsc" : "=a"(tsc_lo), "=d"(tsc_hi));
+    g_seed ^= ((u64)tsc_hi << 32) | (u64)tsc_lo;
+    if (!g_seed) g_seed = 0x9E3779B97F4A7C15ULL;
+    g_rng ^= g_seed;
+
+    /* FUZZ_ITERS randomized mutated Ring-3 syscall fuzz iterations */
     u8 fuzz_buf[64];
     u64 fuzz_sig_in = 0ULL, fuzz_sig_old = 0ULL;
     static const u16 valid_nrs[17] = {
@@ -706,8 +718,8 @@ void fuzz_main(void) {
         0ULL, UNMAPPED_VA, KERNEL_VA, HOLE_VA,
         (u64)fuzz_buf, (u64)"/etc/motd", MMAP_VA, 0x00100000ULL
     };
-    u64 t0 = mono_ns();
-    for (int iter = 0; iter < FUZZ_ITERS; iter++) {
+    u64 t0 = 0; (void)t0;
+    for (u64 iter = 0ULL; iter < (u64)FUZZ_ITERS; iter++) {
         u64 r0 = next_u64(), r1 = next_u64(), r2 = next_u64();
         u64 nr = (r0 & 7) == 0 ? ((r0 >> 8) & 1023) : valid_nrs[(r0 >> 8) % 17];
         if (nr == SYS_exit || nr == SYS_exit_group || nr == SYS_seccomp) nr = SYS_getrandom;
@@ -738,10 +750,8 @@ void fuzz_main(void) {
         i64 res = sc6(nr, a0, a1, a2, a3, a4, a5);
         if (res < -4095) fail(99);
 
-        if ((iter & 127) == 127) reclaim_scratch();
+        if ((iter & 255ULL) == 255ULL) reclaim_scratch();
     }
-    u64 t1 = mono_ns();
-    u64 loop_ms = t1 >= t0 ? (t1 - t0) / 1000000ULL : 0;
 
     reclaim_scratch();
     (void)sc3(SYS_brk, brk0, 0, 0);
@@ -753,8 +763,8 @@ void fuzz_main(void) {
 
     write_str("FUZZ_OK syscalls=");
     write_u64((u64)FUZZ_ITERS);
-    write_str(" loop_ms=");
-    write_u64(loop_ms);
+    write_str(" seed=");
+    write_u64(g_seed);
     write_str(" crashes=0 leaks=0\n");
     (void)sc3(SYS_exit_group, 0, 0, 0);
     for (;;) {}
