@@ -1,7 +1,9 @@
 // Layer 85 — Linux UABI 6-Argument Syscall Dispatcher (x86_64 & asm-generic RV64/AArch64).
 // Implements read, write, openat, close, pipe2, mmap, munmap, brk, getpid, uname,
 // clock_gettime, getrandom, rt_sigprocmask, kill, futex, epoll_create1, exit, exit_group.
-// Uses bulk pipe/tmpfs/ChaCha20/utsname fast paths and `.dew_extable`-protected 64-bit `uaccess_*`.
+// Uses bulk pipe/tmpfs/ChaCha20/utsname fast paths, `.dew_extable`-protected 64-bit `uaccess_*`,
+// full 64-byte seccomp_data filtering, per-task FD isolation + access-mode checks, POSIX DAC
+// on openat, non-destructive pipe/tmpfs read commit, and VMA-disjoint brk/mmap management.
 // Zone 2: Audited unsafe scratch buffer shell (0 assume, --prove-strict verified).
 
 local const SYS_U32_MAX: U64 = 0xFFFF_FFFFu64
@@ -10,6 +12,10 @@ local const SYS_IO_CHUNK_MAX: U64 = 256u64
 local const SYS_UTS_FIELD_LEN: U32 = 65u32
 local const SYS_UTS_TOTAL_LEN: U32 = 390u32 // 6 * 65 bytes (Linux new_utsname)
 local const SYS_NSEC_PER_SEC: U64 = 1000000000u64
+local const SYS_AT_FDCWD_U64: U64 = 0xFFFF_FFFF_FFFF_FF9Cu64 // (u64)(-100L)
+local const SYS_AT_FDCWD_U32: U64 = 0x0000_0000_FFFF_FF9Cu64 // (u32)(-100)
+local const SYS_O_NONBLOCK: U64 = 0x800u64
+local const SYS_O_CLOEXEC: U64 = 0x80000u64
 
 #align(64)
 static mut SYS_IO_SCRATCH: [U8; 256] = zeroed
@@ -23,64 +29,111 @@ static mut SYS_PAIR_SCRATCH: [U32; 2] = zeroed
 #align(8)
 static mut SYS_TS_SCRATCH: [I64; 2] = zeroed
 #align(8)
+static mut SYS_SIG_SCRATCH: U64 = zeroed
+#align(8)
 static mut SYS_BRK_STATE: [U64; 3] = zeroed // [base, cur, limit]
 
-// Configure initial userspace brk window `[base, limit]` for PID 1.
+local fn sys_wipe_io_scratch(nbytes: U32) -> Unit {
+    let lim = if nbytes > 256u32 { 256u32 } else { nbytes };
+    var i = 0u32;
+    while i < lim {
+        invariant i <= lim && lim <= 256u32
+        decreases lim - i
+        // SAFETY:
+        // Validity/Bounds: i < lim <= 256 == SYS_IO_SCRATCH.len.
+        // Alignment: U8 has alignment 1; any byte address is aligned.
+        // Aliasing: Single-CPU syscall scratch buffer wipe.
+        // Context: Thread context.
+        // Proof: Loop invariant i < lim <= 256.
+        unsafe { raw_write::<U8>(addr_of_mut(SYS_IO_SCRATCH) + usize_from_u32(i), 0u8); }
+        i = i + 1u32;
+    }
+}
+
+local fn sys_wipe_path_scratch() -> U32 {
+    returns(wiped => wiped == 32u32)
+    var p = 0u32;
+    while p < 32u32 {
+        invariant p <= 32u32
+        decreases 32u32 - p
+        // SAFETY:
+        // Validity/Bounds: p < 32 == SYS_PATH_SCRATCH.len.
+        // Alignment: U8 has alignment 1; any byte address is aligned.
+        // Aliasing: Single-CPU syscall scratch buffer wipe.
+        // Context: Thread context.
+        // Proof: Loop invariant p < 32.
+        unsafe { raw_write::<U8>(addr_of_mut(SYS_PATH_SCRATCH) + usize_from_u32(p), 0u8); }
+        p = p + 1u32;
+    }
+    p
+}
+
+// Scrub all static syscall scratch buffers (called from k_scrub_after_selftests).
+pub fn sys_scrub_scratch() -> Unit {
+    sys_wipe_io_scratch(256u32);
+    let wiped_path = sys_wipe_path_scratch();
+    // SAFETY:
+    // Validity/Bounds: SYS_PAIR_SCRATCH has 2 U32 slots (offsets 0 and 4 < 8).
+    // Alignment: 4-byte aligned in #align(8) static array.
+    // Aliasing: Post-selftest boot scrub.
+    // Context: Thread context.
+    // Proof: Constant offsets 0 and 4 inside [U32; 2].
+    unsafe {
+        raw_write::<U32>(addr_of_mut(SYS_PAIR_SCRATCH) + 0usize, 0u32);
+        raw_write::<U32>(addr_of_mut(SYS_PAIR_SCRATCH) + 4usize, 0u32);
+    }
+    // SAFETY:
+    // Validity/Bounds: SYS_TS_SCRATCH has 2 I64 slots (offsets 0 and 8 < 16).
+    // Alignment: 8-byte aligned in #align(8) static array.
+    // Aliasing: Post-selftest boot scrub.
+    // Context: Thread context.
+    // Proof: Constant offsets 0 and 8 inside [I64; 2].
+    unsafe {
+        raw_write::<I64>(addr_of_mut(SYS_TS_SCRATCH) + 0usize, 0i64);
+        raw_write::<I64>(addr_of_mut(SYS_TS_SCRATCH) + 8usize, 0i64);
+    }
+    // SAFETY:
+    // Validity/Bounds: SYS_SIG_SCRATCH is a live static U64 in .bss.
+    // Alignment: 8-byte aligned #align(8) static.
+    // Aliasing: Post-selftest boot scrub.
+    // Context: Thread context.
+    // Proof: Constant address of live static U64.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), 0u64);
+    }
+    prove wiped_path == 32u32;
+}
+
+// Configure initial page-aligned userspace brk window `[base, limit]` for PID 1.
 pub fn sys_brk_init(base: U64, limit: U64) -> Unit {
-    let lim = if limit < base { base } else { limit };
-    prove base <= lim;
+    let abase = if base == 0u64 { 0u64 } else { cm_page_align_up(base) };
+    let clean_base = if abase == U64_MAX_VAL { 0u64 } else { abase };
+    let alim = cm_page_align_down(limit);
+    let lim = if alim < clean_base { clean_base } else { alim };
+    prove clean_base <= lim;
+    let irq = arch_irq_save();
     // SAFETY:
     // Validity/Bounds: SYS_BRK_STATE has 3 U64 slots (offsets 0, 8, 16 < 24).
     // Alignment: 8-byte aligned #align(8) static array.
-    // Aliasing: Early boot / execve setup before userspace entry.
-    // Context: Thread context.
-    // Proof: Constant indices 0, 1, 2 < 3 and base <= lim.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Early boot / execve setup with IRQs masked.
+    // Proof: Constant indices 0, 1, 2 < 3 and clean_base <= lim.
     unsafe {
-        raw_write::<U64>(addr_of_mut(SYS_BRK_STATE) + 0usize, base);
-        raw_write::<U64>(addr_of_mut(SYS_BRK_STATE) + 8usize, base);
+        raw_write::<U64>(addr_of_mut(SYS_BRK_STATE) + 0usize, clean_base);
+        raw_write::<U64>(addr_of_mut(SYS_BRK_STATE) + 8usize, clean_base);
         raw_write::<U64>(addr_of_mut(SYS_BRK_STATE) + 16usize, lim);
     }
+    arch_irq_restore(irq);
 }
 
-local fn sys_handle_write(a0: U64, a1: U64, a2: U64) -> I64 {
+local fn sys_handle_write(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
     let fd = u32_from_u64_trunc(a0);
-    let kind = fd_obj_kind(fd);
-    if kind == FD_KIND_NONE { return 0i64 - EBADF; }
-    if a2 == 0u64 {
-        prove a2 == 0u64;
-        return 0i64;
-    }
-    let n = if a2 > SYS_IO_CHUNK_MAX { SYS_IO_CHUNK_MAX } else { a2 };
-    let rc = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a1, n);
-    if rc < 0i64 { return rc; }
-    let raw_n32 = u32_from_u64_trunc(n);
-    let n32 = if raw_n32 > 256u32 { 256u32 } else { raw_n32 };
-    if kind == FD_KIND_CONSOLE {
-        klog_puts(addr_of(SYS_IO_SCRATCH), n32);
-        prove n >= 1u64 && n <= SYS_IO_CHUNK_MAX;
-        return i64_from_u64_bits(n);
-    }
-    let oid = fd_obj_id(fd);
-    if kind == FD_KIND_PIPE_W {
-        return pipe_write_buf(oid, addr_of(SYS_IO_SCRATCH), n32);
-    }
-    if kind == FD_KIND_TMPFS {
-        let off = fd_obj_off(fd);
-        let wr = tmpfs_write_buf(oid, off, addr_of(SYS_IO_SCRATCH), n32, U64_MAX_VAL);
-        if wr > 0i64 {
-            fd_obj_set_off(fd, off + u32_from_u64_trunc(u64_from_i64_bits(wr)));
-        }
-        return wr;
-    }
-    0i64 - EBADF
-}
-
-local fn sys_handle_read(a0: U64, a1: U64, a2: U64) -> I64 {
-    if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
-    let fd = u32_from_u64_trunc(a0);
-    let kind = fd_obj_kind(fd);
-    if kind != FD_KIND_PIPE_R && kind != FD_KIND_TMPFS {
+    let kind = fd_obj_kind(cur, fd);
+    let flags = fd_obj_flags(cur, fd);
+    // Reject non-writable FDs (including FD_KIND_PIPE_R, FD_KIND_EPOLL, O_RDONLY) BEFORE a2==0 or uaccess!
+    if (flags & FD_FLAG_WRITE) == 0u32 { return 0i64 - EBADF; }
+    if kind != FD_KIND_CONSOLE && kind != FD_KIND_PIPE_W && kind != FD_KIND_TMPFS {
         return 0i64 - EBADF;
     }
     if a2 == 0u64 {
@@ -90,22 +143,87 @@ local fn sys_handle_read(a0: U64, a1: U64, a2: U64) -> I64 {
     let n = if a2 > SYS_IO_CHUNK_MAX { SYS_IO_CHUNK_MAX } else { a2 };
     let raw_n32 = u32_from_u64_trunc(n);
     let n32 = if raw_n32 > 256u32 { 256u32 } else { raw_n32 };
-    let oid = fd_obj_id(fd);
-    let got_i64 = if kind == FD_KIND_PIPE_R {
-        pipe_read_buf(oid, addr_of_mut(SYS_IO_SCRATCH), n32)
-    } else {
-        let off = fd_obj_off(fd);
-        let r = tmpfs_read_buf(oid, off, addr_of_mut(SYS_IO_SCRATCH), n32, U64_MAX_VAL);
-        if r > 0i64 {
-            fd_obj_set_off(fd, off + u32_from_u64_trunc(u64_from_i64_bits(r)));
+    let rc = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a1, n);
+    if rc < 0i64 {
+        sys_wipe_io_scratch(n32);
+        return rc;
+    }
+    if kind == FD_KIND_CONSOLE {
+        klog_puts(addr_of(SYS_IO_SCRATCH), n32);
+        sys_wipe_io_scratch(n32);
+        prove n >= 1u64 && n <= SYS_IO_CHUNK_MAX;
+        return i64_from_u64_bits(n);
+    }
+    let oid = fd_obj_id(cur, fd);
+    if kind == FD_KIND_PIPE_W {
+        let wr = pipe_write_buf(oid, addr_of(SYS_IO_SCRATCH), n32);
+        sys_wipe_io_scratch(n32);
+        if wr == 0i64 - EPIPE {
+            let _ = task_send_signal(cur, SIGPIPE);
         }
-        r
+        return wr;
+    }
+    let off = fd_obj_off(cur, fd);
+    let ug = u64_from_u32(sec_get_euid(cur)) | (u64_from_u32(sec_get_egid(cur)) << 32u64);
+    let cap_eff = sec_get_cap_eff(cur);
+    let wr = tmpfs_write_buf(oid, off, addr_of(SYS_IO_SCRATCH), n32, ug, cap_eff);
+    sys_wipe_io_scratch(n32);
+    if wr > 0i64 {
+        fd_obj_set_off(cur, fd, off + u32_from_u64_trunc(u64_from_i64_bits(wr)));
+    }
+    wr
+}
+
+local fn sys_handle_read(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
+    if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
+    let fd = u32_from_u64_trunc(a0);
+    let kind = fd_obj_kind(cur, fd);
+    let flags = fd_obj_flags(cur, fd);
+    if (flags & FD_FLAG_READ) == 0u32 { return 0i64 - EBADF; }
+    if kind != FD_KIND_PIPE_R && kind != FD_KIND_TMPFS {
+        return 0i64 - EBADF;
+    }
+    if a2 == 0u64 {
+        prove a2 == 0u64;
+        return 0i64;
+    }
+    let n = if a2 > SYS_IO_CHUNK_MAX { SYS_IO_CHUNK_MAX } else { a2 };
+    if !cm_access_ok_strict_u64(a1, n, arch_user_va_max()) {
+        return 0i64 - EFAULT;
+    }
+    let raw_n32 = u32_from_u64_trunc(n);
+    let n32 = if raw_n32 > 256u32 { 256u32 } else { raw_n32 };
+    let oid = fd_obj_id(cur, fd);
+    let off = fd_obj_off(cur, fd);
+    // Peek pipe / read tmpfs into scratch WITHOUT committing tail or offset until copy-to-user succeeds
+    let got_i64 = if kind == FD_KIND_PIPE_R {
+        pipe_peek_buf(oid, addr_of_mut(SYS_IO_SCRATCH), n32)
+    } else {
+        let ug = u64_from_u32(sec_get_euid(cur)) | (u64_from_u32(sec_get_egid(cur)) << 32u64);
+        let cap_eff = sec_get_cap_eff(cur);
+        tmpfs_read_buf(oid, off, addr_of_mut(SYS_IO_SCRATCH), n32, ug, cap_eff)
     };
-    if got_i64 < 0i64 { return got_i64; }
-    if got_i64 > 256i64 { return 0i64 - EIO; }
+    if got_i64 < 0i64 {
+        sys_wipe_io_scratch(n32);
+        return got_i64;
+    }
+    if got_i64 > 256i64 {
+        sys_wipe_io_scratch(n32);
+        return 0i64 - EIO;
+    }
     if got_i64 > 0i64 {
-        let rc = uaccess_copy_to_user(a1, addr_of(SYS_IO_SCRATCH), u64_from_i64_bits(got_i64));
+        let got_u64 = u64_from_i64_bits(got_i64);
+        let rc = uaccess_copy_to_user(a1, addr_of(SYS_IO_SCRATCH), got_u64);
+        sys_wipe_io_scratch(n32);
         if rc < 0i64 { return rc; }
+        let got_u32 = u32_from_u64_trunc(got_u64);
+        if kind == FD_KIND_PIPE_R {
+            pipe_consume(oid, got_u32);
+        } else {
+            fd_obj_set_off(cur, fd, off + got_u32);
+        }
+    } else {
+        sys_wipe_io_scratch(n32);
     }
     prove got_i64 >= 0i64 && got_i64 <= 256i64;
     got_i64
@@ -135,9 +253,15 @@ local fn sys_path_scan_nul(limit: U32) -> U32 {
 }
 
 local fn sys_handle_openat(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
-    let _ = a0;
-    let _ = a2;
+    // Only AT_FDCWD (-100) is supported; reject unknown dirfd with -EBADF
+    if a0 != SYS_AT_FDCWD_U64 && a0 != SYS_AT_FDCWD_U32 {
+        return 0i64 - EBADF;
+    }
+    // Validate O_ACCMODE: O_RDONLY (0), O_WRONLY (1), O_RDWR (2); reject 3 with -EINVAL
+    let accmode = a2 & 3u64;
+    if accmode == 3u64 { return 0i64 - EINVAL; }
     if a1 == 0u64 { return 0i64 - EFAULT; }
+
     // Fast page-safe bulk path copy (1 uaccess call for paths not straddling a 4 KiB boundary)
     let page_rem = UABI_PAGE_SIZE - (a1 & UABI_PAGE_MASK);
     let max_u64 = u64_from_u32(TMPFS_MAX_NAME_BYTES);
@@ -146,7 +270,10 @@ local fn sys_handle_openat(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     let first_len = if first_raw > TMPFS_MAX_NAME_BYTES { TMPFS_MAX_NAME_BYTES } else { first_raw };
     if first_len > 0u32 {
         let rc = uaccess_copy_from_user(addr_of_mut(SYS_PATH_SCRATCH), a1, u64_from_u32(first_len));
-        if rc < 0i64 { return rc; }
+        if rc < 0i64 {
+            let _ = sys_wipe_path_scratch();
+            return rc;
+        }
     }
     var path_len = sys_path_scan_nul(first_len);
     var found_nul = path_len < first_len;
@@ -156,9 +283,15 @@ local fn sys_handle_openat(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
             invariant i <= TMPFS_MAX_NAME_BYTES
             decreases TMPFS_MAX_NAME_BYTES - i
             let uptr = a1 + u64_from_u32(i);
-            if uptr < a1 { return 0i64 - EFAULT; }
+            if uptr < a1 {
+                let _ = sys_wipe_path_scratch();
+                return 0i64 - EFAULT;
+            }
             let rc = uaccess_copy_from_user(addr_of_mut(SYS_PATH_SCRATCH) + usize_from_u32(i), uptr, 1u64);
-            if rc < 0i64 { return rc; }
+            if rc < 0i64 {
+                let _ = sys_wipe_path_scratch();
+                return rc;
+            }
             // SAFETY:
             // Validity/Bounds: i < 32 == SYS_PATH_SCRATCH.len.
             // Alignment: 1-byte U8 load.
@@ -174,12 +307,53 @@ local fn sys_handle_openat(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
             i = i + 1u32;
         }
     }
-    if !found_nul || path_len >= TMPFS_MAX_NAME_BYTES { return 0i64 - ENAMETOOLONG; }
-    if path_len == 0u32 { return 0i64 - ENOENT; }
+    if !found_nul || path_len >= TMPFS_MAX_NAME_BYTES {
+        let _ = sys_wipe_path_scratch();
+        return 0i64 - ENAMETOOLONG;
+    }
+    if path_len == 0u32 {
+        let _ = sys_wipe_path_scratch();
+        return 0i64 - ENOENT;
+    }
+
+    // Enforce root-directory search (PERM_EXEC) DAC before lookup (directory semantics)
+    let euid = sec_get_euid(cur);
+    let egid = sec_get_egid(cur);
+    let cap_eff = sec_get_cap_eff(cur);
+    let rmode = tmpfs_get_mode(0u32);
+    let reff = cm_dac_effective_bits(euid, egid, tmpfs_get_uid(0u32), tmpfs_get_gid(0u32), rmode);
+    if !cm_dac_may_access_dir(reff, cap_eff, PERM_EXEC) {
+        let _ = sys_wipe_path_scratch();
+        return 0i64 - EACCES;
+    }
+
     let ino = tmpfs_lookup_name(addr_of(SYS_PATH_SCRATCH), path_len);
+    let _ = sys_wipe_path_scratch();
     if ino < 0i64 { return ino; }
+    let ino_u32 = u32_from_u64_trunc(u64_from_i64_bits(ino));
+
+    // Enforce target inode POSIX DAC check matching requested O_RDONLY / O_WRONLY / O_RDWR
+    let mode = tmpfs_get_mode(ino_u32);
+    let eff = cm_dac_effective_bits(euid, egid, tmpfs_get_uid(ino_u32), tmpfs_get_gid(ino_u32), mode);
+    let want = if accmode == 0u64 {
+        PERM_READ
+    } else if accmode == 1u64 {
+        PERM_WRITE
+    } else {
+        PERM_READ | PERM_WRITE
+    };
+    if !cm_dac_may_access(eff, cap_eff, mode, want) {
+        return 0i64 - EACCES;
+    }
+
+    var fd_flags = 0u32;
+    if accmode == 0u64 || accmode == 2u64 { fd_flags = fd_flags | FD_FLAG_READ; }
+    if accmode == 1u64 || accmode == 2u64 { fd_flags = fd_flags | FD_FLAG_WRITE; }
+    if (a2 & SYS_O_CLOEXEC) != 0u64 { fd_flags = fd_flags | FD_FLAG_CLOEXEC; }
+    if (a2 & SYS_O_NONBLOCK) != 0u64 { fd_flags = fd_flags | FD_FLAG_NONBLOCK; }
+
     prove path_len >= 1u32 && path_len < TMPFS_MAX_NAME_BYTES;
-    fd_obj_alloc(cur, FD_KIND_TMPFS, u32_from_u64_trunc(u64_from_i64_bits(ino)))
+    fd_obj_alloc_flags(cur, FD_KIND_TMPFS, ino_u32, fd_flags)
 }
 
 local fn sys_handle_close(cur: U32, a0: U64) -> I64 {
@@ -190,18 +364,21 @@ local fn sys_handle_close(cur: U32, a0: U64) -> I64 {
 
 local fn sys_handle_pipe2(cur: U32, a0: U64, a1: U64) -> I64 {
     // Allow flags == 0, O_NONBLOCK (0x800), O_CLOEXEC (0x80000); reject unknown bits
-    if (a1 & (0x80800u64 ^ U64_MAX_VAL)) != 0u64 { return 0i64 - EINVAL; }
+    if (a1 & ((SYS_O_NONBLOCK | SYS_O_CLOEXEC) ^ U64_MAX_VAL)) != 0u64 { return 0i64 - EINVAL; }
     if a0 == 0u64 { return 0i64 - EFAULT; }
     let pidx = pipe_create();
     if pidx < 0i64 { return pidx; }
     let p_u32 = u32_from_u64_trunc(u64_from_i64_bits(pidx));
-    let rfd = fd_obj_alloc(cur, FD_KIND_PIPE_R, p_u32);
+    var extra_flags = 0u32;
+    if (a1 & SYS_O_CLOEXEC) != 0u64 { extra_flags = extra_flags | FD_FLAG_CLOEXEC; }
+    if (a1 & SYS_O_NONBLOCK) != 0u64 { extra_flags = extra_flags | FD_FLAG_NONBLOCK; }
+    let rfd = fd_obj_alloc_flags(cur, FD_KIND_PIPE_R, p_u32, FD_FLAG_READ | extra_flags);
     if rfd < 0i64 {
         let _ = pipe_close_read(p_u32);
         let _ = pipe_close_write(p_u32);
         return rfd;
     }
-    let wfd = fd_obj_alloc(cur, FD_KIND_PIPE_W, p_u32);
+    let wfd = fd_obj_alloc_flags(cur, FD_KIND_PIPE_W, p_u32, FD_FLAG_WRITE | extra_flags);
     if wfd < 0i64 {
         let _ = fd_obj_close(cur, u32_from_u64_trunc(u64_from_i64_bits(rfd)));
         let _ = pipe_close_write(p_u32);
@@ -210,6 +387,8 @@ local fn sys_handle_pipe2(cur: U32, a0: U64, a1: U64) -> I64 {
     let rfd_u32 = u32_from_u64_trunc(u64_from_i64_bits(rfd));
     let wfd_u32 = u32_from_u64_trunc(u64_from_i64_bits(wfd));
     if rfd_u32 >= FD_OBJ_MAX || wfd_u32 >= FD_OBJ_MAX {
+        let _ = fd_obj_close(cur, rfd_u32);
+        let _ = fd_obj_close(cur, wfd_u32);
         return 0i64 - EMFILE;
     }
     // SAFETY:
@@ -232,6 +411,25 @@ local fn sys_handle_pipe2(cur: U32, a0: U64, a1: U64) -> I64 {
     0i64
 }
 
+local fn sys_handle_epoll_create1(cur: U32, a0: U64) -> I64 {
+    // Only flags == 0 or EPOLL_CLOEXEC (0x80000) allowed
+    if (a0 & (SYS_O_CLOEXEC ^ U64_MAX_VAL)) != 0u64 {
+        return 0i64 - EINVAL;
+    }
+    let ep_i64 = epoll_create();
+    if ep_i64 < 0i64 { return ep_i64; }
+    let ep_u32 = u32_from_u64_trunc(u64_from_i64_bits(ep_i64));
+    if ep_u32 >= EPOLL_MAX_INSTANCES { return 0i64 - EMFILE; }
+    let fd_flags = if (a0 & SYS_O_CLOEXEC) != 0u64 { FD_FLAG_CLOEXEC } else { 0u32 };
+    let fd = fd_obj_alloc_flags(cur, FD_KIND_EPOLL, ep_u32, fd_flags);
+    if fd < 0i64 {
+        let _ = epoll_close(ep_u32);
+        return fd;
+    }
+    prove ep_u32 < EPOLL_MAX_INSTANCES;
+    fd
+}
+
 local fn uts_put_field(field_idx: U32, src: USize, slen: U32) -> Unit {
     requires field_idx < 6u32 && slen < SYS_UTS_FIELD_LEN
     let base = field_idx * SYS_UTS_FIELD_LEN;
@@ -243,7 +441,7 @@ local fn uts_put_field(field_idx: U32, src: USize, slen: U32) -> Unit {
         prove dst_off < SYS_UTS_TOTAL_LEN;
         // SAFETY:
         // Validity/Bounds: k < slen inside static .rodata byte slice; dst_off < 390 == SYS_UTS_SCRATCH.len.
-        // Alignment: 1-byte U8 load/store.
+        // Alignment: 1-byte U8 load.
         // Aliasing: Single-CPU utsname init.
         // Context: Thread context.
         // Proof: field_idx < 6 && k < slen < 65 => base + k < 390.
@@ -307,51 +505,87 @@ local fn sys_handle_uname(a0: U64) -> I64 {
     if unsafe { raw_read::<U32>(addr_of(SYS_UTS_READY)) } == 0u32 {
         sys_uts_init();
     }
-    prove a0 >= 1u64 && SYS_UTS_TOTAL_LEN == 390u32;
+    prove a0 >= 1u64;
     uaccess_copy_to_user(a0, addr_of(SYS_UTS_SCRATCH), u64_from_u32(SYS_UTS_TOTAL_LEN))
 }
 
 local fn sys_handle_brk(a0: U64) -> I64 {
+    let irq1 = arch_irq_save();
     // SAFETY:
-    // Validity/Bounds: SYS_BRK_STATE has 3 U64 slots (offsets 0, 8, 16 < 24).
+    // Validity/Bounds: SYS_BRK_STATE[0] (offset 0 < 24) is live static U64.
     // Alignment: 8-byte aligned #align(8) static array.
-    // Aliasing: Single-CPU syscall context.
-    // Context: Thread context.
-    // Proof: Constant indices 0, 1, 2 < 3.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for snapshot read.
+    // Proof: Constant offset 0 < 24.
     let base = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 0usize) };
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[1] (offset 8 < 24) is live static U64.
+    // Alignment: 8-byte aligned #align(8) static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for snapshot read.
+    // Proof: Constant offset 8 < 24.
     let cur = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 8usize) };
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[2] (offset 16 < 24) is live static U64.
+    // Alignment: 8-byte aligned #align(8) static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for snapshot read.
+    // Proof: Constant offset 16 < 24.
     let lim = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 16usize) };
-    if a0 == 0u64 || a0 < base || a0 > lim {
-        prove cur <= U64_MAX_VAL;
+    arch_irq_restore(irq1);
+    if base == 0u64 || a0 == 0u64 || a0 < base || a0 > lim {
         return i64_from_u64_bits(cur);
     }
     if a0 > cur {
         let old_end = cm_page_align_up(cur);
         let new_end = cm_page_align_up(a0);
-        if new_end == U64_MAX_VAL || new_end > lim {
+        if old_end == U64_MAX_VAL || new_end == U64_MAX_VAL || new_end > lim {
             return i64_from_u64_bits(cur);
         }
+        var mapped_new = false;
         if new_end > old_end {
-            if arch_hw_map_user_range(old_end, new_end - old_end, PROT_READ | PROT_WRITE) < 0i64 {
+            // Never allow brk to overlap any existing ELF, mmap, or stack/guard VMA!
+            if vmm_overlaps_any(old_end, new_end) {
+                return i64_from_u64_bits(cur);
+            }
+            if vmm_alloc_map_pages(old_end, new_end - old_end, PROT_READ | PROT_WRITE) < 0i64 {
+                return i64_from_u64_bits(cur);
+            }
+            mapped_new = true;
+        }
+        // Newly allocated PMM frames in [old_end, new_end) are pre-zeroed by vmm_alloc_map_pages;
+        // zero any sub-page tail [cur, min(a0, old_end)) (or full [cur, a0) on non-PMM ISAs)
+        // with IRQs enabled, and roll back newly mapped pages on any fault!
+        let zero_end = if arch_uses_pmm_backing() {
+            if a0 < old_end { a0 } else { old_end }
+        } else {
+            a0
+        };
+        if zero_end > cur {
+            let zrc = uaccess_zero_user(cur, zero_end - cur);
+            if zrc < 0i64 {
+                if mapped_new {
+                    vmm_unmap_free_pages(old_end, new_end - old_end);
+                }
                 return i64_from_u64_bits(cur);
             }
         }
-        let zrc = uaccess_zero_user(cur, a0 - cur);
-        if zrc < 0i64 { return i64_from_u64_bits(cur); }
     } else if a0 < cur {
         let old_end = cm_page_align_up(cur);
         let new_end = cm_page_align_up(a0);
         if old_end != U64_MAX_VAL && new_end < old_end {
-            arch_hw_unmap_user_range(new_end, old_end - new_end);
+            vmm_unmap_free_pages(new_end, old_end - new_end);
         }
     }
+    let irq2 = arch_irq_save();
     // SAFETY:
     // Validity/Bounds: Offset 8 is slot 1 of SYS_BRK_STATE ([U64; 3]).
     // Alignment: 8-byte aligned.
-    // Aliasing: Single-CPU syscall context.
-    // Context: Thread context.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for brk commit.
     // Proof: base <= a0 <= lim verified above.
     unsafe { raw_write::<U64>(addr_of_mut(SYS_BRK_STATE) + 8usize, a0); }
+    arch_irq_restore(irq2);
     prove a0 >= base && a0 <= lim;
     i64_from_u64_bits(a0)
 }
@@ -362,22 +596,94 @@ local fn sys_handle_mmap(a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> I64 {
     let flags = u32_from_u64_trunc(a3);
     if (flags & MAP_ANONYMOUS) == 0u32 { return 0i64 - EINVAL; }
     if arch_syscall_arg5() != 0u64 { return 0i64 - EINVAL; }
+    // Reject mmap overlapping the active brk range [brk_base, cm_page_align_up(brk_cur))
+    let irq = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[0] (offset 0 < 24) is live static U64.
+    // Alignment: 8-byte aligned #align(8) static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for atomic brk snapshot.
+    // Proof: Constant offset 0 < 24.
+    let brk_base = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 0usize) };
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[1] (offset 8 < 24) is live static U64.
+    // Alignment: 8-byte aligned #align(8) static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for atomic brk snapshot.
+    // Proof: Constant offset 8 < 24.
+    let brk_cur = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 8usize) };
+    arch_irq_restore(irq);
+    let brk_end = cm_page_align_up(brk_cur);
+    if a1 > 0u64 && !cm_add_would_overflow_u64(a0, a1) && brk_base > 0u64 && brk_end != U64_MAX_VAL && brk_base < brk_end {
+        let map_end = a0 + a1;
+        if map_end > a0 && cm_ranges_overlap_u64(a0, map_end, brk_base, brk_end) {
+            return 0i64 - EEXIST;
+        }
+    }
     let prot = u32_from_u64_trunc(a2);
+    // vmm_map_region -> vmm_alloc_map_pages pre-zeroes newly allocated physical frames BEFORE mapping
+    // (safe for PROT_READ, PROT_EXEC, and PROT_NONE under CR0.WP=1 without calling uaccess_zero_user!).
     let res = vmm_map_region(a0, a1, prot, flags);
     if res < 0i64 { return res; }
-    let zrc = uaccess_zero_user(a0, a1);
-    if zrc < 0i64 {
-        let _ = vmm_unmap_region(a0, a1);
-        return zrc;
-    }
     prove a2 <= SYS_U32_MAX && a3 <= SYS_U32_MAX;
     res
 }
 
-local fn sys_handle_sigprocmask(cur: U32, a0: U64, a1: U64) -> I64 {
-    if a0 > SYS_U32_MAX { return 0i64 - EINVAL; }
-    prove a0 <= SYS_U32_MAX;
-    task_sigprocmask(cur, u32_from_u64_trunc(a0), a1)
+local fn sys_handle_sigprocmask(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64) -> I64 {
+    if a3 != 8u64 { return 0i64 - EINVAL; }
+    let old_mask = task_sigmask_get(cur);
+    var new_mask = 0u64;
+    if a1 != 0u64 {
+        if a0 > 2u64 { return 0i64 - EINVAL; }
+        let rc = uaccess_copy_from_user(addr_of_mut(SYS_SIG_SCRATCH), a1, 8u64);
+        if rc < 0i64 {
+            // SAFETY:
+            // Validity/Bounds: SYS_SIG_SCRATCH is a live static U64 in .bss.
+            // Alignment: 8-byte aligned #align(8) static.
+            // Aliasing: Single-CPU syscall scratch buffer wipe on fault.
+            // Context: Syscall thread context.
+            // Proof: Constant address of live static U64.
+            unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), 0u64); }
+            return rc;
+        }
+        // SAFETY:
+        // Validity/Bounds: SYS_SIG_SCRATCH is a live static U64 populated by uaccess_copy_from_user.
+        // Alignment: 8-byte aligned #align(8) static.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: Syscall thread context.
+        // Proof: uaccess_copy_from_user succeeded for 8 bytes.
+        new_mask = unsafe { raw_read::<U64>(addr_of(SYS_SIG_SCRATCH)) };
+        // SAFETY:
+        // Validity/Bounds: SYS_SIG_SCRATCH is a live static U64 in .bss.
+        // Alignment: 8-byte aligned #align(8) static.
+        // Aliasing: Single-CPU syscall scratch buffer wipe after read.
+        // Context: Syscall thread context.
+        // Proof: Constant address of live static U64.
+        unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), 0u64); }
+    }
+    if a2 != 0u64 {
+        // SAFETY:
+        // Validity/Bounds: SYS_SIG_SCRATCH is a live static U64 in .bss.
+        // Alignment: 8-byte aligned #align(8) static.
+        // Aliasing: Single-CPU syscall scratch buffer for oldset copy-out.
+        // Context: Syscall thread context.
+        // Proof: Constant address of live static U64.
+        unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), old_mask); }
+        let rc = uaccess_copy_to_user(a2, addr_of(SYS_SIG_SCRATCH), 8u64);
+        // SAFETY:
+        // Validity/Bounds: SYS_SIG_SCRATCH is a live static U64 in .bss.
+        // Alignment: 8-byte aligned #align(8) static.
+        // Aliasing: Single-CPU syscall scratch buffer wipe after copy-out.
+        // Context: Syscall thread context.
+        // Proof: Constant address of live static U64.
+        unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), 0u64); }
+        if rc < 0i64 { return rc; }
+    }
+    prove a3 == 8u64;
+    if a1 != 0u64 {
+        return task_sigprocmask(cur, u32_from_u64_trunc(a0), new_mask);
+    }
+    0i64
 }
 
 local fn sys_handle_kill(cur: U32, a0: U64, a1: U64) -> I64 {
@@ -390,7 +696,8 @@ local fn sys_handle_kill(cur: U32, a0: U64, a1: U64) -> I64 {
         if cur >= SEC_MAX_CRED_SLOTS || target >= SEC_MAX_CRED_SLOTS {
             return 0i64 - EPERM;
         }
-        if sec_get_uid(cur) != sec_get_uid(target) {
+        let caller_euid = sec_get_euid(cur);
+        if caller_euid != sec_get_uid(target) && caller_euid != sec_get_euid(target) {
             return 0i64 - EPERM;
         }
     }
@@ -413,7 +720,7 @@ local fn sys_handle_clock_gettime(a0: U64, a1: U64) -> I64 {
     // Alignment: 8-byte aligned #align(8) static array.
     // Aliasing: Single-CPU syscall scratch buffer.
     // Context: Syscall thread context.
-    // Proof: denom == 1_000_000_000 proven non-zero (Steering #2); rem < 1_000_000_000.
+    // Proof: denom == 1_000_000_000 proven non-zero; rem < 1_000_000_000.
     unsafe {
         raw_write::<I64>(addr_of_mut(SYS_TS_SCRATCH) + 0usize, i64_from_u64_bits(sec));
         raw_write::<I64>(addr_of_mut(SYS_TS_SCRATCH) + 8usize, i64_from_u64_bits(rem));
@@ -424,10 +731,27 @@ local fn sys_handle_clock_gettime(a0: U64, a1: U64) -> I64 {
 
 local fn sys_handle_futex(a0: U64, a1: U64, a2: U64) -> I64 {
     if a1 > SYS_U32_MAX || a2 > SYS_U32_MAX { return 0i64 - EINVAL; }
-    let cmd = cm_futex_cmd(u32_from_u64_trunc(a1));
-    if cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET {
+    let op = u32_from_u64_trunc(a1);
+    if !cm_futex_op_flags_valid(op) { return 0i64 - EINVAL; }
+    if !cm_access_ok_strict_u64(a0, 4u64, arch_user_va_max()) {
+        return 0i64 - EFAULT;
+    }
+    if !cm_futex_uaddr_aligned(a0) { return 0i64 - EINVAL; }
+    let cmd = cm_futex_cmd(op);
+    if cmd == FUTEX_WAKE {
         prove a1 <= SYS_U32_MAX && a2 <= SYS_U32_MAX;
         return futex_wake_bitset(a0, u32_from_u64_trunc(a2), FUTEX_BITSET_MATCH_ANY);
+    }
+    if cmd == FUTEX_WAKE_BITSET {
+        let val3 = arch_syscall_arg5();
+        if val3 == 0u64 || val3 > SYS_U32_MAX { return 0i64 - EINVAL; }
+        prove val3 >= 1u64 && val3 <= SYS_U32_MAX;
+        return futex_wake_bitset(a0, u32_from_u64_trunc(a2), u32_from_u64_trunc(val3));
+    }
+    if cmd == FUTEX_WAIT_BITSET {
+        let val3 = arch_syscall_arg5();
+        if val3 == 0u64 || val3 > SYS_U32_MAX { return 0i64 - EINVAL; }
+        return 0i64 - EINVAL;
     }
     0i64 - EINVAL
 }
@@ -449,15 +773,26 @@ local fn sys_handle_getrandom(a0: U64, a1: U64, a2: U64) -> I64 {
     }
     let raw_n32 = u32_from_u64_trunc(ret_len);
     let n32 = if raw_n32 > 64u32 { 64u32 } else { raw_n32 };
-    let filled = drv_random_fill_block(addr_of_mut(SYS_IO_SCRATCH), n32);
-    let rc = uaccess_copy_to_user(a0, addr_of(SYS_IO_SCRATCH), u64_from_u32(filled));
+    let filled_i64 = drv_random_fill_block(addr_of_mut(SYS_IO_SCRATCH), n32);
+    if filled_i64 < 0i64 {
+        sys_wipe_io_scratch(64u32);
+        return filled_i64;
+    }
+    if filled_i64 > 64i64 {
+        sys_wipe_io_scratch(64u32);
+        return 0i64 - EIO;
+    }
+    let rc = uaccess_copy_to_user(a0, addr_of(SYS_IO_SCRATCH), u64_from_i64_bits(filled_i64));
+    sys_wipe_io_scratch(64u32);
     if rc < 0i64 { return rc; }
-    prove filled <= 64u32;
-    i64_from_u64_bits(u64_from_u32(filled))
+    prove filled_i64 >= 0i64 && filled_i64 <= 64i64;
+    filled_i64
 }
 
 local fn sys_handle_exit(cur: U32, a0: U64) -> I64 {
+    fd_obj_reset_task(cur);
     let _ = task_set_state(cur, TASK_STATE_ZOMBIE);
+    sched_rq_dequeue(cur);
     if cur == 0u32 {
         prove cur == 0u32;
         arch_shutdown(a0);
@@ -468,14 +803,37 @@ local fn sys_handle_exit(cur: U32, a0: U64) -> I64 {
 pub fn sys_dispatch(nr: U64, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> I64 {
     let arch = arch_id_tag();
     let cur = task_current_slot();
+    // Active per-task seccomp cBPF enforcement on every syscall entry (O(1) bypass when inactive)
+    if seccomp_has_filter(cur) {
+        seccomp_set_eval_args(a0, a1, a2, a3, a4, arch_syscall_arg5());
+        let sc_act = seccomp_eval_syscall(cur, nr, arch_audit_arch());
+        let sc_kind = sc_act & 0xFFFF_0000u32;
+        if sc_kind != SECCOMP_RET_ALLOW {
+            if sc_kind == SECCOMP_RET_ERRNO {
+                let err_raw = sc_act & 0xFFFFu32;
+                if err_raw == 0u32 {
+                    prove err_raw == 0u32;
+                    return 0i64;
+                }
+                let err = if err_raw > 4095u32 { 4095u32 } else { err_raw };
+                prove err >= 1u32 && err <= 4095u32;
+                return 0i64 - i64_from_u64_bits(u64_from_u32(err));
+            }
+            fd_obj_reset_task(cur);
+            let _ = task_set_state(cur, TASK_STATE_ZOMBIE);
+            sched_rq_dequeue(cur);
+            if cur == 0u32 { arch_shutdown(159u64); } // 128 + SIGSYS (31)
+            return 0i64 - EPERM;
+        }
+    }
     if arch == EM_X86_64 {
         if !uabi_x86_syscall_in_range(nr) {
             let err = 0i64 - ENOSYS;
             prove err == -38i64;
             return err;
         }
-        if nr == u64_from_u32(SYS_X86_READ) { return sys_handle_read(a0, a1, a2); }
-        if nr == u64_from_u32(SYS_X86_WRITE) { return sys_handle_write(a0, a1, a2); }
+        if nr == u64_from_u32(SYS_X86_READ) { return sys_handle_read(cur, a0, a1, a2); }
+        if nr == u64_from_u32(SYS_X86_WRITE) { return sys_handle_write(cur, a0, a1, a2); }
         if nr == u64_from_u32(SYS_X86_OPENAT) { return sys_handle_openat(cur, a0, a1, a2); }
         if nr == u64_from_u32(SYS_X86_CLOSE) { return sys_handle_close(cur, a0); }
         if nr == u64_from_u32(SYS_X86_MMAP) { return sys_handle_mmap(a0, a1, a2, a3, a4); }
@@ -483,10 +841,10 @@ pub fn sys_dispatch(nr: U64, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> I64
         if nr == u64_from_u32(SYS_X86_BRK) { return sys_handle_brk(a0); }
         if nr == u64_from_u32(SYS_X86_GETPID) { return i64_from_u64_bits(task_current_pid()); }
         if nr == u64_from_u32(SYS_X86_UNAME) { return sys_handle_uname(a0); }
-        if nr == u64_from_u32(SYS_X86_RT_SIGPROCMASK) { return sys_handle_sigprocmask(cur, a0, a1); }
+        if nr == u64_from_u32(SYS_X86_RT_SIGPROCMASK) { return sys_handle_sigprocmask(cur, a0, a1, a2, a3); }
         if nr == u64_from_u32(SYS_X86_KILL) { return sys_handle_kill(cur, a0, a1); }
         if nr == u64_from_u32(SYS_X86_PIPE2) { return sys_handle_pipe2(cur, a0, a1); }
-        if nr == u64_from_u32(SYS_X86_EPOLL_CREATE1) { return epoll_create(); }
+        if nr == u64_from_u32(SYS_X86_EPOLL_CREATE1) { return sys_handle_epoll_create1(cur, a0); }
         if nr == u64_from_u32(SYS_X86_CLOCK_GETTIME) { return sys_handle_clock_gettime(a0, a1); }
         if nr == u64_from_u32(SYS_X86_FUTEX) { return sys_handle_futex(a0, a1, a2); }
         if nr == u64_from_u32(SYS_X86_GETRANDOM) { return sys_handle_getrandom(a0, a1, a2); }
@@ -499,8 +857,8 @@ pub fn sys_dispatch(nr: U64, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> I64
             prove err == -38i64;
             return err;
         }
-        if nr == u64_from_u32(SYS_GEN_READ) { return sys_handle_read(a0, a1, a2); }
-        if nr == u64_from_u32(SYS_GEN_WRITE) { return sys_handle_write(a0, a1, a2); }
+        if nr == u64_from_u32(SYS_GEN_READ) { return sys_handle_read(cur, a0, a1, a2); }
+        if nr == u64_from_u32(SYS_GEN_WRITE) { return sys_handle_write(cur, a0, a1, a2); }
         if nr == u64_from_u32(SYS_GEN_OPENAT) { return sys_handle_openat(cur, a0, a1, a2); }
         if nr == u64_from_u32(SYS_GEN_CLOSE) { return sys_handle_close(cur, a0); }
         if nr == u64_from_u32(SYS_GEN_MMAP) { return sys_handle_mmap(a0, a1, a2, a3, a4); }
@@ -508,10 +866,10 @@ pub fn sys_dispatch(nr: U64, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> I64
         if nr == u64_from_u32(SYS_GEN_BRK) { return sys_handle_brk(a0); }
         if nr == u64_from_u32(SYS_GEN_GETPID) { return i64_from_u64_bits(task_current_pid()); }
         if nr == u64_from_u32(SYS_GEN_UNAME) { return sys_handle_uname(a0); }
-        if nr == u64_from_u32(SYS_GEN_RT_SIGPROCMASK) { return sys_handle_sigprocmask(cur, a0, a1); }
+        if nr == u64_from_u32(SYS_GEN_RT_SIGPROCMASK) { return sys_handle_sigprocmask(cur, a0, a1, a2, a3); }
         if nr == u64_from_u32(SYS_GEN_KILL) { return sys_handle_kill(cur, a0, a1); }
         if nr == u64_from_u32(SYS_GEN_PIPE2) { return sys_handle_pipe2(cur, a0, a1); }
-        if nr == u64_from_u32(SYS_GEN_EPOLL_CREATE1) { return epoll_create(); }
+        if nr == u64_from_u32(SYS_GEN_EPOLL_CREATE1) { return sys_handle_epoll_create1(cur, a0); }
         if nr == u64_from_u32(SYS_GEN_CLOCK_GETTIME) { return sys_handle_clock_gettime(a0, a1); }
         if nr == u64_from_u32(SYS_GEN_FUTEX) { return sys_handle_futex(a0, a1, a2); }
         if nr == u64_from_u32(SYS_GEN_GETRANDOM) { return sys_handle_getrandom(a0, a1, a2); }
@@ -525,8 +883,10 @@ pub fn sys_dispatch(nr: U64, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> I64
 }
 
 // Hardware syscall entry point invoked by x86_64 `syscall`, RV64 `ecall`, and AArch64 `svc #0`.
+// Enforces the Linux UABI contract that every syscall return is either >= 0 or a valid errno in [-4095, -1].
 export fn k_syscall_entry(nr: U64, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> I64 {
+    returns(r => r >= -4095i64)
     let res = sys_dispatch(nr, a0, a1, a2, a3, a4);
-    prove nr <= U64_MAX_VAL;
+    if res < -4095i64 { return 0i64 - EIO; }
     res
 }

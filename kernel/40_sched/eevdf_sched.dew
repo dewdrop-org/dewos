@@ -1,6 +1,8 @@
 // Layer 40 — Stage 3 Linux EEVDF (Earliest Eligible Virtual Deadline First) Runqueue Scheduler.
 // Built on Layer 05 `sched_model.dew` (full 40-entry `sched_prio_to_wmult`, overflow-free
 // `cm_sched_vruntime_delta`) and `task.dew`.
+// Enforces active runnable task validation on enqueue/pick, floors new vruntime against
+// runqueue min_vruntime, and supports explicit `sched_rq_dequeue`.
 // Zone 2: Audited unsafe static runqueue shell (0 assume, --prove-strict verified).
 
 local const SCHED_RQ_SLOTS: U32 = 64u32
@@ -46,6 +48,30 @@ local fn sched_rq_get_nice(slot: U32) -> I32 {
     unsafe { raw_read::<I32>(addr_of(SCHED_RQ_NICE) + usize_from_u32(slot * 4u32)) }
 }
 
+local fn sched_slot_is_runnable(slot: U32) -> Bool {
+    if slot >= SCHED_RQ_SLOTS { return false; }
+    if task_pid(slot) == 0u64 { return false; }
+    let st = task_state(slot);
+    prove slot < SCHED_RQ_SLOTS;
+    st == TASK_STATE_RUNNABLE || st == TASK_STATE_RUNNING
+}
+
+// Snapshot a 64-bit bitmask of runnable slots under TASK_LOCK alone BEFORE acquiring SCHED_RQ
+// so SCHED_RQ (rank 88) never nests across TASK_LOCK (rank 50).
+local fn sched_snapshot_runnable_mask() -> U64 {
+    var mask = 0u64;
+    var i = 0u32;
+    while i < SCHED_RQ_SLOTS {
+        invariant i <= SCHED_RQ_SLOTS
+        decreases SCHED_RQ_SLOTS - i
+        if sched_slot_is_runnable(i) {
+            mask = mask | (1u64 << u64_from_u32(i));
+        }
+        i = i + 1u32;
+    }
+    mask
+}
+
 pub fn sched_rq_init() -> Unit {
     let flags = arch_irq_save();
     var i = 0u32;
@@ -68,12 +94,48 @@ pub fn sched_rq_init() -> Unit {
     arch_irq_restore(flags);
 }
 
-// Enqueue runnable task `slot` with Linux `nice` (-20..+19) and starting `vruntime`.
+// Remove `slot` from the EEVDF runqueue (called on block, zombie, dead, or reap).
+pub fn sched_rq_dequeue(slot: U32) -> Unit {
+    if slot >= SCHED_RQ_SLOTS { return; }
+    let flags = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: slot < 64 == SCHED_RQ_ENQUEUED.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive arch_irq_save() runqueue lock.
+    // Context: IRQ-safe scheduler dequeue.
+    // Proof: Guard `slot >= SCHED_RQ_SLOTS` guarantees slot < 64.
+    unsafe { raw_write::<U32>(addr_of_mut(SCHED_RQ_ENQUEUED) + usize_from_u32(slot * 4u32), 0u32); }
+    arch_irq_restore(flags);
+    prove slot < SCHED_RQ_SLOTS;
+}
+
+// Enqueue active runnable task `slot` with Linux `nice` (-20..+19) and starting `vruntime`
+// floored to current runqueue `min_vruntime` so newly enqueued tasks cannot starve peers.
 pub fn sched_rq_enqueue(slot: U32, nice: I32, vruntime: U64) -> I64 {
     if slot >= SCHED_RQ_SLOTS || nice < -20i32 || nice > 19i32 {
         return 0i64 - EINVAL;
     }
+    if !sched_slot_is_runnable(slot) {
+        return 0i64 - EINVAL;
+    }
+    let rmask = sched_snapshot_runnable_mask();
     let flags = arch_irq_save();
+    var min_vr = U64_MAX_VAL;
+    var has_peer = false;
+    var i = 0u32;
+    while i < SCHED_RQ_SLOTS {
+        invariant i <= SCHED_RQ_SLOTS
+        decreases SCHED_RQ_SLOTS - i
+        if i != slot && sched_rq_is_enqueued(i) != 0u32 && (rmask & (1u64 << u64_from_u32(i))) != 0u64 {
+            let vr = sched_rq_get_vr(i);
+            if !has_peer || vr < min_vr {
+                min_vr = vr;
+                has_peer = true;
+            }
+        }
+        i = i + 1u32;
+    }
+    let eff_vr = if has_peer && vruntime < min_vr { min_vr } else { vruntime };
     // SAFETY:
     // Validity/Bounds: slot < 64 == SCHED_RQ_*.len.
     // Alignment: 4-byte / 8-byte aligned arrays.
@@ -82,7 +144,7 @@ pub fn sched_rq_enqueue(slot: U32, nice: I32, vruntime: U64) -> I64 {
     // Proof: Guard `slot >= SCHED_RQ_SLOTS` guarantees slot < 64.
     unsafe {
         raw_write::<U32>(addr_of_mut(SCHED_RQ_ENQUEUED) + usize_from_u32(slot * 4u32), 1u32);
-        raw_write::<U64>(addr_of_mut(SCHED_RQ_VRUNTIME) + usize_from_u32(slot * 8u32), vruntime);
+        raw_write::<U64>(addr_of_mut(SCHED_RQ_VRUNTIME) + usize_from_u32(slot * 8u32), eff_vr);
         raw_write::<I32>(addr_of_mut(SCHED_RQ_NICE) + usize_from_u32(slot * 4u32), nice);
     }
     arch_irq_restore(flags);
@@ -90,10 +152,19 @@ pub fn sched_rq_enqueue(slot: U32, nice: I32, vruntime: U64) -> I64 {
     0i64
 }
 
-// Charge `delta_ns` of CPU runtime to `slot` using overflow-free EEVDF weighted vruntime delta.
+// Charge `delta_ns` of CPU runtime to enqueued runnable `slot` using overflow-free EEVDF scaling.
 pub fn sched_rq_charge_tick(slot: U32, delta_ns: U64) -> U64 {
     if slot >= SCHED_RQ_SLOTS { return 0u64; }
+    if !sched_slot_is_runnable(slot) {
+        prove slot < SCHED_RQ_SLOTS;
+        return 0u64;
+    }
     let flags = arch_irq_save();
+    if sched_rq_is_enqueued(slot) == 0u32 {
+        arch_irq_restore(flags);
+        prove slot < SCHED_RQ_SLOTS;
+        return 0u64;
+    }
     let nice = sched_rq_get_nice(slot);
     let cur = sched_rq_get_vr(slot);
     let dv = cm_sched_vruntime_delta(delta_ns, nice);
@@ -110,9 +181,11 @@ pub fn sched_rq_charge_tick(slot: U32, delta_ns: U64) -> U64 {
     next
 }
 
-// Pick the enqueued task with minimum virtual runtime (EEVDF fairness selection).
-// Returns task slot `0..63`, or `-EAGAIN` if runqueue is empty.
+// Pick the enqueued runnable task with minimum virtual runtime (EEVDF fairness selection).
+// Automatically dequeues any stale blocked/zombie/dead/reaped slot.
+// Returns task slot `0..63`, or `-EAGAIN` if runqueue has no runnable tasks.
 pub fn sched_rq_pick_next() -> I64 {
+    let rmask = sched_snapshot_runnable_mask();
     let flags = arch_irq_save();
     var best_slot = SCHED_RQ_SLOTS;
     var best_vr = U64_MAX_VAL;
@@ -121,10 +194,20 @@ pub fn sched_rq_pick_next() -> I64 {
         invariant i <= SCHED_RQ_SLOTS
         decreases SCHED_RQ_SLOTS - i
         if sched_rq_is_enqueued(i) != 0u32 {
-            let vr = sched_rq_get_vr(i);
-            if best_slot == SCHED_RQ_SLOTS || vr < best_vr {
-                best_slot = i;
-                best_vr = vr;
+            if (rmask & (1u64 << u64_from_u32(i))) == 0u64 {
+                // SAFETY:
+                // Validity/Bounds: i < 64 == SCHED_RQ_ENQUEUED.len.
+                // Alignment: 4-byte aligned U32.
+                // Aliasing: Exclusive arch_irq_save() runqueue lock.
+                // Context: IRQ-safe scheduler pick cleanup.
+                // Proof: Loop invariant i < 64.
+                unsafe { raw_write::<U32>(addr_of_mut(SCHED_RQ_ENQUEUED) + usize_from_u32(i * 4u32), 0u32); }
+            } else {
+                let vr = sched_rq_get_vr(i);
+                if best_slot == SCHED_RQ_SLOTS || vr < best_vr {
+                    best_slot = i;
+                    best_vr = vr;
+                }
             }
         }
         i = i + 1u32;

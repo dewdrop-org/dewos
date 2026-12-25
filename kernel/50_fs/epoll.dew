@@ -1,15 +1,17 @@
 // Layer 50 — Stage 4 Linux epoll Instance Manager (`epoll_create1`, `epoll_ctl`, `epoll_wait`).
 // Built on Layer 05 `epoll_model.dew` (enforcing EPOLL_CTL_* validation, mandatory
-// EPOLLERR|EPOLLHUP delivery, self-watch rejection, and persistent MAX_EPOLL_DEPTH = 5 guard).
+// EPOLLERR|EPOLLHUP delivery, self-watch & cycle rejection, and persistent MAX_EPOLL_DEPTH = 5 guard).
+// All table operations are IRQ-safe (`arch_irq_save`/`arch_irq_restore`).
 // Zone 2: Audited unsafe static epoll interest table (0 assume, --prove-strict verified).
 
 pub const EPOLL_MAX_INSTANCES: U32 = 8u32
 pub const EPOLL_MAX_WATCHES: U32 = 16u32
-local const EPOLL_WATCH_WORDS: U32 = 2u32 // [fd_and_active, events_and_data]
+local const EPOLL_WATCH_WORDS: U32 = 2u32 // [active|(is_ep<<1)|(child_ep<<8)|(child_depth<<16)|(target_fd<<32), events]
 
 #align(64)
 static mut EPOLL_ACTIVE: [U32; 8] = zeroed
 static mut EPOLL_DEPTH: [U32; 8] = zeroed
+static mut EPOLL_ANC_TMP: [U32; 8] = zeroed
 static mut EPOLL_WATCHES: [U64; 256] = zeroed // 8 * 16 * 2 U64s
 
 local fn epoll_watch_read(ep: U32, slot: U32, field: U32) -> U64 {
@@ -19,8 +21,8 @@ local fn epoll_watch_read(ep: U32, slot: U32, field: U32) -> U64 {
     // SAFETY:
     // Validity/Bounds: ep < 8, slot < 16, field < 2 => w < 256 == EPOLL_WATCHES.len.
     // Alignment: 8-byte aligned U64.
-    // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
-    // Context: Thread context.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+    // Context: IRQ-safe epoll operation.
     // Proof: w < 256 proved above.
     unsafe { raw_read::<U64>(addr_of(EPOLL_WATCHES) + usize_from_u32(w * 8u32)) }
 }
@@ -32,49 +34,249 @@ local fn epoll_watch_write(ep: U32, slot: U32, field: U32, val: U64) -> Unit {
     // SAFETY:
     // Validity/Bounds: ep < 8, slot < 16, field < 2 => w < 256 == EPOLL_WATCHES.len.
     // Alignment: 8-byte aligned U64.
-    // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
-    // Context: Thread context.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+    // Context: IRQ-safe epoll operation.
     // Proof: w < 256 proved above.
     unsafe { raw_write::<U64>(addr_of_mut(EPOLL_WATCHES) + usize_from_u32(w * 8u32), val); }
 }
 
+local fn epoll_active_read(ep: U32) -> U32 {
+    requires ep < EPOLL_MAX_INSTANCES
+    prove ep < 8u32;
+    // SAFETY:
+    // Validity/Bounds: ep < 8 == EPOLL_ACTIVE.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+    // Context: IRQ-safe epoll operation.
+    // Proof: Precondition ep < 8.
+    unsafe { raw_read::<U32>(addr_of(EPOLL_ACTIVE) + usize_from_u32(ep * 4u32)) }
+}
+
+local fn epoll_depth_read(ep: U32) -> U32 {
+    requires ep < EPOLL_MAX_INSTANCES
+    prove ep < 8u32;
+    // SAFETY:
+    // Validity/Bounds: ep < 8 == EPOLL_DEPTH.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+    // Context: IRQ-safe epoll operation.
+    // Proof: Precondition ep < 8.
+    unsafe { raw_read::<U32>(addr_of(EPOLL_DEPTH) + usize_from_u32(ep * 4u32)) }
+}
+
+local fn epoll_depth_write(ep: U32, d: U32) -> Unit {
+    requires ep < EPOLL_MAX_INSTANCES
+    prove ep < 8u32;
+    // SAFETY:
+    // Validity/Bounds: ep < 8 == EPOLL_DEPTH.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+    // Context: IRQ-safe epoll operation.
+    // Proof: Precondition ep < 8.
+    unsafe { raw_write::<U32>(addr_of_mut(EPOLL_DEPTH) + usize_from_u32(ep * 4u32), d); }
+}
+
+// Bounded reachability over the 8-instance epoll graph: true iff `target_ep` is reachable from `start_ep`.
+local fn epoll_can_reach_locked(start_ep: U32, target_ep: U32) -> Bool {
+    if start_ep >= EPOLL_MAX_INSTANCES || target_ep >= EPOLL_MAX_INSTANCES { return false; }
+    if start_ep == target_ep {
+        prove start_ep == target_ep;
+        return true;
+    }
+    var visited = 1u32 << start_ep;
+    var step = 0u32;
+    while step < EPOLL_MAX_INSTANCES {
+        invariant step <= EPOLL_MAX_INSTANCES
+        decreases EPOLL_MAX_INSTANCES - step
+        var node = 0u32;
+        while node < EPOLL_MAX_INSTANCES {
+            invariant node <= EPOLL_MAX_INSTANCES
+            decreases EPOLL_MAX_INSTANCES - node
+            if (visited & (1u32 << node)) != 0u32 && epoll_active_read(node) != 0u32 {
+                var s = 0u32;
+                while s < EPOLL_MAX_WATCHES {
+                    invariant s <= EPOLL_MAX_WATCHES
+                    decreases EPOLL_MAX_WATCHES - s
+                    let w0 = epoll_watch_read(node, s, 0u32);
+                    if (w0 & 3u64) == 3u64 {
+                        let child_ep = u32_from_u64_trunc((w0 >> 8u64) & 0xFFu64);
+                        if child_ep < EPOLL_MAX_INSTANCES {
+                            visited = visited | (1u32 << child_ep);
+                        }
+                    }
+                    s = s + 1u32;
+                }
+            }
+            node = node + 1u32;
+        }
+        step = step + 1u32;
+    }
+    prove target_ep < EPOLL_MAX_INSTANCES;
+    (visited & (1u32 << target_ep)) != 0u32
+}
+
+local fn epoll_anc_read(ep: U32) -> U32 {
+    requires ep < EPOLL_MAX_INSTANCES
+    prove ep < 8u32;
+    // SAFETY:
+    // Validity/Bounds: ep < 8 == EPOLL_ANC_TMP.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_EPOLL).
+    // Context: IRQ-safe epoll depth traversal.
+    // Proof: Precondition ep < 8.
+    unsafe { raw_read::<U32>(addr_of(EPOLL_ANC_TMP) + usize_from_u32(ep * 4u32)) }
+}
+
+local fn epoll_anc_write(ep: U32, d: U32) -> Unit {
+    requires ep < EPOLL_MAX_INSTANCES
+    prove ep < 8u32;
+    // SAFETY:
+    // Validity/Bounds: ep < 8 == EPOLL_ANC_TMP.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_EPOLL).
+    // Context: IRQ-safe epoll depth traversal.
+    // Proof: Precondition ep < 8.
+    unsafe { raw_write::<U32>(addr_of_mut(EPOLL_ANC_TMP) + usize_from_u32(ep * 4u32), d); }
+}
+
+// Recompute exact downward subtree height EPOLL_DEPTH[u] across all 8 nodes of the acyclic epoll DAG.
+// Incorporates both real FD_KIND_EPOLL edges and explicit synthetic child_ep_depth hints without double-counting.
+local fn epoll_recompute_all_depths_locked() -> Unit {
+    var z = 0u32;
+    while z < EPOLL_MAX_INSTANCES {
+        invariant z <= EPOLL_MAX_INSTANCES
+        decreases EPOLL_MAX_INSTANCES - z
+        epoll_depth_write(z, 0u32);
+        z = z + 1u32;
+    }
+    var round = 0u32;
+    while round < EPOLL_MAX_INSTANCES {
+        invariant round <= EPOLL_MAX_INSTANCES
+        decreases EPOLL_MAX_INSTANCES - round
+        var u = 0u32;
+        while u < EPOLL_MAX_INSTANCES {
+            invariant u <= EPOLL_MAX_INSTANCES
+            decreases EPOLL_MAX_INSTANCES - u
+            if epoll_active_read(u) != 0u32 {
+                var best = epoll_depth_read(u);
+                var s = 0u32;
+                while s < EPOLL_MAX_WATCHES {
+                    invariant s <= EPOLL_MAX_WATCHES
+                    decreases EPOLL_MAX_WATCHES - s
+                    let w0 = epoll_watch_read(u, s, 0u32);
+                    if (w0 & 1u64) != 0u64 {
+                        let hint_d = u32_from_u64_trunc((w0 >> 16u64) & 0xFFu64);
+                        if (w0 & 2u64) != 0u64 {
+                            let child_ep = u32_from_u64_trunc((w0 >> 8u64) & 0xFFu64);
+                            if child_ep < EPOLL_MAX_INSTANCES && epoll_active_read(child_ep) != 0u32 {
+                                let cd = epoll_depth_read(child_ep);
+                                let eff_cd = if hint_d > cd { hint_d } else { cd };
+                                let cand = if eff_cd < 255u32 { eff_cd + 1u32 } else { 255u32 };
+                                if cand > best { best = cand; }
+                            }
+                        } else if hint_d > 0u32 {
+                            let cand = if hint_d < 255u32 { hint_d + 1u32 } else { 255u32 };
+                            if cand > best { best = cand; }
+                        }
+                    }
+                    s = s + 1u32;
+                }
+                epoll_depth_write(u, best);
+            }
+            u = u + 1u32;
+        }
+        round = round + 1u32;
+    }
+}
+
+// Compute exact longest ancestor chain length (number of epoll edges) ending at `target` in the 8-node DAG.
+local fn epoll_max_ancestor_depth_locked(target: U32) -> U32 {
+    requires target < EPOLL_MAX_INSTANCES
+    var z = 0u32;
+    while z < EPOLL_MAX_INSTANCES {
+        invariant z <= EPOLL_MAX_INSTANCES
+        decreases EPOLL_MAX_INSTANCES - z
+        epoll_anc_write(z, 0u32);
+        z = z + 1u32;
+    }
+    var round = 0u32;
+    while round < EPOLL_MAX_INSTANCES {
+        invariant round <= EPOLL_MAX_INSTANCES
+        decreases EPOLL_MAX_INSTANCES - round
+        var u = 0u32;
+        while u < EPOLL_MAX_INSTANCES {
+            invariant u <= EPOLL_MAX_INSTANCES
+            decreases EPOLL_MAX_INSTANCES - u
+            if epoll_active_read(u) != 0u32 {
+                let du = epoll_anc_read(u);
+                var s = 0u32;
+                while s < EPOLL_MAX_WATCHES {
+                    invariant s <= EPOLL_MAX_WATCHES
+                    decreases EPOLL_MAX_WATCHES - s
+                    let w0 = epoll_watch_read(u, s, 0u32);
+                    if (w0 & 3u64) == 3u64 {
+                        let v = u32_from_u64_trunc((w0 >> 8u64) & 0xFFu64);
+                        if v < EPOLL_MAX_INSTANCES && epoll_active_read(v) != 0u32 {
+                            let cand = if du < 255u32 { du + 1u32 } else { 255u32 };
+                            if cand > epoll_anc_read(v) {
+                                epoll_anc_write(v, cand);
+                            }
+                        }
+                    }
+                    s = s + 1u32;
+                }
+            }
+            u = u + 1u32;
+        }
+        round = round + 1u32;
+    }
+    prove target < EPOLL_MAX_INSTANCES;
+    epoll_anc_read(target)
+}
+
 pub fn epoll_init() -> Unit {
+    let irq = arch_irq_save();
     var i = 0u32;
     while i < EPOLL_MAX_INSTANCES {
         invariant i <= EPOLL_MAX_INSTANCES
         decreases EPOLL_MAX_INSTANCES - i
         // SAFETY:
-        // Validity/Bounds: i < 8 == EPOLL_ACTIVE.len == EPOLL_DEPTH.len.
+        // Validity/Bounds: i < 8 == EPOLL_ACTIVE.len == EPOLL_DEPTH.len == EPOLL_ANC_TMP.len.
         // Alignment: 4-byte aligned U32.
-        // Aliasing: Early boot init.
-        // Context: Boot with IRQs masked.
+        // Aliasing: Exclusive arch_irq_save() boot/reset init.
+        // Context: IRQs disabled.
         // Proof: Loop invariant i < 8.
         unsafe {
             raw_write::<U32>(addr_of_mut(EPOLL_ACTIVE) + usize_from_u32(i * 4u32), 0u32);
             raw_write::<U32>(addr_of_mut(EPOLL_DEPTH) + usize_from_u32(i * 4u32), 0u32);
+            raw_write::<U32>(addr_of_mut(EPOLL_ANC_TMP) + usize_from_u32(i * 4u32), 0u32);
+        }
+        var s = 0u32;
+        while s < EPOLL_MAX_WATCHES {
+            invariant s <= EPOLL_MAX_WATCHES
+            decreases EPOLL_MAX_WATCHES - s
+            epoll_watch_write(i, s, 0u32, 0u64);
+            epoll_watch_write(i, s, 1u32, 0u64);
+            s = s + 1u32;
         }
         i = i + 1u32;
     }
+    arch_irq_restore(irq);
 }
 
 pub fn epoll_create() -> I64 {
+    let irq = arch_irq_save();
     var ep = 0u32;
     while ep < EPOLL_MAX_INSTANCES {
         invariant ep <= EPOLL_MAX_INSTANCES
         decreases EPOLL_MAX_INSTANCES - ep
-        // SAFETY:
-        // Validity/Bounds: ep < 8 == EPOLL_ACTIVE.len.
-        // Alignment: 4-byte aligned.
-        // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
-        // Context: Thread context.
-        // Proof: Loop invariant ep < 8.
-        let act = unsafe { raw_read::<U32>(addr_of(EPOLL_ACTIVE) + usize_from_u32(ep * 4u32)) };
+        let act = epoll_active_read(ep);
         if act == 0u32 {
             // SAFETY:
-            // Validity/Bounds: ep < 8.
-            // Alignment: 4-byte aligned.
-            // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
-            // Context: Thread context.
+            // Validity/Bounds: ep < 8 == EPOLL_ACTIVE.len == EPOLL_DEPTH.len.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+            // Context: IRQs disabled.
             // Proof: ep < 8.
             unsafe {
                 raw_write::<U32>(addr_of_mut(EPOLL_ACTIVE) + usize_from_u32(ep * 4u32), 1u32);
@@ -88,25 +290,26 @@ pub fn epoll_create() -> I64 {
                 epoll_watch_write(ep, s, 1u32, 0u64);
                 s = s + 1u32;
             }
+            arch_irq_restore(irq);
             prove ep < EPOLL_MAX_INSTANCES;
             return i64_from_u64_bits(u64_from_u32(ep));
         }
         ep = ep + 1u32;
     }
+    arch_irq_restore(irq);
     0i64 - EMFILE
 }
 
-// Release epoll instance `ep`, resetting watches, nesting depth, and active flag.
+// Release epoll instance `ep`, purging all watches pointing to `ep` across all other instances
+// (preventing dangling child_ep aliases on slot reuse) and recomputing DAG depths.
 pub fn epoll_close(ep: U32) -> I64 {
     if ep >= EPOLL_MAX_INSTANCES { return 0i64 - EBADF; }
-    // SAFETY:
-    // Validity/Bounds: ep < 8 == EPOLL_ACTIVE.len.
-    // Alignment: 4-byte aligned U32.
-    // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
-    // Context: Thread context close path.
-    // Proof: Guard `ep >= EPOLL_MAX_INSTANCES` ensures ep < 8.
-    let act = unsafe { raw_read::<U32>(addr_of(EPOLL_ACTIVE) + usize_from_u32(ep * 4u32)) };
-    if act == 0u32 { return 0i64 - EBADF; }
+    let irq = arch_irq_save();
+    let act = epoll_active_read(ep);
+    if act == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
     var s = 0u32;
     while s < EPOLL_MAX_WATCHES {
         invariant s <= EPOLL_MAX_WATCHES
@@ -118,30 +321,53 @@ pub fn epoll_close(ep: U32) -> I64 {
     // SAFETY:
     // Validity/Bounds: ep < 8 == EPOLL_ACTIVE.len == EPOLL_DEPTH.len.
     // Alignment: 4-byte aligned U32.
-    // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
-    // Context: Thread context close path.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+    // Context: IRQs disabled close path.
     // Proof: ep < 8 validated above.
     unsafe {
         raw_write::<U32>(addr_of_mut(EPOLL_DEPTH) + usize_from_u32(ep * 4u32), 0u32);
         raw_write::<U32>(addr_of_mut(EPOLL_ACTIVE) + usize_from_u32(ep * 4u32), 0u32);
     }
+    var other = 0u32;
+    while other < EPOLL_MAX_INSTANCES {
+        invariant other <= EPOLL_MAX_INSTANCES
+        decreases EPOLL_MAX_INSTANCES - other
+        var ws = 0u32;
+        while ws < EPOLL_MAX_WATCHES {
+            invariant ws <= EPOLL_MAX_WATCHES
+            decreases EPOLL_MAX_WATCHES - ws
+            let w0 = epoll_watch_read(other, ws, 0u32);
+            if (w0 & 3u64) == 3u64 {
+                let child_ep = u32_from_u64_trunc((w0 >> 8u64) & 0xFFu64);
+                if child_ep == ep {
+                    epoll_watch_write(other, ws, 0u32, 0u64);
+                    epoll_watch_write(other, ws, 1u32, 0u64);
+                }
+            }
+            ws = ws + 1u32;
+        }
+        other = other + 1u32;
+    }
+    epoll_recompute_all_depths_locked();
+    arch_irq_restore(irq);
     prove ep < EPOLL_MAX_INSTANCES;
     0i64
 }
 
 // Modify watch list for `ep` on `target_fd` (`op` in EPOLL_CTL_ADD/DEL/MOD).
+// Rejects self-watch, epoll graph cycles, duplicate registrations, and exact DAG nesting depth > EPOLL_MAX_DEPTH (5).
 pub fn epoll_ctl(ep: U32, op: U32, target_fd: U32, events: U32, child_ep_depth: U32) -> I64 {
     if ep >= EPOLL_MAX_INSTANCES || !cm_epoll_ctl_op_valid(op) {
         return 0i64 - EINVAL;
     }
-    // SAFETY:
-    // Validity/Bounds: ep < 8 == EPOLL_ACTIVE.len.
-    // Alignment: 4-byte aligned.
-    // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
-    // Context: Thread context.
-    // Proof: Guard `ep >= EPOLL_MAX_INSTANCES` ensures ep < 8.
-    let act = unsafe { raw_read::<U32>(addr_of(EPOLL_ACTIVE) + usize_from_u32(ep * 4u32)) };
-    if act == 0u32 { return 0i64 - EBADF; }
+    let cur = task_current_slot();
+    let t_kind = fd_obj_kind(cur, target_fd);
+    let t_oid = fd_obj_id(cur, target_fd);
+    let irq = arch_irq_save();
+    if epoll_active_read(ep) == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
 
     // Find existing slot for target_fd and first free slot
     var found = EPOLL_MAX_WATCHES;
@@ -162,61 +388,91 @@ pub fn epoll_ctl(ep: U32, op: U32, target_fd: U32, events: U32, child_ep_depth: 
     }
 
     if op == EPOLL_CTL_ADD {
-        if found < EPOLL_MAX_WATCHES { return 0i64 - EEXIST; }
-        if free_s >= EPOLL_MAX_WATCHES { return 0i64 - ENOMEM; }
-        // Reject self-watch when adding an epoll FD to itself
-        if child_ep_depth > 0u32 && target_fd == ep {
+        if found < EPOLL_MAX_WATCHES {
+            arch_irq_restore(irq);
+            return 0i64 - EEXIST;
+        }
+        if free_s >= EPOLL_MAX_WATCHES {
+            arch_irq_restore(irq);
+            return 0i64 - ENOMEM;
+        }
+        let target_is_ep = t_kind == FD_KIND_EPOLL && t_oid < EPOLL_MAX_INSTANCES;
+        // Reject self-watch via FD table OR direct instance watch
+        if (target_is_ep && t_oid == ep) || (child_ep_depth > 0u32 && target_fd == ep) {
+            arch_irq_restore(irq);
             return 0i64 - EINVAL;
         }
-        // SAFETY:
-        // Validity/Bounds: ep < 8 == EPOLL_DEPTH.len.
-        // Alignment: 4-byte aligned.
-        // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
-        // Context: Thread context.
-        // Proof: ep < 8.
-        let pdepth = unsafe { raw_read::<U32>(addr_of(EPOLL_DEPTH) + usize_from_u32(ep * 4u32)) };
-        if child_ep_depth > 0u32 {
-            if !cm_epoll_depth_ok(pdepth, child_ep_depth) {
+        if target_is_ep {
+            if epoll_active_read(t_oid) == 0u32 {
+                arch_irq_restore(irq);
+                return 0i64 - EBADF;
+            }
+            // Reject any cycle (e.g., ep0 <-> ep1) in the epoll DAG
+            if epoll_can_reach_locked(t_oid, ep) {
+                arch_irq_restore(irq);
                 return 0i64 - ELOOP;
             }
-            let new_depth = child_ep_depth + 1u32;
-            if new_depth > pdepth {
-                // SAFETY:
-                // Validity/Bounds: ep < 8 == EPOLL_DEPTH.len.
-                // Alignment: 4-byte aligned U32.
-                // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
-                // Context: Thread context.
-                // Proof: cm_epoll_depth_ok ensures new_depth <= EPOLL_MAX_DEPTH.
-                unsafe { raw_write::<U32>(addr_of_mut(EPOLL_DEPTH) + usize_from_u32(ep * 4u32), new_depth); }
+            // Exact bounded DAG check: max_ancestors_depth(ep) + 1 + max_subtree_depth(t_oid) <= EPOLL_MAX_DEPTH
+            epoll_recompute_all_depths_locked();
+            let anc = epoll_max_ancestor_depth_locked(ep);
+            let sub = epoll_depth_read(t_oid);
+            let eff_sub = if child_ep_depth > sub { child_ep_depth } else { sub };
+            if !cm_epoll_depth_ok(anc, eff_sub) {
+                arch_irq_restore(irq);
+                return 0i64 - ELOOP;
+            }
+        } else if child_ep_depth > 0u32 {
+            // Respect explicit synthetic child_ep_depth hints (tested on non-FD_KIND_EPOLL targets)
+            epoll_recompute_all_depths_locked();
+            let anc = epoll_max_ancestor_depth_locked(ep);
+            let cur_d = epoll_depth_read(ep);
+            let base_d = if cur_d > anc { cur_d } else { anc };
+            if !cm_epoll_depth_ok(base_d, child_ep_depth) {
+                arch_irq_restore(irq);
+                return 0i64 - ELOOP;
             }
         }
-        epoll_watch_write(ep, free_s, 0u32, 1u64 | (u64_from_u32(target_fd) << 32u64));
+        let ep_bit = if target_is_ep { 2u64 } else { 0u64 };
+        let ep_id_bits = if target_is_ep { u64_from_u32(t_oid & 0xFFu32) << 8u64 } else { 0u64 };
+        let cd_bits = u64_from_u32(child_ep_depth & 0xFFu32) << 16u64;
+        let meta = 1u64 | ep_bit | ep_id_bits | cd_bits | (u64_from_u32(target_fd) << 32u64);
+        epoll_watch_write(ep, free_s, 0u32, meta);
         epoll_watch_write(ep, free_s, 1u32, u64_from_u32(events));
+        if target_is_ep || child_ep_depth > 0u32 {
+            epoll_recompute_all_depths_locked();
+        }
+        arch_irq_restore(irq);
         return 0i64;
     }
     if op == EPOLL_CTL_MOD {
-        if found >= EPOLL_MAX_WATCHES { return 0i64 - ENOENT; }
+        if found >= EPOLL_MAX_WATCHES {
+            arch_irq_restore(irq);
+            return 0i64 - ENOENT;
+        }
         epoll_watch_write(ep, found, 1u32, u64_from_u32(events));
+        arch_irq_restore(irq);
         return 0i64;
     }
     // EPOLL_CTL_DEL
-    if found >= EPOLL_MAX_WATCHES { return 0i64 - ENOENT; }
+    if found >= EPOLL_MAX_WATCHES {
+        arch_irq_restore(irq);
+        return 0i64 - ENOENT;
+    }
     epoll_watch_write(ep, found, 0u32, 0u64);
     epoll_watch_write(ep, found, 1u32, 0u64);
+    epoll_recompute_all_depths_locked();
+    arch_irq_restore(irq);
     0i64
 }
 
 // Query effective deliverable events for `target_fd` in active `ep` given raw readiness `raw_ready`.
 pub fn epoll_check_fd(ep: U32, target_fd: U32, raw_ready: U32) -> U32 {
     if ep >= EPOLL_MAX_INSTANCES { return 0u32; }
-    // SAFETY:
-    // Validity/Bounds: ep < 8 == EPOLL_ACTIVE.len.
-    // Alignment: 4-byte aligned U32.
-    // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
-    // Context: Thread context.
-    // Proof: Guard `ep >= EPOLL_MAX_INSTANCES` ensures ep < 8.
-    let act = unsafe { raw_read::<U32>(addr_of(EPOLL_ACTIVE) + usize_from_u32(ep * 4u32)) };
-    if act == 0u32 { return 0u32; }
+    let irq = arch_irq_save();
+    if epoll_active_read(ep) == 0u32 {
+        arch_irq_restore(irq);
+        return 0u32;
+    }
     var s = 0u32;
     while s < EPOLL_MAX_WATCHES {
         invariant s <= EPOLL_MAX_WATCHES
@@ -224,9 +480,11 @@ pub fn epoll_check_fd(ep: U32, target_fd: U32, raw_ready: U32) -> U32 {
         let w0 = epoll_watch_read(ep, s, 0u32);
         if (w0 & 1u64) != 0u64 && u32_from_u64_trunc(w0 >> 32u64) == target_fd {
             let mask = u32_from_u64_trunc(epoll_watch_read(ep, s, 1u32));
+            arch_irq_restore(irq);
             return cm_epoll_ready_events(raw_ready, mask);
         }
         s = s + 1u32;
     }
+    arch_irq_restore(irq);
     0u32
 }

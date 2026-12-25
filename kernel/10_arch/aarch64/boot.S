@@ -23,7 +23,8 @@ _start:
     str xzr, [x1], #8
     b 1b
 2:
-    /* Install 16-byte aligned 64 KiB boot stack */
+    /* Select SP_EL1 (EL1h) and install 16-byte aligned 64 KiB boot stack */
+    msr  spsel, #1
     adrp x3, __boot_stack_top
     add  x3, x3, :lo12:__boot_stack_top
     mov  sp, x3
@@ -32,6 +33,9 @@ _start:
     adrp x0, _arm64_vectors
     add  x0, x0, :lo12:_arm64_vectors
     msr  vbar_el1, x0
+    /* Enable EL0/EL1 FP/ASIMD (CPACR_EL1.FPEN = 0b11) for Linux AArch64 EL0 ABI */
+    mov  x0, #(3 << 20)
+    msr  cpacr_el1, x0
     isb
 
     /* Jump to Dew kernel entry kmain(dtb_phys, 0) */
@@ -208,9 +212,20 @@ arch_arm64_enter_userspace:
     msr elr_el1, x0
     mov x2, #0x3c0                  /* EL0t with DAIF masked */
     msr spsr_el1, x2
+    /* Reset SP_EL1 to __boot_stack_top so kmain/execve never leak kernel stack frames */
+    adrp x2, __boot_stack_top
+    add  x2, x2, :lo12:__boot_stack_top
+    mov  sp, x2
     ic  iallu
     dsb ish
     isb
+    /* Scrub ALL 31 GPRs before EL0 entry to prevent kernel register leaks */
+    mov x0,  xzr; mov x1,  xzr; mov x2,  xzr; mov x3,  xzr; mov x4,  xzr; mov x5,  xzr
+    mov x6,  xzr; mov x7,  xzr; mov x8,  xzr; mov x9,  xzr; mov x10, xzr; mov x11, xzr
+    mov x12, xzr; mov x13, xzr; mov x14, xzr; mov x15, xzr; mov x16, xzr; mov x17, xzr
+    mov x18, xzr; mov x19, xzr; mov x20, xzr; mov x21, xzr; mov x22, xzr; mov x23, xzr
+    mov x24, xzr; mov x25, xzr; mov x26, xzr; mov x27, xzr; mov x28, xzr; mov x29, xzr
+    mov x30, xzr
     eret
 
 .global arch_arm64_syscall_arg5

@@ -70,10 +70,11 @@ fmt-check:
     done
     echo "  [ok] formatted (${#files[@]} files)"
 
-# Tier 0: Host-native pure-core & property tests via dewtest.
+# Tier 0: Host-native pure-core, property, and audit-script regression tests.
 test-unit:
     #!/usr/bin/env bash
     set -euo pipefail
+    {{PYTHON}} tests/unit/test_audit_scripts.py
     mapfile -t core_files < <(grep -v '^[[:space:]]*#' kernel/sources_core.txt | grep -v '^[[:space:]]*$')
     for t in tests/unit/*_test.dew; do
         echo "==> dewtest $t"
@@ -145,9 +146,19 @@ build-all: build-x86_64 build-riscv64 build-aarch64
 test-qemu arch="all": build-all
     {{PYTHON}} tools/run_qemu.py --arch {{arch}}
 
-# Benchmark identical static ELF64 syscalls on DewOS (QEMU-KVM -cpu host) vs Host Linux.
+# Benchmark identical static ELF64 syscalls on DewOS (QEMU-KVM -cpu host) vs isolated Linux/UML/gVisor.
 bench: build-x86_64
     {{PYTHON}} tools/run_bench.py
+
+# Run host Zone-1 adversarial model fuzzer (5.46M+ cases) + live Ring-3 QEMU-KVM syscall fuzzer (2M+ calls).
+fuzz: build-x86_64
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mapfile -t core_files < <(grep -v '^[[:space:]]*#' kernel/sources_core.txt | grep -v '^[[:space:]]*$')
+    echo "==> dewtest tests/fuzz/zone1_model_fuzzer_test.dew"
+    {{DEWTEST}} "${core_files[@]}" tests/fuzz/zone1_model_fuzzer_test.dew
+    echo "==> Live Ring-3 QEMU-KVM adversarial syscall fuzzer"
+    {{PYTHON}} tools/run_fuzz.py
 
 # Run all host-available verification, proof, audit, unit/sim test, and ELF build gates.
 check-all: check-uabi check-layers prove-strict audit-proofs audit-unsafe audit-locks test-unit test-sim build-all

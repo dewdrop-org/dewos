@@ -36,6 +36,7 @@ SECTIONS
 
     .boot.bss ALIGN(4096) (NOLOAD) : AT(ADDR(.boot.bss))
     {
+        __boot_bss_start = .;
         *(.bss.boot_pt)
     } :boot_rw
 
@@ -48,6 +49,7 @@ SECTIONS
     {
         __text_start = .;
         *(.text .text.*)
+        . = ALIGN(4096);
         __text_end = .;
     } :text
 
@@ -59,6 +61,7 @@ SECTIONS
         __start_dew_extable = .;
         KEEP(*(.dew_extable))
         __stop_dew_extable = .;
+        . = ALIGN(4096);
         __rodata_end = .;
     } :rodata
 
@@ -66,6 +69,7 @@ SECTIONS
     {
         __data_start = .;
         *(.data .data.*)
+        . = ALIGN(4096);
         __data_end = .;
     } :data
 
@@ -77,12 +81,14 @@ SECTIONS
         . = ALIGN(16);
         __stack_bottom = .;
         . += 65536;
-        . = ALIGN(16);
+        . = ALIGN(4096);
         __stack_top = .;
         __bss_end = .;
     } :data
 
     __kernel_end = .;
+
+    ASSERT((__kernel_end - KERNEL_VMA) <= 0x00400000, "x86_64 kernel image exceeds 2 MiB boot_pt_kern window")
 
     /DISCARD/ :
     {

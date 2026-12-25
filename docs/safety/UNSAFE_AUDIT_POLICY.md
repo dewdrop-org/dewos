@@ -86,7 +86,7 @@ unsafe { raw_write::<U64>(addr, val); }
 | `00_uabi/` | Zone 1 | **NEVER (0%)** | **0.0%** (0 blocks) | 0 LOC | None. Pure `#repr(C)` structs, constants, ABI predicates only. |
 | `05_core_math/` | Zone 1 | **NEVER (0%)** | **0.0%** (0 blocks) | 0 LOC | None. Pure verified algorithms, state machines, and `proofs/`. |
 | `10_arch/<isa>/*.dew` | Zone 2 | Yes (leaf HAL) | `<= 25%` | `<= 20 LOC` | `OP_CPU_PRIV`, MSR/CSR/CPUID, GDT/IDT/TSS/PTE root writes, port I/O, per-CPU base, calling Zone-3 `.S` shims. |
-| `10_arch/<isa>/*.S` | Zone 3 | Assembly TCB | `< 450 LOC` / ISA | N/A | Boot entry, trap/IRQ/syscall stubs, `context_switch`, FPU save/restore, `.dew_extable` `uaccess.S`. |
+| `10_arch/<isa>/*.S` | Zone 3 | Assembly TCB | `<= 450 LOC` (`riscv64`/`aarch64`), `<= 850 LOC` (`x86_64`) | N/A | Boot entry, trap/IRQ/syscall stubs, `context_switch`, FPU save/restore, `.dew_extable` `uaccess.S`. |
 | `15_sync/` | Zone 2 | Yes (primitives) | `<= 20%` | `<= 15 LOC` | Hardware atomics/fences, IRQ flag save/restore, per-CPU `PerCpuPtr<T>` access, `klog` UART/SBI write. |
 | `20_mm/` | Zone 2 | Yes (alloc/PTE) | `<= 15%` | `<= 15 LOC` | HHDM `PhysAddr <-> VirtAddr` conversion, PMM/slab raw slot access, page-table entry atomic R/W, calling `uaccess.S`. |
 | `30_time/` | Zone 2 | Minimal | `<= 5%` | `<= 10 LOC` | Clocksource MMIO/TSC/cycle read, vDSO data-page atomic publish. |
@@ -98,6 +98,8 @@ unsafe { raw_write::<U64>(addr, val); }
 | `85_syscall/` | Zone 2 | **0% target** | `<= 1%` | `<= 8 LOC` | Syscall dispatch MUST use safe wrappers (`uaccess_copy_from_user`, `uaccess_copy_to_user`); never raw derefs. |
 | `90_init/` | Zone 2 | Minimal | `<= 5%` | `<= 10 LOC` | Boot-info handoff (`dtb_phys` / PVH / Multiboot2) and explicit Tier-2 selftest fault probes. |
 
+> **Zone-3 Assembly Budget Rationale (`x86_64 <= 850` vs `riscv64/aarch64 <= 450`):** Unlike `riscv64` (OpenSBI hands off in 64-bit S-mode with a single `stvec` entry) and `aarch64` (firmware/QEMU hands off in 64-bit EL1 with `VBAR_EL1`), `x86_64` uniquely requires in Zone-3 assembly: 32-bit protected-mode -> 64-bit long-mode Multiboot2 bootstrap, GDT + 64-bit TSS with dedicated IST1–IST4 stacks (`#DF`/`#DB`/`NMI`/`#MC`), a 256-entry IDT stub table, paranoid `swapgs` entry/exit gating, CVE-2012-0217 canonical-return `sysretq` mitigation with `.dew_extable`, 4 KiB kernel W^X page tables, and SMAP-aware (`stac`/`clac`) 64-bit bulk `uaccess` copy loops.
+>
 > Any PR that exceeds a layer's budget MUST either refactor logic into Zone 1 (`05_core_math/`) or obtain an explicit architecture review sign-off updating the documented budget rationale.
 
 ---

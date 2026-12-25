@@ -5,14 +5,102 @@
 // Zone 2: Audited unsafe static VMA table shell (0 assume, --prove-strict verified).
 
 pub const VMM_MAX_VMAS: U32 = 128u32
-local const VMM_ENTRY_STRIDE: U32 = 32u32   // [start: U64, end: U64, prot: U32, flags: U32, pad: U64]
+local const VMM_ENTRY_STRIDE: U32 = 32u32 // [start: U64, end: U64, prot: U32, flags: U32, pad: U64]
 
 #align(64)
-static mut VMM_SLOTS: [U64; 512] = zeroed   // 128 * 4 U64s = 4096 bytes
+static mut VMM_SLOTS: [U64; 512] = zeroed // 128 * 4 U64s = 4096 bytes
 static mut VMM_COUNT: U32 = zeroed
 
+// Allocate real physical 4 KiB frames from pmm_buddy (on PMM-backed ISAs), zero every frame
+// via kernel supervisor mapping BEFORE exposing it, and map `[start, start + len)`.
+// Refuses to overwrite live PTEs and rolls back all allocated frames atomically on error.
+pub fn vmm_alloc_map_pages(start: U64, len: U64, prot: U32) -> I64 {
+    if !cm_is_page_aligned(start) || !cm_is_page_aligned(len) { return 0i64 - EINVAL; }
+    if !uabi_prot_valid(prot) { return 0i64 - EINVAL; }
+    if !uabi_prot_is_wx_safe(prot) { return 0i64 - EACCES; }
+    if len == 0u64 {
+        prove len == 0u64;
+        return 0i64;
+    }
+    let umax = arch_user_va_max();
+    if !cm_access_ok_strict_u64(start, len, umax) { return 0i64 - EINVAL; }
+    let wbase = arch_user_window_base();
+    let wend = arch_user_window_end();
+    if start < wbase || start >= wend || len > wend - start { return 0i64 - ENOMEM; }
+    let pages = len >> UABI_PAGE_SHIFT;
+    if pages > 512u64 { return 0i64 - ENOMEM; }
+    let use_pmm = arch_uses_pmm_backing();
+    let irq_flags = arch_irq_save();
+    var k = 0u64;
+    while k < pages {
+        invariant k <= pages
+        decreases pages - k
+        let page_va = start + (k << UABI_PAGE_SHIFT);
+        if use_pmm && arch_hw_get_user_phys(page_va) != 0u64 {
+            vmm_unmap_free_pages(start, k << UABI_PAGE_SHIFT);
+            arch_irq_restore(irq_flags);
+            return 0i64 - EEXIST;
+        }
+        let phys = if use_pmm { pmm_alloc_order(0u32) } else { page_va };
+        if use_pmm && phys == PMM_ALLOC_FAIL {
+            vmm_unmap_free_pages(start, k << UABI_PAGE_SHIFT);
+            arch_irq_restore(irq_flags);
+            return 0i64 - ENOMEM;
+        }
+        let zrc = arch_hw_zero_phys_page(phys);
+        if zrc < 0i64 {
+            if use_pmm { let _ = pmm_free_order(phys, 0u32); }
+            vmm_unmap_free_pages(start, k << UABI_PAGE_SHIFT);
+            arch_irq_restore(irq_flags);
+            return zrc;
+        }
+        let rc = arch_hw_map_user_page(page_va, phys, prot);
+        if rc < 0i64 {
+            if use_pmm { let _ = pmm_free_order(phys, 0u32); }
+            vmm_unmap_free_pages(start, k << UABI_PAGE_SHIFT);
+            arch_irq_restore(irq_flags);
+            return rc;
+        }
+        k = k + 1u64;
+    }
+    arch_irq_restore(irq_flags);
+    prove pages <= 512u64;
+    0i64
+}
+
+// Unmap hardware 4 KiB pages in `[start, start + len)` clipped to the active user window
+// (+ INVLPG) and return physical frames to pmm_buddy.
+pub fn vmm_unmap_free_pages(start: U64, len: U64) -> Unit {
+    if len == 0u64 || !cm_is_page_aligned(start) || !cm_is_page_aligned(len) { return; }
+    let umax = arch_user_va_max();
+    if !cm_access_ok_strict_u64(start, len, umax) { return; }
+    let end = start + len;
+    if end <= start { return; }
+    let wbase = arch_user_window_base();
+    let wend = arch_user_window_end();
+    let lo = if start > wbase { start } else { wbase };
+    let hi = if end < wend { end } else { wend };
+    if lo >= hi { return; }
+    let pages = (hi - lo) >> UABI_PAGE_SHIFT;
+    if pages > 512u64 { return; }
+    let use_pmm = arch_uses_pmm_backing();
+    let irq_flags = arch_irq_save();
+    var k = 0u64;
+    while k < pages {
+        invariant k <= pages
+        decreases pages - k
+        let page_va = lo + (k << UABI_PAGE_SHIFT);
+        let old_phys = arch_hw_unmap_user_page(page_va);
+        if use_pmm && old_phys != 0u64 {
+            let _ = pmm_free_order(old_phys, 0u32);
+        }
+        k = k + 1u64;
+    }
+    arch_irq_restore(irq_flags);
+    prove pages <= 512u64;
+}
+
 pub fn vmm_reset() -> Unit {
-    prove VMM_MAX_VMAS == 128u32;
     let irq_flags = arch_irq_save();
     // SAFETY:
     // Validity/Bounds: VMM_COUNT is a live static U32 in .bss.
@@ -22,17 +110,21 @@ pub fn vmm_reset() -> Unit {
     // Proof: Resets count to 0 <= VMM_MAX_VMAS.
     unsafe { raw_write::<U32>(addr_of_mut(VMM_COUNT), 0u32); }
     arch_irq_restore(irq_flags);
+    let after = vmm_count();
+    prove after <= VMM_MAX_VMAS;
 }
 
 pub fn vmm_count() -> U32 {
     returns(c => c <= VMM_MAX_VMAS)
+    let irq_flags = arch_irq_save();
     // SAFETY:
     // Validity/Bounds: VMM_COUNT is a live static U32 in .bss.
     // Alignment: 4-byte aligned.
-    // Aliasing: Caller holds arch_irq_save() / LOCK_RANK_MM_LOCK.
-    // Context: IRQ-off / single-CPU read.
+    // Aliasing: Protected by arch_irq_save() / LOCK_RANK_MM_LOCK.
+    // Context: IRQ-off read.
     // Proof: Clamped to VMM_MAX_VMAS below.
     let raw = unsafe { raw_read::<U32>(addr_of(VMM_COUNT)) };
+    arch_irq_restore(irq_flags);
     if raw > VMM_MAX_VMAS { return VMM_MAX_VMAS; }
     raw
 }
@@ -84,6 +176,32 @@ pub fn vmm_find_vma(addr: U64) -> U32 {
     }
     arch_irq_restore(irq_flags);
     VMM_MAX_VMAS
+}
+
+// Return true iff any active VMA in the AddressSpace overlaps `[start, end)`.
+pub fn vmm_overlaps_any(start: U64, end: U64) -> Bool {
+    if start >= end {
+        prove start >= end;
+        return false;
+    }
+    let irq_flags = arch_irq_save();
+    let cnt = vmm_count();
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt
+        decreases cnt - i
+        if i >= VMM_MAX_VMAS { break; }
+        let s = vmm_slot_read(i, 0u32);
+        let e = vmm_slot_read(i, 1u32);
+        if s < e && cm_ranges_overlap_u64(start, end, s, e) {
+            arch_irq_restore(irq_flags);
+            prove s < e;
+            return true;
+        }
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq_flags);
+    false
 }
 
 // Insert a validated, W^X-safe, non-overlapping VMA `[start, start + len)` into the sorted table.
@@ -160,9 +278,15 @@ pub fn vmm_map_region(start: U64, len: U64, prot: U32, flags: U32) -> I64 {
         // Proof: cnt < VMM_MAX_VMAS => cnt + 1 <= VMM_MAX_VMAS.
         unsafe { raw_write::<U32>(addr_of_mut(VMM_COUNT), cnt + 1u32); }
     }
+    let hrc = vmm_alloc_map_pages(start, len, prot);
+    if hrc < 0i64 {
+        if pos < cnt + 1u32 {
+            vmm_remove_slot(pos, cnt + 1u32);
+        }
+        arch_irq_restore(irq_flags);
+        return hrc;
+    }
     arch_irq_restore(irq_flags);
-    let hrc = arch_hw_map_user_range(start, len, prot);
-    if hrc < 0i64 { return hrc; }
     prove start <= umax;
     i64_from_u64_bits(start)
 }
@@ -237,6 +361,7 @@ local fn vmm_split_slot(idx: U32, cnt: U32, start: U64, end: U64, ve: U64, vattr
 
 // Unmap all VMAs or sub-ranges overlapping `[start, start + len)`.
 // Handles full/superset removal, prefix trim, suffix trim, and strict interior split.
+// Only unmaps and frees the exact VMA-owned intersections (never clobbers non-VMA memory).
 pub fn vmm_unmap_region(start: U64, len: U64) -> I64 {
     if len == 0u64 || (start & UABI_PAGE_MASK) != 0u64 || (len & UABI_PAGE_MASK) != 0u64 {
         return 0i64 - EINVAL;
@@ -259,25 +384,38 @@ pub fn vmm_unmap_region(start: U64, len: U64) -> I64 {
             let vs = vmm_slot_read(i, 0u32);
             let ve = vmm_slot_read(i, 1u32);
             if vs < ve && cm_ranges_overlap_u64(start, end, vs, ve) {
+                let hi_start = if start > vs { start } else { vs };
+                let lo_end = if end < ve { end } else { ve };
                 if start <= vs && end >= ve {
                     // Full or superset removal: shift [i+1..cur_cnt) left
                     let cur_cnt = vmm_count();
                     if i < cur_cnt {
                         vmm_remove_slot(i, cur_cnt);
                     }
+                    if hi_start < lo_end {
+                        vmm_unmap_free_pages(hi_start, lo_end - hi_start);
+                    }
                 } else if start <= vs && end < ve {
                     // Prefix trim: remove [vs, end), keep [end, ve)
                     vmm_slot_write(i, 0u32, end);
+                    if hi_start < lo_end {
+                        vmm_unmap_free_pages(hi_start, lo_end - hi_start);
+                    }
                 } else if start > vs && end >= ve {
                     // Suffix trim: remove [start, ve), keep [vs, start)
                     vmm_slot_write(i, 1u32, start);
+                    if hi_start < lo_end {
+                        vmm_unmap_free_pages(hi_start, lo_end - hi_start);
+                    }
                 } else {
                     // Strict interior split: vs < start && end < ve
                     let cur_cnt = vmm_count();
                     let vattr = vmm_slot_read(i, 2u32);
                     let rc = vmm_split_slot(i, cur_cnt, start, end, ve, vattr);
+                    if rc == 0i64 && hi_start < lo_end {
+                        vmm_unmap_free_pages(hi_start, lo_end - hi_start);
+                    }
                     arch_irq_restore(irq_flags);
-                    if rc == 0i64 { arch_hw_unmap_user_range(start, len); }
                     return rc;
                 }
             }
@@ -285,6 +423,5 @@ pub fn vmm_unmap_region(start: U64, len: U64) -> I64 {
         k = k - 1u32;
     }
     arch_irq_restore(irq_flags);
-    arch_hw_unmap_user_range(start, len);
     0i64
 }

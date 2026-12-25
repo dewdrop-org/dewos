@@ -4,6 +4,50 @@
 // Zone 2: Audited unsafe archive buffer reader (0 assume, --prove-strict verified).
 
 local const INITRAMFS_MAX_ENTRIES: U32 = 32u32
+local const INITRAMFS_MAX_CREATED: U32 = 16u32
+
+#align(64)
+static mut INITRAMFS_CREATED_INOS: [U32; 16] = zeroed
+
+local fn initramfs_record_ino(idx: U32, ino: U32) -> Unit {
+    requires idx < INITRAMFS_MAX_CREATED
+    prove idx < 16u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 16 == INITRAMFS_CREATED_INOS.len; byte offset idx * 4 < 64.
+    // Alignment: 4-byte aligned U32 in #align(64) static array.
+    // Aliasing: Single-CPU early initramfs unpack staging table.
+    // Context: Early init thread context.
+    // Proof: Precondition idx < INITRAMFS_MAX_CREATED (16).
+    unsafe { raw_write::<U32>(addr_of_mut(INITRAMFS_CREATED_INOS) + usize_from_u32(idx * 4u32), ino); }
+}
+
+local fn initramfs_rollback(count: U32) -> Unit {
+    let lim = if count > INITRAMFS_MAX_CREATED { INITRAMFS_MAX_CREATED } else { count };
+    var i = 0u32;
+    while i < lim {
+        invariant i <= lim && lim <= INITRAMFS_MAX_CREATED
+        decreases lim - i
+        prove i < INITRAMFS_MAX_CREATED;
+        // SAFETY:
+        // Validity/Bounds: i < lim <= 16 == INITRAMFS_CREATED_INOS.len.
+        // Alignment: 4-byte aligned U32 in #align(64) static array.
+        // Aliasing: Single-CPU early initramfs unpack rollback.
+        // Context: Early init thread context.
+        // Proof: Loop invariant i < 16.
+        let ino = unsafe { raw_read::<U32>(addr_of(INITRAMFS_CREATED_INOS) + usize_from_u32(i * 4u32)) };
+        if ino != 0u32 {
+            tmpfs_discard_inode(ino);
+        }
+        // SAFETY:
+        // Validity/Bounds: i < lim <= 16 == INITRAMFS_CREATED_INOS.len.
+        // Alignment: 4-byte aligned U32 in #align(64) static array.
+        // Aliasing: Single-CPU early initramfs unpack rollback scrub.
+        // Context: Early init thread context.
+        // Proof: Loop invariant i < 16.
+        unsafe { raw_write::<U32>(addr_of_mut(INITRAMFS_CREATED_INOS) + usize_from_u32(i * 4u32), 0u32); }
+        i = i + 1u32;
+    }
+}
 
 local fn cpio_buf_u8(base: USize, off: U64, len: U64) -> U8 {
     if off >= len { return 0u8; }
@@ -68,6 +112,19 @@ local fn cpio_is_trailer(base: USize, name_off: U64, namesize: U64, len: U64) ->
     true
 }
 
+local fn cpio_name_has_embedded_nul(base: USize, name_off: U64, name_bytes: U32, len: U64) -> Bool {
+    var ni = 0u32;
+    while ni < name_bytes {
+        invariant ni <= name_bytes
+        decreases name_bytes - ni
+        if cpio_buf_u8(base, name_off + u64_from_u32(ni), len) == 0u8 {
+            return true;
+        }
+        ni = ni + 1u32;
+    }
+    false
+}
+
 local fn cpio_copy_file_data(ino: U32, base: USize, data_off: U64, filesize: U64, len: U64) -> I64 {
     let cap_u64 = u64_from_u32(TMPFS_MAX_FILE_BYTES);
     if filesize > cap_u64 { return 0i64 - EFBIG; }
@@ -84,20 +141,34 @@ local fn cpio_copy_file_data(ino: U32, base: USize, data_off: U64, filesize: U64
     0i64
 }
 
-// Unpack a CPIO newc archive in `[base, base + len)` into `tmpfs`.
-// Returns number of regular files unpacked (>= 0) or negative Linux errno (-EINVAL / -EFBIG / -ENOSPC).
+// Unpack a CPIO newc archive in `[base, base + len)` into `tmpfs` atomically.
+// Rolls back ALL created inodes on ANY error (including duplicate filenames or missing TRAILER!!!).
+// Returns number of regular files unpacked (>= 0) or negative Linux errno (-EINVAL / -EEXIST / -EFBIG / -ENOSPC).
 pub fn vfs_initramfs_unpack(base: USize, len: U64) -> I64 {
-    if base == 0usize || len < CPIO_HDR_SIZE { return 0i64 - EINVAL; }
+    let base_u64 = u64_from_usize(base);
+    if base == 0usize || len < CPIO_HDR_SIZE || len > U64_MAX_VAL - base_u64 {
+        return 0i64 - EINVAL;
+    }
     var off = 0u64;
     var files_created = 0u32;
     var step = 0u32;
     while step < INITRAMFS_MAX_ENTRIES {
         invariant step <= INITRAMFS_MAX_ENTRIES
+        invariant files_created <= INITRAMFS_MAX_CREATED
         decreases INITRAMFS_MAX_ENTRIES - step
-        if off >= len { return 0i64 - EINVAL; }
+        if off >= len {
+            initramfs_rollback(files_created);
+            return 0i64 - EINVAL;
+        }
         let avail = len - off;
-        if avail < CPIO_HDR_SIZE { return 0i64 - EINVAL; }
-        if !cpio_magic_ok(base, off, len) { return 0i64 - EINVAL; }
+        if avail < CPIO_HDR_SIZE {
+            initramfs_rollback(files_created);
+            return 0i64 - EINVAL;
+        }
+        if !cpio_magic_ok(base, off, len) {
+            initramfs_rollback(files_created);
+            return 0i64 - EINVAL;
+        }
 
         let mode_u64 = cpio_parse_hex8(base, off + 14u64, len);
         let uid_u64 = cpio_parse_hex8(base, off + 22u64, len);
@@ -106,10 +177,14 @@ pub fn vfs_initramfs_unpack(base: USize, len: U64) -> I64 {
         let namesize = cpio_parse_hex8(base, off + 94u64, len);
         if mode_u64 == U64_MAX_VAL || uid_u64 == U64_MAX_VAL || gid_u64 == U64_MAX_VAL ||
             filesize == U64_MAX_VAL || namesize == U64_MAX_VAL {
+            initramfs_rollback(files_created);
             return 0i64 - EINVAL;
         }
         let span = cm_cpio_entry_span(namesize, filesize, avail);
-        if span == 0u64 { return 0i64 - EINVAL; }
+        if span == 0u64 {
+            initramfs_rollback(files_created);
+            return 0i64 - EINVAL;
+        }
 
         let name_off = off + CPIO_HDR_SIZE;
         if cpio_is_trailer(base, name_off, namesize, len) {
@@ -121,25 +196,67 @@ pub fn vfs_initramfs_unpack(base: USize, len: U64) -> I64 {
         let ftype = u32_from_u64_trunc(mode_u64) & 0xF000u32;
         if ftype == 0x8000u32 {
             if filesize > u64_from_u32(TMPFS_MAX_FILE_BYTES) {
+                initramfs_rollback(files_created);
                 return 0i64 - EFBIG;
             }
+            // Validate filename length, trailing NUL terminator, and absence of embedded NUL bytes
+            if namesize < 2u64 {
+                initramfs_rollback(files_created);
+                return 0i64 - EINVAL;
+            }
+            if namesize > u64_from_u32(TMPFS_MAX_NAME_BYTES) {
+                initramfs_rollback(files_created);
+                return 0i64 - ENAMETOOLONG;
+            }
+            let name_bytes = u32_from_u64_trunc(namesize - 1u64);
+            if cpio_buf_u8(base, name_off + u64_from_u32(name_bytes), len) != 0u8 {
+                initramfs_rollback(files_created);
+                return 0i64 - EINVAL;
+            }
+            if cpio_name_has_embedded_nul(base, name_off, name_bytes, len) {
+                initramfs_rollback(files_created);
+                return 0i64 - EINVAL;
+            }
+            // Reject duplicate filenames with -EEXIST (triggers full archive rollback)
+            if tmpfs_lookup_name(base + usize_from_u64(name_off), name_bytes) >= 0i64 {
+                initramfs_rollback(files_created);
+                return 0i64 - EEXIST;
+            }
+            if files_created >= INITRAMFS_MAX_CREATED {
+                initramfs_rollback(files_created);
+                return 0i64 - ENOSPC;
+            }
             let ino_i64 = tmpfs_create_file(u32_from_u64_trunc(mode_u64) & 0xFFFu32, u32_from_u64_trunc(uid_u64), u32_from_u64_trunc(gid_u64));
-            if ino_i64 < 0i64 { return ino_i64; }
+            if ino_i64 < 0i64 {
+                initramfs_rollback(files_created);
+                return ino_i64;
+            }
             let ino_u32 = u32_from_u64_trunc(u64_from_i64_bits(ino_i64));
-            if namesize > 1u64 && namesize <= u64_from_u32(TMPFS_MAX_NAME_BYTES) {
-                let _ = tmpfs_set_name(ino_u32, base + usize_from_u64(name_off), u32_from_u64_trunc(namesize - 1u64));
+            if files_created < INITRAMFS_MAX_CREATED {
+                initramfs_record_ino(files_created, ino_u32);
+                files_created = files_created + 1u32;
+            }
+
+            let nrc = tmpfs_set_name(ino_u32, base + usize_from_u64(name_off), name_bytes);
+            if nrc < 0i64 {
+                initramfs_rollback(files_created);
+                return nrc;
             }
             let data_off = cm_cpio_align4(CPIO_HDR_SIZE + namesize);
             if data_off > avail || filesize > avail - data_off {
+                initramfs_rollback(files_created);
                 return 0i64 - EINVAL;
             }
             let cpres = cpio_copy_file_data(ino_u32, base, off + data_off, filesize, len);
-            if cpres < 0i64 { return cpres; }
-            files_created = files_created + 1u32;
+            if cpres < 0i64 {
+                initramfs_rollback(files_created);
+                return cpres;
+            }
         }
 
         off = off + span;
         step = step + 1u32;
     }
+    initramfs_rollback(files_created);
     0i64 - EINVAL
 }

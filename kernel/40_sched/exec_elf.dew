@@ -1,13 +1,25 @@
 // Layer 40 — Stage 3 ELF64 Binary Validator, PT_LOAD Loader & Linux Initial Stack (`execve`).
 // Validates untrusted ELF64 images in memory using Layer 00 `elf_abi.dew`
 // (overflow-free `uabi_elf64_ehdr_valid`, `uabi_elf64_load_phdr_valid`, `uabi_elf64_load_align_valid`)
-// in a strict two-pass load: Pass 1 validates ALL PT_LOAD phdrs, W^X flags, alignment, and
-// executable `e_entry` containment before Pass 2 maps VMAs, zeroes page spans (`.bss`),
-// and copies `p_filesz` bytes across the `.dew_extable`-protected `uaccess_*` boundary.
+// in a strict two-pass load:
+//   Pass 1: rejects ET_DYN (ET_EXEC only), enforces va_start >= USER_VA_MIN, validates ALL
+//     PT_LOAD phdrs, W^X flags, alignment, pairwise page-aligned segment disjointness, and
+//     executable `e_entry` containment inside `p_filesz`, while computing `max_va_end`.
+//   Pass 2: maps VMAs, zeroes page spans (`.bss`), copies `p_filesz` across `.dew_extable`
+//     `uaccess_*`, locks down W^X permissions, and rolls back ALL previously mapped segments
+//     via `vmm_unmap_region` on ANY error.
 // Zone 2: Audited unsafe ELF buffer reader & stack frame builder (0 assume, --prove-strict verified).
+
+local const ELF_MAX_SEG_BYTES: U64 = 512u64 * UABI_PAGE_SIZE
 
 #align(8)
 static mut ELF_INIT_STACK_FRAME: [U64; 10] = zeroed
+#align(8)
+static mut ELF_LOAD_STARTS: [U64; 64] = zeroed
+#align(8)
+static mut ELF_LOAD_ENDS: [U64; 64] = zeroed
+#align(8)
+static mut ELF_LAST_MAX_VA: U64 = zeroed
 
 local fn elf_read_u8(base: USize, off: U64, file_len: U64) -> U8 {
     if off >= file_len { return 0u8; }
@@ -48,6 +60,124 @@ local fn elf_read_u64_le(base: USize, off: U64, file_len: U64) -> U64 {
     lo | (hi << 32u64)
 }
 
+local fn elf_seg_start_read(idx: U32) -> U64 {
+    requires idx < ELF64_MAX_PHDRS
+    prove idx < 64u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 64 == ELF_LOAD_STARTS.len; byte offset idx * 8 < 512.
+    // Alignment: 8-byte aligned U64 in #align(8) static array.
+    // Aliasing: Single-CPU execve loader scratch table.
+    // Context: Thread context during execve.
+    // Proof: Precondition idx < ELF64_MAX_PHDRS (64).
+    unsafe { raw_read::<U64>(addr_of(ELF_LOAD_STARTS) + usize_from_u32(idx * 8u32)) }
+}
+
+local fn elf_seg_end_read(idx: U32) -> U64 {
+    requires idx < ELF64_MAX_PHDRS
+    prove idx < 64u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 64 == ELF_LOAD_ENDS.len; byte offset idx * 8 < 512.
+    // Alignment: 8-byte aligned U64 in #align(8) static array.
+    // Aliasing: Single-CPU execve loader scratch table.
+    // Context: Thread context during execve.
+    // Proof: Precondition idx < ELF64_MAX_PHDRS (64).
+    unsafe { raw_read::<U64>(addr_of(ELF_LOAD_ENDS) + usize_from_u32(idx * 8u32)) }
+}
+
+local fn elf_seg_record(idx: U32, va_start: U64, va_end: U64) -> Unit {
+    requires idx < ELF64_MAX_PHDRS
+    prove idx < 64u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 64 == ELF_LOAD_STARTS.len == ELF_LOAD_ENDS.len.
+    // Alignment: 8-byte aligned U64s in #align(8) static arrays.
+    // Aliasing: Single-CPU execve loader scratch table.
+    // Context: Thread context during execve.
+    // Proof: Precondition idx < ELF64_MAX_PHDRS (64).
+    unsafe {
+        raw_write::<U64>(addr_of_mut(ELF_LOAD_STARTS) + usize_from_u32(idx * 8u32), va_start);
+        raw_write::<U64>(addr_of_mut(ELF_LOAD_ENDS) + usize_from_u32(idx * 8u32), va_end);
+    }
+}
+
+local fn elf_seg_overlaps_prev(load_count: U32, va_start: U64, va_end: U64) -> Bool {
+    requires load_count <= ELF64_MAX_PHDRS && va_start <= va_end
+    var prev = 0u32;
+    while prev < load_count {
+        invariant prev <= load_count && load_count <= ELF64_MAX_PHDRS
+        decreases load_count - prev
+        prove prev < ELF64_MAX_PHDRS;
+        let ps = elf_seg_start_read(prev);
+        let pe = elf_seg_end_read(prev);
+        if ps <= pe && cm_ranges_overlap_u64(va_start, va_end, ps, pe) {
+            return true;
+        }
+        prev = prev + 1u32;
+    }
+    false
+}
+
+local fn elf_rollback_mapped(mapped_count: U32) -> Unit {
+    let lim = if mapped_count > ELF64_MAX_PHDRS { ELF64_MAX_PHDRS } else { mapped_count };
+    var k = 0u32;
+    while k < lim {
+        invariant k <= lim && lim <= ELF64_MAX_PHDRS
+        decreases lim - k
+        let s = elf_seg_start_read(k);
+        let e = elf_seg_end_read(k);
+        if e > s {
+            let _ = vmm_unmap_region(s, e - s);
+        }
+        k = k + 1u32;
+    }
+}
+
+// Return highest page-aligned virtual address end of the most recently loaded ELF64 image.
+pub fn elf_last_loaded_max_va() -> U64 {
+    let umax = arch_user_va_max();
+    // SAFETY:
+    // Validity/Bounds: ELF_LAST_MAX_VA is a live static U64 in .bss.
+    // Alignment: 8-byte aligned #align(8) U64.
+    // Aliasing: Single-CPU execve metadata read after elf_load_validate_and_map.
+    // Context: Thread context.
+    // Proof: Written only after full ELF load success; validated page-aligned and <= arch_user_va_max().
+    let v = unsafe { raw_read::<U64>(addr_of(ELF_LAST_MAX_VA)) };
+    if (v & UABI_PAGE_MASK) != 0u64 { return 0u64; }
+    if v > umax { return 0u64; }
+    prove v <= umax;
+    v
+}
+
+// Scrub ELF loader scratch arrays and initial stack staging buffer (called after selftests).
+pub fn elf_scrub_scratch() -> Unit {
+    var i = 0u32;
+    while i < 10u32 {
+        invariant i <= 10u32
+        decreases 10u32 - i
+        // SAFETY:
+        // Validity/Bounds: i < 10 == ELF_INIT_STACK_FRAME.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Post-selftest boot scrub before userspace entry.
+        // Context: Thread context.
+        // Proof: Loop invariant i < 10.
+        unsafe { raw_write::<U64>(addr_of_mut(ELF_INIT_STACK_FRAME) + usize_from_u32(i * 8u32), 0u64); }
+        i = i + 1u32;
+    }
+    var s = 0u32;
+    while s < ELF64_MAX_PHDRS {
+        invariant s <= ELF64_MAX_PHDRS
+        decreases ELF64_MAX_PHDRS - s
+        elf_seg_record(s, 0u64, 0u64);
+        s = s + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: ELF_LAST_MAX_VA is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Post-selftest boot scrub.
+    // Context: Thread context.
+    // Proof: Resets last loaded max VA to 0.
+    unsafe { raw_write::<U64>(addr_of_mut(ELF_LAST_MAX_VA), 0u64); }
+}
+
 // Convert ELF p_flags (PF_R/W/X) to Linux PROT_* mask, rejecting W^X (PF_W | PF_X).
 pub fn elf_pflags_to_prot(p_flags: U32) -> U32 {
     returns(prot => prot <= 8u32)
@@ -66,9 +196,11 @@ pub fn elf_pflags_to_prot(p_flags: U32) -> U32 {
 
 // Validate an ELF64 image in kernel memory (Pass 1), map its PT_LOAD segments, zero
 // each mapped page span (including `.bss`), and copy `p_filesz` bytes into userspace (Pass 2).
+// Rolls back ALL mapped segments on any Pass-2 error.
 // Returns entry point `e_entry` (>= USER_VA_MIN) on success or negative Linux errno.
 pub fn elf_load_validate_and_map(img_base: USize, file_len: U64) -> I64 {
-    if img_base == 0usize || (img_base & 7usize) != 0usize || file_len < ELF64_EHDR_SIZE {
+    let img_u64 = u64_from_usize(img_base);
+    if img_base == 0usize || (img_base & 7usize) != 0usize || file_len < ELF64_EHDR_SIZE || file_len > U64_MAX_VAL - img_u64 {
         return 0i64 - ENOEXEC;
     }
     // Check ELF magic: 0x7F 'E' 'L' 'F', class=2 (64-bit), data=1 (LE), version=1
@@ -82,16 +214,68 @@ pub fn elf_load_validate_and_map(img_base: USize, file_len: U64) -> I64 {
 
     // SAFETY:
     // Validity/Bounds: file_len >= ELF64_EHDR_SIZE (64 == sizeof::<Elf64Ehdr>()) checked above.
-    // Alignment: (img_base & 7) == 0 guarantees 8-byte alignment for all #repr(C) Elf64Ehdr fields.
+    // Alignment: (img_base & 7) == 0 guarantees 8-byte alignment for e_type field.
     // Aliasing: Immutable read-only ELF64 image buffer in kernel memory.
     // Context: Thread context during execve.
-    // Proof: Compiler-verified typed field offsets via raw_read_field::<Elf64Ehdr>.
+    // Proof: Compiler-verified typed field offset via raw_read_field::<Elf64Ehdr>.
     let e_type = u32_from_u16(unsafe { raw_read_field::<Elf64Ehdr>(img_base, "e_type") });
+    // SAFETY:
+    // Validity/Bounds: file_len >= 64 == sizeof::<Elf64Ehdr>() checked above.
+    // Alignment: (img_base & 7) == 0 guarantees 2-byte alignment for e_machine.
+    // Aliasing: Immutable read-only ELF64 image buffer.
+    // Context: Thread context during execve.
+    // Proof: Typed field offset in Elf64Ehdr.
     let e_machine = u32_from_u16(unsafe { raw_read_field::<Elf64Ehdr>(img_base, "e_machine") });
+    // SAFETY:
+    // Validity/Bounds: file_len >= 64 == sizeof::<Elf64Ehdr>() checked above.
+    // Alignment: (img_base & 7) == 0 guarantees 8-byte alignment for e_entry.
+    // Aliasing: Immutable read-only ELF64 image buffer.
+    // Context: Thread context during execve.
+    // Proof: Typed field offset in Elf64Ehdr.
     let e_entry = unsafe { raw_read_field::<Elf64Ehdr>(img_base, "e_entry") };
+    // SAFETY:
+    // Validity/Bounds: file_len >= 64 == sizeof::<Elf64Ehdr>() checked above.
+    // Alignment: (img_base & 7) == 0 guarantees 8-byte alignment for e_phoff.
+    // Aliasing: Immutable read-only ELF64 image buffer.
+    // Context: Thread context during execve.
+    // Proof: Typed field offset in Elf64Ehdr.
     let e_phoff = unsafe { raw_read_field::<Elf64Ehdr>(img_base, "e_phoff") };
+    // SAFETY:
+    // Validity/Bounds: file_len >= 64 == sizeof::<Elf64Ehdr>() checked above.
+    // Alignment: (img_base & 7) == 0 guarantees 4-byte alignment for e_version.
+    // Aliasing: Immutable read-only ELF64 image buffer.
+    // Context: Thread context during execve.
+    // Proof: Typed field offset in Elf64Ehdr.
+    let e_version = unsafe { raw_read_field::<Elf64Ehdr>(img_base, "e_version") };
+    // SAFETY:
+    // Validity/Bounds: file_len >= 64 == sizeof::<Elf64Ehdr>() checked above.
+    // Alignment: (img_base & 7) == 0 guarantees 2-byte alignment for e_ehsize.
+    // Aliasing: Immutable read-only ELF64 image buffer.
+    // Context: Thread context during execve.
+    // Proof: Typed field offset in Elf64Ehdr.
+    let e_ehsize = u32_from_u16(unsafe { raw_read_field::<Elf64Ehdr>(img_base, "e_ehsize") });
+    // SAFETY:
+    // Validity/Bounds: file_len >= 64 == sizeof::<Elf64Ehdr>() checked above.
+    // Alignment: (img_base & 7) == 0 guarantees 2-byte alignment for e_phentsize.
+    // Aliasing: Immutable read-only ELF64 image buffer.
+    // Context: Thread context during execve.
+    // Proof: Typed field offset in Elf64Ehdr.
     let e_phentsize = u32_from_u16(unsafe { raw_read_field::<Elf64Ehdr>(img_base, "e_phentsize") });
+    // SAFETY:
+    // Validity/Bounds: file_len >= 64 == sizeof::<Elf64Ehdr>() checked above.
+    // Alignment: (img_base & 7) == 0 guarantees 2-byte alignment for e_phnum.
+    // Aliasing: Immutable read-only ELF64 image buffer.
+    // Context: Thread context during execve.
+    // Proof: Typed field offset in Elf64Ehdr.
     let e_phnum = u32_from_u16(unsafe { raw_read_field::<Elf64Ehdr>(img_base, "e_phnum") });
+
+    // Reject ET_DYN (PIE relocation not implemented) — only static ET_EXEC (2) allowed
+    if e_type != ET_EXEC {
+        return 0i64 - ENOEXEC;
+    }
+    if !uabi_elf64_ehdr_fields_valid(e_version, e_ehsize) {
+        return 0i64 - ENOEXEC;
+    }
 
     let type_mach = (e_type << 16u32) | e_machine;
     let phent_num = (e_phentsize << 16u32) | e_phnum;
@@ -103,10 +287,12 @@ pub fn elf_load_validate_and_map(img_base: USize, file_len: U64) -> I64 {
         return 0i64 - ENOEXEC;
     }
 
-    // Pass 1: Validate ALL PT_LOAD headers, W^X flags, alignment, and verify e_entry lies in a PF_X PT_LOAD
+    // Pass 1: Validate ALL PT_LOAD headers, W^X flags, alignment, USER_VA_MIN bound,
+    // pairwise page-aligned disjointness, and e_entry inside initialized executable p_filesz.
     let count = if e_phnum > ELF64_MAX_PHDRS { ELF64_MAX_PHDRS } else { e_phnum };
     var idx = 0u32;
     var load_count = 0u32;
+    var max_va_end = 0u64;
     var entry_in_exec = false;
     while idx < count {
         invariant idx <= count
@@ -123,6 +309,9 @@ pub fn elf_load_validate_and_map(img_base: USize, file_len: U64) -> I64 {
         let p_memsz = elf_read_u64_le(img_base, ph_off + 40u64, file_len);
         let p_align = elf_read_u64_le(img_base, ph_off + 48u64, file_len);
 
+        if p_type == PT_LOAD && p_memsz == 0u64 && p_filesz > 0u64 {
+            return 0i64 - ENOEXEC;
+        }
         if p_type == PT_LOAD && p_memsz > 0u64 {
             if !uabi_elf64_load_phdr_valid(p_offset, p_vaddr, p_filesz, p_memsz, file_len, umax) {
                 return 0i64 - ENOEXEC;
@@ -132,12 +321,22 @@ pub fn elf_load_validate_and_map(img_base: USize, file_len: U64) -> I64 {
             }
             let prot = elf_pflags_to_prot(p_flags);
             if prot > 7u32 { return 0i64 - EACCES; }
+            if prot == PROT_NONE && p_filesz > 0u64 { return 0i64 - EACCES; }
             let va_start = cm_page_align_down(p_vaddr);
             let va_end = cm_page_align_up(p_vaddr + p_memsz);
-            if va_end == U64_MAX_VAL || va_end <= va_start || va_end > umax {
+            if va_start < USER_VA_MIN || va_end == U64_MAX_VAL || va_end <= va_start || va_end > umax {
                 return 0i64 - ENOEXEC;
             }
-            if (p_flags & PF_X) != 0u32 && e_entry >= p_vaddr && e_entry - p_vaddr < p_memsz {
+            if va_end - va_start > ELF_MAX_SEG_BYTES {
+                return 0i64 - ENOMEM;
+            }
+            if load_count >= ELF64_MAX_PHDRS { return 0i64 - ENOEXEC; }
+            if elf_seg_overlaps_prev(load_count, va_start, va_end) {
+                return 0i64 - EINVAL;
+            }
+            elf_seg_record(load_count, va_start, va_end);
+            if va_end > max_va_end { max_va_end = va_end; }
+            if (p_flags & PF_X) != 0u32 && e_entry >= p_vaddr && e_entry - p_vaddr < p_filesz {
                 entry_in_exec = true;
             }
             load_count = load_count + 1u32;
@@ -149,8 +348,10 @@ pub fn elf_load_validate_and_map(img_base: USize, file_len: U64) -> I64 {
         return 0i64 - ENOEXEC;
     }
 
-    // Pass 2: All program headers validated — map VMAs, zero page spans (.bss), and copy p_filesz
+    // Pass 2: All program headers validated — map VMAs, zero page spans (.bss), copy p_filesz,
+    // and lock down W^X permissions. Any error rolls back ALL mapped segments cleanly.
     idx = 0u32;
+    var mapped_count = 0u32;
     while idx < count {
         invariant idx <= count
         decreases count - idx
@@ -168,28 +369,57 @@ pub fn elf_load_validate_and_map(img_base: USize, file_len: U64) -> I64 {
             let va_end = cm_page_align_up(p_vaddr + p_memsz);
             let seg_len = va_end - va_start;
             let mres = vmm_map_region(va_start, seg_len, prot, MAP_PRIVATE | MAP_ANONYMOUS);
-            if mres < 0i64 { return mres; }
-            // Temporarily enable RW (NX) while kernel populates RO/RX segments under CR0.WP=1,
-            // then lock down final hardware W^X permissions (RX read-only, or RW non-exec).
-            let needs_ro_lock = (prot & PROT_WRITE) == 0u32;
-            if needs_ro_lock {
-                let wrc = arch_hw_map_user_range(va_start, seg_len, PROT_READ | PROT_WRITE);
-                if wrc < 0i64 { return wrc; }
+            if mres < 0i64 {
+                elf_rollback_mapped(mapped_count);
+                return mres;
             }
-            let zrc = uaccess_zero_user(va_start, seg_len);
-            if zrc < 0i64 { return zrc; }
-            if p_filesz > 0u64 {
-                let cprc = uaccess_copy_to_user(p_vaddr, img_base + usize_from_u64(p_offset), p_filesz);
-                if cprc < 0i64 { return cprc; }
+            if mapped_count < load_count {
+                mapped_count = mapped_count + 1u32;
             }
-            if needs_ro_lock {
-                let lrc = arch_hw_map_user_range(va_start, seg_len, prot);
-                if lrc < 0i64 { return lrc; }
+            if prot != PROT_NONE {
+                // Temporarily enable RW (NX) while kernel populates RO/RX segments under CR0.WP=1,
+                // then lock down final hardware W^X permissions on the same PMM frames.
+                let needs_ro_lock = (prot & PROT_WRITE) == 0u32;
+                if needs_ro_lock {
+                    let wrc = arch_hw_protect_user_range(va_start, seg_len, PROT_READ | PROT_WRITE);
+                    if wrc < 0i64 {
+                        elf_rollback_mapped(mapped_count);
+                        return wrc;
+                    }
+                }
+                if !arch_uses_pmm_backing() {
+                    let zrc = uaccess_zero_user(va_start, seg_len);
+                    if zrc < 0i64 {
+                        elf_rollback_mapped(mapped_count);
+                        return zrc;
+                    }
+                }
+                if p_filesz > 0u64 {
+                    let cprc = uaccess_copy_to_user(p_vaddr, img_base + usize_from_u64(p_offset), p_filesz);
+                    if cprc < 0i64 {
+                        elf_rollback_mapped(mapped_count);
+                        return cprc;
+                    }
+                }
+                if needs_ro_lock {
+                    let lrc = arch_hw_protect_user_range(va_start, seg_len, prot);
+                    if lrc < 0i64 {
+                        elf_rollback_mapped(mapped_count);
+                        return lrc;
+                    }
+                }
             }
         }
         idx = idx + 1u32;
     }
 
+    // SAFETY:
+    // Validity/Bounds: ELF_LAST_MAX_VA is a live static U64 in .bss.
+    // Alignment: 8-byte aligned #align(8) U64.
+    // Aliasing: Single-CPU execve completion write.
+    // Context: Thread context.
+    // Proof: max_va_end computed from validated PT_LOAD segments <= umax.
+    unsafe { raw_write::<U64>(addr_of_mut(ELF_LAST_MAX_VA), max_va_end); }
     prove e_entry >= USER_VA_MIN && e_entry < umax;
     i64_from_u64_bits(e_entry)
 }

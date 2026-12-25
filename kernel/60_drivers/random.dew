@@ -162,23 +162,61 @@ local fn chacha_core_rounds_locked() -> Unit {
     chacha_work_write(15u32, s15 + i15);
 }
 
-// Generate one keystream block and advance 32-bit block counter; automatically rekeys
-// words 4..11 and resets counter to 0 on 32-bit counter wraparound (caller holds arch_irq_save).
-local fn chacha_generate_block_locked() -> Unit {
+// Wipe CHACHA_WORK_STATE (caller holds arch_irq_save). Returns count of wiped words (16).
+local fn chacha_wipe_work_locked() -> U32 {
+    returns(wiped => wiped == CHACHA_WORDS)
+    var z = 0u32;
+    while z < CHACHA_WORDS {
+        invariant z <= CHACHA_WORDS
+        decreases CHACHA_WORDS - z
+        chacha_work_write(z, 0u32);
+        z = z + 1u32;
+    }
+    z
+}
+
+// Fast-key-erasure ratchet: generate a fresh internal block, overwrite words 4..11 (256-bit key),
+// reset counter to 0, and wipe CHACHA_WORK_STATE (caller holds arch_irq_save).
+local fn chacha_fast_rekey_and_wipe_locked() -> U32 {
+    returns(wiped => wiped == CHACHA_WORDS)
     chacha_core_rounds_locked();
-    let next_ctr = chacha_init_read(12u32) + 1u32;
-    if next_ctr == 0u32 {
+    var k = 0u32;
+    while k < 8u32 {
+        invariant k <= 8u32
+        decreases 8u32 - k
+        chacha_init_write(4u32 + k, chacha_work_read(k));
+        k = k + 1u32;
+    }
+    chacha_init_write(12u32, 0u32);
+    chacha_wipe_work_locked()
+}
+
+// Generate one keystream block into CHACHA_WORK_STATE and advance 32-bit block counter.
+// On counter wrap (counter == 0xFFFF_FFFF), generates a DEDICATED internal rekey block
+// (copying work[0..7] into init[4..11] and resetting counter to 0), then generates a FRESH
+// output block so rekey material is NEVER exposed to callers (caller holds arch_irq_save).
+// Returns the updated non-zero block counter (>= 1).
+local fn chacha_generate_block_locked() -> U32 {
+    returns(ctr => ctr >= 1u32)
+    let cur_ctr = chacha_init_read(12u32);
+    if cur_ctr == 0xFFFF_FFFFu32 {
+        chacha_core_rounds_locked();
         var k = 0u32;
         while k < 8u32 {
             invariant k <= 8u32
             decreases 8u32 - k
-            chacha_init_write(4u32 + k, chacha_work_read(8u32 + k));
+            chacha_init_write(4u32 + k, chacha_work_read(k));
             k = k + 1u32;
         }
         chacha_init_write(12u32, 0u32);
-    } else {
-        chacha_init_write(12u32, next_ctr);
+        chacha_core_rounds_locked();
+        chacha_init_write(12u32, 1u32);
+        return 1u32;
     }
+    chacha_core_rounds_locked();
+    let next_ctr = cur_ctr + 1u32;
+    chacha_init_write(12u32, next_ctr);
+    next_ctr
 }
 
 // Returns true iff all 12 seed words (key + counter + nonce, 0xFFF) have been seeded.
@@ -213,6 +251,12 @@ pub fn drv_random_seed_word(word_idx: U32, val: U32) -> I64 {
     // Context: CSPRNG seeding with IRQs disabled.
     // Proof: word_idx < 12 => (1 << word_idx) sets bit inside 0xFFF.
     let cur_mask = unsafe { raw_read::<U32>(addr_of(CHACHA_SEED_MASK)) };
+    // SAFETY:
+    // Validity/Bounds: CHACHA_SEED_MASK is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 store.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_CRNG).
+    // Context: CSPRNG seeding with IRQs disabled.
+    // Proof: word_idx < 12 => updated mask stays within 12-bit 0xFFF domain.
     unsafe { raw_write::<U32>(addr_of_mut(CHACHA_SEED_MASK), cur_mask | (1u32 << word_idx)); }
     arch_irq_restore(irq_flags);
     prove word_idx < 12u32;
@@ -220,35 +264,21 @@ pub fn drv_random_seed_word(word_idx: U32, val: U32) -> I64 {
 }
 
 // Execute 20 ChaCha20 rounds (10 double-rounds) + feedforward, and increment block counter.
+// Preserves exact RFC 8439 §2.3.2 deterministic selftest output readable via drv_random_block_word().
 pub fn drv_random_generate_block() -> Unit {
     let irq_flags = arch_irq_save();
-    chacha_generate_block_locked();
-    let w0 = u64_from_u32(chacha_work_read(0u32));
+    let next_ctr = chacha_generate_block_locked();
     arch_irq_restore(irq_flags);
-    prove w0 <= 0xFFFF_FFFFu64;
+    prove next_ctr >= 1u32;
 }
 
 // ChaCha20 fast-key-erasure ratchet: rekeys words 4..11 from fresh keystream, resets counter to 0,
 // and wipes work state so prior keystream/seed material cannot be recovered.
 pub fn drv_random_ratchet() -> Unit {
     let irq_flags = arch_irq_save();
-    chacha_core_rounds_locked();
-    var k = 0u32;
-    while k < 8u32 {
-        invariant k <= 8u32
-        decreases 8u32 - k
-        chacha_init_write(4u32 + k, chacha_work_read(k));
-        k = k + 1u32;
-    }
-    chacha_init_write(12u32, 0u32);
-    var z = 0u32;
-    while z < CHACHA_WORDS {
-        invariant z <= CHACHA_WORDS
-        decreases CHACHA_WORDS - z
-        chacha_work_write(z, 0u32);
-        z = z + 1u32;
-    }
+    let wiped = chacha_fast_rekey_and_wipe_locked();
     arch_irq_restore(irq_flags);
+    prove wiped == CHACHA_WORDS;
 }
 
 // Read word `idx` (0..15) of the most recently generated 64-byte ChaCha20 keystream block.
@@ -261,41 +291,79 @@ pub fn drv_random_block_word(idx: U32) -> U32 {
     w
 }
 
-// Convenience 64-bit CSPRNG draw (generates a fresh block and combines words 0..1 under IRQ lock).
+// Convenience 64-bit CSPRNG draw: requires seeded state, applies fast-key-erasure,
+// and wipes CHACHA_WORK_STATE before returning. Returns 0 if unseeded.
 pub fn drv_random_u64() -> U64 {
+    if !drv_random_is_seeded() {
+        return 0u64;
+    }
     let irq_flags = arch_irq_save();
-    chacha_generate_block_locked();
+    let next_ctr = chacha_generate_block_locked();
     let lo = u64_from_u32(chacha_work_read(0u32));
     let hi = u64_from_u32(chacha_work_read(1u32));
+    let wiped = chacha_fast_rekey_and_wipe_locked();
     arch_irq_restore(irq_flags);
-    prove lo <= 0xFFFF_FFFFu64;
+    prove next_ctr >= 1u32 && wiped == CHACHA_WORDS;
     lo | (hi << 32u64)
 }
 
-// Fill up to 64 bytes into 4-byte-aligned kernel buffer `dst` under a single IRQ lock.
-pub fn drv_random_fill_block(dst: USize, len: U32) -> U32 {
-    returns(n => n <= 64u32)
-    if dst == 0usize || len == 0u32 { return 0u32; }
-    let n = if len > 64u32 { 64u32 } else { len };
-    let words = (n + 3u32) >> 2u32;
-    let irq_flags = arch_irq_save();
-    chacha_generate_block_locked();
-    var w_idx = 0u32;
-    while w_idx < words {
-        invariant w_idx <= words && words <= 16u32
-        decreases words - w_idx
+local fn chacha_copy_bytes_locked(dst: USize, start: U32, n: U32) -> Unit {
+    requires start <= n && n <= 64u32
+    var off = start;
+    while off < n {
+        invariant off <= n && n <= 64u32
+        decreases n - off
+        let w_idx = off >> 2u32;
+        if w_idx >= CHACHA_WORDS { break; }
+        let shift = (off & 3u32) * 8u32;
+        prove w_idx < CHACHA_WORDS && off < n;
         let w = chacha_work_read(w_idx);
-        prove w_idx < 16u32;
+        let b = u8_from_u32_trunc(w >> shift);
         // SAFETY:
-        // Validity/Bounds: Caller provides 64-byte scratch buffer at `dst`; w_idx < 16 => w_idx * 4 + 4 <= 64.
-        // Alignment: 4-byte aligned U32 store into #align(64) scratch buffer.
-        // Aliasing: Exclusive single-CPU syscall scratch buffer under arch_irq_save().
-        // Context: IRQ-off CSPRNG fill.
-        // Proof: w_idx < words <= 16 proved above.
-        unsafe { raw_write::<U32>(dst + usize_from_u32(w_idx * 4u32), w); }
-        w_idx = w_idx + 1u32;
+        // Validity/Bounds: Caller provides >= n bytes at dst; off < n <= 64 (zero OOB tail write).
+        // Alignment: U8 has alignment 1; any byte address is aligned.
+        // Aliasing: Exclusive kernel scratch buffer under arch_irq_save() (LOCK_RANK_CRNG).
+        // Context: IRQ-off CSPRNG byte fill.
+        // Proof: off < n <= 64 proved above.
+        unsafe { raw_write::<U8>(dst + usize_from_u32(off), b); }
+        off = off + 1u32;
     }
+}
+
+// Fill EXACTLY `min(len, 64)` bytes into kernel buffer `dst` under a single IRQ lock.
+// Requires seeded state (-EAGAIN if unseeded), performs zero out-of-bounds tail writes,
+// applies fast-key-erasure ratcheting, and wipes CHACHA_WORK_STATE before returning.
+pub fn drv_random_fill_block(dst: USize, len: U32) -> I64 {
+    if !drv_random_is_seeded() { return 0i64 - EAGAIN; }
+    if dst == 0usize { return 0i64 - EFAULT; }
+    if len == 0u32 { return 0i64; }
+    let n = if len > 64u32 { 64u32 } else { len };
+    let irq_flags = arch_irq_save();
+    let _ = chacha_generate_block_locked();
+    var tail_start = 0u32;
+    if (dst & 3usize) == 0usize {
+        let full_words = n >> 2u32;
+        var w_idx = 0u32;
+        while w_idx < full_words {
+            invariant w_idx <= full_words && full_words <= CHACHA_WORDS
+            decreases full_words - w_idx
+            prove w_idx < CHACHA_WORDS;
+            let w = chacha_work_read(w_idx);
+            // SAFETY:
+            // Validity/Bounds: Caller provides >= n bytes at dst; w_idx < (n >> 2) => w_idx * 4 + 4 <= n <= 64.
+            // Alignment: (dst & 3) == 0 and w_idx * 4 is a multiple of 4 => 4-byte aligned U32 store.
+            // Aliasing: Exclusive kernel scratch buffer under arch_irq_save() (LOCK_RANK_CRNG).
+            // Context: IRQ-off CSPRNG bulk fill.
+            // Proof: w_idx < full_words <= 16 proved above.
+            unsafe { raw_write::<U32>(dst + usize_from_u32(w_idx * 4u32), w); }
+            w_idx = w_idx + 1u32;
+        }
+        tail_start = full_words * 4u32;
+    }
+    let clean_start = if tail_start > n { n } else { tail_start };
+    chacha_copy_bytes_locked(dst, clean_start, n);
+    let _ = chacha_fast_rekey_and_wipe_locked();
     arch_irq_restore(irq_flags);
     prove n <= 64u32;
-    n
+    i64_from_u64_bits(u64_from_u32(n))
 }

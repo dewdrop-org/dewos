@@ -1,9 +1,12 @@
 // Layer 40 — Stage 3 Linux Futex Subsystem (WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET).
 // Built on Layer 05 `futex_model.dew` (4-byte alignment, bucket < 64, bitset intersection).
+// All queue operations are IRQ-safe (`arch_irq_save`/`arch_irq_restore`), validate user
+// addresses via `cm_access_ok_strict_u64`, verify PID generation on wake, and support
+// `futex_cancel_task` on reap.
 // Zone 2: Audited unsafe static waiter table shell (0 assume, --prove-strict verified).
 
 pub const FUTEX_MAX_WAITERS: U32 = 64u32
-local const FUTEX_WORDS: U32 = 4u32 // [uaddr, bitset_and_bucket, task_slot, active]
+local const FUTEX_WORDS: U32 = 4u32 // [uaddr, bitset_and_bucket, task_slot|(pid<<32), active]
 
 #align(64)
 static mut FUTEX_WAITERS: [U64; 256] = zeroed // 64 * 4 U64s
@@ -15,7 +18,7 @@ local fn futex_read(idx: U32, field: U32) -> U64 {
     // SAFETY:
     // Validity/Bounds: idx < 64 && field < 4 => w < 256 == FUTEX_WAITERS.len.
     // Alignment: 8-byte aligned U64.
-    // Aliasing: Protected by LOCK_RANK_FUTEX_BUCKET (IRQ-safe).
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_FUTEX_BUCKET).
     // Context: Non-sleeping futex queue operation.
     // Proof: w < 256 proved above.
     unsafe { raw_read::<U64>(addr_of(FUTEX_WAITERS) + usize_from_u32(w * 8u32)) }
@@ -28,13 +31,14 @@ local fn futex_write(idx: U32, field: U32, val: U64) -> Unit {
     // SAFETY:
     // Validity/Bounds: idx < 64 && field < 4 => w < 256 == FUTEX_WAITERS.len.
     // Alignment: 8-byte aligned U64.
-    // Aliasing: Exclusive LOCK_RANK_FUTEX_BUCKET.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_FUTEX_BUCKET).
     // Context: Non-sleeping futex queue operation.
     // Proof: w < 256 proved above.
     unsafe { raw_write::<U64>(addr_of_mut(FUTEX_WAITERS) + usize_from_u32(w * 8u32), val); }
 }
 
 pub fn futex_init() -> Unit {
+    let irq = arch_irq_save();
     var i = 0u32;
     while i < FUTEX_MAX_WAITERS {
         invariant i <= FUTEX_MAX_WAITERS
@@ -45,12 +49,39 @@ pub fn futex_init() -> Unit {
         futex_write(i, 3u32, 0u64);
         i = i + 1u32;
     }
+    arch_irq_restore(irq);
 }
 
-// Enqueue `task_slot` waiting on aligned `uaddr` with `bitset` (must be non-zero).
-// Rejects duplicate waiter enqueue (-EBUSY) and failed state transition (-EINVAL).
-// Returns waiter slot (0..63) or negative Linux errno (-EINVAL / -EAGAIN / -EBUSY / -ENOMEM).
+// Cancel and remove any active futex waiter entries belonging to `slot` (called on task reap).
+pub fn futex_cancel_task(slot: U32) -> Unit {
+    if slot >= TASK_MAX_SLOTS { return; }
+    let irq = arch_irq_save();
+    var i = 0u32;
+    while i < FUTEX_MAX_WAITERS {
+        invariant i <= FUTEX_MAX_WAITERS
+        decreases FUTEX_MAX_WAITERS - i
+        if futex_read(i, 3u32) != 0u64 {
+            let tslot = u32_from_u64_trunc(futex_read(i, 2u32));
+            if tslot == slot {
+                futex_write(i, 0u32, 0u64);
+                futex_write(i, 1u32, 0u64);
+                futex_write(i, 2u32, 0u64);
+                futex_write(i, 3u32, 0u64);
+            }
+        }
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq);
+}
+
+// Enqueue `task_slot` waiting on aligned user address `uaddr` with `bitset` (must be non-zero).
+// Validates user range, purges stale entries for `task_slot`, rejects live duplicate waiter enqueue
+// (-EBUSY) and failed state transition (-EINVAL), and never nests FUTEX_BUCKET across TASK_LOCK.
+// Returns waiter slot (0..63) or negative Linux errno (-EFAULT / -EINVAL / -EAGAIN / -EBUSY / -ENOMEM).
 pub fn futex_wait_enqueue(uaddr: U64, cur_val: U32, expected_val: U32, bitset: U32, task_slot: U32) -> I64 {
+    if !cm_access_ok_strict_u64(uaddr, 4u64, arch_user_va_max()) {
+        return 0i64 - EFAULT;
+    }
     if !cm_futex_uaddr_aligned(uaddr) || bitset == 0u32 || task_slot >= TASK_MAX_SLOTS {
         return 0i64 - EINVAL;
     }
@@ -60,14 +91,53 @@ pub fn futex_wait_enqueue(uaddr: U64, cur_val: U32, expected_val: U32, bitset: U
         prove ea == -11i64;
         return ea;
     }
-    // Scan table once: reject duplicate enqueue for already-waiting task_slot and locate first free slot
+    let pid = task_pid(task_slot);
+    if pid == 0u64 {
+        return 0i64 - ESRCH;
+    }
+    let cur_st = task_state(task_slot);
+
+    // Phase 1: Under FUTEX_BUCKET alone, reject live duplicate waiter and purge any stale waiter for `task_slot`.
+    let irq0 = arch_irq_save();
+    var p = 0u32;
+    while p < FUTEX_MAX_WAITERS {
+        invariant p <= FUTEX_MAX_WAITERS
+        decreases FUTEX_MAX_WAITERS - p
+        if futex_read(p, 3u32) != 0u64 {
+            let sp = futex_read(p, 2u32);
+            if u32_from_u64_trunc(sp) == task_slot {
+                let saved_pid = sp >> 32u64;
+                if saved_pid == pid && cur_st == TASK_STATE_BLOCKED {
+                    arch_irq_restore(irq0);
+                    return 0i64 - EBUSY;
+                }
+                // Stale entry (reused slot or task no longer BLOCKED): purge cleanly.
+                futex_write(p, 0u32, 0u64);
+                futex_write(p, 1u32, 0u64);
+                futex_write(p, 2u32, 0u64);
+                futex_write(p, 3u32, 0u64);
+            }
+        }
+        p = p + 1u32;
+    }
+    arch_irq_restore(irq0);
+
+    // Phase 2: Transition task to BLOCKED under TASK_LOCK alone (zero FUTEX_BUCKET nesting).
+    if !task_set_state(task_slot, TASK_STATE_BLOCKED) {
+        return 0i64 - EINVAL;
+    }
+
+    // Phase 3: Enqueue waiter under FUTEX_BUCKET alone; roll back to RUNNABLE if full or raced.
+    let irq1 = arch_irq_save();
     var free_idx = FUTEX_MAX_WAITERS;
     var i = 0u32;
     while i < FUTEX_MAX_WAITERS {
         invariant i <= FUTEX_MAX_WAITERS
         decreases FUTEX_MAX_WAITERS - i
         if futex_read(i, 3u32) != 0u64 {
-            if futex_read(i, 2u32) == u64_from_u32(task_slot) {
+            let sp = futex_read(i, 2u32);
+            if u32_from_u64_trunc(sp) == task_slot && (sp >> 32u64) == pid {
+                arch_irq_restore(irq1);
                 return 0i64 - EBUSY;
             }
         } else if free_idx == FUTEX_MAX_WAITERS {
@@ -76,35 +146,56 @@ pub fn futex_wait_enqueue(uaddr: U64, cur_val: U32, expected_val: U32, bitset: U
         i = i + 1u32;
     }
     if free_idx >= FUTEX_MAX_WAITERS {
+        arch_irq_restore(irq1);
+        let _ = task_set_state(task_slot, TASK_STATE_RUNNABLE);
         return 0i64 - ENOMEM;
-    }
-    if !task_set_state(task_slot, TASK_STATE_BLOCKED) {
-        return 0i64 - EINVAL;
     }
     let bkt = cm_futex_bucket(1u64, uaddr);
     let packed = u64_from_u32(bitset) | (u64_from_u32(bkt) << 32u64);
+    let slot_pid = u64_from_u32(task_slot) | (pid << 32u64);
     futex_write(free_idx, 0u32, uaddr);
     futex_write(free_idx, 1u32, packed);
-    futex_write(free_idx, 2u32, u64_from_u32(task_slot));
+    futex_write(free_idx, 2u32, slot_pid);
     futex_write(free_idx, 3u32, 1u64);
+    arch_irq_restore(irq1);
     prove free_idx < FUTEX_MAX_WAITERS;
     i64_from_u64_bits(u64_from_u32(free_idx))
 }
 
-local fn futex_wake_loop(uaddr: U64, max_wake: U32, wake_mask: U32) -> U32 {
+// Pop and wake up to `max_wake` valid TASK_STATE_BLOCKED waiters matching `(uaddr, wake_mask)`.
+// Releases FUTEX_BUCKET before calling `task_pid`/`task_state`/`task_set_state` (zero lock inversion).
+local fn futex_wake_unlocked(uaddr: U64, max_wake: U32, wake_mask: U32) -> U32 {
     returns(woken => woken <= FUTEX_MAX_WAITERS)
     var woken = 0u32;
     var i = 0u32;
     while i < FUTEX_MAX_WAITERS {
         invariant i <= FUTEX_MAX_WAITERS && woken <= i
         decreases FUTEX_MAX_WAITERS - i
-        if woken < max_wake && futex_read(i, 3u32) != 0u64 && futex_read(i, 0u32) == uaddr {
-            let w_mask = u32_from_u64_trunc(futex_read(i, 1u32));
-            if cm_futex_bitset_matches(w_mask, wake_mask) {
-                let tslot = u32_from_u64_trunc(futex_read(i, 2u32));
-                futex_write(i, 3u32, 0u64);
-                let _ = task_set_state(tslot, TASK_STATE_RUNNABLE);
-                woken = woken + 1u32;
+        if woken < max_wake {
+            let irq = arch_irq_save();
+            var matched = false;
+            var tslot = 0u32;
+            var saved_pid = 0u64;
+            if futex_read(i, 3u32) != 0u64 && futex_read(i, 0u32) == uaddr {
+                let w_mask = u32_from_u64_trunc(futex_read(i, 1u32));
+                if cm_futex_bitset_matches(w_mask, wake_mask) {
+                    let slot_pid = futex_read(i, 2u32);
+                    tslot = u32_from_u64_trunc(slot_pid);
+                    saved_pid = slot_pid >> 32u64;
+                    futex_write(i, 0u32, 0u64);
+                    futex_write(i, 1u32, 0u64);
+                    futex_write(i, 2u32, 0u64);
+                    futex_write(i, 3u32, 0u64);
+                    matched = true;
+                }
+            }
+            arch_irq_restore(irq);
+            if matched {
+                if saved_pid != 0u64 && task_pid(tslot) == saved_pid && task_state(tslot) == TASK_STATE_BLOCKED {
+                    if task_set_state(tslot, TASK_STATE_RUNNABLE) {
+                        woken = woken + 1u32;
+                    }
+                }
             }
         }
         i = i + 1u32;
@@ -114,8 +205,11 @@ local fn futex_wake_loop(uaddr: U64, max_wake: U32, wake_mask: U32) -> U32 {
 }
 
 // Wake up to `max_wake` waiters blocked on `uaddr` whose bitset intersects `wake_mask`.
-// Returns count of woken tasks (0..FUTEX_MAX_WAITERS) or -EINVAL.
+// Returns count of woken tasks (0..FUTEX_MAX_WAITERS) or -EFAULT / -EINVAL.
 pub fn futex_wake_bitset(uaddr: U64, max_wake: U32, wake_mask: U32) -> I64 {
+    if !cm_access_ok_strict_u64(uaddr, 4u64, arch_user_va_max()) {
+        return 0i64 - EFAULT;
+    }
     if !cm_futex_uaddr_aligned(uaddr) || wake_mask == 0u32 {
         return 0i64 - EINVAL;
     }
@@ -123,22 +217,50 @@ pub fn futex_wake_bitset(uaddr: U64, max_wake: U32, wake_mask: U32) -> I64 {
         prove max_wake == 0u32;
         return 0i64;
     }
-    let woken = futex_wake_loop(uaddr, max_wake, wake_mask);
+    let woken = futex_wake_unlocked(uaddr, max_wake, wake_mask);
     i64_from_u64_bits(u64_from_u32(woken))
 }
 
-local fn futex_requeue_loop(uaddr1: U64, uaddr2: U64, max_requeue: U32, new_bkt: U32) -> U32 {
+// Requeue up to `max_requeue` valid TASK_STATE_BLOCKED waiters from `uaddr1` to `uaddr2`,
+// purging any stale/zombie waiters without counting them, and never nesting FUTEX_BUCKET across TASK_LOCK.
+local fn futex_requeue_unlocked(uaddr1: U64, uaddr2: U64, max_requeue: U32, new_bkt: U32) -> U32 {
     returns(moved => moved <= FUTEX_MAX_WAITERS)
     var moved = 0u32;
     var i = 0u32;
     while i < FUTEX_MAX_WAITERS {
         invariant i <= FUTEX_MAX_WAITERS && moved <= i
         decreases FUTEX_MAX_WAITERS - i
-        if moved < max_requeue && futex_read(i, 3u32) != 0u64 && futex_read(i, 0u32) == uaddr1 {
-            let w_mask = u32_from_u64_trunc(futex_read(i, 1u32));
-            futex_write(i, 0u32, uaddr2);
-            futex_write(i, 1u32, u64_from_u32(w_mask) | (u64_from_u32(new_bkt) << 32u64));
-            moved = moved + 1u32;
+        if moved < max_requeue {
+            let irq = arch_irq_save();
+            var cand = false;
+            var tslot = 0u32;
+            var saved_pid = 0u64;
+            var w_mask = 0u32;
+            if futex_read(i, 3u32) != 0u64 && futex_read(i, 0u32) == uaddr1 {
+                let slot_pid = futex_read(i, 2u32);
+                tslot = u32_from_u64_trunc(slot_pid);
+                saved_pid = slot_pid >> 32u64;
+                w_mask = u32_from_u64_trunc(futex_read(i, 1u32));
+                cand = true;
+            }
+            arch_irq_restore(irq);
+            if cand {
+                let alive = saved_pid != 0u64 && task_pid(tslot) == saved_pid && task_state(tslot) == TASK_STATE_BLOCKED;
+                let irq2 = arch_irq_save();
+                if futex_read(i, 3u32) != 0u64 && futex_read(i, 0u32) == uaddr1 && (futex_read(i, 2u32) >> 32u64) == saved_pid {
+                    if alive {
+                        futex_write(i, 0u32, uaddr2);
+                        futex_write(i, 1u32, u64_from_u32(w_mask) | (u64_from_u32(new_bkt) << 32u64));
+                        moved = moved + 1u32;
+                    } else {
+                        futex_write(i, 0u32, 0u64);
+                        futex_write(i, 1u32, 0u64);
+                        futex_write(i, 2u32, 0u64);
+                        futex_write(i, 3u32, 0u64);
+                    }
+                }
+                arch_irq_restore(irq2);
+            }
         }
         i = i + 1u32;
     }
@@ -148,13 +270,16 @@ local fn futex_requeue_loop(uaddr1: U64, uaddr2: U64, max_requeue: U32, new_bkt:
 
 // Requeue up to `max_requeue` waiters from `uaddr1` to `uaddr2` after waking up to `max_wake`.
 pub fn futex_requeue(uaddr1: U64, uaddr2: U64, max_wake: U32, max_requeue: U32) -> I64 {
+    let umax = arch_user_va_max();
+    if !cm_access_ok_strict_u64(uaddr1, 4u64, umax) || !cm_access_ok_strict_u64(uaddr2, 4u64, umax) {
+        return 0i64 - EFAULT;
+    }
     if !cm_futex_uaddr_aligned(uaddr1) || !cm_futex_uaddr_aligned(uaddr2) {
         return 0i64 - EINVAL;
     }
-    let woken_i64 = futex_wake_bitset(uaddr1, max_wake, FUTEX_BITSET_MATCH_ANY);
-    if woken_i64 < 0i64 { return woken_i64; }
+    let woken = if max_wake == 0u32 { 0u32 } else { futex_wake_unlocked(uaddr1, max_wake, FUTEX_BITSET_MATCH_ANY) };
     let new_bkt = cm_futex_bucket(1u64, uaddr2);
-    let moved = futex_requeue_loop(uaddr1, uaddr2, max_requeue, new_bkt);
-    prove woken_i64 >= 0i64;
-    woken_i64 + i64_from_u64_bits(u64_from_u32(moved))
+    let moved = if max_requeue == 0u32 { 0u32 } else { futex_requeue_unlocked(uaddr1, uaddr2, max_requeue, new_bkt) };
+    prove woken <= FUTEX_MAX_WAITERS && moved <= FUTEX_MAX_WAITERS;
+    i64_from_u64_bits(u64_from_u32(woken + moved))
 }

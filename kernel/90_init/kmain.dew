@@ -34,8 +34,8 @@ local fn k_run_stage0_selftests() -> Bool {
     if uaccess_zero_user(0xFFFF_FFFF_FFFF_F000u64, 0x2000u64) != uabi_neg_errno(EFAULT) { return false; }
     if uaccess_zero_user(0x100u64, 8u64) != uabi_neg_errno(EFAULT) { return false; }
 
-    // 5. PMM Buddy allocator: init 256 frames, alloc order 0 + order 2 + order 3, verify conservation & double-free reject
-    let total = pmm_init(0x0100_0000u64, 256u32);
+    // 5. PMM Buddy allocator: init 256 frames at 6 MiB, alloc order 0 + order 2 + order 3, verify conservation & double-free reject
+    let total = pmm_init(0x0060_0000u64, 256u32);
     if total != 256u32 || pmm_free_pages() != 256u32 { return false; }
     let p0 = pmm_alloc_order(0u32);
     let p2 = pmm_alloc_order(2u32);
@@ -68,11 +68,15 @@ local fn k_run_stage0_selftests() -> Bool {
     // Valid 32 KiB anonymous mapping
     if sys_dispatch(nr_mmap, ubase, 0x8000u64, u64_from_u32(PROT_READ | PROT_WRITE), u64_from_u32(MAP_PRIVATE | MAP_ANONYMOUS), U64_MAX_VAL) != i64_from_u64_bits(ubase) { return false; }
     if vmm_count() != 1u32 { return false; }
-    // Interior unmap [ubase+0x2000, ubase+0x4000) splits into 2 disjoint VMAs
+    // Interior unmap [ubase+0x2000, ubase+0x4000) splits into 2 disjoint VMAs and frees 2 PMM frames
+    let free_before_unmap = pmm_free_pages();
     if sys_dispatch(nr_munmap, ubase + 0x2000u64, 0x2000u64, 0u64, 0u64, 0u64) != 0i64 { return false; }
+    if arch_uses_pmm_backing() && pmm_free_pages() != free_before_unmap + 2u32 { return false; }
     if vmm_count() != 2u32 { return false; }
     if vmm_find_vma(ubase + 0x3000u64) != VMM_MAX_VMAS { return false; }
     if vmm_find_vma(ubase + 0x5000u64) == VMM_MAX_VMAS { return false; }
+    // Live hardware IDT + .dew_extable test: writing unmapped P=0 page MUST catch #PF and return -EFAULT!
+    if arch_uses_pmm_backing() && uaccess_zero_user(ubase + 0x2000u64, 8u64) != 0i64 - EFAULT { return false; }
     // Unimplemented syscall returns -ENOSYS
     if sys_dispatch(999u64, 0u64, 0u64, 0u64, 0u64, 0u64) != 0i64 - ENOSYS { return false; }
 
@@ -95,7 +99,15 @@ local fn k_run_stage0_selftests() -> Bool {
     if task_account_runtime(0u32, 1000000u64) != 1000000u64 { return false; }
     let nr_sigmask = if arch_id_tag() == EM_X86_64 { u64_from_u32(SYS_X86_RT_SIGPROCMASK) } else { u64_from_u32(SYS_GEN_RT_SIGPROCMASK) };
     let nr_kill = if arch_id_tag() == EM_X86_64 { u64_from_u32(SYS_X86_KILL) } else { u64_from_u32(SYS_GEN_KILL) };
-    if sys_dispatch(nr_sigmask, 2u64, U64_MAX_VAL, 0u64, 0u64, 0u64) != 0i64 { return false; }
+    // Linux rt_sigprocmask(how, set, oldset, sigsetsize): reject sigsetsize != 8, bad user pointer,
+    // allow query-only (set == NULL), and verify SIGKILL/SIGSTOP remain unmaskable via task_sigprocmask/get
+    if sys_dispatch(nr_sigmask, 2u64, 0u64, 0u64, 4u64, 0u64) != 0i64 - EINVAL { return false; }
+    if sys_dispatch(nr_sigmask, 2u64, U64_MAX_VAL, 0u64, 8u64, 0u64) != 0i64 - EFAULT { return false; }
+    if sys_dispatch(nr_sigmask, 0u64, 0u64, ubase, 8u64, 0u64) != 0i64 { return false; }
+    if task_sigprocmask(0u32, 2u32, U64_MAX_VAL) != 0i64 { return false; }
+    let masked0 = task_sigmask_get(0u32);
+    if (masked0 & cm_sig_bit(SIGKILL)) != 0u64 || (masked0 & cm_sig_bit(SIGSTOP)) != 0u64 { return false; }
+    if (masked0 & cm_sig_bit(SIGTERM)) == 0u64 { return false; }
     // POSIX sig=0 existence probe succeeds on active PID 1, rejects unknown PID with -ESRCH
     if sys_dispatch(nr_kill, 1u64, 0u64, 0u64, 0u64, 0u64) != 0i64 { return false; }
     if sys_dispatch(nr_kill, 9999u64, u64_from_u32(SIGKILL), 0u64, 0u64, 0u64) != 0i64 - ESRCH { return false; }
@@ -157,10 +169,19 @@ local fn k_run_stage3_5_selftests() -> Bool {
     if tmpfs_read_byte(1u32, 0u32, 1000u32, 1000u32, 0u64) != 0i64 { return false; }
     if tmpfs_read_byte(1u32, 2u32, 1000u32, 1000u32, 0u64) != 77i64 { return false; }
     // Parent directory DAC: 0555 (0x16D, no write) MUST reject unlink with -EACCES even for file owner!
-    if tmpfs_unlink(1u32, 0x16Du32, 0u32, 1000u32, 0u64) != 0i64 - EACCES { return false; }
+    let dir_root_ug = 0u64;
+    let u1000_ug = u64_from_u32(1000u32) | (u64_from_u32(1000u32) << 32u64);
+    let u2000_ug = u64_from_u32(2000u32) | (u64_from_u32(2000u32) << 32u64);
+    if tmpfs_unlink(1u32, 0x16Du32, dir_root_ug, u1000_ug, 0u64) != 0i64 - EACCES { return false; }
     // Sticky bit in 01777 (0x3FF): rejects non-owner with -EPERM, allows owner
-    if tmpfs_unlink(1u32, 0x3FFu32, 0u32, 2000u32, 0u64) != 0i64 - EPERM { return false; }
-    if tmpfs_unlink(1u32, 0x3FFu32, 0u32, 1000u32, 0u64) != 0i64 { return false; }
+    if tmpfs_unlink(1u32, 0x3FFu32, dir_root_ug, u2000_ug, 0u64) != 0i64 - EPERM { return false; }
+    if tmpfs_unlink(1u32, 0x3FFu32, dir_root_ug, u1000_ug, 0u64) != 0i64 { return false; }
+    // Group-writable directory 0770 (0x1F8) owned by 0:1000 MUST allow group member (uid=2000, gid=1000) to unlink!
+    let ino_grp = tmpfs_create_file(0x180u32, 2000u32, 1000u32);
+    if ino_grp != 1i64 { return false; }
+    let dir_g1000 = u64_from_u32(0u32) | (u64_from_u32(1000u32) << 32u64);
+    let caller_g1000 = u64_from_u32(2000u32) | (u64_from_u32(1000u32) << 32u64);
+    if tmpfs_unlink(1u32, 0x1F8u32, dir_g1000, caller_g1000, 0u64) != 0i64 { return false; }
 
     epoll_init();
     let ep = epoll_create();
@@ -237,9 +258,29 @@ local fn k_run_wave3_selftests() -> Bool {
     if drv_virtq_complete(0u32, 512u32) != 0i64 { return false; }
     if drv_virtq_reap() != 512i64 { return false; }
     if drv_virtq_reap() != 0i64 - EAGAIN { return false; }
-    // Forged completion for non-inflight head 5 MUST fail with -EIO
+    // Forged completion for non-inflight head 5 MUST fail with -EIO and MUST NOT wedge the queue
     if drv_virtq_complete(5u32, 64u32) != 0i64 { return false; }
     if drv_virtq_reap() != 0i64 - EIO { return false; }
+    // (a) Subsequent alloc + submit + complete + reap MUST succeed (proves no permanent wedge)
+    let dw = drv_virtq_alloc_desc(0x101000u64, 256u32, 0u16);
+    if dw != 0i64 { return false; }
+    if drv_virtq_submit(0u32) != 0i64 { return false; }
+    if drv_virtq_complete(0u32, 256u32) != 0i64 { return false; }
+    if drv_virtq_reap() != 256i64 { return false; }
+    // (b) Shared-tail DAG, mid-chain submit, and in-flight chain mutation MUST be rejected
+    let ca = drv_virtq_alloc_desc(0x102000u64, 128u32, 0u16);
+    let cb = drv_virtq_alloc_desc(0x102100u64, 128u32, 0u16);
+    let cc = drv_virtq_alloc_desc(0x102200u64, 128u32, VIRTQ_DESC_F_WRITE);
+    let cd = drv_virtq_alloc_desc(0x102300u64, 128u32, VIRTQ_DESC_F_WRITE);
+    if ca != 0i64 || cb != 1i64 || cc != 2i64 || cd != 3i64 { return false; }
+    if drv_virtq_chain(0u32, 2u32) != 0i64 { return false; }
+    if drv_virtq_chain(1u32, 2u32) != 0i64 - EINVAL { return false; } // shared-tail DAG rejected
+    if drv_virtq_submit(2u32) != 0i64 - EINVAL { return false; } // mid-chain submit rejected
+    if drv_virtq_submit(0u32) != 0i64 { return false; }
+    if drv_virtq_chain(2u32, 3u32) != 0i64 - EBUSY { return false; } // in-flight tail mutation rejected
+    if drv_virtq_chain(1u32, 0u32) != 0i64 - EBUSY { return false; } // in-flight head mutation rejected
+    if drv_virtq_complete(0u32, 128u32) != 0i64 { return false; }
+    if drv_virtq_reap() != 128i64 { return false; }
 
     // 15. N_TTY canonical line discipline (erase, CR->NL, Ctrl-C SIGINT)
     drv_tty_init();
@@ -318,6 +359,8 @@ local fn k_run_wave4_selftests() -> Bool {
 local fn k_run_wave5_selftests() -> Bool {
     // 20. EEVDF weighted runqueue scheduler: higher-priority nice -10 picks before nice +10
     sched_rq_init();
+    let child2_pid = task_spawn(10i32);
+    if child2_pid < 2i64 { return false; }
     if sched_rq_enqueue(1u32, -10i32, 0u64) != 0i64 { return false; }
     if sched_rq_enqueue(2u32, 10i32, 0u64) != 0i64 { return false; }
     let vr_hi = sched_rq_charge_tick(1u32, 1000000u64);
@@ -345,6 +388,8 @@ local fn k_run_wave5_selftests() -> Bool {
 // away from the public RFC 8439 test vector so no test state persists into runtime.
 local fn k_scrub_after_selftests(arg0: U64, arg1: U64) -> Unit {
     vmm_reset();
+    arch_hw_reset_user_pt();
+    let _ = pmm_init(0x0060_0000u64, 2048u32);
     slab_init();
     task_init();
     futex_init();
@@ -356,19 +401,26 @@ local fn k_scrub_after_selftests(arg0: U64, arg1: U64) -> Unit {
     net_loopback_init();
     sched_rq_init();
     arch_pt_init();
-    arch_hw_reset_user_pt();
     drv_virtq_init();
     drv_tty_init();
     sec_creds_init();
+    seccomp_init();
     sec_cgroup_init();
+    time_init(0u64);
     sys_uts_init();
-    let ubase = arch_user_window_base();
-    sys_brk_init(ubase + 0x5000u64, ubase + 0xF000u64);
+    sys_scrub_scratch();
+    elf_scrub_scratch();
+    sys_brk_init(0u64, 0u64);
     let _ = vfs_iouring_setup(16u32);
-    // Mix boot args + monotonic clock and ratchet ChaCha20 away from the public RFC 8439 test key
-    let _ = drv_random_seed_word(9u32, u32_from_u64_trunc(arg0 ^ 0x9E37_79B9u64));
-    let _ = drv_random_seed_word(10u32, u32_from_u64_trunc(arg1 ^ 0x85EB_CA6Bu64));
-    let _ = drv_random_seed_word(11u32, u32_from_u64_trunc(u64_from_i64_bits(time_get_ns(CLOCK_MONOTONIC))));
+    // Seed all 12 ChaCha20 words (256-bit key + counter + 96-bit nonce) from hardware entropy + boot args, then ratchet
+    var ew = 0u32;
+    while ew < 12u32 {
+        invariant ew <= 12u32
+        decreases 12u32 - ew
+        let ent = arch_hw_entropy_u64() ^ arg0 ^ (arg1 << 1u64) ^ u64_from_u32(ew * 0x9E37_79B9u32);
+        let _ = drv_random_seed_word(ew, u32_from_u64_trunc(ent ^ (ent >> 32u64)));
+        ew = ew + 1u32;
+    }
     drv_random_ratchet();
     let cur = task_current_slot();
     prove cur < TASK_MAX_SLOTS;
@@ -406,10 +458,47 @@ local fn k_boot_initramfs_elf() -> Unit {
         return;
     }
     let entry = u64_from_i64_bits(entry_i64);
-    let stack_top = arch_user_window_base() + 0x20000u64;
+    let ubase = arch_user_window_base();
+    let stack_top = ubase + 0x20000u64;
     let stack_base = stack_top - 0x8000u64;
+    let guard_va = stack_base - UABI_PAGE_SIZE;
+
+    // Place brk strictly above all loaded ELF64 PT_LOAD segments and below stack guard page
+    let max_elf_va = elf_last_loaded_max_va();
+    let brk_base = cm_align_up_u64(max_elf_va, UABI_PAGE_SIZE);
+    if brk_base == U64_MAX_VAL || brk_base < ubase || brk_base >= guard_va {
+        klog_puts(bytes_ptr(b"brk=ERR\n"), 8u32);
+        arch_shutdown(1u64);
+        return;
+    }
+    sys_brk_init(brk_base, guard_va);
+
+    // Reserve unmapped PROT_NONE stack guard VMA [stack_base - 4096, stack_base) on ALL ISAs
+    if vmm_find_vma(guard_va) != VMM_MAX_VMAS {
+        klog_puts(bytes_ptr(b"guard=ERR\n"), 10u32);
+        arch_shutdown(1u64);
+        return;
+    }
+    if vmm_map_region(guard_va, UABI_PAGE_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS) < 0i64 {
+        klog_puts(bytes_ptr(b"guard=ERR\n"), 10u32);
+        arch_shutdown(1u64);
+        return;
+    }
     if vmm_map_region(stack_base, 0x8000u64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS) < 0i64 {
         klog_puts(bytes_ptr(b"stack_map=ERR\n"), 14u32);
+        arch_shutdown(1u64);
+        return;
+    }
+    if !arch_uses_pmm_backing() {
+        if uaccess_zero_user(stack_base, 0x8000u64) < 0i64 {
+            klog_puts(bytes_ptr(b"stack_clr=ERR\n"), 14u32);
+            arch_shutdown(1u64);
+            return;
+        }
+    }
+    // Enforce hardware-faulting (P=0) guard page directly below user stack on PMM-backed ISAs
+    if arch_uses_pmm_backing() && uaccess_zero_user(guard_va, 1u64) != 0i64 - EFAULT {
+        klog_puts(bytes_ptr(b"guard=ERR\n"), 10u32);
         arch_shutdown(1u64);
         return;
     }

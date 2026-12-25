@@ -202,13 +202,23 @@ void init_main(u64 *sp) {
     if (syscall6(SYS_clock_gettime, CLOCK_MONOTONIC, (u64)&ts, 0, 0, 0, 0) != 0) fail("clock", 12);
     if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) fail("clock_range", 13);
 
-    /* 6. SYS_getrandom */
-    u8 rnd[16];
-    for (int i = 0; i < 16; i++) rnd[i] = 0;
+    /* 6. SYS_getrandom + odd-length canary check (no OOB overwrite past requested len) */
+    u8 rnd[24];
+    for (int i = 0; i < 24; i++) rnd[i] = 0xCC;
     if (syscall6(SYS_getrandom, (u64)rnd, 16, 0, 0, 0, 0) != 16) fail("getrandom", 14);
     u8 acc = 0;
     for (int i = 0; i < 16; i++) acc |= rnd[i];
     if (acc == 0) fail("getrandom_zero", 15);
+    for (int i = 16; i < 24; i++) {
+        if (rnd[i] != 0xCC) fail("getrandom_c16", 35);
+    }
+    for (u64 n = 1; n <= 7; n += 2) {
+        for (int i = 0; i < 16; i++) rnd[i] = 0xCC;
+        if (syscall6(SYS_getrandom, (u64)rnd, n, 0, 0, 0, 0) != (i64)n) fail("getrandom_odd", 36);
+        for (u64 i = n; i < n + 8; i++) {
+            if (rnd[i] != 0xCC) fail("getrandom_oob", 37);
+        }
+    }
 
     /* 7. SYS_pipe2 + write + read + close */
     u32 pfd[2] = { 99, 99 };
@@ -240,11 +250,30 @@ void init_main(u64 *sp) {
     heap[0] = 0x123456789ABCDEF0ULL;
     if (heap[0] != 0x123456789ABCDEF0ULL) fail("brk_rw", 28);
 
-    /* 10. 6-argument SYS_mmap + SYS_munmap */
+    /* 10. 6-argument SYS_mmap + SYS_munmap (RW and PROT_READ zero-check) */
     i64 m = syscall6(SYS_mmap, EXPECTED_MMAP_VA, 4096, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANON, (u64)(-1L), 0);
     if (m != (i64)EXPECTED_MMAP_VA) fail("mmap", 29);
     if (syscall6(SYS_munmap, EXPECTED_MMAP_VA, 4096, 0, 0, 0, 0) != 0) fail("munmap", 30);
+
+    i64 ro = syscall6(SYS_mmap, EXPECTED_MMAP_VA, 4096, PROT_READ,
+                      MAP_PRIVATE | MAP_ANON, (u64)(-1L), 0);
+    if (ro != (i64)EXPECTED_MMAP_VA) fail("mmap_ro", 38);
+    const volatile u64 *ro_p = (const volatile u64 *)(u64)EXPECTED_MMAP_VA;
+    u64 ro_or = 0;
+    for (int i = 0; i < 512; i++) ro_or |= ro_p[i];
+    if (ro_or != 0) fail("mmap_ro_nz", 39);
+    if (syscall6(SYS_munmap, EXPECTED_MMAP_VA, 4096, 0, 0, 0, 0) != 0) fail("munmap_ro", 40);
+
+    /* 11. Security hardening checks: W^X reject, kernel pointer -EFAULT, live unmapped-page #PF -> -EFAULT */
+    if (syscall6(SYS_mmap, EXPECTED_MMAP_VA, 4096, PROT_READ | PROT_WRITE | 4 /* PROT_EXEC */,
+                 MAP_PRIVATE | MAP_ANON, (u64)(-1L), 0) != -22) fail("wx_reject", 31);
+    if (syscall6(SYS_uname, 0xFFFFFFFF80200000ULL, 0, 0, 0, 0, 0) != -14) fail("kptr_efault", 32);
+#if defined(__x86_64__)
+    /* EXPECTED_MMAP_VA was just munmapped (P=0): uaccess MUST catch #PF via live IDT + .dew_extable -> -EFAULT */
+    if (syscall6(SYS_uname, EXPECTED_MMAP_VA, 0, 0, 0, 0, 0) != -14) fail("unmapped_efault", 33);
+    if (syscall6(SYS_write, 1, EXPECTED_MMAP_VA, 8, 0, 0, 0) != -14) fail("unmapped_wr_efault", 34);
+#endif
 
     puts_stdout("init: elf64+cpio+auxv+syscalls=ok\n");
     (void)syscall6(SYS_exit_group, 0, 0, 0, 0, 0, 0);

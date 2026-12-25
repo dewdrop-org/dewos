@@ -1,120 +1,302 @@
-// Layer 50 — Per-Task File Descriptor to Kernel Object Binding Table (PID 1).
-// Maps FD slots (0..63) synchronized with `task_alloc_fd`/`task_close_fd` to
-// console (0/1/2), POSIX pipes (`pipe_ipc.dew`), or tmpfs files (`tmpfs.dew`) with offsets.
-// Zone 2: Audited unsafe static FD table shell (0 assume, --prove-strict verified).
+// Layer 50 — Per-Task File Descriptor to Kernel Object Binding Table.
+// Strictly partitions FD bindings per task slot (`TASK_MAX_SLOTS * FD_OBJ_MAX = 4096`)
+// so Task B can NEVER inspect, hijack, clobber, or close Task A's FD objects.
+// Tracks FD kind (console, pipe read/write, tmpfs, epoll), open access-mode flags
+// (FD_FLAG_READ / FD_FLAG_WRITE / FD_FLAG_CLOEXEC / FD_FLAG_NONBLOCK), object ID, and offset.
+// Zone 2: Audited unsafe static per-task FD table shell (0 assume, --prove-strict verified).
 
 pub const FD_OBJ_MAX: U32 = 64u32
+local const FD_TOTAL_ENTRIES: U32 = 4096u32 // 64 tasks * 64 FDs
+
 pub const FD_KIND_NONE: U32 = 0u32
 pub const FD_KIND_CONSOLE: U32 = 1u32
 pub const FD_KIND_PIPE_R: U32 = 2u32
 pub const FD_KIND_PIPE_W: U32 = 3u32
 pub const FD_KIND_TMPFS: U32 = 4u32
+pub const FD_KIND_EPOLL: U32 = 5u32
 
-#align(64)
-static mut FD_OBJ_KIND: [U32; 64] = zeroed
-#align(64)
-static mut FD_OBJ_ID: [U32; 64] = zeroed
-#align(64)
-static mut FD_OBJ_OFF: [U32; 64] = zeroed
+pub const FD_FLAG_READ: U32 = 1u32
+pub const FD_FLAG_WRITE: U32 = 2u32
+pub const FD_FLAG_CLOEXEC: U32 = 4u32
+pub const FD_FLAG_NONBLOCK: U32 = 8u32
 
-local fn fd_arr_read(base: USize, fd: U32) -> U32 {
-    requires fd < FD_OBJ_MAX
-    prove fd < 64u32;
+// Packed per-(task, fd) metadata word:
+//   bits  0..7 : kind (FD_KIND_*)
+//   bits  8..15: flags (FD_FLAG_*)
+//   bits 16..31: obj_id (0..65535)
+#align(64)
+static mut FD_OBJ_META: [U32; 4096] = zeroed
+#align(64)
+static mut FD_OBJ_OFF: [U32; 4096] = zeroed
+
+local fn fd_slot_read(base: USize, idx: U32) -> U32 {
+    requires idx < FD_TOTAL_ENTRIES
+    prove idx < 4096u32;
     // SAFETY:
-    // Validity/Bounds: fd < 64 == static [U32; 64] length; byte offset fd * 4 < 256.
+    // Validity/Bounds: idx < 4096 == static [U32; 4096] length; byte offset idx * 4 < 16384.
     // Alignment: 4-byte aligned U32 in #align(64) static array.
-    // Aliasing: Protected by LOCK_RANK_FD_TABLE.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_FD_TABLE).
     // Context: Thread context during syscall dispatch.
-    // Proof: Precondition fd < FD_OBJ_MAX (64).
-    unsafe { raw_read::<U32>(base + usize_from_u32(fd * 4u32)) }
+    // Proof: Precondition idx < FD_TOTAL_ENTRIES (4096).
+    unsafe { raw_read::<U32>(base + usize_from_u32(idx * 4u32)) }
 }
 
-local fn fd_arr_write(base: USize, fd: U32, val: U32) -> Unit {
-    requires fd < FD_OBJ_MAX
-    prove fd < 64u32;
+local fn fd_slot_write(base: USize, idx: U32, val: U32) -> Unit {
+    requires idx < FD_TOTAL_ENTRIES
+    prove idx < 4096u32;
     // SAFETY:
-    // Validity/Bounds: fd < 64 == static [U32; 64] length; byte offset fd * 4 < 256.
+    // Validity/Bounds: idx < 4096 == static [U32; 4096] length; byte offset idx * 4 < 16384.
     // Alignment: 4-byte aligned U32 in #align(64) static array.
-    // Aliasing: Exclusive LOCK_RANK_FD_TABLE.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_FD_TABLE).
     // Context: Thread context during syscall dispatch.
-    // Proof: Precondition fd < FD_OBJ_MAX (64).
-    unsafe { raw_write::<U32>(base + usize_from_u32(fd * 4u32), val); }
+    // Proof: Precondition idx < FD_TOTAL_ENTRIES (4096).
+    unsafe { raw_write::<U32>(base + usize_from_u32(idx * 4u32), val); }
 }
 
-// Initialize FD table with FDs 0 (stdin), 1 (stdout), 2 (stderr) bound to console.
+local fn fd_pack_meta(kind: U32, flags: U32, obj_id: U32) -> U32 {
+    let k = kind & 0xFFu32;
+    let f = flags & 0xFFu32;
+    let id = obj_id & 0xFFFFu32;
+    prove k <= 255u32 && f <= 255u32;
+    k | (f << 8u32) | (id << 16u32)
+}
+
+local fn fd_default_flags_for_kind(kind: U32) -> U32 {
+    returns(f => f <= 15u32)
+    if kind == FD_KIND_PIPE_R { return FD_FLAG_READ; }
+    if kind == FD_KIND_PIPE_W { return FD_FLAG_WRITE; }
+    if kind == FD_KIND_TMPFS { return FD_FLAG_READ | FD_FLAG_WRITE; }
+    if kind == FD_KIND_CONSOLE { return FD_FLAG_READ | FD_FLAG_WRITE; }
+    0u32
+}
+
+// Initialize per-task FD tables with FDs 0 (stdin:R), 1 (stdout:W), 2 (stderr:W) bound to console.
 pub fn fd_obj_init() -> Unit {
-    var i = 0u32;
-    while i < FD_OBJ_MAX {
-        invariant i <= FD_OBJ_MAX
-        decreases FD_OBJ_MAX - i
-        let kind = if i < 3u32 { FD_KIND_CONSOLE } else { FD_KIND_NONE };
-        fd_arr_write(addr_of_mut(FD_OBJ_KIND), i, kind);
-        fd_arr_write(addr_of_mut(FD_OBJ_ID), i, 0u32);
-        fd_arr_write(addr_of_mut(FD_OBJ_OFF), i, 0u32);
-        i = i + 1u32;
+    let irq = arch_irq_save();
+    var t = 0u32;
+    while t < TASK_MAX_SLOTS {
+        invariant t <= TASK_MAX_SLOTS
+        decreases TASK_MAX_SLOTS - t
+        let tbase = t * FD_OBJ_MAX;
+        var f = 0u32;
+        while f < FD_OBJ_MAX {
+            invariant f <= FD_OBJ_MAX
+            decreases FD_OBJ_MAX - f
+            let idx = tbase + f;
+            prove idx < FD_TOTAL_ENTRIES;
+            let meta = if f == 0u32 {
+                fd_pack_meta(FD_KIND_CONSOLE, FD_FLAG_READ, 0u32)
+            } else if f == 1u32 || f == 2u32 {
+                fd_pack_meta(FD_KIND_CONSOLE, FD_FLAG_WRITE, 0u32)
+            } else {
+                0u32
+            };
+            fd_slot_write(addr_of_mut(FD_OBJ_META), idx, meta);
+            fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, 0u32);
+            f = f + 1u32;
+        }
+        t = t + 1u32;
     }
-    prove FD_OBJ_MAX == 64u32;
+    arch_irq_restore(irq);
 }
 
-// Allocate the lowest-free FD for task `cur` and bind it to `(kind, obj_id, offset=0)`.
-// Returns FD number (0..63) on success or negative Linux errno (-EMFILE / -EINVAL).
-pub fn fd_obj_alloc(cur: U32, kind: U32, obj_id: U32) -> I64 {
+local fn fd_obj_id_valid(kind: U32, obj_id: U32) -> Bool {
+    returns(ok => !ok || obj_id < 65536u32)
+    if kind == FD_KIND_CONSOLE { return obj_id == 0u32; }
+    if kind == FD_KIND_PIPE_R || kind == FD_KIND_PIPE_W { return obj_id < PIPE_MAX_COUNT; }
+    if kind == FD_KIND_TMPFS { return obj_id >= 1u32 && obj_id < TMPFS_MAX_INODES; }
+    if kind == FD_KIND_EPOLL { return obj_id < EPOLL_MAX_INSTANCES; }
+    false
+}
+
+local fn fd_obj_release_kind(kind: U32, oid: U32) -> Unit {
+    if kind == FD_KIND_PIPE_R {
+        let _ = pipe_close_read(oid);
+        prove kind == FD_KIND_PIPE_R;
+    } else if kind == FD_KIND_PIPE_W {
+        let _ = pipe_close_write(oid);
+        prove kind == FD_KIND_PIPE_W;
+    } else if kind == FD_KIND_EPOLL {
+        let _ = epoll_close(oid);
+        prove kind == FD_KIND_EPOLL;
+    } else if kind == FD_KIND_TMPFS {
+        tmpfs_inode_dec_ref(oid);
+        prove kind == FD_KIND_TMPFS;
+    } else {
+        prove kind != FD_KIND_TMPFS;
+    }
+}
+
+// Allocate the lowest-free FD for task `cur` and bind it to `(kind, obj_id, flags, offset=0)`.
+// Strictly validates `obj_id` per kind (preventing 16-bit truncation aliasing), acquires tmpfs
+// refcount BEFORE publishing the FD, and rolls back on `task_alloc_fd` failure.
+pub fn fd_obj_alloc_flags(cur: U32, kind: U32, obj_id: U32, flags: U32) -> I64 {
+    if cur >= TASK_MAX_SLOTS || kind == FD_KIND_NONE || kind > FD_KIND_EPOLL {
+        return 0i64 - EINVAL;
+    }
+    if !fd_obj_id_valid(kind, obj_id) {
+        return 0i64 - EINVAL;
+    }
+    if kind == FD_KIND_TMPFS {
+        if !tmpfs_inode_inc_ref(obj_id) {
+            return 0i64 - ENOENT;
+        }
+    }
     let fd_i64 = task_alloc_fd(cur);
-    if fd_i64 < 0i64 { return fd_i64; }
+    if fd_i64 < 0i64 {
+        if kind == FD_KIND_TMPFS {
+            tmpfs_inode_dec_ref(obj_id);
+        }
+        return fd_i64;
+    }
     let fd_u64 = u64_from_i64_bits(fd_i64);
     if fd_u64 >= u64_from_u32(FD_OBJ_MAX) {
+        let _ = task_close_fd(cur, u32_from_u64_trunc(fd_u64));
+        if kind == FD_KIND_TMPFS {
+            tmpfs_inode_dec_ref(obj_id);
+        }
         return 0i64 - EMFILE;
     }
     let fd = u32_from_u64_trunc(fd_u64);
-    fd_arr_write(addr_of_mut(FD_OBJ_KIND), fd, kind);
-    fd_arr_write(addr_of_mut(FD_OBJ_ID), fd, obj_id);
-    fd_arr_write(addr_of_mut(FD_OBJ_OFF), fd, 0u32);
+    let idx = cur * FD_OBJ_MAX + fd;
+    prove idx < FD_TOTAL_ENTRIES;
+    let irq = arch_irq_save();
+    fd_slot_write(addr_of_mut(FD_OBJ_META), idx, fd_pack_meta(kind, flags, obj_id));
+    fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, 0u32);
+    arch_irq_restore(irq);
     prove fd < FD_OBJ_MAX;
     fd_i64
 }
 
-pub fn fd_obj_kind(fd: U32) -> U32 {
-    returns(k => k <= FD_KIND_TMPFS)
-    if fd >= FD_OBJ_MAX { return FD_KIND_NONE; }
-    let k = fd_arr_read(addr_of(FD_OBJ_KIND), fd);
-    if k > FD_KIND_TMPFS { return FD_KIND_NONE; }
-    prove k <= FD_KIND_TMPFS;
+// Allocate the lowest-free FD for task `cur` with default access-mode flags for `kind`.
+pub fn fd_obj_alloc(cur: U32, kind: U32, obj_id: U32) -> I64 {
+    let flags = fd_default_flags_for_kind(kind);
+    prove flags <= 15u32;
+    fd_obj_alloc_flags(cur, kind, obj_id, flags)
+}
+
+pub fn fd_obj_kind(cur: U32, fd: U32) -> U32 {
+    returns(k => k <= FD_KIND_EPOLL)
+    if cur >= TASK_MAX_SLOTS || fd >= FD_OBJ_MAX { return FD_KIND_NONE; }
+    if !task_fd_is_open(cur, fd) { return FD_KIND_NONE; }
+    let idx = cur * FD_OBJ_MAX + fd;
+    prove idx < FD_TOTAL_ENTRIES;
+    let irq = arch_irq_save();
+    let k = fd_slot_read(addr_of(FD_OBJ_META), idx) & 0xFFu32;
+    arch_irq_restore(irq);
+    if k > FD_KIND_EPOLL { return FD_KIND_NONE; }
+    prove k <= FD_KIND_EPOLL;
     k
 }
 
-pub fn fd_obj_id(fd: U32) -> U32 {
-    if fd >= FD_OBJ_MAX { return 0u32; }
-    prove fd < FD_OBJ_MAX;
-    fd_arr_read(addr_of(FD_OBJ_ID), fd)
+pub fn fd_obj_flags(cur: U32, fd: U32) -> U32 {
+    returns(f => f <= 255u32)
+    if cur >= TASK_MAX_SLOTS || fd >= FD_OBJ_MAX { return 0u32; }
+    if !task_fd_is_open(cur, fd) { return 0u32; }
+    let idx = cur * FD_OBJ_MAX + fd;
+    prove idx < FD_TOTAL_ENTRIES;
+    let irq = arch_irq_save();
+    let f = (fd_slot_read(addr_of(FD_OBJ_META), idx) >> 8u32) & 0xFFu32;
+    arch_irq_restore(irq);
+    prove f <= 255u32;
+    f
 }
 
-pub fn fd_obj_off(fd: U32) -> U32 {
-    if fd >= FD_OBJ_MAX { return 0u32; }
-    prove fd < FD_OBJ_MAX;
-    fd_arr_read(addr_of(FD_OBJ_OFF), fd)
+pub fn fd_obj_id(cur: U32, fd: U32) -> U32 {
+    if cur >= TASK_MAX_SLOTS || fd >= FD_OBJ_MAX { return 0u32; }
+    if !task_fd_is_open(cur, fd) { return 0u32; }
+    let idx = cur * FD_OBJ_MAX + fd;
+    prove idx < FD_TOTAL_ENTRIES;
+    let irq = arch_irq_save();
+    let id = fd_slot_read(addr_of(FD_OBJ_META), idx) >> 16u32;
+    arch_irq_restore(irq);
+    id
 }
 
-pub fn fd_obj_set_off(fd: U32, off: U32) -> Unit {
-    if fd >= FD_OBJ_MAX { return; }
-    prove fd < FD_OBJ_MAX;
-    fd_arr_write(addr_of_mut(FD_OBJ_OFF), fd, off);
+pub fn fd_obj_off(cur: U32, fd: U32) -> U32 {
+    if cur >= TASK_MAX_SLOTS || fd >= FD_OBJ_MAX { return 0u32; }
+    if !task_fd_is_open(cur, fd) { return 0u32; }
+    let idx = cur * FD_OBJ_MAX + fd;
+    prove idx < FD_TOTAL_ENTRIES;
+    let irq = arch_irq_save();
+    let off = fd_slot_read(addr_of(FD_OBJ_OFF), idx);
+    arch_irq_restore(irq);
+    off
 }
 
-// Close `fd` in task `cur`, releasing its object binding and closing pipe ends if applicable.
+pub fn fd_obj_set_off(cur: U32, fd: U32, off: U32) -> Unit {
+    if cur >= TASK_MAX_SLOTS || fd >= FD_OBJ_MAX { return; }
+    if !task_fd_is_open(cur, fd) { return; }
+    let idx = cur * FD_OBJ_MAX + fd;
+    prove idx < FD_TOTAL_ENTRIES;
+    let irq = arch_irq_save();
+    if fd_slot_read(addr_of(FD_OBJ_META), idx) != 0u32 {
+        fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, off);
+    }
+    arch_irq_restore(irq);
+}
+
+// Close `fd` in task `cur`, releasing its object binding and closing pipe/epoll/tmpfs refs.
 pub fn fd_obj_close(cur: U32, fd: U32) -> I64 {
-    if fd >= FD_OBJ_MAX { return 0i64 - EBADF; }
+    if cur >= TASK_MAX_SLOTS || fd >= FD_OBJ_MAX { return 0i64 - EBADF; }
     let rc = task_close_fd(cur, fd);
     if rc < 0i64 { return rc; }
-    let kind = fd_arr_read(addr_of(FD_OBJ_KIND), fd);
-    let oid = fd_arr_read(addr_of(FD_OBJ_ID), fd);
-    fd_arr_write(addr_of_mut(FD_OBJ_KIND), fd, FD_KIND_NONE);
-    fd_arr_write(addr_of_mut(FD_OBJ_ID), fd, 0u32);
-    fd_arr_write(addr_of_mut(FD_OBJ_OFF), fd, 0u32);
-    if kind == FD_KIND_PIPE_R {
-        let _ = pipe_close_read(oid);
-    } else if kind == FD_KIND_PIPE_W {
-        let _ = pipe_close_write(oid);
-    }
+    let idx = cur * FD_OBJ_MAX + fd;
+    prove idx < FD_TOTAL_ENTRIES;
+    let irq = arch_irq_save();
+    let meta = fd_slot_read(addr_of(FD_OBJ_META), idx);
+    fd_slot_write(addr_of_mut(FD_OBJ_META), idx, 0u32);
+    fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, 0u32);
+    arch_irq_restore(irq);
+    let kind = meta & 0xFFu32;
+    let oid = meta >> 16u32;
+    fd_obj_release_kind(kind, oid);
     prove fd < FD_OBJ_MAX;
     0i64
+}
+
+// Close all open FDs owned by task `cur` (called on task exit / seccomp kill).
+pub fn fd_obj_close_all(cur: U32) -> Unit {
+    if cur >= TASK_MAX_SLOTS { return; }
+    var fd = 0u32;
+    while fd < FD_OBJ_MAX {
+        invariant fd <= FD_OBJ_MAX
+        decreases FD_OBJ_MAX - fd
+        if task_fd_is_open(cur, fd) {
+            let _ = fd_obj_close(cur, fd);
+        }
+        fd = fd + 1u32;
+    }
+}
+
+// Reset all FD bindings for task `slot` (closing any open/leftover bindings and re-initializing
+// FDs 0 (stdin:R), 1 (stdout:W), 2 (stderr:W) to console) so reused task slots never inherit stale FDs.
+pub fn fd_obj_reset_task(slot: U32) -> Unit {
+    if slot >= TASK_MAX_SLOTS { return; }
+    fd_obj_close_all(slot);
+    let tbase = slot * FD_OBJ_MAX;
+    var f = 0u32;
+    while f < FD_OBJ_MAX {
+        invariant f <= FD_OBJ_MAX
+        decreases FD_OBJ_MAX - f
+        let idx = tbase + f;
+        prove idx < FD_TOTAL_ENTRIES;
+        let fresh_meta = if f == 0u32 {
+            fd_pack_meta(FD_KIND_CONSOLE, FD_FLAG_READ, 0u32)
+        } else if f == 1u32 || f == 2u32 {
+            fd_pack_meta(FD_KIND_CONSOLE, FD_FLAG_WRITE, 0u32)
+        } else {
+            0u32
+        };
+        let irq = arch_irq_save();
+        let old_meta = fd_slot_read(addr_of(FD_OBJ_META), idx);
+        fd_slot_write(addr_of_mut(FD_OBJ_META), idx, fresh_meta);
+        fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, 0u32);
+        arch_irq_restore(irq);
+        let old_kind = old_meta & 0xFFu32;
+        if old_kind != FD_KIND_NONE && old_kind != FD_KIND_CONSOLE {
+            fd_obj_release_kind(old_kind, old_meta >> 16u32);
+        }
+        f = f + 1u32;
+    }
 }

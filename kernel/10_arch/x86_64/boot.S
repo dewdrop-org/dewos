@@ -41,10 +41,14 @@ boot_pdpt_low:
     .space 4096
 boot_pdpt_high:
     .space 4096
-boot_pd_0:
+boot_pd_user:
+    .space 4096
+boot_pd_high:
     .space 4096
 .global boot_pt_user
 boot_pt_user:
+    .space 4096
+boot_pt_kern:
     .space 4096
 
 .section .text.boot, "ax"
@@ -57,9 +61,9 @@ _start:
     movl %eax, %esi
     movl %ebx, %edi
 
-    /* Zero early boot page tables (5 * 4096 bytes = 5120 dwords) */
+    /* Zero early boot page tables (7 * 4096 bytes = 7168 dwords) */
     movl $boot_pml4, %edx
-    movl $5120, %ecx
+    movl $7168, %ecx
     xorl %eax, %eax
 1:
     movl %eax, (%edx)
@@ -67,7 +71,7 @@ _start:
     decl %ecx
     jnz 1b
 
-    /* PML4[0] -> boot_pdpt_low (U=1 so user page at 0x400000 is Ring-3 accessible) */
+    /* PML4[0] -> boot_pdpt_low (U=1 so user window [0x400000, 0x600000) is Ring-3 accessible) */
     movl $boot_pdpt_low, %eax
     orl $0x07, %eax                 /* P | RW | U */
     movl %eax, boot_pml4
@@ -77,31 +81,42 @@ _start:
     orl $0x03, %eax
     movl %eax, boot_pml4 + 511 * 8
 
-    /* PDPT_low[0] -> boot_pd_0 (U=1); PDPT_high[510] -> boot_pd_0 (U=0, supervisor-only) */
-    movl $boot_pd_0, %eax
+    /* Separate low/high page directories:
+     * PDPT_low[0] -> boot_pd_user (U=1); PDPT_high[510] -> boot_pd_high (U=0, supervisor-only) */
+    movl $boot_pd_user, %eax
     orl $0x07, %eax
     movl %eax, boot_pdpt_low
-    movl $boot_pd_0, %eax
+    movl $boot_pd_high, %eax
     orl $0x03, %eax
     movl %eax, boot_pdpt_high + 510 * 8
 
-    /* Map first 16 MiB using eight 2 MiB huge pages (P | RW | PS = 0x83, supervisor-only) */
+    /* Higher-half boot_pd_high[0..7]: map physical [0, 16 MiB) supervisor-only (U=0, NO boot_pt_user alias).
+     * All non-kernel slots ([0], [2..7]) are marked NX; slot [1] ([2 MiB, 4 MiB)) is replaced with
+     * 4 KiB W^X page table boot_pt_kern immediately upon entering _start64_high. */
     xorl %ecx, %ecx
 2:
     movl %ecx, %eax
     shll $21, %eax                  /* ecx * 2 MiB */
-    orl $0x83, %eax
-    movl %eax, boot_pd_0(,%ecx,8)
-    movl $0, boot_pd_0 + 4(,%ecx,8)
+    orl $0x83, %eax                 /* P | RW | PS (U=0) */
+    movl %eax, boot_pd_high(,%ecx,8)
+    movl $0x80000000, %edx          /* NX for all non-kernel huge pages */
+    cmpl $1, %ecx
+    jne 3f
+    xorl %edx, %edx                 /* temporary X for kernel slot [2 MiB, 4 MiB) during trampoline */
+3:
+    movl %edx, boot_pd_high + 4(,%ecx,8)
     incl %ecx
     cmpl $8, %ecx
     jl 2b
 
-    /* Map PD[2] (0x400000..0x600000) via live 4 KiB page table boot_pt_user (P|RW|U = 0x07).
-     * Individual 4 KiB PTEs start unmapped (P=0) and are mapped with hardware W^X by VMM/ELF loader. */
+    /* Low-half boot_pd_user: temporarily identity-map [0, 4 MiB) for the 32->64-bit trampoline,
+     * and map PD[2] (0x400000..0x600000) via live 4 KiB page table boot_pt_user (P|RW|U = 0x07).
+     * [0, 4 MiB) is unmapped immediately upon entering _start64_high; [6, 16 MiB) is never mapped low. */
+    movl $0x00000083, boot_pd_user
+    movl $0x00200083, boot_pd_user + 1 * 8
     movl $boot_pt_user, %eax
     orl $0x07, %eax
-    movl %eax, boot_pd_0 + 2 * 8
+    movl %eax, boot_pd_user + 2 * 8
 
     /* Load CR3 = boot_pml4 */
     movl $boot_pml4, %eax
@@ -160,6 +175,78 @@ _start64_high:
     movl %edi, %r12d
     movl %esi, %r13d
 
+    /* Switch GDTR to higher-half gdt64 BEFORE unmapping low-half identity [0, 4 MiB) */
+    leaq gdt64(%rip), %rax
+    movq %rax, gdt64_ptr + 2(%rip)
+    lgdt gdt64_ptr(%rip)
+
+    /* Populate 4 KiB W^X page table boot_pt_kern for boot_pd_high[1] ([2 MiB, 4 MiB)):
+     *   [__text_start, __text_end)     -> RO + X  (P)
+     *   [__rodata_start, __rodata_end) -> RO + NX (P | NX)
+     *   .boot.text (< __boot_bss_start)-> RO + NX (P | NX)
+     *   .boot.bss, .data, .bss, rest   -> RW + NX (P | RW | NX) */
+    movabs $(KERNEL_VMA + boot_pt_kern), %rdi
+    leaq __text_start(%rip), %r8
+    leaq __text_end(%rip), %r9
+    leaq __rodata_start(%rip), %r10
+    leaq __rodata_end(%rip), %r11
+    movabs $(KERNEL_VMA + __boot_bss_start), %rsi
+    movabs $0x8000000000000000, %rbx
+    xorl %ecx, %ecx
+.Lptk_loop:
+    movq %rcx, %rax
+    shlq $12, %rax
+    addq $0x00200000, %rax          /* phys = 2 MiB + rcx * 4 KiB */
+    movabs $KERNEL_VMA, %rdx
+    addq %rax, %rdx                 /* vaddr = KERNEL_VMA + phys */
+    cmpq %r8, %rdx
+    jb .Lptk_below_text
+    cmpq %r9, %rdx
+    jae .Lptk_above_text
+    orq $0x01, %rax                 /* .text: RO + X */
+    jmp .Lptk_store
+.Lptk_below_text:
+    cmpq %rsi, %rdx
+    jae .Lptk_rw_nx                 /* .boot.bss: RW + NX (includes live boot_pt_user) */
+    orq %rbx, %rax
+    orq $0x01, %rax                 /* dead .boot.text: RO + NX */
+    jmp .Lptk_store
+.Lptk_above_text:
+    cmpq %r10, %rdx
+    jb .Lptk_rw_nx
+    cmpq %r11, %rdx
+    jae .Lptk_rw_nx
+    orq %rbx, %rax
+    orq $0x01, %rax                 /* .rodata + .dew_extable: RO + NX */
+    jmp .Lptk_store
+.Lptk_rw_nx:
+    orq %rbx, %rax
+    orq $0x03, %rax                 /* .data, .bss, stacks, unused: RW + NX */
+.Lptk_store:
+    movq %rax, (%rdi,%rcx,8)
+    incq %rcx
+    cmpq $512, %rcx
+    jb .Lptk_loop
+
+    /* Install 4 KiB W^X boot_pt_kern into boot_pd_high[1] (P | RW, U=0, NX=0 at PD level) */
+    movabs $(KERNEL_VMA + boot_pd_high), %rax
+    movabs $boot_pt_kern, %rdx
+    orq $0x03, %rdx
+    movq %rdx, 8(%rax)
+
+    /* Immediately unmap low-half identity entries [0, 4 MiB) and [6, 16 MiB) in boot_pd_user,
+     * keeping ONLY boot_pd_user[2] (boot_pt_user for [0x400000, 0x600000)), and flush TLB. */
+    movabs $(KERNEL_VMA + boot_pd_user), %rax
+    movq $0, 0(%rax)
+    movq $0, 8(%rax)
+    movq $0, 24(%rax)
+    movq $0, 32(%rax)
+    movq $0, 40(%rax)
+    movq $0, 48(%rax)
+    movq $0, 56(%rax)
+    movq %cr3, %rax
+    movq %rax, %cr3
+
     /* Zero higher-half .bss [__bss_start, __bss_end) */
     leaq __bss_start(%rip), %rdi
     leaq __bss_end(%rip), %rcx
@@ -205,6 +292,9 @@ _start64_high:
     jz .Lno_smap_smep
     clac
 .Lno_smap_smep:
+
+    /* Install higher-half GDT, TSS (rsp0 + IST1 #DF), 256-entry IDT, per-CPU GS, and syscall MSRs */
+    call arch_x86_cpu_init
 
     /* Call Dew kernel entry: kmain(boot_magic: U64, boot_info_phys: U64) */
     movq %r13, %rdi

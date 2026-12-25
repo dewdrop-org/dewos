@@ -1,11 +1,12 @@
 // Layer 80 — Stage 2 Seccomp Classic-BPF (SECCOMP_SET_MODE_FILTER) Verifier & Interpreter.
 // Uses Layer 05 `cbpf_model.dew` to statically prove every filter program has:
 //   - 1 <= prog_len <= 4096
-//   - strictly allowlisted opcodes (zero unknown high bits, zero BPF_IND/H/B/MSH, zero DIV/MOD by X)
+//   - STRICT 1-to-1 opcode subset implemented by `seccomp_eval_syscall`:
+//     LD|W|ABS (0x20, 4-byte aligned k < 64), LD|IMM (0x00), ALU|(ADD|SUB|AND|OR|XOR|LSH|RSH)|K,
+//     JMP|(JA|JEQ|JGT|JGE|JSET)|K, RET|K (0x06), RET|A (0x16)
 //   - strictly forward jumps (`next_pc > pc && next_pc < prog_len`) -> guaranteed termination
-//   - zero division/modulo by constant 0
-//   - bounded scratch memory M[0..15] and 4-byte aligned seccomp_data[0..63] loads
 //   - final instruction is BPF_RET|BPF_K (0x06) or BPF_RET|BPF_A (0x16)
+//   - immutable once installed per task slot (replacement rejected with -EPERM)
 // Zone 2: Audited unsafe instruction-array reader (0 assume, --prove-strict verified).
 
 pub const SECCOMP_RET_KILL_PROCESS: U32 = 0x8000_0000u32
@@ -14,6 +15,8 @@ pub const SECCOMP_RET_ERRNO: U32 = 0x0005_0000u32
 pub const SECCOMP_RET_ALLOW: U32 = 0x7FFF_0000u32
 
 local const SECCOMP_DATA_SIZE: U32 = 64u32
+local const SECCOMP_MAX_SLOTS: U32 = 64u32
+local const SECCOMP_STORED_MAX_INSNS: U32 = 32u32
 
 #repr(C)
 pub struct SeccompBpfInsn {
@@ -23,10 +26,130 @@ pub struct SeccompBpfInsn {
     k: U32
 }
 
+#align(64)
+static mut SECCOMP_PROG_LEN: [U32; 64] = zeroed
+#align(64)
+static mut SECCOMP_PROG_INSNS: [U64; 2048] = zeroed // 64 slots * 32 insns (8 bytes each)
+#align(64)
+static mut SECCOMP_EVAL_ARGS: [U64; 6] = zeroed // syscall a0..a5 for active filter eval
+
+local fn seccomp_arg_read(idx: U32) -> U64 {
+    requires idx < 6u32
+    prove idx < 6u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 6 == SECCOMP_EVAL_ARGS.len; byte offset idx * 8 < 48.
+    // Alignment: 8-byte aligned U64 in #align(64) static array.
+    // Aliasing: Protected by arch_irq_save() during seccomp evaluation.
+    // Context: Syscall entry evaluation with IRQs disabled.
+    // Proof: Precondition idx < 6.
+    unsafe { raw_read::<U64>(addr_of(SECCOMP_EVAL_ARGS) + usize_from_u32(idx * 8u32)) }
+}
+
+local fn seccomp_arg_write(idx: U32, val: U64) -> Unit {
+    requires idx < 6u32
+    prove idx < 6u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 6 == SECCOMP_EVAL_ARGS.len; byte offset idx * 8 < 48.
+    // Alignment: 8-byte aligned U64 in #align(64) static array.
+    // Aliasing: Exclusive write under arch_irq_save().
+    // Context: Syscall entry / init.
+    // Proof: Precondition idx < 6.
+    unsafe { raw_write::<U64>(addr_of_mut(SECCOMP_EVAL_ARGS) + usize_from_u32(idx * 8u32), val); }
+}
+
+local fn seccomp_wipe_eval_args_locked() -> Unit {
+    var a = 0u32;
+    while a < 6u32 {
+        invariant a <= 6u32
+        decreases 6u32 - a
+        seccomp_arg_write(a, 0u64);
+        a = a + 1u32;
+    }
+}
+
+// Populate syscall arguments `a0..a5` before calling `seccomp_eval_syscall`.
+pub fn seccomp_set_eval_args(a0: U64, a1: U64, a2: U64, a3: U64, a4: U64, a5: U64) -> Unit {
+    let irq = arch_irq_save();
+    var idx = 0u32;
+    while idx < 6u32 {
+        invariant idx <= 6u32
+        decreases 6u32 - idx
+        let v = if idx == 0u32 {
+            a0
+        } else if idx == 1u32 {
+            a1
+        } else if idx == 2u32 {
+            a2
+        } else if idx == 3u32 {
+            a3
+        } else if idx == 4u32 {
+            a4
+        } else {
+            a5
+        };
+        seccomp_arg_write(idx, v);
+        idx = idx + 1u32;
+    }
+    arch_irq_restore(irq);
+}
+
+// Fast-path O(1) check whether task `slot` has an active seccomp filter attached.
+pub fn seccomp_has_filter(slot: U32) -> Bool {
+    if slot >= SECCOMP_MAX_SLOTS { return true; }
+    // SAFETY:
+    // Validity/Bounds: slot < 64 == SECCOMP_PROG_LEN.len.
+    // Alignment: 4-byte aligned U32 load.
+    // Aliasing: Atomic-width 32-bit load on syscall hot path.
+    // Context: Syscall entry.
+    // Proof: Guard `slot >= SECCOMP_MAX_SLOTS` guarantees slot < 64.
+    let len = unsafe { raw_read::<U32>(addr_of(SECCOMP_PROG_LEN) + usize_from_u32(slot * 4u32)) };
+    prove slot < SECCOMP_MAX_SLOTS;
+    len != 0u32
+}
+
+local fn seccomp_alu_k_valid(code: U32, k: U32) -> Bool {
+    if code == 0x04u32 || code == 0x14u32 || code == 0x54u32 || code == 0x44u32 || code == 0xA4u32 {
+        prove code <= 0xA4u32;
+        return true;
+    }
+    if code == 0x64u32 || code == 0x74u32 {
+        if k >= 32u32 { return false; }
+        prove k < 32u32;
+        return true;
+    }
+    false
+}
+
+local fn seccomp_insn_valid(pc: U32, code: U32, jt: U32, jf: U32, k: U32, prog_len: U32) -> Bool {
+    requires prog_len >= 1u32 && prog_len <= CBPF_MAX_INSNS && pc < prog_len
+    if code > 0xFFu32 { return false; }
+    if code == 0x20u32 {
+        if k >= SECCOMP_DATA_SIZE || (k & 3u32) != 0u32 { return false; }
+        prove k < SECCOMP_DATA_SIZE;
+        return true;
+    }
+    if code == 0x00u32 || code == 0x06u32 || code == 0x16u32 {
+        prove code <= 0x16u32;
+        return true;
+    }
+    if seccomp_alu_k_valid(code, k) {
+        prove code <= 0xFFu32;
+        return true;
+    }
+    if code == 0x05u32 {
+        return cm_cbpf_ja_jump_safe(pc, k, prog_len);
+    }
+    if code == 0x15u32 || code == 0x25u32 || code == 0x35u32 || code == 0x45u32 {
+        return cm_cbpf_cond_jump_safe(pc, jt, jf, prog_len);
+    }
+    false
+}
+
 // Verify a cBPF program of `prog_len` 8-byte `SeccompBpfInsn` entries at `prog_addr`.
-// Returns 0 on valid program or -EINVAL on any unsafe instruction.
+// Strictly accepts ONLY the exact opcode subset implemented by `seccomp_eval_syscall`.
+// Returns 0 on valid program or -EINVAL on any unsafe or unsupported instruction.
 pub fn seccomp_verify_prog(prog_addr: USize, prog_len: U32) -> I64 {
-    if prog_addr == 0usize || !cm_cbpf_prog_len_valid(prog_len) {
+    if prog_addr == 0usize || (prog_addr & 3usize) != 0usize || !cm_cbpf_prog_len_valid(prog_len) {
         return 0i64 - EINVAL;
     }
     prove sizeof::<SeccompBpfInsn>() == 8usize;
@@ -37,67 +160,359 @@ pub fn seccomp_verify_prog(prog_addr: USize, prog_len: U32) -> I64 {
         let insn_addr = prog_addr + usize_from_u32(pc * 8u32);
         // SAFETY:
         // Validity/Bounds: Caller verified kernel buffer holds prog_len * 8 bytes; pc < prog_len.
-        // Alignment: SeccompBpfInsn is 4-byte aligned (8-byte stride).
+        // Alignment: (prog_addr & 3) == 0 and pc * 8 is 8-byte aligned => 2-byte aligned U16.
         // Aliasing: Read-only copy of user cBPF filter (copied once via uaccess).
         // Context: Thread context (no locks held).
         // Proof: pc < prog_len <= 4096.
         let code = u32_from_u16(unsafe { raw_read::<U16>(insn_addr) });
         // SAFETY:
-        // Validity/Bounds: Same validated insn_addr + 2..7 within 8-byte SeccompBpfInsn.
-        // Alignment: U8/U32 fields at offsets 2, 3, 4.
+        // Validity/Bounds: Same validated insn_addr + 2 within 8-byte SeccompBpfInsn.
+        // Alignment: U8 has alignment 1; any byte address is aligned.
         // Aliasing: Read-only kernel copy.
         // Context: Thread context.
-        // Proof: offsetof(jt)=2, offsetof(jf)=3, offsetof(k)=4 < 8.
+        // Proof: offsetof(jt) == 2 < 8.
         let jt = u32_from_u8(unsafe { raw_read::<U8>(insn_addr + 2usize) });
+        // SAFETY:
+        // Validity/Bounds: Same validated insn_addr + 3 within 8-byte SeccompBpfInsn.
+        // Alignment: U8 has alignment 1; any byte address is aligned.
+        // Aliasing: Read-only kernel copy.
+        // Context: Thread context.
+        // Proof: offsetof(jf) == 3 < 8.
         let jf = u32_from_u8(unsafe { raw_read::<U8>(insn_addr + 3usize) });
+        // SAFETY:
+        // Validity/Bounds: Same validated insn_addr + 4 within 8-byte SeccompBpfInsn.
+        // Alignment: (prog_addr & 3) == 0 => insn_addr + 4 is 4-byte aligned U32.
+        // Aliasing: Read-only kernel copy.
+        // Context: Thread context.
+        // Proof: offsetof(k) == 4 < 8.
         let k = unsafe { raw_read::<U32>(insn_addr + 4usize) };
 
-        // Reject any unknown high bits in 16-bit opcode field
-        if code > 0xFFu32 { return 0i64 - EINVAL; }
-
-        let cls = code & 0x07u32;
-        if cls == CBPF_LD || cls == CBPF_LDX {
-            if code == 0x20u32 {
-                // BPF_LD | BPF_W | BPF_ABS: 4-byte aligned read inside 64-byte seccomp_data
-                if k >= SECCOMP_DATA_SIZE || (k & 3u32) != 0u32 {
-                    return 0i64 - EINVAL;
-                }
-            } else if code == 0x60u32 || code == 0x61u32 {
-                // BPF_LD|BPF_MEM or BPF_LDX|BPF_MEM: scratch slot M[0..15]
-                if !cm_cbpf_mem_slot_valid(k) { return 0i64 - EINVAL; }
-            } else if code == 0x80u32 || code == 0x81u32 || code == 0x00u32 || code == 0x01u32 {
-                // BPF_LD|BPF_W|BPF_LEN, BPF_LDX|BPF_W|BPF_LEN, BPF_LD|BPF_IMM, BPF_LDX|BPF_IMM
-                prove code <= 0x81u32;
-            } else {
-                // Reject BPF_IND, BPF_H, BPF_B, BPF_MSH, and all other LD/LDX encodings
-                return 0i64 - EINVAL;
-            }
-        } else if cls == CBPF_ST || cls == CBPF_STX {
-            if code != 0x02u32 && code != 0x03u32 { return 0i64 - EINVAL; }
-            if !cm_cbpf_mem_slot_valid(k) { return 0i64 - EINVAL; }
-        } else if cls == CBPF_ALU {
-            // Statically reject BPF_ALU | (DIV|MOD) | BPF_X (register divisor unchecked at verify time)
-            if code == 0x3Cu32 || code == 0x9Cu32 { return 0i64 - EINVAL; }
-            if !cm_cbpf_alu_div_safe(code, k) { return 0i64 - EINVAL; }
-        } else if cls == CBPF_JMP {
-            let op = code & 0xF0u32;
-            if op == CBPF_JMP_JA {
-                if !cm_cbpf_ja_jump_safe(pc, k, prog_len) { return 0i64 - EINVAL; }
-            } else {
-                if !cm_cbpf_cond_jump_safe(pc, jt, jf, prog_len) { return 0i64 - EINVAL; }
-            }
-        } else if cls == CBPF_RET {
-            if code != 0x06u32 && code != 0x16u32 { return 0i64 - EINVAL; }
-        } else if cls == CBPF_MISC {
-            if code != 0x07u32 && code != 0x87u32 { return 0i64 - EINVAL; }
-        } else {
+        if !seccomp_insn_valid(pc, code, jt, jf, k, prog_len) {
             return 0i64 - EINVAL;
         }
-
         if pc + 1u32 == prog_len {
             if code != 0x06u32 && code != 0x16u32 { return 0i64 - EINVAL; }
         }
         pc = pc + 1u32;
     }
     0i64
+}
+
+pub fn seccomp_init() -> Unit {
+    let irq = arch_irq_save();
+    var i = 0u32;
+    while i < SECCOMP_MAX_SLOTS {
+        invariant i <= SECCOMP_MAX_SLOTS
+        decreases SECCOMP_MAX_SLOTS - i
+        // SAFETY:
+        // Validity/Bounds: i < 64 == SECCOMP_PROG_LEN.len.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Boot/reset init under arch_irq_save().
+        // Context: IRQ-off reset.
+        // Proof: Loop invariant i < 64.
+        unsafe { raw_write::<U32>(addr_of_mut(SECCOMP_PROG_LEN) + usize_from_u32(i * 4u32), 0u32); }
+        i = i + 1u32;
+    }
+    var j = 0u32;
+    while j < 2048u32 {
+        invariant j <= 2048u32
+        decreases 2048u32 - j
+        // SAFETY:
+        // Validity/Bounds: j < 2048 == SECCOMP_PROG_INSNS.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Boot/reset init under arch_irq_save().
+        // Context: IRQ-off reset.
+        // Proof: Loop invariant j < 2048.
+        unsafe { raw_write::<U64>(addr_of_mut(SECCOMP_PROG_INSNS) + usize_from_u32(j * 8u32), 0u64); }
+        j = j + 1u32;
+    }
+    seccomp_wipe_eval_args_locked();
+    arch_irq_restore(irq);
+}
+
+// Clear and wipe any installed seccomp filter for task `slot` (called on task reap / selftest scrub).
+pub fn seccomp_clear_slot(slot: U32) -> Unit {
+    if slot >= SECCOMP_MAX_SLOTS { return; }
+    let irq = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: slot < 64 == SECCOMP_PROG_LEN.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive write under arch_irq_save().
+    // Context: Task reap / scrub with IRQs disabled.
+    // Proof: Guard `slot >= SECCOMP_MAX_SLOTS` guarantees slot < 64.
+    unsafe { raw_write::<U32>(addr_of_mut(SECCOMP_PROG_LEN) + usize_from_u32(slot * 4u32), 0u32); }
+    let base_idx = slot * SECCOMP_STORED_MAX_INSNS;
+    var i = 0u32;
+    while i < SECCOMP_STORED_MAX_INSNS {
+        invariant i <= SECCOMP_STORED_MAX_INSNS
+        decreases SECCOMP_STORED_MAX_INSNS - i
+        let dst_idx = base_idx + i;
+        prove dst_idx < 2048u32;
+        // SAFETY:
+        // Validity/Bounds: dst_idx < 2048 == SECCOMP_PROG_INSNS.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Exclusive write under arch_irq_save().
+        // Context: Task reap / scrub with IRQs disabled.
+        // Proof: slot < 64 && i < 32 => dst_idx < 2048 proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(SECCOMP_PROG_INSNS) + usize_from_u32(dst_idx * 8u32), 0u64); }
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq);
+}
+
+// Inherit parent task's seccomp filter into child task on fork/spawn.
+pub fn seccomp_inherit(parent: U32, child: U32) -> I64 {
+    if parent >= SECCOMP_MAX_SLOTS || child >= SECCOMP_MAX_SLOTS {
+        return 0i64 - EINVAL;
+    }
+    if parent == child {
+        prove parent < SECCOMP_MAX_SLOTS;
+        return 0i64;
+    }
+    let irq = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: parent < 64 == SECCOMP_PROG_LEN.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: Fork/spawn inheritance with IRQs disabled.
+    // Proof: parent < 64 checked at entry.
+    let raw_len = unsafe { raw_read::<U32>(addr_of(SECCOMP_PROG_LEN) + usize_from_u32(parent * 4u32)) };
+    let prog_len = if raw_len > SECCOMP_STORED_MAX_INSNS { SECCOMP_STORED_MAX_INSNS } else { raw_len };
+    let src_base = parent * SECCOMP_STORED_MAX_INSNS;
+    let dst_base = child * SECCOMP_STORED_MAX_INSNS;
+    var i = 0u32;
+    while i < prog_len {
+        invariant i <= prog_len && prog_len <= SECCOMP_STORED_MAX_INSNS
+        decreases prog_len - i
+        let s_idx = src_base + i;
+        let d_idx = dst_base + i;
+        prove s_idx < 2048u32 && d_idx < 2048u32;
+        // SAFETY:
+        // Validity/Bounds: s_idx < 2048 == SECCOMP_PROG_INSNS.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: Fork/spawn inheritance with IRQs disabled.
+        // Proof: s_idx < 2048 proved above.
+        let word = unsafe { raw_read::<U64>(addr_of(SECCOMP_PROG_INSNS) + usize_from_u32(s_idx * 8u32)) };
+        // SAFETY:
+        // Validity/Bounds: d_idx < 2048 == SECCOMP_PROG_INSNS.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Exclusive write under arch_irq_save() (parent != child).
+        // Context: Fork/spawn inheritance with IRQs disabled.
+        // Proof: d_idx < 2048 proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(SECCOMP_PROG_INSNS) + usize_from_u32(d_idx * 8u32), word); }
+        i = i + 1u32;
+    }
+    var z = prog_len;
+    while z < SECCOMP_STORED_MAX_INSNS {
+        invariant z <= SECCOMP_STORED_MAX_INSNS
+        decreases SECCOMP_STORED_MAX_INSNS - z
+        let d_idx = dst_base + z;
+        prove d_idx < 2048u32;
+        // SAFETY:
+        // Validity/Bounds: d_idx < 2048 == SECCOMP_PROG_INSNS.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Exclusive write under arch_irq_save() (parent != child).
+        // Context: Fork/spawn inheritance zeroing unused tail slots prog_len..32.
+        // Proof: child < 64 && z < 32 => d_idx < 2048 proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(SECCOMP_PROG_INSNS) + usize_from_u32(d_idx * 8u32), 0u64); }
+        z = z + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: child < 64 == SECCOMP_PROG_LEN.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive write under arch_irq_save().
+    // Context: Fork/spawn inheritance with IRQs disabled.
+    // Proof: child < 64 checked at entry.
+    unsafe { raw_write::<U32>(addr_of_mut(SECCOMP_PROG_LEN) + usize_from_u32(child * 4u32), prog_len); }
+    arch_irq_restore(irq);
+    prove parent < SECCOMP_MAX_SLOTS && child < SECCOMP_MAX_SLOTS;
+    0i64
+}
+
+// Install a verified cBPF seccomp filter for task `slot` (up to 32 insns).
+// Requires `no_new_privs == 1` OR `CAP_SYS_ADMIN` (bit 21) per Linux seccomp(2).
+// Rejects replacing an already-installed filter with -EPERM (prevents RET_ALLOW overwrite escape).
+pub fn seccomp_install_filter(slot: U32, prog_addr: USize, prog_len: U32, has_nnp: Bool, is_admin: Bool) -> I64 {
+    if slot >= SECCOMP_MAX_SLOTS { return 0i64 - EINVAL; }
+    if !has_nnp && !is_admin { return 0i64 - EACCES; }
+    if prog_len == 0u32 || prog_len > SECCOMP_STORED_MAX_INSNS { return 0i64 - EINVAL; }
+    let vrc = seccomp_verify_prog(prog_addr, prog_len);
+    if vrc < 0i64 { return vrc; }
+    let irq = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: slot < 64 == SECCOMP_PROG_LEN.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: Seccomp install with IRQs disabled.
+    // Proof: slot < 64 checked at entry.
+    let existing = unsafe { raw_read::<U32>(addr_of(SECCOMP_PROG_LEN) + usize_from_u32(slot * 4u32)) };
+    if existing != 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EPERM;
+    }
+    let base_idx = slot * SECCOMP_STORED_MAX_INSNS;
+    var i = 0u32;
+    while i < prog_len {
+        invariant i <= prog_len
+        decreases prog_len - i
+        let dst_idx = base_idx + i;
+        if dst_idx >= 2048u32 { break; }
+        let src_off = prog_addr + usize_from_u32(i * 8u32);
+        prove dst_idx < 2048u32;
+        // SAFETY:
+        // Validity/Bounds: prog_addr validated by seccomp_verify_prog; i < prog_len <= 32.
+        // Alignment: (prog_addr & 3) == 0 verified in seccomp_verify_prog => 4-byte aligned U32 load.
+        // Aliasing: Verified immutable kernel copy of filter.
+        // Context: Seccomp install with IRQs disabled.
+        // Proof: i < prog_len && dst_idx < 2048 proved above.
+        let lo = unsafe { raw_read::<U32>(src_off) };
+        // SAFETY:
+        // Validity/Bounds: src_off + 4 is within 8-byte SeccompBpfInsn at i < prog_len.
+        // Alignment: (prog_addr & 3) == 0 => src_off + 4 is 4-byte aligned U32 load.
+        // Aliasing: Verified immutable kernel copy of filter.
+        // Context: Seccomp install with IRQs disabled.
+        // Proof: i < prog_len && dst_idx < 2048 proved above.
+        let hi = unsafe { raw_read::<U32>(src_off + 4usize) };
+        let word = u64_from_u32(lo) | (u64_from_u32(hi) << 32u64);
+        // SAFETY:
+        // Validity/Bounds: dst_idx < 2048 == SECCOMP_PROG_INSNS.len.
+        // Alignment: 8-byte aligned U64 store.
+        // Aliasing: Exclusive per-task seccomp slot write under arch_irq_save().
+        // Context: Seccomp install with IRQs disabled.
+        // Proof: dst_idx < 2048 proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(SECCOMP_PROG_INSNS) + usize_from_u32(dst_idx * 8u32), word); }
+        i = i + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: slot < 64 == SECCOMP_PROG_LEN.len.
+    // Alignment: 4-byte aligned U32 store.
+    // Aliasing: Exclusive per-task seccomp slot write under arch_irq_save().
+    // Context: Seccomp install with IRQs disabled.
+    // Proof: slot < 64 checked at entry.
+    unsafe { raw_write::<U32>(addr_of_mut(SECCOMP_PROG_LEN) + usize_from_u32(slot * 4u32), prog_len); }
+    arch_irq_restore(irq);
+    prove slot < SECCOMP_MAX_SLOTS && prog_len <= SECCOMP_STORED_MAX_INSNS;
+    0i64
+}
+
+// Evaluate active verified cBPF seccomp filter for `(slot, nr, arch)` against full 64-byte `seccomp_data`.
+// Saturates 64-bit `nr > 0xFFFF_FFFF` to `0xFFFF_FFFF` so upper bits can never alias valid syscalls.
+// Guaranteed terminating in <= prog_len steps because verifier proved strictly forward jumps.
+pub fn seccomp_eval_syscall(slot: U32, nr: U64, arch: U32) -> U32 {
+    if slot >= SECCOMP_MAX_SLOTS { return SECCOMP_RET_KILL_PROCESS; }
+    let irq = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: slot < 64 == SECCOMP_PROG_LEN.len.
+    // Alignment: 4-byte aligned U32 load.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: Syscall hot path with IRQs disabled.
+    // Proof: slot < 64 checked above.
+    let raw_len = unsafe { raw_read::<U32>(addr_of(SECCOMP_PROG_LEN) + usize_from_u32(slot * 4u32)) };
+    if raw_len == 0u32 {
+        seccomp_wipe_eval_args_locked();
+        arch_irq_restore(irq);
+        prove raw_len == 0u32;
+        return SECCOMP_RET_ALLOW;
+    }
+    let nr_u32 = if nr > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { u32_from_u64_trunc(nr) };
+    let prog_len = if raw_len > SECCOMP_STORED_MAX_INSNS { SECCOMP_STORED_MAX_INSNS } else { raw_len };
+    let base_idx = slot * SECCOMP_STORED_MAX_INSNS;
+    var acc = 0u32;
+    var pc = 0u32;
+    var step = 0u32;
+    var ret_act = SECCOMP_RET_KILL_PROCESS;
+    while step < prog_len {
+        invariant step <= prog_len
+        decreases prog_len - step
+        if pc >= prog_len { break; }
+        let idx = base_idx + pc;
+        if idx >= 2048u32 { break; }
+        prove idx < 2048u32;
+        // SAFETY:
+        // Validity/Bounds: idx < 2048 == SECCOMP_PROG_INSNS.len.
+        // Alignment: 8-byte aligned U64 load.
+        // Aliasing: Immutable installed filter under arch_irq_save().
+        // Context: Syscall hot path with IRQs disabled.
+        // Proof: idx < 2048 proved above.
+        let raw = unsafe { raw_read::<U64>(addr_of(SECCOMP_PROG_INSNS) + usize_from_u32(idx * 8u32)) };
+        let code = u32_from_u64_trunc(raw) & 0xFFFFu32;
+        let jt = u32_from_u64_trunc(raw >> 16u64) & 0xFFu32;
+        let jf = u32_from_u64_trunc(raw >> 24u64) & 0xFFu32;
+        let k = u32_from_u64_trunc(raw >> 32u64);
+
+        if code == 0x20u32 {
+            // BPF_LD | BPF_W | BPF_ABS: full 64-byte struct seccomp_data
+            if k == 0u32 {
+                acc = nr_u32;
+            } else if k == 4u32 {
+                acc = arch;
+            } else if k == 8u32 || k == 12u32 {
+                acc = 0u32; // instruction_pointer lo/hi
+            } else if k >= 16u32 && k < 64u32 && (k & 3u32) == 0u32 {
+                let rel = k - 16u32;
+                let arg_idx = rel >> 3u32;
+                prove arg_idx < 6u32;
+                let arg_val = seccomp_arg_read(arg_idx);
+                acc = if (rel & 4u32) != 0u32 {
+                    u32_from_u64_trunc(arg_val >> 32u64)
+                } else {
+                    u32_from_u64_trunc(arg_val)
+                };
+            } else {
+                ret_act = SECCOMP_RET_KILL_PROCESS;
+                break;
+            }
+            pc = pc + 1u32;
+        } else if code == 0x00u32 {
+            acc = k;
+            pc = pc + 1u32;
+        } else if code == 0x04u32 {
+            acc = acc + k;
+            pc = pc + 1u32;
+        } else if code == 0x14u32 {
+            acc = acc - k;
+            pc = pc + 1u32;
+        } else if code == 0x54u32 {
+            acc = acc & k;
+            pc = pc + 1u32;
+        } else if code == 0x44u32 {
+            acc = acc | k;
+            pc = pc + 1u32;
+        } else if code == 0xA4u32 {
+            acc = acc ^ k;
+            pc = pc + 1u32;
+        } else if code == 0x64u32 {
+            if k >= 32u32 { ret_act = SECCOMP_RET_KILL_PROCESS; break; }
+            acc = acc << k;
+            pc = pc + 1u32;
+        } else if code == 0x74u32 {
+            if k >= 32u32 { ret_act = SECCOMP_RET_KILL_PROCESS; break; }
+            acc = acc >> k;
+            pc = pc + 1u32;
+        } else if code == 0x06u32 {
+            ret_act = k;
+            break;
+        } else if code == 0x16u32 {
+            ret_act = acc;
+            break;
+        } else if code == 0x05u32 {
+            pc = pc + 1u32 + k;
+        } else if code == 0x15u32 {
+            pc = pc + 1u32 + (if acc == k { jt } else { jf });
+        } else if code == 0x25u32 {
+            pc = pc + 1u32 + (if acc > k { jt } else { jf });
+        } else if code == 0x35u32 {
+            pc = pc + 1u32 + (if acc >= k { jt } else { jf });
+        } else if code == 0x45u32 {
+            pc = pc + 1u32 + (if (acc & k) != 0u32 { jt } else { jf });
+        } else {
+            ret_act = SECCOMP_RET_KILL_PROCESS;
+            break;
+        }
+        step = step + 1u32;
+    }
+    seccomp_wipe_eval_args_locked();
+    arch_irq_restore(irq);
+    ret_act
 }

@@ -6,10 +6,11 @@
 .globl _start
 .type _start, @function
 _start:
-    /* Mask S-mode interrupts (sstatus.SIE = 0, sie = 0) and clear tp before per-hart bind */
+    /* Mask S-mode interrupts (sstatus.SIE = 0, sie = 0), clear sscratch, and bind kernel per-hart tp */
     csrci sstatus, 2
     csrw sie, zero
-    mv tp, zero
+    csrw sscratch, zero
+    la tp, __rv64_per_hart_scratch
 
     /* Preserve OpenSBI entry args: s0 = hartid (a0), s1 = dtb_addr (a1) */
     mv s0, a0
@@ -64,7 +65,10 @@ _rv64_trap_entry:
     bnez sp, .Lrv_trap_kstack
     csrrw sp, sscratch, sp
 .Lrv_trap_kstack:
-    addi sp, sp, -160
+    /* 176-byte 16-byte-aligned trap frame:
+     * [0..120]=ra,t0..t6,a0..a7; [128]=saved sscratch (user sp);
+     * [144]=saved sepc; [152]=saved sstatus; [160]=saved tp */
+    addi sp, sp, -176
     sd ra,   0(sp)
     sd t0,   8(sp)
     sd t1,  16(sp)
@@ -81,11 +85,15 @@ _rv64_trap_entry:
     sd a5, 104(sp)
     sd a6, 112(sp)
     sd a7, 120(sp)
-    csrr t0, sstatus
-    sd t0, 128(sp)
     csrr t1, sscratch
-    sd t1, 136(sp)
+    sd t1, 128(sp)
+    csrr t0, sepc
+    sd t0, 144(sp)
+    csrr t0, sstatus
+    sd t0, 152(sp)
+    sd tp, 160(sp)
     csrw sscratch, zero
+    la tp, __rv64_per_hart_scratch
     /* Clear sstatus.SUM (bit 18) immediately so trap handlers cannot touch user pages */
     li t0, (1 << 18)
     csrc sstatus, t0
@@ -107,27 +115,31 @@ _rv64_trap_entry:
     ld a5,  96(sp)                  /* a4 */
     call k_syscall_entry
     sd a0,  64(sp)                  /* return value in user a0 */
-    csrr t0, sepc
-    addi t0, t0, 4                  /* advance past 4-byte ecall */
-    csrw sepc, t0
+    ld t0, 144(sp)                  /* advance saved U-mode sepc past 4-byte ecall */
+    addi t0, t0, 4
+    sd t0, 144(sp)
     j .Lrv_trap_ret
 
 .Lrv_non_syscall:
     mv a0, t0
-    csrr a1, sepc
+    ld a1, 144(sp)                  /* saved sepc */
     csrr a2, stval
+    ld a3, 152(sp)                  /* saved sstatus (for SPP S-mode origin check) */
     call k_rv64_trap_handler
-    csrw sepc, a0
+    sd a0, 144(sp)                  /* store fixup sepc back into frame */
 
 .Lrv_trap_ret:
-    ld t0, 128(sp)
+    ld t0, 144(sp)
+    csrw sepc, t0
+    ld t0, 152(sp)
     csrw sstatus, t0
     andi t1, t0, (1 << 8)           /* sstatus.SPP: 0 = returning to U-mode */
     bnez t1, .Lrv_ret_smode
 
-    /* Re-arm sscratch with kernel trap stack top and restore user sp */
-    addi t2, sp, 160
+    /* Re-arm sscratch with kernel trap stack top and restore user tp/GPRs/sp */
+    addi t2, sp, 176
     csrw sscratch, t2
+    ld tp, 160(sp)
     ld ra,   0(sp)
     ld t0,   8(sp)
     ld t1,  16(sp)
@@ -144,10 +156,11 @@ _rv64_trap_entry:
     ld a5, 104(sp)
     ld a6, 112(sp)
     ld a7, 120(sp)
-    ld sp, 136(sp)
+    ld sp, 128(sp)
     sret
 
 .Lrv_ret_smode:
+    ld tp, 160(sp)
     ld ra,   0(sp)
     ld t0,   8(sp)
     ld t1,  16(sp)
@@ -164,7 +177,7 @@ _rv64_trap_entry:
     ld a5, 104(sp)
     ld a6, 112(sp)
     ld a7, 120(sp)
-    addi sp, sp, 160
+    addi sp, sp, 176
     sret
 
 /* Drop S-mode -> U-mode via sret: arch_rv64_enter_userspace(entry: a0, user_sp: a1) */
@@ -178,6 +191,12 @@ arch_rv64_enter_userspace:
     csrc sstatus, t1
     mv sp, a1
     fence.i
+    /* Scrub ALL 30 non-SP GPRs before U-mode entry to prevent kernel register leaks */
+    mv ra, zero; mv gp, zero; mv tp, zero
+    mv t0, zero; mv t1, zero; mv t2, zero; mv t3, zero; mv t4, zero; mv t5, zero; mv t6, zero
+    mv s0, zero; mv s1, zero; mv s2, zero; mv s3, zero; mv s4, zero; mv s5, zero
+    mv s6, zero; mv s7, zero; mv s8, zero; mv s9, zero; mv s10, zero; mv s11, zero
+    mv a0, zero; mv a1, zero; mv a2, zero; mv a3, zero; mv a4, zero; mv a5, zero; mv a6, zero; mv a7, zero
     sret
 
 .globl arch_rv64_syscall_arg5
@@ -185,6 +204,12 @@ arch_rv64_enter_userspace:
 arch_rv64_syscall_arg5:
     la t0, saved_rv64_a5
     ld a0, 0(t0)
+    ret
+
+.globl arch_rv64_rdtime
+.type arch_rv64_rdtime, @function
+arch_rv64_rdtime:
+    rdtime a0
     ret
 
 /* I64 sbi_ecall(arg0: U64, arg1: U64, arg2: U64, fid: U64, eid: U64) */
@@ -197,6 +222,9 @@ sbi_ecall:
     ret
 
 .section .bss, "aw", @nobits
+.balign 16
+__rv64_per_hart_scratch:
+    .space 64
 .balign 8
 saved_rv64_a5:
     .space 8

@@ -447,7 +447,29 @@ def main() -> int:
             {0},
         ))
 
-    # 3. Full Linux 7.3.8 kernel in KVM (default & mitigations=off nosmp)
+    # 3. Puppy Linux (BookwormPup64 10.0.12, Linux 6.1.148 kernel-kit) in KVM
+    puppy_kern = KERNELS_DIR / "vmlinuz-puppy"
+    if puppy_kern.exists():
+        targets.append((
+            "Puppy 6.1.148 def",
+            "C (KVM def)",
+            qemu_base_cmd()
+            + linux_kvm_extra
+            + ["-kernel", str(puppy_kern), "-append", "rdinit=/sbin/init console=ttyS0 random.trust_cpu=on panic=-1 quiet"],
+            True,
+            {0},
+        ))
+        targets.append((
+            "Puppy 6.1.148 nom",
+            "C (KVM nomit)",
+            qemu_base_cmd()
+            + linux_kvm_extra
+            + ["-kernel", str(puppy_kern), "-append", "rdinit=/sbin/init console=ttyS0 random.trust_cpu=on mitigations=off nosmp panic=-1 quiet"],
+            True,
+            {0},
+        ))
+
+    # 4. Full Linux 7.3.8 kernel in KVM (default & mitigations=off nosmp)
     omarchy_kern = pathlib.Path("/usr/lib/modules/7.3.8-4-omarchy/vmlinuz")
     if omarchy_kern.exists() and os.access(omarchy_kern, os.R_OK):
         targets.append((

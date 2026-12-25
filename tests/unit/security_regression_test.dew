@@ -1,0 +1,211 @@
+// Tier 0 Comprehensive Security Regression Test Suite:
+// Exhaustively tests every P0/P1 Zone-1 security invariant:
+//   - POSIX DAC & CAP_DAC_READ_SEARCH / CAP_DAC_OVERRIDE / directory / sticky-bit non-escalation
+//   - ELF64 NULL-page, zero-memsz, e_phoff < 64, overlap, and wraparound rejection
+//   - Seccomp cBPF invalid ALU/JMP/LD/RET opcodes, DIV|X/MOD|X/NEG|X, jt/jf > 255, backward jumps
+//   - Signal SIGKILL/SIGSTOP unmaskability across all 64 signals & transitions
+//   - x86_64, Sv39 (including reserved W=1,R=0), and AArch64 PTE W^X & round-trip
+//   - MAP_SHARED_VALIDATE unknown-flag rejection, epoll self-watch, and access_ok_strict boundaries
+
+local fn sec_pack16(hi: U32, lo: U32) -> U32 {
+    (hi << 16u32) | (lo & 0xFFFFu32)
+}
+
+test "security: exhaustive CAP_DAC_READ_SEARCH & CAP_DAC_OVERRIDE non-escalation on files and dirs" {
+    // Exhaustive sweep over all 64 (eff_bits, want) combinations x representative file modes
+    var eff = 0u32;
+    while eff <= 7u32 {
+        var want = 0u32;
+        while want <= 7u32 {
+            let missing = want & (7u32 ^ eff);
+
+            // 1. Unprivileged (cap_eff == 0): allowed iff missing == 0
+            assert(cm_dac_may_access(eff, 0u64, 0x1FFu32, want) == (missing == 0u32));
+            assert(cm_dac_may_access_dir(eff, 0u64, want) == (missing == 0u32));
+
+            // 2. CAP_DAC_READ_SEARCH on regular files:
+            //    ONLY overrides missing PERM_READ; NEVER overrides missing PERM_WRITE or PERM_EXEC!
+            let expect_rs_file = (missing & (PERM_WRITE | PERM_EXEC)) == 0u32;
+            assert(cm_dac_may_access(eff, CAP_DAC_READ_SEARCH_BIT, 0u32, want) == expect_rs_file);
+            assert(cm_dac_may_access(eff, CAP_DAC_READ_SEARCH_BIT, 0x1FFu32, want) == expect_rs_file);
+
+            // 3. CAP_DAC_READ_SEARCH on directories:
+            //    Overrides missing R and X, NEVER missing W!
+            let expect_rs_dir = (missing & PERM_WRITE) == 0u32;
+            assert(cm_dac_may_access_dir(eff, CAP_DAC_READ_SEARCH_BIT, want) == expect_rs_dir);
+
+            // 4. CAP_DAC_OVERRIDE on directories: ALWAYS allowed (even on 0000 dir)
+            assert(cm_dac_may_access_dir(eff, CAP_DAC_OVERRIDE_BIT, want));
+
+            // 5. CAP_DAC_OVERRIDE on regular files:
+            //    - mode 0600 (no x bit anywhere): allowed iff missing has NO exec bit
+            let expect_ov_no_x = (missing & PERM_EXEC) == 0u32;
+            assert(cm_dac_may_access(eff, CAP_DAC_OVERRIDE_BIT, 0x180u32, want) == expect_ov_no_x);
+            //    - mode 0755 (has x bits): always allowed
+            assert(cm_dac_may_access(eff, CAP_DAC_OVERRIDE_BIT, 0x1EDu32, want));
+
+            want = want + 1u32;
+        }
+        eff = eff + 1u32;
+    }
+
+    // Specific regression: owner of 0100 (--x) file with CAP_DAC_READ_SEARCH requesting R|X
+    assert(cm_dac_may_access(PERM_EXEC, CAP_DAC_READ_SEARCH_BIT, 0x40u32, PERM_READ | PERM_EXEC));
+    // Specific regression: 0000 directory with CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH
+    assert(cm_dac_may_access_dir(0u32, CAP_DAC_OVERRIDE_BIT, PERM_READ | PERM_WRITE | PERM_EXEC));
+    assert(cm_dac_may_access_dir(0u32, CAP_DAC_READ_SEARCH_BIT, PERM_READ | PERM_EXEC));
+    assert(!cm_dac_may_access_dir(0u32, CAP_DAC_READ_SEARCH_BIT, PERM_WRITE));
+
+    // Sticky-bit unlink / cm_dac_may_unlink regression (including /tmp 01777=0x3FF & non-sticky 02777=0x5FF)
+    assert(cm_sticky_unlink_ok(0x1FFu32, 0u32, 1000u32, 2000u32, 0u64));
+    assert(cm_sticky_unlink_ok(0x5FFu32, 0u32, 1000u32, 2000u32, 0u64));
+    assert(!cm_sticky_unlink_ok(0x3FFu32, 0u32, 1000u32, 2000u32, 0u64));
+    assert(cm_sticky_unlink_ok(0x3FFu32, 0u32, 1000u32, 0u32, 0u64));
+    assert(cm_sticky_unlink_ok(0x3FFu32, 0u32, 1000u32, 1000u32, 0u64));
+    assert(cm_sticky_unlink_ok(0x3FFu32, 0u32, 1000u32, 2000u32, CAP_FOWNER_BIT));
+    assert(cm_dac_may_unlink(0x1FFu32, 0u32, 1000u32, 2000u32, 0u64));
+    assert(!cm_dac_may_unlink(0x3FFu32, 0u32, 1000u32, 2000u32, 0u64));
+    assert(cm_dac_may_unlink(0x3FFu32, 0u32, 1000u32, 0u32, 0u64));
+    assert(cm_dac_may_unlink(0x3FFu32, 0u32, 1000u32, 1000u32, 0u64));
+    assert(cm_dac_may_unlink(0x3FFu32, 0u32, 1000u32, 2000u32, CAP_FOWNER_BIT));
+    assert(!cm_dac_may_unlink(0x3FFu32, 0u32, 1000u32, 2000u32, CAP_DAC_READ_SEARCH_BIT));
+}
+
+test "security: ELF64 NULL-page, zero-memsz, e_phoff < 64, field checks, and PT_LOAD overlap" {
+    // Reject e_phoff < ELF64_EHDR_SIZE (64) — overlapping ELF header itself!
+    var bad_phoff = 0u64;
+    while bad_phoff < ELF64_EHDR_SIZE {
+        assert(!uabi_elf64_ehdr_valid(
+            sec_pack16(ET_EXEC, EM_X86_64), EM_X86_64,
+            sec_pack16(56u32, 1u32), bad_phoff, 4096u64
+        ));
+        bad_phoff = bad_phoff + 1u64;
+    }
+    // Exact e_phoff == 64 succeeds
+    assert(uabi_elf64_ehdr_valid(
+        sec_pack16(ET_EXEC, EM_X86_64), EM_X86_64,
+        sec_pack16(56u32, 1u32), ELF64_EHDR_SIZE, 120u64
+    ));
+
+    // e_version == 1 and e_ehsize == 64 validation
+    assert(uabi_elf64_ehdr_fields_valid(1u32, 64u32));
+    assert(!uabi_elf64_ehdr_fields_valid(0u32, 64u32));
+    assert(!uabi_elf64_ehdr_fields_valid(2u32, 64u32));
+    assert(!uabi_elf64_ehdr_fields_valid(1u32, 63u32));
+    assert(!uabi_elf64_ehdr_fields_valid(1u32, 65u32));
+
+    // Reject NULL-page mappings p_vaddr < USER_VA_MIN (0x10000)
+    assert(!uabi_elf64_load_phdr_valid(0u64, 0u64, 4096u64, 4096u64, 8192u64, USER_VA_MAX_X86_64));
+    assert(!uabi_elf64_load_phdr_valid(0u64, 0x1000u64, 4096u64, 4096u64, 8192u64, USER_VA_MAX_X86_64));
+    assert(!uabi_elf64_load_phdr_valid(0u64, USER_VA_MIN - 1u64, 1u64, 1u64, 8192u64, USER_VA_MAX_X86_64));
+    assert(uabi_elf64_load_phdr_valid(0u64, USER_VA_MIN, 1u64, 1u64, 8192u64, USER_VA_MAX_X86_64));
+
+    // Reject zero-size segments (p_memsz == 0)
+    assert(!uabi_elf64_load_phdr_valid(0u64, 0x400000u64, 0u64, 0u64, 8192u64, USER_VA_MAX_X86_64));
+    assert(!uabi_elf64_load_phdr_valid(0u64, 0x400000u64, 1u64, 0u64, 8192u64, USER_VA_MAX_X86_64));
+
+    // Pairwise PT_LOAD range disjointness
+    assert(uabi_elf64_phdr_range_disjoint(0x400000u64, 0x402000u64, 0x402000u64, 0x404000u64));
+    assert(uabi_elf64_phdr_range_disjoint(0x402000u64, 0x404000u64, 0x400000u64, 0x402000u64));
+    assert(!uabi_elf64_phdr_range_disjoint(0x400000u64, 0x402001u64, 0x402000u64, 0x404000u64));
+    assert(!uabi_elf64_phdr_range_disjoint(0x400000u64, 0x408000u64, 0x402000u64, 0x404000u64));
+    assert(!uabi_elf64_phdr_range_disjoint(0x402000u64, 0x404000u64, 0x400000u64, 0x408000u64));
+}
+
+test "security: exhaustive seccomp cBPF opcode & forward-jump validation" {
+    // Reject DIV|X (0x3C), MOD|X (0x9C), NEG|X (0x8C), DIV|K(0), MOD|K(0), invalid ALU ops, and > 0xFF
+    assert(!cm_cbpf_alu_div_safe(0x3Cu32, 0u32));
+    assert(!cm_cbpf_alu_div_safe(0x3Cu32, 7u32));
+    assert(!cm_cbpf_alu_div_safe(0x9Cu32, 0u32));
+    assert(!cm_cbpf_alu_div_safe(0x9Cu32, 7u32));
+    assert(!cm_cbpf_alu_div_safe(0x8Cu32, 0u32));
+    assert(cm_cbpf_alu_div_safe(0x84u32, 0u32)); // NEG|K valid
+    assert(!cm_cbpf_alu_div_safe(0x34u32, 0u32)); // DIV|K 0 rejected
+    assert(!cm_cbpf_alu_div_safe(0x94u32, 0u32)); // MOD|K 0 rejected
+    assert(cm_cbpf_alu_div_safe(0x34u32, 1u32));
+    assert(cm_cbpf_alu_div_safe(0x94u32, 1u32));
+    assert(!cm_cbpf_alu_div_safe(0xB4u32, 1u32)); // undefined ALU 0xB0
+    assert(!cm_cbpf_alu_div_safe(0xF4u32, 1u32)); // undefined ALU 0xF0
+    assert(!cm_cbpf_alu_div_safe(0x104u32, 1u32)); // high bits > 0xFF rejected!
+    assert(!cm_cbpf_alu_div_safe(0xFF00u32, 1u32));
+    // Shift-count >= 32 rejection for BPF_ALU | BPF_LSH|K (0x64) and BPF_RSH|K (0x74)
+    assert(cm_cbpf_alu_div_safe(0x64u32, 0u32));
+    assert(cm_cbpf_alu_div_safe(0x64u32, 31u32));
+    assert(!cm_cbpf_alu_div_safe(0x64u32, 32u32));
+    assert(!cm_cbpf_alu_div_safe(0x64u32, 0xFFFF_FFFFu32));
+    assert(cm_cbpf_alu_div_safe(0x74u32, 0u32));
+    assert(cm_cbpf_alu_div_safe(0x74u32, 31u32));
+    assert(!cm_cbpf_alu_div_safe(0x74u32, 32u32));
+    assert(!cm_cbpf_insn_valid(0x64u32, 0u32, 0u32, 32u32, 0u32, 4u32));
+    assert(!cm_cbpf_insn_valid(0x74u32, 0u32, 0u32, 64u32, 0u32, 4u32));
+    assert(cm_cbpf_insn_valid(0x64u32, 0u32, 0u32, 31u32, 0u32, 4u32));
+
+    // Exhaustive 256-opcode sweep on cm_cbpf_jmp_op_valid
+    var op = 0u32;
+    while op < 512u32 {
+        let expect_jmp = op == 0x05u32 || op == 0x15u32 || op == 0x1Du32 ||
+                         op == 0x25u32 || op == 0x2Du32 || op == 0x35u32 ||
+                         op == 0x3Du32 || op == 0x45u32 || op == 0x4Du32;
+        assert(cm_cbpf_jmp_op_valid(op) == expect_jmp);
+        op = op + 1u32;
+    }
+    // Specifically verify illegal JA|X (0x0D) and undefined 0x55..0xFD rejected
+    assert(!cm_cbpf_jmp_op_valid(0x0Du32));
+    assert(!cm_cbpf_jmp_op_valid(0x55u32));
+    assert(!cm_cbpf_jmp_op_valid(0xFDu32));
+
+    // Conditional jump jt/jf U8 bound (<= 255) & forward-only prog_len bound
+    assert(cm_cbpf_cond_jump_safe(0u32, 255u32, 255u32, 257u32));
+    assert(!cm_cbpf_cond_jump_safe(0u32, 255u32, 255u32, 256u32));
+    assert(!cm_cbpf_cond_jump_safe(0u32, 256u32, 0u32, 1000u32));
+    assert(!cm_cbpf_cond_jump_safe(0u32, 0u32, 256u32, 1000u32));
+    assert(!cm_cbpf_cond_jump_safe(0u32, 0u32, 0u32, 1u32));
+    assert(!cm_cbpf_ja_jump_safe(0u32, 0u32, 1u32));
+
+    // Unified single-instruction validator cm_cbpf_insn_valid
+    assert(cm_cbpf_insn_valid(0x20u32, 0u32, 0u32, 0u32, 0u32, 4u32)); // LD ABS [0]
+    assert(!cm_cbpf_insn_valid(0x20u32, 0u32, 0u32, 3u32, 0u32, 4u32)); // unaligned ABS
+    assert(!cm_cbpf_insn_valid(0x3Cu32, 0u32, 0u32, 1u32, 0u32, 4u32)); // DIV|X
+    assert(!cm_cbpf_insn_valid(0x0Du32, 0u32, 0u32, 0u32, 0u32, 4u32)); // JA|X
+    assert(cm_cbpf_insn_valid(0x05u32, 0u32, 0u32, 2u32, 0u32, 4u32)); // JA +2 -> pc=3
+    assert(!cm_cbpf_insn_valid(0x05u32, 0u32, 0u32, 3u32, 0u32, 4u32)); // JA +3 -> pc=4 OOB
+    assert(cm_cbpf_insn_valid(0x15u32, 1u32, 2u32, 60u32, 0u32, 4u32)); // JEQ
+    assert(!cm_cbpf_insn_valid(0x15u32, 3u32, 0u32, 60u32, 0u32, 4u32)); // JEQ OOB
+    assert(cm_cbpf_insn_valid(0x06u32, 0u32, 0u32, 0x7FFF_0000u32, 3u32, 4u32)); // RET|K
+    assert(!cm_cbpf_insn_valid(0x106u32, 0u32, 0u32, 0u32, 3u32, 4u32)); // high bits
+    assert(cm_cbpf_insn_valid(0x07u32, 0u32, 0u32, 0u32, 0u32, 4u32)); // MISC TAX
+    assert(cm_cbpf_insn_valid(0x87u32, 0u32, 0u32, 0u32, 0u32, 4u32)); // MISC TXA
+    assert(!cm_cbpf_insn_valid(0x17u32, 0u32, 0u32, 0u32, 0u32, 4u32)); // invalid MISC
+}
+
+test "security: tri-arch PTE W^X, Sv39 reserved W=1/R=0, AArch64 PTE, and MAP_SHARED_VALIDATE" {
+    // Sv39 reserved leaf PTE (V=1, R=0, W=1) per RISC-V Privileged Spec §4.3.1
+    assert(cm_sv39_pte_is_reserved(cm_sv39_pte_make(0x8020_0000u64, SV39_PTE_V | SV39_PTE_W)));
+    assert(cm_sv39_pte_is_reserved(cm_sv39_pte_make(0x8020_0000u64, SV39_PTE_V | SV39_PTE_W | SV39_PTE_X)));
+    assert(!cm_sv39_pte_is_reserved(cm_sv39_pte_make(0x8020_0000u64, SV39_PTE_V | SV39_PTE_R | SV39_PTE_W)));
+    assert(!cm_sv39_pte_is_reserved(cm_sv39_pte_make(0x8020_0000u64, SV39_PTE_W))); // V=0
+
+    // AArch64 PTE construction, address extraction, and W^X exclusivity
+    let arm_pa = 0x0000_0001_4020_5000u64;
+    let arm_rw_nx = cm_arm64_pte_make(arm_pa, ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_AF | ARM64_PTE_PXN | ARM64_PTE_UXN);
+    let arm_ro_x = cm_arm64_pte_make(arm_pa, ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_AF | ARM64_PTE_AP_RO | ARM64_PTE_PXN);
+    let arm_rwx_u = cm_arm64_pte_make(arm_pa, ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_AF | ARM64_PTE_AP_USER | ARM64_PTE_PXN);
+    let arm_rwx_k = cm_arm64_pte_make(arm_pa, ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_AF | ARM64_PTE_UXN);
+    assert(cm_arm64_pte_phys(arm_rw_nx) == arm_pa);
+    assert(cm_arm64_pte_phys(arm_ro_x) == arm_pa);
+    assert(!cm_arm64_pte_is_wx_violation(0u64));
+    assert(!cm_arm64_pte_is_wx_violation(arm_rw_nx));
+    assert(!cm_arm64_pte_is_wx_violation(arm_ro_x));
+    assert(cm_arm64_pte_is_wx_violation(arm_rwx_u));
+    assert(cm_arm64_pte_is_wx_violation(arm_rwx_k));
+
+    // MAP_SHARED_VALIDATE rejects unknown upper bits
+    assert(uabi_mmap_sharing_valid(MAP_SHARED_VALIDATE));
+    assert(uabi_mmap_sharing_valid(MAP_SHARED_VALIDATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE));
+    assert(!uabi_mmap_sharing_valid(MAP_SHARED_VALIDATE | 0x8000_0000u32));
+    assert(!uabi_mmap_sharing_valid(MAP_SHARED_VALIDATE | 0x0040_0000u32));
+
+    // Epoll self-watch guard
+    assert(!cm_epoll_not_self(3u32, 3u32));
+    assert(cm_epoll_not_self(3u32, 4u32));
+}

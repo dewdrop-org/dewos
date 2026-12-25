@@ -2,6 +2,8 @@
 // Built directly on verified `ring_math.dew` (`cm_ring_slot`) with modular 32-bit cursor wrapping.
 // Enforces Linux -EPIPE on write to closed read-end, -EBADF on inactive pipe / double close,
 // -1 EOF on read from closed write-end, and -EAGAIN on full/empty non-blocking operations.
+// Supports non-destructive `pipe_peek_buf` + `pipe_consume` so `sys_handle_read` only commits
+// consumption after `uaccess_copy_to_user` succeeds.
 // Zone 2: Audited unsafe static pipe pool shell (0 assume, --prove-strict verified).
 
 pub const PIPE_MAX_COUNT: U32 = 8u32
@@ -19,7 +21,7 @@ local fn pipe_meta_read(pid_idx: U32, field: U32) -> U32 {
     // SAFETY:
     // Validity/Bounds: w < 32 == PIPE_META.len; byte offset w * 4 < 128.
     // Alignment: 4-byte aligned U32.
-    // Aliasing: Protected by pipe lock (LOCK_RANK_PIPE_EPOLL).
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
     // Context: Thread context / non-sleeping.
     // Proof: pid_idx < 8 && field < 4 => w < 32.
     unsafe { raw_read::<U32>(addr_of(PIPE_META) + usize_from_u32(w * 4u32)) }
@@ -32,30 +34,33 @@ local fn pipe_meta_write(pid_idx: U32, field: U32, val: U32) -> Unit {
     // SAFETY:
     // Validity/Bounds: w < 32 == PIPE_META.len; byte offset w * 4 < 128.
     // Alignment: 4-byte aligned U32.
-    // Aliasing: Exclusive LOCK_RANK_PIPE_EPOLL.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
     // Context: Thread context.
     // Proof: pid_idx < 8 && field < 4 => w < 32.
     unsafe { raw_write::<U32>(addr_of_mut(PIPE_META) + usize_from_u32(w * 4u32), val); }
 }
 
 pub fn pipe_init_pool() -> Unit {
+    let irq = arch_irq_save();
     var i = 0u32;
     while i < 32u32 {
         invariant i <= 32u32
         decreases 32u32 - i
         // SAFETY:
         // Validity/Bounds: i < 32 == PIPE_META.len.
-        // Alignment: 4-byte aligned.
-        // Aliasing: Early boot init.
-        // Context: Boot with IRQs masked.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Exclusive arch_irq_save() during boot/reset init.
+        // Context: IRQs disabled.
         // Proof: Loop invariant i < 32.
         unsafe { raw_write::<U32>(addr_of_mut(PIPE_META) + usize_from_u32(i * 4u32), 0u32); }
         i = i + 1u32;
     }
+    arch_irq_restore(irq);
 }
 
 // Allocate a new pipe with 1 reader and 1 writer. Returns pipe index (0..7) or -ENFILE.
 pub fn pipe_create() -> I64 {
+    let irq = arch_irq_save();
     var i = 0u32;
     while i < PIPE_MAX_COUNT {
         invariant i <= PIPE_MAX_COUNT
@@ -67,23 +72,28 @@ pub fn pipe_create() -> I64 {
             pipe_meta_write(i, 1u32, 0u32);
             pipe_meta_write(i, 2u32, 1u32);
             pipe_meta_write(i, 3u32, 1u32);
+            arch_irq_restore(irq);
             prove i < PIPE_MAX_COUNT;
             return i64_from_u64_bits(u64_from_u32(i));
         }
         i = i + 1u32;
     }
+    arch_irq_restore(irq);
     0i64 - ENFILE
 }
 
-// Write one byte into pipe `idx`. Returns 1 on success, -EBADF if inactive, -EPIPE if no readers, -EAGAIN if full.
+// Write one byte into pipe `idx`. Returns 1 on success, -EBADF if inactive/no writers, -EPIPE if no readers, -EAGAIN if full.
 pub fn pipe_write_byte(idx: U32, b: U8) -> I64 {
     if idx >= PIPE_MAX_COUNT { return 0i64 - EBADF; }
+    let irq = arch_irq_save();
     let readers = pipe_meta_read(idx, 2u32);
     let writers = pipe_meta_read(idx, 3u32);
-    if readers == 0u32 && writers == 0u32 {
+    if writers == 0u32 {
+        arch_irq_restore(irq);
         return 0i64 - EBADF;
     }
     if readers == 0u32 {
+        arch_irq_restore(irq);
         let ep = 0i64 - EPIPE;
         prove ep == -32i64;
         return ep;
@@ -91,6 +101,7 @@ pub fn pipe_write_byte(idx: U32, b: U8) -> I64 {
     let head = pipe_meta_read(idx, 0u32);
     let tail = pipe_meta_read(idx, 1u32);
     if (head - tail) >= PIPE_BUF_CAP {
+        arch_irq_restore(irq);
         return 0i64 - EAGAIN;
     }
     let slot = cm_ring_slot(head, PIPE_BUF_CAP) & (PIPE_BUF_CAP - 1u32);
@@ -100,25 +111,29 @@ pub fn pipe_write_byte(idx: U32, b: U8) -> I64 {
     // SAFETY:
     // Validity/Bounds: idx < 8 && slot < 4096 => off < 32768 == PIPE_DATA.len.
     // Alignment: 1-byte U8 store.
-    // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
-    // Context: Thread context.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+    // Context: Thread context with IRQs disabled.
     // Proof: off < 32768 proved above.
     unsafe { raw_write::<U8>(addr_of_mut(PIPE_DATA) + usize_from_u32(off), b); }
     pipe_meta_write(idx, 0u32, head + 1u32);
+    arch_irq_restore(irq);
     1i64
 }
 
-// Read one byte from pipe `idx`. Returns 0..255 byte value, -EBADF if inactive, -1 on EOF (no writers), or -EAGAIN if empty.
+// Read one byte from pipe `idx`. Returns 0..255 byte value, -EBADF if inactive/no readers, -1 on EOF (no writers), or -EAGAIN if empty.
 pub fn pipe_read_byte(idx: U32) -> I64 {
     if idx >= PIPE_MAX_COUNT { return 0i64 - EBADF; }
+    let irq = arch_irq_save();
     let readers = pipe_meta_read(idx, 2u32);
     let writers = pipe_meta_read(idx, 3u32);
-    if readers == 0u32 && writers == 0u32 {
+    if readers == 0u32 {
+        arch_irq_restore(irq);
         return 0i64 - EBADF;
     }
     let head = pipe_meta_read(idx, 0u32);
     let tail = pipe_meta_read(idx, 1u32);
     if head == tail {
+        arch_irq_restore(irq);
         if writers == 0u32 {
             prove writers == 0u32;
             return -1i64; // EOF sentinel for single-byte helper
@@ -132,28 +147,39 @@ pub fn pipe_read_byte(idx: U32) -> I64 {
     // SAFETY:
     // Validity/Bounds: idx < 8 && slot < 4096 => off < 32768 == PIPE_DATA.len.
     // Alignment: 1-byte U8 load.
-    // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
-    // Context: Thread context.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+    // Context: Thread context with IRQs disabled.
     // Proof: off < 32768 proved above.
     let b = unsafe { raw_read::<U8>(addr_of(PIPE_DATA) + usize_from_u32(off)) };
     pipe_meta_write(idx, 1u32, tail + 1u32);
+    arch_irq_restore(irq);
     i64_from_u64_bits(u64_from_u8(b))
 }
 
 pub fn pipe_close_read(idx: U32) -> I64 {
     if idx >= PIPE_MAX_COUNT { return 0i64 - EBADF; }
+    let irq = arch_irq_save();
     let r = pipe_meta_read(idx, 2u32);
-    if r == 0u32 { return 0i64 - EBADF; }
+    if r == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
     pipe_meta_write(idx, 2u32, r - 1u32);
+    arch_irq_restore(irq);
     prove idx < PIPE_MAX_COUNT && r >= 1u32;
     0i64
 }
 
 pub fn pipe_close_write(idx: U32) -> I64 {
     if idx >= PIPE_MAX_COUNT { return 0i64 - EBADF; }
+    let irq = arch_irq_save();
     let w = pipe_meta_read(idx, 3u32);
-    if w == 0u32 { return 0i64 - EBADF; }
+    if w == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
     pipe_meta_write(idx, 3u32, w - 1u32);
+    arch_irq_restore(irq);
     prove idx < PIPE_MAX_COUNT && w >= 1u32;
     0i64
 }
@@ -161,19 +187,31 @@ pub fn pipe_close_write(idx: U32) -> I64 {
 // Bulk write up to `len` bytes from kernel buffer `src` into pipe `idx` with a single metadata update.
 pub fn pipe_write_buf(idx: U32, src: USize, len: U32) -> I64 {
     if idx >= PIPE_MAX_COUNT { return 0i64 - EBADF; }
+    if len > 0u32 && src == 0usize { return 0i64 - EINVAL; }
+    let irq = arch_irq_save();
     let readers = pipe_meta_read(idx, 2u32);
     let writers = pipe_meta_read(idx, 3u32);
-    if readers == 0u32 && writers == 0u32 { return 0i64 - EBADF; }
+    if writers == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
     if readers == 0u32 {
+        arch_irq_restore(irq);
         let ep = 0i64 - EPIPE;
         prove ep == -32i64;
         return ep;
     }
-    if len == 0u32 { return 0i64; }
+    if len == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64;
+    }
     let head = pipe_meta_read(idx, 0u32);
     let tail = pipe_meta_read(idx, 1u32);
     let used = head - tail;
-    if used >= PIPE_BUF_CAP { return 0i64 - EAGAIN; }
+    if used >= PIPE_BUF_CAP {
+        arch_irq_restore(irq);
+        return 0i64 - EAGAIN;
+    }
     let avail = PIPE_BUF_CAP - used;
     let to_write = if len > avail { avail } else { len };
     let base_off = idx * PIPE_BUF_CAP;
@@ -185,38 +223,49 @@ pub fn pipe_write_buf(idx: U32, src: USize, len: U32) -> I64 {
         let off = base_off + slot;
         prove off < 32768u32;
         // SAFETY:
-        // Validity/Bounds: k < to_write <= len inside caller's scratch buffer; off < 32768 == PIPE_DATA.len.
-        // Alignment: 1-byte U8 load/store.
-        // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
+        // Validity/Bounds: k < to_write <= len inside caller's scratch buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
         // Context: Thread context bulk pipe write.
-        // Proof: idx < 8 && slot < 4096 => off < 32768 proved above.
+        // Proof: k < to_write proved above.
         let b = unsafe { raw_read::<U8>(src + usize_from_u32(k)) };
         // SAFETY:
         // Validity/Bounds: off < 32768 == PIPE_DATA.len.
         // Alignment: 1-byte U8 store.
-        // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
         // Context: Thread context bulk pipe write.
-        // Proof: off < 32768 proved above.
+        // Proof: idx < 8 && slot < 4096 => off < 32768 proved above.
         unsafe { raw_write::<U8>(addr_of_mut(PIPE_DATA) + usize_from_u32(off), b); }
         k = k + 1u32;
     }
     pipe_meta_write(idx, 0u32, head + to_write);
+    arch_irq_restore(irq);
     prove to_write <= PIPE_BUF_CAP;
     i64_from_u64_bits(u64_from_u32(to_write))
 }
 
-// Bulk read up to `len` bytes from pipe `idx` into kernel buffer `dst` with a single metadata update.
-// Returns bytes read (0 on EOF when no writers remain), or negative errno (-EBADF / -EAGAIN).
-pub fn pipe_read_buf(idx: U32, dst: USize, len: U32) -> I64 {
+// Non-destructive bulk peek of up to `len` bytes from pipe `idx` into kernel buffer `dst`
+// WITHOUT advancing `tail`. Caller MUST call `pipe_consume(idx, n)` after copy-to-user succeeds.
+// Returns bytes peeked (0 on EOF when no writers remain), or negative errno (-EBADF / -EAGAIN).
+pub fn pipe_peek_buf(idx: U32, dst: USize, len: U32) -> I64 {
     if idx >= PIPE_MAX_COUNT { return 0i64 - EBADF; }
+    if len > 0u32 && dst == 0usize { return 0i64 - EINVAL; }
+    let irq = arch_irq_save();
     let readers = pipe_meta_read(idx, 2u32);
     let writers = pipe_meta_read(idx, 3u32);
-    if readers == 0u32 && writers == 0u32 { return 0i64 - EBADF; }
-    if len == 0u32 { return 0i64; }
+    if readers == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
+    if len == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64;
+    }
     let head = pipe_meta_read(idx, 0u32);
     let tail = pipe_meta_read(idx, 1u32);
     let used = head - tail;
     if used == 0u32 {
+        arch_irq_restore(irq);
         if writers == 0u32 {
             prove writers == 0u32;
             return 0i64; // EOF
@@ -236,20 +285,50 @@ pub fn pipe_read_buf(idx: U32, dst: USize, len: U32) -> I64 {
         // SAFETY:
         // Validity/Bounds: off < 32768 == PIPE_DATA.len.
         // Alignment: 1-byte U8 load.
-        // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
-        // Context: Thread context bulk pipe read.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+        // Context: Thread context bulk pipe peek.
         // Proof: idx < 8 && slot < 4096 => off < 32768 proved above.
         let b = unsafe { raw_read::<U8>(addr_of(PIPE_DATA) + usize_from_u32(off)) };
         // SAFETY:
         // Validity/Bounds: k < to_read <= len inside caller's scratch buffer.
         // Alignment: 1-byte U8 store.
-        // Aliasing: Protected by LOCK_RANK_PIPE_EPOLL.
-        // Context: Thread context bulk pipe read.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PIPE_EPOLL).
+        // Context: Thread context bulk pipe peek.
         // Proof: k < to_read proved above.
         unsafe { raw_write::<U8>(dst + usize_from_u32(k), b); }
         k = k + 1u32;
     }
-    pipe_meta_write(idx, 1u32, tail + to_read);
+    arch_irq_restore(irq);
     prove to_read <= PIPE_BUF_CAP;
     i64_from_u64_bits(u64_from_u32(to_read))
+}
+
+// Commit consumption of `count` previously peeked bytes from active pipe `idx` (clamped to `used`).
+pub fn pipe_consume(idx: U32, count: U32) -> Unit {
+    if idx >= PIPE_MAX_COUNT || count == 0u32 { return; }
+    let irq = arch_irq_save();
+    if pipe_meta_read(idx, 2u32) == 0u32 {
+        arch_irq_restore(irq);
+        return;
+    }
+    let head = pipe_meta_read(idx, 0u32);
+    let tail = pipe_meta_read(idx, 1u32);
+    let used = head - tail;
+    let eff = if count > used { used } else { count };
+    pipe_meta_write(idx, 1u32, tail + eff);
+    arch_irq_restore(irq);
+    prove idx < PIPE_MAX_COUNT && eff <= used;
+}
+
+// Bulk read up to `len` bytes from pipe `idx` into kernel buffer `dst` with a single metadata update.
+// Returns bytes read (0 on EOF when no writers remain), or negative errno (-EBADF / -EAGAIN).
+pub fn pipe_read_buf(idx: U32, dst: USize, len: U32) -> I64 {
+    let got = pipe_peek_buf(idx, dst, len);
+    if got > 4096i64 { return 0i64 - EIO; }
+    if got > 0i64 {
+        let got_u32 = u32_from_u64_trunc(u64_from_i64_bits(got));
+        pipe_consume(idx, got_u32);
+    }
+    prove got <= 4096i64;
+    got
 }
