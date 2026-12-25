@@ -1,7 +1,7 @@
 # DewOS Master Safety Plan (`SAFETY_PLAN.md`)
 
 **Status:** Binding engineering policy (M0–M12)
-**Applies to:** Every `.dew`, `.S`, linker script, and build/verification tool in `/home/dev/Projects/dewos`
+**Applies to:** Every `.dew`, `.S`, linker script, and build/verification tool in this repository (`dewos`)
 **Enforcement:** Mechanical gates in `justfile` (`just check-all`) and milestone exit reviews
 
 ---

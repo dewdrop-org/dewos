@@ -1,39 +1,157 @@
 # DewOS
 
-A formally verified (`--prove-strict`, **0 `assume`**), Linux-UABI-compatible operating system kernel written in [Dew](https://dewdrop.sh) (`--os=none --profile=kernel`, zero libc, zero GC, zero hidden allocations).
+**A formally verified (`--prove-strict`, 0 `assume`), Linux-UABI-compatible operating system kernel written from scratch in [Dew](https://dewdrop.sh).**
+
+> **0 `assume` · 65 kernel `.dew` files · 602 / 638 / 601 verified functions (`x86_64` / `riscv64` / `aarch64`) · 2,211 proof obligations · 589 formal `returns` contracts · 41 universal P4 theorems · 139/139 Linux UABI parity checks · 20B Zone-1 fuzzer checks + 1B live Ring-3 KVM syscalls (0 crashes, 0 leaks) · #1 of 15 Linux-ABI kernels (`1.00x`, 10.0 MiB Guest RAM RSS)**
+
+---
+
+## What is DewOS?
+
+DewOS is an experimental, verification-first operating system kernel that implements the **Linux userspace ABI (UABI)** in the self-hosted **Dew** programming language ([`dewdrop-org/dewdrop`](https://github.com/dewdrop-org/dewdrop)), compiled bare-metal with `--os=none --profile=kernel`:
+
+- **Zero libc, zero garbage collector, zero hidden runtime allocations, zero FPU/SIMD register pollution, and zero x86-64 red-zone usage.**
+- **100% `--prove-strict` with zero `assume` statements** across all three target architectures (`x86_64`, `riscv64`, and `aarch64`), enforced mechanically on every single build.
+- **Proofs that make the kernel faster:** Dewdrop's `K_CORE` prover feeds directly into Pass D guard elision and caller invariants — eliminating redundant bounds checks, division-by-zero traps, ring re-masks, and dead branches **only after they are mathematically proven unreachable**.
+- **Real unmodified static Linux ELF64 userspace binaries** boot and execute in hardware Ring-3 (`x86_64`), U-mode (`riscv64`), and EL0 (`aarch64`) under QEMU/KVM today.
+
+---
+
+## Why Build a Kernel in Dew?
+
+Most kernels force a painful trade-off:
+- **C kernels** run fast and stay close to the metal, but every integer overflow, page-table W^X bug, VMA overlap, or ring-buffer wraparound is one slip away from privilege escalation.
+- **Traditional formal verification** often lives in a separate proof assistant disconnected from the compiled binary, or slows down development with heavyweight proof scripts.
+
+DewOS explores a third path powered by Dewdrop's built-in SMT/linear proof kernel:
+
+1. **Write the math & state machines once in pure safe Dew (Zone 1).** Prove overflow safety, W^X exclusion, buddy XOR involution, VMA disjointness, `SIGKILL`/`SIGSTOP` unmaskability, and loop termination (`invariant` + `decreases`) right in the source file.
+2. **Keep hardware & memory access in a tiny audited shell (Zone 2) and minimal assembly (Zone 3).** Every `unsafe` block carries a mechanically audited 5-point `// SAFETY:` contract and an immediately preceding `prove` discharging its bounds.
+3. **Let stronger proofs speed up the binary.** Because the compiler verifies contracts at compile time, hot paths like `k_syscall_entry`, `clock_gettime`, `uaccess_user_range_ok`, `tmpfs` byte copies, and power-of-2 ring buffers shed proved-dead branches without sacrificing fail-closed security.
+
+Read the full story in [**`docs/PHILOSOPHY.md`**](docs/PHILOSOPHY.md) and [**`docs/VERIFICATION_GUIDE.md`**](docs/VERIFICATION_GUIDE.md).
+
+---
+
+## Architecture at a Glance
+
+### The Three-Zone Verification Split
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Zone 1 — Pure Verified Core (kernel/00_uabi/, kernel/05_core_math/)     │
+│   • 0 unsafe, 0 raw pointers, 0 assume                                  │
+│   • Compiles identically in host `dewtest` AND `--os=none --profile=kernel` │
+│   • 225 functions, 1,250 proof obligations, 41 universal P4 lemmas      │
+├─────────────────────────────────────────────────────────────────────────┤
+│ Zone 2 — Audited Unsafe Hardware & Memory Shell (10_arch .. 90_init)    │
+│   • Thin wrappers calling Zone-1 validators before any raw memory op    │
+│   • Every `unsafe` audited for 5-point `// SAFETY:` + pre-op `prove`    │
+│   • Strict monotonic 13-layer DAG (00_uabi -> 90_init) & 20 lock ranks  │
+├─────────────────────────────────────────────────────────────────────────┤
+│ Zone 3 — Minimal Trusted Assembly TCB (kernel/10_arch/<isa>/*.S)        │
+│   • Boot entry, trap/IRQ/syscall stubs, `.dew_extable` fault usercopy   │
+│   • Strictly isolated per ISA (x86_64 | riscv64 | aarch64)              │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Supported Architectures
+
+| Architecture | Virtual Layout & Boot | Hardware Security Features | Userspace Boot |
+|---|---|---|---|
+| **`x86_64`** (Primary) | Higher-half `0xFFFFFFFF80000000`, PVH / Multiboot2, 4-level PML4 | 4 KiB hardware W^X on kernel image, low-half unmapped, TSS IST1–4, paranoid `swapgs`, CVE-2012-0217 `sysret` guard, `.dew_extable` usercopy, GPR scrubbing | Ring-3 `syscall`/`sysretq` (`QEMU` + `KVM`) |
+| **`riscv64`** (Co-Primary) | OpenSBI S-mode payload `0x80200000`, Sv39 paging, `--per-hart=tp` | Sv39 W^X + reserved-bit checks, `sscratch` hygiene, `.dew_extable` usercopy, GPR scrubbing, flat `.bin` TFTP image | U-mode `ecall`/`sret` (`QEMU`) |
+| **`aarch64`** (Tier-2) | EL1 `0x40080000`, QEMU `virt` PL011 + PSCI, 4-level TTBR0 | ARMv8 W^X (`PXN`/`UXN`/`AP_RO`), `SP_EL1` reset, `CPACR_EL1.FPEN` trap, `.dew_extable` usercopy, GPR scrubbing | EL0 `svc`/`eret` (`QEMU`) |
+
+---
+
+## Benchmarks & Fuzzing
+
+**DewOS is the fastest of 15 isolated Linux-ABI implementations (`1.00x` geometric mean), running 4.15x faster than Linux 7.3.8 (default mitigations), 5.07x faster than Puppy Linux 6.1.148, and 1.19x faster than Linux 7.3.8 with `mitigations=off`, while using 10.0 MiB Guest RAM RSS (8x–17x less than Linux kernels).**
+
+All 15 implementations run the **exact same 9,032-byte static ELF64 PID 1 binary** inside an isolated `256 MiB` guest VM/sandbox on the same machine (`3.793 GHz` hardware TSC). See [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) for the full methodology, all 15 rows, and honest caveats.
+
+| Implementation | Guest RAM RSS | Boot+Bench | `getpid` (cyc) | `uname` | `clock` | `getrnd` | `pipeRW` | `pipe2C` | `openRC` | `brk4K` | `mmap4K` | vs DewOS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **DewOS (KVM)** | **10.0 MiB** | **315 ms** | 173 | 287 | **234** | **1,401** | 1,369 | **885** | 1,500 | **2,156** | **2,435** | **1.00x** |
+| Linux 5.4 virt | 172.0 MiB | 1,130 ms | 137 | 207 | 239 | 678 | 710 | 2,287 | 2,110 | 6,351 | 3,462 | 1.09x |
+| Linux 7.3.8 (`mitigations=off`) | 164.0 MiB | 1,125 ms | 143 | 349 | 341 | 626 | 643 | 2,137 | 1,482 | 6,287 | 5,498 | 1.19x |
+| Linux 6.18 (`mitigations=off`) | 102.0 MiB | 964 ms | 160 | 348 | 346 | 688 | 706 | 2,327 | 1,738 | 6,835 | 5,453 | 1.28x |
+| Puppy 6.1.148 (`mitigations=off`) | 160.0 MiB | 2,570 ms | 159 | 332 | 359 | 617 | 935 | 3,213 | 2,535 | 6,339 | 6,393 | 1.42x |
+| Linux 7.3.8 (default) | 158.0 MiB | 1,597 ms | 896 | 1,157 | 1,223 | 1,440 | 2,678 | 8,443 | 6,163 | 15,512 | 14,232 | 4.15x |
+| Puppy 6.1.148 (default) | 154.0 MiB | 3,196 ms | 988 | 1,229 | 1,333 | 1,615 | 3,664 | 11,670 | 9,149 | 18,052 | 18,521 | 5.07x |
+| gVisor KVM | (n/a) | 2,653 ms | 2,208 | 3,025 | 3,336 | 3,141 | 7,175 | 16,106 | 100,347 | 28,562 | 41,966 | 12.26x |
+
+### Billion-Scale Stress & Fuzz Verification (`just fuzz`)
+- **Exhaustive Zone-1 property suite:** `5,465,000+` adversarial model cases (`7/7` passing).
+- **Multi-core native Zone-1 fuzzer (16 shards):** **20,000,000,000 model checks** in `12.57s` (`1.59B checks/s`, **0 failures**).
+- **Multi-VM live Ring-3 QEMU-KVM syscall fuzzer (16 isolated VMs, unique `RDRAND`+ChaCha20 seeds):** **1,000,000,000 live hardware syscalls** in `10.95s` (`91.3M syscalls/s`, `108.8 MiB` max child RSS, **0 crashes, 0 leaks**).
+
+---
 
 ## Quickstart
 
+You'll need the [Dewdrop compiler](https://dewdrop.sh) (`dew`, `dewdrop`, `dewlink`, `dewtest`), `clang`, `ld.lld`, `llvm-objcopy`, `python3`, `just`, and (optionally) `qemu-system-{x86_64,riscv64,aarch64}`. Full setup instructions are in [**`docs/GETTING_STARTED.md`**](docs/GETTING_STARTED.md).
+
 ```sh
-# Run all host-native verification, proof, audit, unit/sim tests, and multi-arch kernel ELF builds:
+# Clone and run all verification, proof, audit, unit/sim test, and tri-arch ELF build gates:
+git clone https://github.com/dewdrop-org/dewos.git
+cd dewos
 just check-all
 
-# Individual gates:
-just check-uabi        # Cross-check kernel/00_uabi/*.dew against real Linux C headers
-just check-layers      # Enforce monotonic 00..90 layering & arch isolation
-just prove-strict      # Run `dew prove --prove-strict` across 100% of kernel/ (0 assume)
-just audit-proofs      # Enforce Proof Hardness Standard (no vacuous proofs)
-just audit-unsafe      # Audit all `unsafe` blocks for 5-point // SAFETY: justifications
-just test-unit         # Tier 0: host-native pure-core tests via `dewtest`
-just test-sim          # Tier 1: simulated-hardware kernel tests via `dewtest`
-just build-x86_64      # Build higher-half x86-64 PVH/Multiboot2 ELF64 kernel
-just build-riscv64     # Build RV64 OpenSBI Sv39 ELF64 + TFTP .bin kernel
-just build-aarch64     # Build AArch64 EL1 QEMU virt ELF64 kernel
-just fmt-check         # Check canonical Dew formatting across kernel/ and tests/
-just test-qemu         # Tier 2: boot & run selftests under QEMU (requires qemu-system-*)
+# Boot all 3 architectures (x86_64, riscv64, aarch64) in QEMU and run Ring-3/U-mode/EL0 init:
+just test-qemu
+
+# Run the full suite (all proofs + audits + tests + tri-arch QEMU boots):
+just check-full
+
+# Run the billion-scale Zone-1 (20B checks) + live Ring-3 KVM (1B syscalls) fuzzers:
+just fuzz
+
+# Run the isolated KVM syscall benchmark suite:
+just bench
 ```
 
-## Current Status (Tri-Arch Verified Core)
+---
 
-- **Architectures**: `x86_64` (higher-half `0xFFFFFFFF80000000`, PVH/Multiboot2), `riscv64` (OpenSBI Sv39 `0x80200000`), `aarch64` (EL1 `0x40080000`, PL011 + PSCI)
-- **Verification**: 100% `--prove-strict` with **0 `assume`** across all 64 kernel files (401 verified functions, 23 universal symbolic P4 `lemma`s, 761 `prove` obligations, 138/138 Linux UABI header parity checks, 16 validated lock ranks, 100% 5-point `// SAFETY:` coverage)
-- **Subsystems Implemented**: UABI/ELF64, 4-level x86_64 / Sv39 / ARMv8 W^X paging, `.dew_extable` fault-guarded usercopy on all 3 ISAs, physical buddy allocator (per-frame order metadata), naturally aligned slab allocator, full-overlap VMA manager, monotonic/realtime clocksource + `hrtimer`, EEVDF weighted runqueue scheduler, tasks/signals/256-FD tables, futex (`WAIT`/`WAKE`/`REQUEUE`/`BITSET`), ELF64 two-pass loader, pipes, `tmpfs` (DAC/sticky/SUID strip), CPIO `newc` initramfs, `devtmpfs`/`procfs`, `epoll` (depth-5 `-ELOOP` + mandatory `EPOLLERR|EPOLLHUP`), `io_uring`, read-only `ext2`, VirtIO 1.2 split virtqueue, RFC 8439 ChaCha20 CSPRNG with fast-key-erasure ratchet, `N_TTY` line discipline, PCIe ECAM + FDT/DTB parser, RFC 9293 TCP + loopback RFC 1071 checksum, seccomp-cBPF verifier, POSIX capabilities + fail-closed credentials + monotonic `no_new_privs`, namespaces + hierarchical cgroup v2 quotas, and dual-ABI syscall dispatcher.
-- **Tests**: 45/45 host-native `dewtest` unit/property & simulated-hardware integration tests passing, plus audited bare-metal ELF64 kernel builds on all 3 ISAs.
+## Implemented Subsystems (Layers `00` – `90`)
 
-## Documentation
+| Layer | Directory | What's Inside |
+|---|---|---|
+| `00` | [`kernel/00_uabi/`](kernel/00_uabi/) | Linux `errno`, `types`, `mm_abi`, `elf_abi`, `x86_64` & `asm-generic` syscall tables (`139/139` host C header parity) |
+| `05` | [`kernel/05_core_math/`](kernel/05_core_math/) | 21 pure verified models (`checked_arith`, `bitops`, `pte_model`, `interval_tree`, `ring_math`, `signal`, `fd_table`, `cbpf`, `perm`, `path_norm`, `cpio`, `epoll`, `futex`, `ext2`, `cgroup`, `io_uring`, `net_proto`, `pci_dtb`, `sched`, `time`, `virtio`) + 41 P4 theorems in [`proofs/kernel_invariants.dew`](kernel/05_core_math/proofs/kernel_invariants.dew) |
+| `10` | [`kernel/10_arch/`](kernel/10_arch/) | Isolated `x86_64`, `riscv64`, and `aarch64` HALs (4-level/Sv39/ARMv8 W^X paging, traps, `.dew_extable` usercopy, serial/SBI/PL011) |
+| `15` | [`kernel/15_sync/`](kernel/15_sync/) | 20-rank static lock hierarchy (`lock_ranks.dew`) and ring-buffered kernel logger (`klog.dew`) |
+| `20` | [`kernel/20_mm/`](kernel/20_mm/) | Per-frame-order buddy PMM (`pmm_buddy.dew`), naturally aligned slab (`kmalloc_slab.dew`), VMA manager (`vmm_aspace.dew`), fault-guarded usercopy (`uaccess.dew`) |
+| `30` | [`kernel/30_time/`](kernel/30_time/) | Monotonic/realtime clocksource + `hrtimer` slots |
+| `40` | [`kernel/40_sched/`](kernel/40_sched/) | EEVDF weighted runqueue scheduler, task/PID/signal/FD tables, two-pass ELF64 loader, `futex` (`WAIT`/`WAKE`/`REQUEUE`/`BITSET`) |
+| `50` | [`kernel/50_fs/`](kernel/50_fs/) | FD objects, `tmpfs` (DAC/sticky/SUID strip), pipes, CPIO `newc` initramfs, `devtmpfs`/`procfs`, `epoll` (depth-8 `-ELOOP` + mandatory `EPOLLERR\|EPOLLHUP`), `io_uring`, read-only `ext2` |
+| `60` | [`kernel/60_drivers/`](kernel/60_drivers/) | RFC 8439 ChaCha20 CSPRNG with fast-key-erasure ratchet, `N_TTY` line discipline, VirtIO 1.2 split virtqueue, PCIe ECAM + FDT/DTB validator |
+| `70` | [`kernel/70_net/`](kernel/70_net/) | Loopback ring + RFC 1071 IPv4 checksum + RFC 9293 TCP state machine |
+| `80` | [`kernel/80_security/`](kernel/80_security/) | Fail-closed credentials, POSIX capabilities, monotonic `no_new_privs`, seccomp-cBPF verifier & evaluator, namespaces, hierarchical cgroups v2 |
+| `85` | [`kernel/85_syscall/`](kernel/85_syscall/) | Dual-ABI (`x86_64` & `asm-generic`) verified syscall dispatcher (`dispatch.dew`) |
+| `90` | [`kernel/90_init/`](kernel/90_init/) | `kmain`, built-in multi-subsystem selftests, scratch scrubbing, and initramfs PID 1 ELF64 launch |
 
-- [`GEMINI.md`](GEMINI.md) — Agent operating manual, Dew kernel rules, and workflow
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System architecture, address-space layout, boot flow, and layer DAG
-- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Phased Milestones M0–M12 to full Linux UABI and self-hosting
-- [`docs/safety/`](docs/safety/SAFETY_PLAN.md) — Safety plan, unsafe audit policy, proof hardness standard, lock ordering, IRQ/preemption rules, uaccess fault model, and threat model
-- [`docs/specs/`](docs/specs/00_SPEC_TEMPLATE.md) — Detailed, agent-executable specifications for all 19 kernel subsystems
+---
+
+## Documentation Guide
+
+### Start Here (Human-Friendly Guides)
+- [**`docs/GETTING_STARTED.md`**](docs/GETTING_STARTED.md) — Step-by-step setup, building, booting in QEMU, fuzzing, and benchmarking
+- [**`docs/PHILOSOPHY.md`**](docs/PHILOSOPHY.md) — Why Dewdrop + DewOS treat formal proofs as first-class performance and security primitives
+- [**`docs/VERIFICATION_GUIDE.md`**](docs/VERIFICATION_GUIDE.md) — Plain-English guide to `--prove-strict`, `0 assume`, `K_CORE`, Pass D, and P1–P4 proofs
+- [**`docs/BENCHMARKS.md`**](docs/BENCHMARKS.md) — Isolated 15-kernel KVM benchmark methodology, full tables, and caveats
+- [**`docs/CONTRIBUTING.md`**](docs/CONTRIBUTING.md) — How to contribute safely as a human engineer or AI agent
+
+### Architecture, Safety Plans & Subsystem Specs
+- [**`GEMINI.md`**](GEMINI.md) — Agent operating manual (Dewdrop compiler philosophy, prover patterns, DewOS rules & gates)
+- [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) — Address-space layouts, boot sequences, layer DAG, and linking model
+- [**`docs/ROADMAP.md`**](docs/ROADMAP.md) — Phased milestones M0–M12 toward full Linux UABI and self-hosting Dewdrop inside DewOS
+- [**`docs/safety/`**](docs/safety/SAFETY_PLAN.md) — Master safety plan, proof hardness standard, unsafe audit policy, lock ordering, IRQ/preemption rules, uaccess fault model, and threat model
+- [**`docs/specs/`**](docs/specs/00_SPEC_TEMPLATE.md) — Detailed engineering specifications for all 19 kernel subsystems
+
+---
+
+## License
+
+DewOS is source-available under the **MIT + No Capture License (MITNC-1.1)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). See [**`LICENSE`**](LICENSE) for the full legal text.

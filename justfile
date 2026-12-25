@@ -10,7 +10,7 @@ LD_LLD := env("LD_LLD", "ld.lld")
 OBJCOPY := env("OBJCOPY", "llvm-objcopy")
 PYTHON := env("PYTHON", "python3")
 
-DEWDROP_ROOT := env("DEWDROP_ROOT", "/home/dev/.dewdrop")
+DEWDROP_ROOT := env("DEWDROP_ROOT", env("HOME") + "/.dewdrop")
 
 default:
     @just --list
