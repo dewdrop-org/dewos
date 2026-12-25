@@ -1,49 +1,9 @@
-/* DewOS x86_64 Low-Level CPU, Trap Stub, and Context Switch Shims
- * Zone 3: Minimal Trusted Assembly TCB (only ops not yet in Dewdrop OP_CPU_PRIV).
+/* DewOS x86_64 Minimal Context Switch, Trap Stub & Terminal Halt Shims
+ * Zone 3: Minimal Trusted Assembly TCB (RFLAGS/RDTSC/LGDT/LIDT/LTR use native OP_CPU_PRIV).
  */
 
 .section .text, "ax"
 .code64
-
-/* Read RFLAGS -> RAX (for irq_save spinlocks) */
-.global arch_x86_read_rflags
-arch_x86_read_rflags:
-    pushfq
-    popq %rax
-    ret
-
-/* Write RFLAGS <- RDI (for irq_restore spinlocks) */
-.global arch_x86_write_rflags
-arch_x86_write_rflags:
-    pushq %rdi
-    popfq
-    ret
-
-/* Read TSC -> RAX (64-bit monotonic cycle counter) */
-.global arch_x86_rdtsc
-arch_x86_rdtsc:
-    rdtsc
-    shlq $32, %rdx
-    orq %rdx, %rax
-    ret
-
-/* Load GDT from pointer in RDI */
-.global arch_x86_lgdt
-arch_x86_lgdt:
-    lgdt (%rdi)
-    ret
-
-/* Load IDT from pointer in RDI */
-.global arch_x86_lidt
-arch_x86_lidt:
-    lidt (%rdi)
-    ret
-
-/* Load TSS selector in DI */
-.global arch_x86_ltr
-arch_x86_ltr:
-    ltr %di
-    ret
 
 /* Callee-saved kernel context switch: arch_x86_context_switch(old_sp: *mut USize, new_sp: USize) */
 .global arch_x86_context_switch

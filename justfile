@@ -23,30 +23,30 @@ check-uabi:
 check-layers:
     {{PYTHON}} tools/check_layers.py
 
-# Formally verify 100% of kernel/ under --prove-strict (0 assume).
+# Formally verify 100% of kernel/ under --prove-strict (0 assume) with JSON proof report audit.
 prove-strict:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "==> Proving Zone-1 pure core (host x86_64, --prove-strict)"
+    echo "==> Proving Zone-1 pure core (host x86_64, --prove-strict --prove-report=json)"
     mapfile -t core_files < <(grep -v '^[[:space:]]*#' kernel/sources_core.txt | grep -v '^[[:space:]]*$')
-    {{DEWDROP}} --prove-only --prove-strict "${core_files[@]}"
-    echo "  [ok] Zone-1 pure core (${#core_files[@]} files) passed --prove-strict"
+    {{DEWDROP}} --prove-only --prove-strict --prove-report=json "${core_files[@]}" 2>&1 \
+        | {{PYTHON}} tools/check_prove_report.py "Zone-1 pure core (${#core_files[@]} files)"
 
-    echo "==> Proving full x86_64 kernel (--target=x86_64 --os=none --profile=kernel --prove-strict)"
+    echo "==> Proving full x86_64 kernel (--target=x86_64 --os=none --profile=kernel --prove-strict --prove-report=json)"
     mapfile -t x86_files < <(grep -v '^[[:space:]]*#' kernel/sources_x86_64.txt | grep -v '^[[:space:]]*$')
-    {{DEWDROP}} --target=x86_64 --os=none --profile=kernel --prove-only --prove-strict "${x86_files[@]}"
-    echo "  [ok] x86_64 kernel (${#x86_files[@]} files) passed --prove-strict"
+    {{DEWDROP}} --target=x86_64 --os=none --profile=kernel --prove-only --prove-strict --prove-report=json "${x86_files[@]}" 2>&1 \
+        | {{PYTHON}} tools/check_prove_report.py "x86_64 kernel (${#x86_files[@]} files)"
 
-    echo "==> Proving full riscv64 kernel (--target=riscv64 --os=none --profile=kernel --per-hart=tp --prove-strict)"
+    echo "==> Proving full riscv64 kernel (--target=riscv64 --os=none --profile=kernel --per-hart=tp --prove-strict --prove-report=json)"
     mapfile -t rv_files < <(grep -v '^[[:space:]]*#' kernel/sources_riscv64.txt | grep -v '^[[:space:]]*$')
-    {{DEWDROP}} --target=riscv64 --os=none --profile=kernel --per-hart=tp --prove-only --prove-strict \
-        "${rv_files[@]}" "{{DEWDROP_ROOT}}/runtime/foundation/per_hart_scratch.dew"
-    echo "  [ok] riscv64 kernel (${#rv_files[@]} files) passed --prove-strict"
+    {{DEWDROP}} --target=riscv64 --os=none --profile=kernel --per-hart=tp --prove-only --prove-strict --prove-report=json \
+        "${rv_files[@]}" "{{DEWDROP_ROOT}}/runtime/foundation/per_hart_scratch.dew" 2>&1 \
+        | {{PYTHON}} tools/check_prove_report.py "riscv64 kernel (${#rv_files[@]} files)"
 
-    echo "==> Proving full aarch64 kernel (--target=aarch64 --os=none --profile=kernel --prove-strict)"
+    echo "==> Proving full aarch64 kernel (--target=aarch64 --os=none --profile=kernel --prove-strict --prove-report=json)"
     mapfile -t arm_files < <(grep -v '^[[:space:]]*#' kernel/sources_aarch64.txt | grep -v '^[[:space:]]*$')
-    {{DEWDROP}} --target=aarch64 --os=none --profile=kernel --prove-only --prove-strict "${arm_files[@]}"
-    echo "  [ok] aarch64 kernel (${#arm_files[@]} files) passed --prove-strict"
+    {{DEWDROP}} --target=aarch64 --os=none --profile=kernel --prove-only --prove-strict --prove-report=json "${arm_files[@]}" 2>&1 \
+        | {{PYTHON}} tools/check_prove_report.py "aarch64 kernel (${#arm_files[@]} files)"
 
 # Enforce Proof Hardness Tiers (ban vacuous/checkbox proofs and unannotated Zone-1 loops).
 audit-proofs:

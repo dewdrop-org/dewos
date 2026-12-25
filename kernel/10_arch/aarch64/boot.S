@@ -44,19 +44,6 @@ _start:
     b 3b
 
 .section .text, "ax"
-.global arch_arm64_irq_save
-.type arch_arm64_irq_save, @function
-arch_arm64_irq_save:
-    mrs x0, daif
-    msr daifset, #2             /* Mask IRQ (bit 1 of daifset) */
-    ret
-
-.global arch_arm64_irq_restore
-.type arch_arm64_irq_restore, @function
-arch_arm64_irq_restore:
-    msr daif, x0
-    ret
-
 .global arch_arm64_tlbi_va
 .type arch_arm64_tlbi_va, @function
 arch_arm64_tlbi_va:
