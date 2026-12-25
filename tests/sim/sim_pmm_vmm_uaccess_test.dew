@@ -1,0 +1,755 @@
+// Tier 1 Host-Native Simulated-Hardware Kernel Tests:
+// Exercises DewOS Zone-1 verified state machines inside full simulated-hardware models:
+//   1. Multi-order physical buddy allocator (1024-page arena, 200+ alloc/free stress cycles,
+//      splitting, coalescing, alignment, non-overlap, and exact page conservation).
+//   2. Software VMA interval table (insert, gap search, interior munmap split, adjacent
+//      anonymous coalescing, pairwise strict disjointness).
+//   3. 4-level x86_64 page-table walker backed by simulated physical RAM + W^X enforcement.
+//   4. Simulated `.dew_extable` fault-guarded copy_from_user / copy_to_user catching
+//      wraparound, null-page, kernel-hole, unmapped cross-page, and RO write faults as -EFAULT.
+//   5. Simulated POSIX signal delivery & 4-word (256-FD) FD table open/dup2/F_DUPFD/close.
+
+local const SIM_TOTAL_FRAMES: U32 = 1024u32
+local const SIM_FREE_NONE: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+local const SIM_PAGE_U64S: U32 = 512u32
+
+// ============================================================================
+// 1. Simulated Multi-Order Buddy Allocator (uses Zone-1 bitops.dew)
+// ============================================================================
+// Representation:
+// - `state`: Array<U64> of length SIM_TOTAL_FRAMES:
+//     0 => free (part of a free buddy block, or interior of a larger free block)
+//     1 => allocated (in use)
+// - `free_order`: Array<U64> of length SIM_TOTAL_FRAMES:
+//     SIM_FREE_NONE => not the head of a free buddy block
+//     0..10         => head of a free buddy block of that exact order
+
+local fn sim_buddy_init(state: &Array<U64>, free_order: &Array<U64>) -> Unit {
+    var i = 0u32;
+    while i < SIM_TOTAL_FRAMES {
+        state.push(0u64);
+        free_order.push(SIM_FREE_NONE);
+        i = i + 1u32;
+    }
+    // Whole 1024-page arena starts as a single order-10 free block at frame 0.
+    free_order[0u32] = u64_from_u32(PMM_MAX_ORDER);
+}
+
+local fn sim_buddy_count_free_pages(free_order: &Array<U64>) -> U64 {
+    var total = 0u64;
+    var i = 0u32;
+    while i < SIM_TOTAL_FRAMES {
+        let ord_u64 = free_order[i];
+        if ord_u64 != SIM_FREE_NONE {
+            let ord = u32_from_u64_trunc(ord_u64);
+            assert(ord <= PMM_MAX_ORDER);
+            assert(cm_buddy_is_aligned(u64_from_u32(i), ord));
+            total = total + cm_order_pages(ord);
+        }
+        i = i + 1u32;
+    }
+    total
+}
+
+local fn sim_buddy_count_used_pages(state: &Array<U64>) -> U64 {
+    var used = 0u64;
+    var i = 0u32;
+    while i < SIM_TOTAL_FRAMES {
+        if state[i] != 0u64 {
+            used = used + 1u64;
+        }
+        i = i + 1u32;
+    }
+    used
+}
+
+local fn sim_buddy_alloc(
+    state: &Array<U64>,
+    free_order: &Array<U64>,
+    req_order: U32
+) -> U64 {
+    assert(req_order <= PMM_MAX_ORDER);
+    var cur_ord = req_order;
+    while cur_ord <= PMM_MAX_ORDER {
+        var idx = 0u32;
+        while idx < SIM_TOTAL_FRAMES {
+            if free_order[idx] == u64_from_u32(cur_ord) {
+                // Remove block from free_order.
+                free_order[idx] = SIM_FREE_NONE;
+                // Split down to req_order, inserting upper buddies as free blocks.
+                var split_ord = cur_ord;
+                while split_ord > req_order {
+                    split_ord = split_ord - 1u32;
+                    let buddy = cm_buddy_index(u64_from_u32(idx), split_ord);
+                    let buddy_u32 = u32_from_u64_trunc(buddy);
+                    assert(cm_buddy_is_aligned(buddy, split_ord));
+                    assert(free_order[buddy_u32] == SIM_FREE_NONE);
+                    free_order[buddy_u32] = u64_from_u32(split_ord);
+                }
+                // Mark every page in [idx, idx + 2^req_order) as allocated and verify no double-alloc.
+                let pages = u32_from_u64_trunc(cm_order_pages(req_order));
+                var p = 0u32;
+                while p < pages {
+                    assert(state[idx + p] == 0u64);
+                    state[idx + p] = 1u64;
+                    p = p + 1u32;
+                }
+                return u64_from_u32(idx);
+            }
+            idx = idx + 1u32;
+        }
+        cur_ord = cur_ord + 1u32;
+    }
+    SIM_FREE_NONE
+}
+
+local fn sim_buddy_free(
+    state: &Array<U64>,
+    free_order: &Array<U64>,
+    frame: U64,
+    order: U32
+) -> Unit {
+    assert(order <= PMM_MAX_ORDER);
+    assert(cm_buddy_is_aligned(frame, order));
+    let base_u32 = u32_from_u64_trunc(frame);
+    let pages = u32_from_u64_trunc(cm_order_pages(order));
+    var p = 0u32;
+    while p < pages {
+        assert(state[base_u32 + p] == 1u64);
+        state[base_u32 + p] = 0u64;
+        p = p + 1u32;
+    }
+
+    // Coalesce upward with free buddy at each order.
+    var cur_frame = frame;
+    var cur_ord = order;
+    while cur_ord < PMM_MAX_ORDER {
+        let buddy = cm_buddy_index(cur_frame, cur_ord);
+        let buddy_u32 = u32_from_u64_trunc(buddy);
+        if free_order[buddy_u32] != u64_from_u32(cur_ord) {
+            break;
+        }
+        // Buddy is free at the exact same order: remove it and ascend to parent!
+        free_order[buddy_u32] = SIM_FREE_NONE;
+        let parent = cm_buddy_parent(cur_frame, cur_ord);
+        assert(parent == cm_buddy_parent(buddy, cur_ord));
+        cur_frame = parent;
+        cur_ord = cur_ord + 1u32;
+    }
+    let final_u32 = u32_from_u64_trunc(cur_frame);
+    assert(free_order[final_u32] == SIM_FREE_NONE);
+    free_order[final_u32] = u64_from_u32(cur_ord);
+}
+
+test "sim multi-order buddy allocator 200+ alloc/free cycles with full conservation and coalesce" {
+    let state: Array<U64> = [];
+    let free_order: Array<U64> = [];
+    sim_buddy_init(&state, &free_order);
+
+    assert(sim_buddy_count_free_pages(&free_order) == 1024u64);
+    assert(sim_buddy_count_used_pages(&state) == 0u64);
+
+    // Track live allocations in parallel arrays with explicit active count `live_count`.
+    let live_frames: Array<U64> = [];
+    let live_orders: Array<U64> = [];
+    var live_count = 0u32;
+
+    // Deterministic LCG PRNG for 240 stress cycles across orders 0..6.
+    var seed = 0x1234_5678_9ABC_DEF1u64;
+    var cycle = 0u32;
+    while cycle < 240u32 {
+        seed = seed * 6364136223846793005u64 + 1442695040888963407u64;
+        let want_alloc = (seed & 3u64) != 0u64 || live_count == 0u32;
+        if want_alloc && live_count < 64u32 {
+            // Request pages 1..64 and convert via real cm_pages_to_order.
+            let req_pages = ((seed >> 16u64) & 63u64) + 1u64;
+            let ord = cm_pages_to_order(req_pages);
+            assert(ord <= 6u32);
+            let f = sim_buddy_alloc(&state, &free_order, ord);
+            if f != SIM_FREE_NONE {
+                assert(cm_buddy_is_aligned(f, ord));
+                if live_count == live_frames.len {
+                    live_frames.push(f);
+                    live_orders.push(u64_from_u32(ord));
+                } else {
+                    live_frames[live_count] = f;
+                    live_orders[live_count] = u64_from_u32(ord);
+                }
+                live_count = live_count + 1u32;
+            }
+        } else if live_count > 0u32 {
+            // O(1) swap-remove a pseudo-random live allocation.
+            let pick = u32_from_u64_trunc((seed >> 24u64) % u64_from_u32(live_count));
+            let f = live_frames[pick];
+            let ord = u32_from_u64_trunc(live_orders[pick]);
+            let last = live_count - 1u32;
+            live_frames[pick] = live_frames[last];
+            live_orders[pick] = live_orders[last];
+            live_count = last;
+            sim_buddy_free(&state, &free_order, f, ord);
+        }
+
+        // Conservation invariant MUST hold after EVERY single step!
+        let free_p = sim_buddy_count_free_pages(&free_order);
+        let used_p = sim_buddy_count_used_pages(&state);
+        assert(free_p + used_p == u64_from_u32(SIM_TOTAL_FRAMES));
+        cycle = cycle + 1u32;
+    }
+
+    // Drain all remaining live allocations.
+    var d = 0u32;
+    while d < live_count {
+        sim_buddy_free(&state, &free_order, live_frames[d], u32_from_u64_trunc(live_orders[d]));
+        d = d + 1u32;
+    }
+
+    // Whole 1024-page arena MUST coalesce back into one single order-10 block at frame 0!
+    assert(sim_buddy_count_used_pages(&state) == 0u64);
+    assert(sim_buddy_count_free_pages(&free_order) == 1024u64);
+    assert(free_order[0u32] == u64_from_u32(PMM_MAX_ORDER));
+    var z = 1u32;
+    while z < SIM_TOTAL_FRAMES {
+        assert(free_order[z] == SIM_FREE_NONE);
+        z = z + 1u32;
+    }
+}
+
+// ============================================================================
+// 2. Simulated Software VMA Table (uses Zone-1 interval_tree.dew)
+// ============================================================================
+
+// Packed VMA table representation: each entry uses 3 consecutive U64 slots in `vmas`:
+//   vmas[3*i + 0] = start, vmas[3*i + 1] = end, vmas[3*i + 2] = packed (prot, flags) attr.
+local fn sim_vma_assert_disjoint(vmas: &Array<U64>, count: U32) -> Unit {
+    var i = 0u32;
+    while i < count {
+        let base = i * 3u32;
+        assert(cm_vma_valid(vmas[base], vmas[base + 1u32], USER_VA_MAX_X86_64));
+        if i + 1u32 < count {
+            let next_base = (i + 1u32) * 3u32;
+            assert(cm_vma_strictly_before(
+                vmas[base], vmas[base + 1u32],
+                vmas[next_base], vmas[next_base + 1u32]
+            ));
+        }
+        i = i + 1u32;
+    }
+}
+
+local fn sim_vma_insert_and_coalesce(
+    vmas: &Array<U64>,
+    count: U32,
+    new_s: U64,
+    new_e: U64,
+    new_attr: U64
+) -> U32 {
+    assert(cm_vma_valid(new_s, new_e, USER_VA_MAX_X86_64));
+    // Find sorted insertion index and verify no overlap.
+    var pos = 0u32;
+    while pos < count && vmas[pos * 3u32] < new_s {
+        let b = pos * 3u32;
+        assert(cm_vma_strictly_before(vmas[b], vmas[b + 1u32], new_s, new_e));
+        pos = pos + 1u32;
+    }
+    if pos < count {
+        let b = pos * 3u32;
+        assert(cm_vma_strictly_before(new_s, new_e, vmas[b], vmas[b + 1u32]));
+    }
+    // Grow backing array if needed.
+    if (count + 1u32) * 3u32 > vmas.len {
+        vmas.push(0u64);
+        vmas.push(0u64);
+        vmas.push(0u64);
+    }
+    // Shift right.
+    var k = count;
+    while k > pos {
+        let dst = k * 3u32;
+        let src = (k - 1u32) * 3u32;
+        vmas[dst] = vmas[src];
+        vmas[dst + 1u32] = vmas[src + 1u32];
+        vmas[dst + 2u32] = vmas[src + 2u32];
+        k = k - 1u32;
+    }
+    let pb = pos * 3u32;
+    vmas[pb] = new_s;
+    vmas[pb + 1u32] = new_e;
+    vmas[pb + 2u32] = new_attr;
+    var n = count + 1u32;
+
+    // Coalesce with right neighbor if eligible.
+    if pos + 1u32 < n && cm_vma_can_merge_anon(
+        vmas[pb], vmas[pb + 1u32], vmas[pb + 2u32],
+        vmas[pb + 3u32], vmas[pb + 4u32], vmas[pb + 5u32]
+    ) {
+        vmas[pb + 1u32] = vmas[pb + 4u32];
+        var j = pos + 1u32;
+        while j + 1u32 < n {
+            let dst = j * 3u32;
+            let src = (j + 1u32) * 3u32;
+            vmas[dst] = vmas[src];
+            vmas[dst + 1u32] = vmas[src + 1u32];
+            vmas[dst + 2u32] = vmas[src + 2u32];
+            j = j + 1u32;
+        }
+        n = n - 1u32;
+    }
+    // Coalesce with left neighbor if eligible.
+    if pos > 0u32 && cm_vma_can_merge_anon(
+        vmas[(pos - 1u32) * 3u32], vmas[(pos - 1u32) * 3u32 + 1u32], vmas[(pos - 1u32) * 3u32 + 2u32],
+        vmas[pb], vmas[pb + 1u32], vmas[pb + 2u32]
+    ) {
+        vmas[(pos - 1u32) * 3u32 + 1u32] = vmas[pb + 1u32];
+        var j = pos;
+        while j + 1u32 < n {
+            let dst = j * 3u32;
+            let src = (j + 1u32) * 3u32;
+            vmas[dst] = vmas[src];
+            vmas[dst + 1u32] = vmas[src + 1u32];
+            vmas[dst + 2u32] = vmas[src + 2u32];
+            j = j + 1u32;
+        }
+        n = n - 1u32;
+    }
+    sim_vma_assert_disjoint(vmas, n);
+    n
+}
+
+local fn sim_vma_unmap_interior_split(
+    vmas: &Array<U64>,
+    count: U32,
+    idx: U32,
+    cut_s: U64,
+    cut_e: U64
+) -> U32 {
+    assert(idx < count);
+    let ib = idx * 3u32;
+    assert(cm_vma_splits_middle(vmas[ib], vmas[ib + 1u32], cut_s, cut_e));
+    let orig_end = vmas[ib + 1u32];
+    let orig_attr = vmas[ib + 2u32];
+    if (count + 1u32) * 3u32 > vmas.len {
+        vmas.push(0u64);
+        vmas.push(0u64);
+        vmas.push(0u64);
+    }
+    var k = count;
+    while k > idx + 1u32 {
+        let dst = k * 3u32;
+        let src = (k - 1u32) * 3u32;
+        vmas[dst] = vmas[src];
+        vmas[dst + 1u32] = vmas[src + 1u32];
+        vmas[dst + 2u32] = vmas[src + 2u32];
+        k = k - 1u32;
+    }
+    vmas[ib + 1u32] = cut_s;
+    let nb = (idx + 1u32) * 3u32;
+    vmas[nb] = cut_e;
+    vmas[nb + 1u32] = orig_end;
+    vmas[nb + 2u32] = orig_attr;
+    let n = count + 1u32;
+    sim_vma_assert_disjoint(vmas, n);
+    n
+}
+
+test "sim VMA table insertion, interior munmap split, gap finding, and coalescing" {
+    let vmas: Array<U64> = [];
+    var n = 0u32;
+
+    let rw_anon = u64_from_u32(PROT_READ | PROT_WRITE) | (u64_from_u32(MAP_PRIVATE | MAP_ANONYMOUS) << 32u64);
+    let rx_anon = u64_from_u32(PROT_READ | PROT_EXEC) | (u64_from_u32(MAP_PRIVATE | MAP_ANONYMOUS) << 32u64);
+
+    // Insert 3 VMAs out-of-order.
+    n = sim_vma_insert_and_coalesce(&vmas, n, 0x400000u64, 0x410000u64, rw_anon);
+    n = sim_vma_insert_and_coalesce(&vmas, n, 0x800000u64, 0x808000u64, rx_anon);
+    n = sim_vma_insert_and_coalesce(&vmas, n, 0x600000u64, 0x604000u64, rw_anon);
+    assert(n == 3u32);
+
+    // Punch a 16 KiB hole inside the first VMA [0x400000, 0x410000) -> splits into 2 VMAs.
+    n = sim_vma_unmap_interior_split(&vmas, n, 0u32, 0x404000u64, 0x408000u64);
+    assert(n == 4u32);
+    assert(vmas[0u32] == 0x400000u64 && vmas[1u32] == 0x404000u64);
+    assert(vmas[3u32] == 0x408000u64 && vmas[4u32] == 0x410000u64);
+
+    // Verify gap between VMA 0 and VMA 1 fits 16 KiB and does NOT fit 20 KiB.
+    assert(cm_vma_gap_fits(vmas[1u32], vmas[3u32], 0x4000u64));
+    assert(!cm_vma_gap_fits(vmas[1u32], vmas[3u32], 0x5000u64));
+
+    // Re-map the hole with identical RW anon attrs -> MUST coalesce all three back into [0x400000, 0x410000)!
+    n = sim_vma_insert_and_coalesce(&vmas, n, 0x404000u64, 0x408000u64, rw_anon);
+    assert(n == 3u32);
+    assert(vmas[0u32] == 0x400000u64 && vmas[1u32] == 0x410000u64);
+
+    // Adjacent VMA with DIFFERENT attrs (RX next to RW) MUST NOT merge.
+    n = sim_vma_insert_and_coalesce(&vmas, n, 0x410000u64, 0x414000u64, rx_anon);
+    assert(n == 4u32);
+    assert(vmas[1u32] == 0x410000u64 && vmas[3u32] == 0x410000u64);
+    assert(cm_vma_contains_addr(vmas[0u32], vmas[1u32], 0x40FFFFu64));
+    assert(!cm_vma_contains_addr(vmas[0u32], vmas[1u32], 0x410000u64));
+    assert(cm_vma_contains_addr(vmas[3u32], vmas[4u32], 0x410000u64));
+}
+
+// ============================================================================
+// 3 & 4. Simulated 4-Level x86_64 Page-Table Walker + `.dew_extable` Uaccess
+// ============================================================================
+// Simulated physical memory: 64 pages * 512 U64s = 32768 U64 words.
+// Page 0 = root PML4; pages allocated monotonically by `next_page`.
+
+local const SIM_PT_MAX_PAGES: U32 = 64u32
+local const SIM_EXTABLE_COPY_IN_IP: U64 = 0xFFFF_FFFF_8000_1100u64
+local const SIM_EXTABLE_COPY_OUT_IP: U64 = 0xFFFF_FFFF_8000_1200u64
+local const SIM_EXTABLE_FIXUP_EFAULT: U64 = 0xFFFF_FFFF_8000_1F00u64
+
+local fn sim_ram_init(ram: &Array<U64>) -> Unit {
+    let total_words = SIM_PT_MAX_PAGES * SIM_PAGE_U64S;
+    var i = 0u32;
+    while i < total_words {
+        ram.push(0u64);
+        i = i + 1u32;
+    }
+}
+
+local fn sim_ram_alloc_page(next_page: &Array<U64>) -> U64 {
+    let pg = next_page[0u32];
+    assert(pg < u64_from_u32(SIM_PT_MAX_PAGES));
+    next_page[0u32] = pg + 1u64;
+    pg * UABI_PAGE_SIZE
+}
+
+// Map a 4 KiB page in simulated 4-level x86_64 page tables; enforces W^X!
+local fn sim_pt_map_4k(
+    ram: &Array<U64>,
+    next_page: &Array<U64>,
+    pml4_phys: U64,
+    va: U64,
+    leaf_phys: U64,
+    leaf_flags: U64
+) -> I64 {
+    if !cm_x86_va_is_canonical(va) {
+        return uabi_neg_errno(EINVAL);
+    }
+    let leaf_pte = cm_x86_pte_make(leaf_phys, leaf_flags);
+    // Strict W^X enforcement: refuse to install RWX leaf mappings!
+    if cm_x86_pte_is_wx_violation(leaf_pte) {
+        return uabi_neg_errno(EACCES);
+    }
+    var table_phys = pml4_phys;
+    var level = 3u32;
+    while level > 0u32 {
+        let idx = cm_x86_va_level_index(va, level);
+        let word_idx = u32_from_u64_trunc(table_phys >> 12u64) * SIM_PAGE_U64S + idx;
+        var entry = ram[word_idx];
+        if (entry & X86_PTE_PRESENT) == 0u64 {
+            let new_tbl = sim_ram_alloc_page(next_page);
+            entry = cm_x86_pte_make(new_tbl, X86_PTE_PRESENT | X86_PTE_WRITABLE | X86_PTE_USER);
+            ram[word_idx] = entry;
+        }
+        table_phys = cm_x86_pte_phys(entry);
+        level = level - 1u32;
+    }
+    let pt_idx = cm_x86_va_level_index(va, 0u32);
+    let leaf_word = u32_from_u64_trunc(table_phys >> 12u64) * SIM_PAGE_U64S + pt_idx;
+    ram[leaf_word] = leaf_pte;
+    0i64
+}
+
+// Walk 4-level x86_64 page table and return leaf PTE (or 0 if unmapped).
+local fn sim_pt_walk_leaf(ram: &Array<U64>, pml4_phys: U64, va: U64) -> U64 {
+    if !cm_x86_va_is_canonical(va) {
+        return 0u64;
+    }
+    var table_phys = pml4_phys;
+    var level = 3u32;
+    while level > 0u32 {
+        let idx = cm_x86_va_level_index(va, level);
+        let word_idx = u32_from_u64_trunc(table_phys >> 12u64) * SIM_PAGE_U64S + idx;
+        let entry = ram[word_idx];
+        if (entry & X86_PTE_PRESENT) == 0u64 {
+            return 0u64;
+        }
+        table_phys = cm_x86_pte_phys(entry);
+        level = level - 1u32;
+    }
+    let pt_idx = cm_x86_va_level_index(va, 0u32);
+    ram[u32_from_u64_trunc(table_phys >> 12u64) * SIM_PAGE_U64S + pt_idx]
+}
+
+// Simulated `.dew_extable` lookup (interleaved pairs [ip0, fixup0, ip1, fixup1, ...]).
+local fn sim_extable_lookup(extable: &Array<U64>, fault_ip: U64) -> U64 {
+    var i = 0u32;
+    while i + 1u32 < extable.len {
+        if extable[i] == fault_ip {
+            return extable[i + 1u32];
+        }
+        i = i + 2u32;
+    }
+    0u64
+}
+
+// Simulated fault-guarded copy_from_user (8-byte word granularity) returning 0 or -EFAULT.
+local fn sim_copy_from_user_u64s(
+    ram: &Array<U64>,
+    pml4_phys: U64,
+    extable: &Array<U64>,
+    user_va: U64,
+    dst: &Array<U64>,
+    n_words: U32
+) -> I64 {
+    let byte_len = u64_from_u32(n_words) * 8u64;
+    if !cm_access_ok_strict_u64(user_va, byte_len, USER_VA_MAX_X86_64) {
+        return uabi_neg_errno(EFAULT);
+    }
+    var i = 0u32;
+    while i < n_words {
+        let va = user_va + u64_from_u32(i) * 8u64;
+        let pte = sim_pt_walk_leaf(ram, pml4_phys, va);
+        if (pte & X86_PTE_PRESENT) == 0u64 || (pte & X86_PTE_USER) == 0u64 {
+            // Hardware #PF inside uaccess copy-in: consult `.dew_extable`!
+            let fixup = sim_extable_lookup(extable, SIM_EXTABLE_COPY_IN_IP);
+            assert(fixup == SIM_EXTABLE_FIXUP_EFAULT);
+            return uabi_neg_errno(EFAULT);
+        }
+        let phys_page = cm_x86_pte_phys(pte);
+        let word_off = u32_from_u64_trunc((va & UABI_PAGE_MASK) >> 3u64);
+        let ram_idx = u32_from_u64_trunc(phys_page >> 12u64) * SIM_PAGE_U64S + word_off;
+        dst[i] = ram[ram_idx];
+        i = i + 1u32;
+    }
+    0i64
+}
+
+// Simulated fault-guarded copy_to_user (8-byte word granularity) returning 0 or -EFAULT.
+local fn sim_copy_to_user_u64s(
+    ram: &Array<U64>,
+    pml4_phys: U64,
+    extable: &Array<U64>,
+    user_va: U64,
+    src: &Array<U64>,
+    n_words: U32
+) -> I64 {
+    let byte_len = u64_from_u32(n_words) * 8u64;
+    if !cm_access_ok_strict_u64(user_va, byte_len, USER_VA_MAX_X86_64) {
+        return uabi_neg_errno(EFAULT);
+    }
+    var i = 0u32;
+    while i < n_words {
+        let va = user_va + u64_from_u32(i) * 8u64;
+        let pte = sim_pt_walk_leaf(ram, pml4_phys, va);
+        let bad_pte = (pte & X86_PTE_PRESENT) == 0u64 ||
+            (pte & X86_PTE_USER) == 0u64 ||
+            (pte & X86_PTE_WRITABLE) == 0u64;
+        if bad_pte {
+            // Hardware #PF (unmapped, supervisor-only, or RO write fault): consult `.dew_extable`!
+            let fixup = sim_extable_lookup(extable, SIM_EXTABLE_COPY_OUT_IP);
+            assert(fixup == SIM_EXTABLE_FIXUP_EFAULT);
+            return uabi_neg_errno(EFAULT);
+        }
+        let phys_page = cm_x86_pte_phys(pte);
+        let word_off = u32_from_u64_trunc((va & UABI_PAGE_MASK) >> 3u64);
+        let ram_idx = u32_from_u64_trunc(phys_page >> 12u64) * SIM_PAGE_U64S + word_off;
+        ram[ram_idx] = src[i];
+        i = i + 1u32;
+    }
+    0i64
+}
+
+test "sim 4-level page-table walker, W^X rejection, and .dew_extable fault-guarded uaccess" {
+    let ram: Array<U64> = [];
+    sim_ram_init(&ram);
+    let next_page: Array<U64> = [0u64];
+    let pml4 = sim_ram_alloc_page(&next_page);
+    let user_rw_page = sim_ram_alloc_page(&next_page);
+    let user_ro_page = sim_ram_alloc_page(&next_page);
+    let kern_page = sim_ram_alloc_page(&next_page);
+
+    let extable: Array<U64> = [
+        SIM_EXTABLE_COPY_IN_IP, SIM_EXTABLE_FIXUP_EFAULT,
+        SIM_EXTABLE_COPY_OUT_IP, SIM_EXTABLE_FIXUP_EFAULT
+    ];
+
+    // Map user RW+NX page at 0x0040_0000 and user RO+NX page at 0x0050_0000.
+    let rc_rw = sim_pt_map_4k(
+        &ram, &next_page, pml4, 0x400000u64, user_rw_page,
+        X86_PTE_PRESENT | X86_PTE_WRITABLE | X86_PTE_USER | X86_PTE_NX
+    );
+    assert(rc_rw == 0i64);
+
+    let rc_ro = sim_pt_map_4k(
+        &ram, &next_page, pml4, 0x500000u64, user_ro_page,
+        X86_PTE_PRESENT | X86_PTE_USER | X86_PTE_NX
+    );
+    assert(rc_ro == 0i64);
+
+    // Map supervisor-only page at 0x0060_0000 (missing X86_PTE_USER).
+    let rc_k = sim_pt_map_4k(
+        &ram, &next_page, pml4, 0x600000u64, kern_page,
+        X86_PTE_PRESENT | X86_PTE_WRITABLE | X86_PTE_NX
+    );
+    assert(rc_k == 0i64);
+
+    // Attempting to map a W^X-violating RWX page MUST be rejected with -EACCES!
+    let rc_wx = sim_pt_map_4k(
+        &ram, &next_page, pml4, 0x700000u64, user_rw_page,
+        X86_PTE_PRESENT | X86_PTE_WRITABLE | X86_PTE_USER
+    );
+    assert(rc_wx == uabi_neg_errno(EACCES));
+    assert(sim_pt_walk_leaf(&ram, pml4, 0x700000u64) == 0u64);
+
+    // Valid copy_to_user + copy_from_user round-trip on mapped RW user page.
+    let src: Array<U64> = [0x1111_2222_3333_4444u64, 0xDEAD_BEEF_CAFE_BABEu64, 0x0102_0304_0506_0708u64, 42u64];
+    let dst: Array<U64> = [0u64, 0u64, 0u64, 0u64];
+    assert(sim_copy_to_user_u64s(&ram, pml4, &extable, 0x400080u64, &src, 4u32) == 0i64);
+    assert(sim_copy_from_user_u64s(&ram, pml4, &extable, 0x400080u64, &dst, 4u32) == 0i64);
+    assert(dst[0u32] == src[0u32]);
+    assert(dst[1u32] == src[1u32]);
+    assert(dst[2u32] == src[2u32]);
+    assert(dst[3u32] == src[3u32]);
+
+    // Adversarial fault cases — ALL MUST cleanly return -EFAULT via access_ok or .dew_extable!
+    let efault = uabi_neg_errno(EFAULT);
+    // 1. Null-guard page address.
+    assert(sim_copy_from_user_u64s(&ram, pml4, &extable, 0x100u64, &dst, 1u32) == efault);
+    // 2. Wraparound user address.
+    assert(sim_copy_from_user_u64s(&ram, pml4, &extable, 0xFFFF_FFFF_FFFF_FFF0u64, &dst, 4u32) == efault);
+    // 3. Kernel-space address.
+    assert(sim_copy_from_user_u64s(&ram, pml4, &extable, KERNEL_VA_BASE, &dst, 2u32) == efault);
+    // 4. Cross-page buffer straddling mapped 0x400000 and UNMAPPED 0x401000 (.dew_extable catch!).
+    assert(sim_copy_from_user_u64s(&ram, pml4, &extable, 0x400FF0u64, &dst, 4u32) == efault);
+    // 5. Write to Read-Only user page 0x500000 (.dew_extable catch!), while read succeeds.
+    assert(sim_copy_from_user_u64s(&ram, pml4, &extable, 0x500000u64, &dst, 2u32) == 0i64);
+    assert(sim_copy_to_user_u64s(&ram, pml4, &extable, 0x500000u64, &src, 2u32) == efault);
+    // 6. Access to supervisor-only page (no PTE_USER) caught as -EFAULT.
+    assert(sim_copy_from_user_u64s(&ram, pml4, &extable, 0x600000u64, &dst, 1u32) == efault);
+    assert(uabi_is_err_i64(efault));
+    assert(uabi_errno_abs(efault) == 14u32);
+}
+
+// ============================================================================
+// 5. Simulated Signal Delivery & Multi-Word POSIX FD Table (`open`/`dup2`/`close`)
+// ============================================================================
+
+local fn sim_fd_alloc_from(words: &Array<U64>, min_fd: U32, rlimit: U32) -> I64 {
+    var fd_base = (min_fd / FD_WORD_BITS) * FD_WORD_BITS;
+    while fd_base < rlimit && (fd_base / FD_WORD_BITS) < words.len {
+        let w_idx = fd_base / FD_WORD_BITS;
+        let min_bit = if min_fd > fd_base { min_fd - fd_base } else { 0u32 };
+        let rem = rlimit - fd_base;
+        let limit_bit = if rem < FD_WORD_BITS { rem } else { FD_WORD_BITS };
+        let slot = cm_fd_lowest_free_in_word(words[w_idx], min_bit, limit_bit);
+        if slot < FD_WORD_BITS {
+            let fd = fd_base + slot;
+            assert(cm_fd_in_limit(fd, rlimit));
+            words[w_idx] = cm_fd_word_set(words[w_idx], slot);
+            return i64_from_u64_bits(u64_from_u32(fd));
+        }
+        fd_base = fd_base + FD_WORD_BITS;
+    }
+    uabi_neg_errno(EMFILE)
+}
+
+local fn sim_fd_close(words: &Array<U64>, fd: U32, rlimit: U32) -> I64 {
+    if !cm_fd_in_limit(fd, rlimit) {
+        return uabi_neg_errno(EBADF);
+    }
+    let w_idx = fd / FD_WORD_BITS;
+    let bit = fd % FD_WORD_BITS;
+    if (words[w_idx] & (1u64 << u64_from_u32(bit))) == 0u64 {
+        return uabi_neg_errno(EBADF);
+    }
+    words[w_idx] = cm_fd_word_clear(words[w_idx], bit);
+    0i64
+}
+
+local fn sim_fd_dup2(words: &Array<U64>, oldfd: U32, newfd: U32, rlimit: U32) -> I64 {
+    if !cm_fd_in_limit(oldfd, rlimit) || !cm_fd_in_limit(newfd, rlimit) {
+        return uabi_neg_errno(EBADF);
+    }
+    let old_w = oldfd / FD_WORD_BITS;
+    let old_b = oldfd % FD_WORD_BITS;
+    if (words[old_w] & (1u64 << u64_from_u32(old_b))) == 0u64 {
+        return uabi_neg_errno(EBADF);
+    }
+    let new_w = newfd / FD_WORD_BITS;
+    let new_b = newfd % FD_WORD_BITS;
+    words[new_w] = cm_fd_word_set(words[new_w], new_b);
+    i64_from_u64_bits(u64_from_u32(newfd))
+}
+
+test "sim POSIX signal delivery queue and 256-FD open/dup2/F_DUPFD/close sequences" {
+    // Part A: Signal delivery simulation with full mask, SIGKILL priority, then unblock drain.
+    var blocked = cm_sig_setmask(U64_MAX_VAL);
+    assert((blocked & SIG_UNMASKABLE_MASK) == 0u64);
+    var pending = cm_sig_bit(SIGTERM) | cm_sig_bit(SIGUSR1) | cm_sig_bit(SIGINT) | cm_sig_bit(SIGSTOP) | cm_sig_bit(SIGKILL);
+
+    // While all maskable signals are blocked: SIGKILL delivers first, then SIGSTOP, then none.
+    let d1 = cm_sig_next_deliverable(pending, blocked);
+    assert(d1 == SIGKILL);
+    pending = pending & (U64_MAX_VAL ^ cm_sig_bit(d1));
+
+    let d2 = cm_sig_next_deliverable(pending, blocked);
+    assert(d2 == SIGSTOP);
+    pending = pending & (U64_MAX_VAL ^ cm_sig_bit(d2));
+
+    assert(cm_sig_next_deliverable(pending, blocked) == 0u32);
+
+    // Unblock SIGTERM and SIGUSR1 first -> SIGUSR1 (10) delivers before SIGTERM (15).
+    blocked = cm_sig_unblock(blocked, cm_sig_bit(SIGTERM) | cm_sig_bit(SIGUSR1));
+    let d3 = cm_sig_next_deliverable(pending, blocked);
+    assert(d3 == SIGUSR1);
+    pending = pending & (U64_MAX_VAL ^ cm_sig_bit(d3));
+
+    let d4 = cm_sig_next_deliverable(pending, blocked);
+    assert(d4 == SIGTERM);
+    pending = pending & (U64_MAX_VAL ^ cm_sig_bit(d4));
+
+    // Unblock everything -> SIGINT (2) finally delivers, queue empties.
+    blocked = cm_sig_setmask(0u64);
+    let d5 = cm_sig_next_deliverable(pending, blocked);
+    assert(d5 == SIGINT);
+    pending = pending & (U64_MAX_VAL ^ cm_sig_bit(d5));
+    assert(pending == 0u64);
+    assert(cm_sig_next_deliverable(pending, blocked) == 0u32);
+
+    // Part B: 4-word (256-FD) POSIX FD table simulation with RLIMIT_NOFILE = 130.
+    let words: Array<U64> = [0u64, 0u64, 0u64, 0u64];
+    let rlimit = 130u32;
+
+    // Open FDs 0..129 sequentially, verify monotonic lowest-FD assignment.
+    var i = 0u32;
+    while i < rlimit {
+        let fd = sim_fd_alloc_from(&words, 0u32, rlimit);
+        assert(fd == i64_from_u64_bits(u64_from_u32(i)));
+        i = i + 1u32;
+    }
+    // 131st open MUST fail with -EMFILE.
+    assert(sim_fd_alloc_from(&words, 0u32, rlimit) == uabi_neg_errno(EMFILE));
+
+    // Close FDs 5, 64, 129 and verify lowest-FD reuse + F_DUPFD across word boundaries!
+    assert(sim_fd_close(&words, 5u32, rlimit) == 0i64);
+    assert(sim_fd_close(&words, 64u32, rlimit) == 0i64);
+    assert(sim_fd_close(&words, 129u32, rlimit) == 0i64);
+    // Double close MUST return -EBADF.
+    assert(sim_fd_close(&words, 64u32, rlimit) == uabi_neg_errno(EBADF));
+
+    // F_DUPFD starting at 60 skips hole at 5 and picks 64 in word 1!
+    assert(sim_fd_alloc_from(&words, 60u32, rlimit) == 64i64);
+    // F_DUPFD starting at 100 picks 129 in word 2!
+    assert(sim_fd_alloc_from(&words, 100u32, rlimit) == 129i64);
+    // Normal open picks remaining hole at 5!
+    assert(sim_fd_alloc_from(&words, 0u32, rlimit) == 5i64);
+    // Table is full again -> -EMFILE.
+    assert(sim_fd_alloc_from(&words, 0u32, rlimit) == uabi_neg_errno(EMFILE));
+
+    // dup2 tests: closing fd 70, dup2(3, 70) succeeds; dup2 from closed fd fails -EBADF.
+    assert(sim_fd_close(&words, 70u32, rlimit) == 0i64);
+    assert(sim_fd_dup2(&words, 70u32, 71u32, rlimit) == uabi_neg_errno(EBADF));
+    assert(sim_fd_dup2(&words, 3u32, 70u32, rlimit) == 70i64);
+    assert(sim_fd_dup2(&words, 3u32, 130u32, rlimit) == uabi_neg_errno(EBADF));
+
+    // Drain all 130 FDs and verify complete cleanup across all 4 words.
+    var c = 0u32;
+    while c < rlimit {
+        assert(sim_fd_close(&words, c, rlimit) == 0i64);
+        c = c + 1u32;
+    }
+    assert(words[0u32] == 0u64 && words[1u32] == 0u64 && words[2u32] == 0u64 && words[3u32] == 0u64);
+}

@@ -1,0 +1,128 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+DEWDROP := env("DEWDROP", "dewdrop")
+DEW := env("DEW", "dew")
+DEWLINK := env("DEWLINK", "dewlink")
+DEWTEST := env("DEWTEST", "dewtest")
+DEWFMT := env("DEWFMT", "dewfmt")
+CLANG := env("CLANG", "clang")
+LD_LLD := env("LD_LLD", "ld.lld")
+OBJCOPY := env("OBJCOPY", "llvm-objcopy")
+PYTHON := env("PYTHON", "python3")
+
+DEWDROP_ROOT := env("DEWDROP_ROOT", "/home/dev/.dewdrop")
+
+default:
+    @just --list
+
+# Verify kernel/00_uabi/*.dew constants and struct layouts match host Linux C headers.
+check-uabi:
+    {{PYTHON}} tools/check_uabi_parity.py
+
+# Verify monotonic 00..90 layer DAG, zero cross-arch imports, zero Zone-1 unsafe, and zero assume.
+check-layers:
+    {{PYTHON}} tools/check_layers.py
+
+# Formally verify 100% of kernel/ under --prove-strict (0 assume).
+prove-strict:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "==> Proving Zone-1 pure core (host x86_64, --prove-strict)"
+    mapfile -t core_files < <(grep -v '^[[:space:]]*#' kernel/sources_core.txt | grep -v '^[[:space:]]*$')
+    {{DEWDROP}} --prove-only --prove-strict "${core_files[@]}"
+    echo "  [ok] Zone-1 pure core (${#core_files[@]} files) passed --prove-strict"
+
+    echo "==> Proving full x86_64 kernel (--target=x86_64 --os=none --profile=kernel --prove-strict)"
+    mapfile -t x86_files < <(grep -v '^[[:space:]]*#' kernel/sources_x86_64.txt | grep -v '^[[:space:]]*$')
+    {{DEWDROP}} --target=x86_64 --os=none --profile=kernel --prove-only --prove-strict "${x86_files[@]}"
+    echo "  [ok] x86_64 kernel (${#x86_files[@]} files) passed --prove-strict"
+
+    echo "==> Proving full riscv64 kernel (--target=riscv64 --os=none --profile=kernel --per-hart=tp --prove-strict)"
+    mapfile -t rv_files < <(grep -v '^[[:space:]]*#' kernel/sources_riscv64.txt | grep -v '^[[:space:]]*$')
+    {{DEWDROP}} --target=riscv64 --os=none --profile=kernel --per-hart=tp --prove-only --prove-strict \
+        "${rv_files[@]}" "{{DEWDROP_ROOT}}/runtime/foundation/per_hart_scratch.dew"
+    echo "  [ok] riscv64 kernel (${#rv_files[@]} files) passed --prove-strict"
+
+# Enforce Proof Hardness Tiers (ban vacuous/checkbox proofs and unannotated Zone-1 loops).
+audit-proofs:
+    {{PYTHON}} tools/audit_proof_hardness.py
+
+# Enforce 5-point // SAFETY: comments on every unsafe block/fn and zero Zone-1 unsafe.
+audit-unsafe:
+    {{PYTHON}} tools/audit_unsafe.py
+
+# Static lock-rank ordering audit.
+audit-locks:
+    {{PYTHON}} tools/audit_lock_order.py
+
+# Check Dew formatting across kernel/ and tests/.
+fmt-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mapfile -t files < <(find kernel tests -name '*.dew' | sort)
+    for f in "${files[@]}"; do
+        {{DEWFMT}} --check "$f"
+    done
+    echo "  [ok] formatted (${#files[@]} files)"
+
+# Tier 0: Host-native pure-core & property tests via dewtest.
+test-unit:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mapfile -t core_files < <(grep -v '^[[:space:]]*#' kernel/sources_core.txt | grep -v '^[[:space:]]*$')
+    for t in tests/unit/*_test.dew; do
+        echo "==> dewtest $t"
+        {{DEWTEST}} "${core_files[@]}" "$t"
+    done
+
+# Tier 1: Host-native simulated-hardware kernel tests via dewtest.
+test-sim:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mapfile -t core_files < <(grep -v '^[[:space:]]*#' kernel/sources_core.txt | grep -v '^[[:space:]]*$')
+    for t in tests/sim/*_test.dew; do
+        echo "==> dewtest $t"
+        {{DEWTEST}} "${core_files[@]}" "$t"
+    done
+
+# Build higher-half x86_64 PVH/Multiboot2 ELF64 kernel and audit binary invariants.
+build-x86_64:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/x86_64
+    mapfile -t x86_files < <(grep -v '^[[:space:]]*#' kernel/sources_x86_64.txt | grep -v '^[[:space:]]*$')
+    {{DEWDROP}} --target=x86_64 --os=none --profile=kernel --prove-strict "${x86_files[@]}" > build/x86_64/kernel_dew.o
+    {{CLANG}} --target=x86_64-none-elf -ffreestanding -fno-pic -mcmodel=kernel -c kernel/10_arch/x86_64/boot.S -o build/x86_64/boot.o
+    {{CLANG}} --target=x86_64-none-elf -ffreestanding -fno-pic -mcmodel=kernel -c kernel/10_arch/x86_64/trap.S -o build/x86_64/trap.o
+    {{CLANG}} --target=x86_64-none-elf -ffreestanding -fno-pic -mcmodel=kernel -c kernel/10_arch/x86_64/uaccess.S -o build/x86_64/uaccess.o
+    {{LD_LLD}} -T kernel/10_arch/x86_64/linker.ld --nostdlib --gc-sections \
+        build/x86_64/boot.o build/x86_64/trap.o build/x86_64/uaccess.o build/x86_64/kernel_dew.o \
+        -o build/dewos-x86_64.elf
+    {{PYTHON}} tools/check_elf_kernel.py --arch x86_64 --obj build/x86_64/kernel_dew.o --elf build/dewos-x86_64.elf
+
+# Build RV64 OpenSBI Sv39 ELF64 + flat TFTP .bin kernel and audit binary invariants.
+build-riscv64:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/riscv64
+    mapfile -t rv_files < <(grep -v '^[[:space:]]*#' kernel/sources_riscv64.txt | grep -v '^[[:space:]]*$')
+    {{DEWDROP}} --target=riscv64 --os=none --profile=kernel --per-hart=tp --prove-strict \
+        "${rv_files[@]}" "{{DEWDROP_ROOT}}/runtime/foundation/per_hart_scratch.dew" > build/riscv64/kernel_dew.o
+    {{CLANG}} --target=riscv64-linux-gnu -march=rv64imafd_zicsr_zifencei -mabi=lp64d \
+        -c kernel/10_arch/riscv64/boot.S -o build/riscv64/boot.o
+    {{CLANG}} --target=riscv64-linux-gnu -march=rv64imafd_zicsr_zifencei -mabi=lp64d \
+        -c kernel/10_arch/riscv64/uaccess.S -o build/riscv64/uaccess.o
+    {{DEWLINK}} build/riscv64/boot.o build/riscv64/uaccess.o build/riscv64/kernel_dew.o \
+        -o build/dewos-riscv64.elf --target riscv64 --os none --text-base 0x80200000
+    {{OBJCOPY}} -O binary build/dewos-riscv64.elf build/dewos-riscv64.bin
+    {{PYTHON}} tools/check_elf_kernel.py --arch riscv64 --obj build/riscv64/kernel_dew.o --elf build/dewos-riscv64.elf
+
+build-all: build-x86_64 build-riscv64
+
+# Tier 2: Boot kernels in QEMU (requires qemu-system-x86_64 / qemu-system-riscv64).
+test-qemu arch="all": build-all
+    {{PYTHON}} tools/run_qemu.py --arch {{arch}}
+
+# Run all host-available verification, proof, audit, unit/sim test, and ELF build gates.
+check-all: check-uabi check-layers prove-strict audit-proofs audit-unsafe audit-locks test-unit test-sim build-all
+    @echo "ALL DEWOS CHECKS PASSED"

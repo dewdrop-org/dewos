@@ -1,0 +1,146 @@
+// Layer 90 — DewOS Kernel Entry Point (`kmain`) and Stage 0/1 Built-In Self-Tests.
+// Compiles identically for both x86_64 higher-half and riscv64 OpenSBI targets.
+// Zone 2: 0 unsafe, 0 assume, --prove-strict verified.
+
+local fn k_print_banner() -> Unit {
+    let arch = arch_id_tag();
+    prove arch == EM_X86_64 || arch == EM_RISCV;
+    klog_put4('D', 'e', 'w', 'O');
+    klog_put4('S', ' ', 0u32, 0u32);
+    if arch == EM_X86_64 {
+        klog_put4('x', '8', '6', '_');
+        klog_put4('6', '4', '\n', 0u32);
+    } else {
+        klog_put4('R', 'V', '6', '4');
+        klog_put4('\n', 0u32, 0u32, 0u32);
+    }
+}
+
+local fn k_run_stage0_selftests() -> Bool {
+    // 1. UABI errno & struct layout parity
+    if uabi_neg_errno(EINVAL) != -22i64 { return false; }
+    if !uabi_is_err_i64(uabi_neg_errno(EFAULT)) { return false; }
+    if !uabi_verify_struct_layouts() { return false; }
+    if !uabi_elf64_layouts_ok() { return false; }
+
+    // 2. ELF64 overflow & alignment validation
+    if !uabi_elf64_ehdr_valid((ET_EXEC << 16u32) | arch_id_tag(), arch_id_tag(), (56u32 << 16u32) | 2u32, 64u64, 4096u64) { return false; }
+    if uabi_elf64_load_phdr_valid(0u64, 0xFFFF_FFFF_FFFF_F000u64, 4096u64, 8192u64, 8192u64, arch_user_va_max()) { return false; }
+
+    // 3. Access-ok wraparound & kernel-boundary rejection
+    if cm_access_ok_strict_u64(0xFFFF_FFFF_FFFF_F000u64, 0x2000u64, arch_user_va_max()) { return false; }
+    if cm_access_ok_strict_u64(0x100u64, 8u64, arch_user_va_max()) { return false; }
+    if !cm_access_ok_strict_u64(0x400000u64, 4096u64, arch_user_va_max()) { return false; }
+
+    // 4. Uaccess rejects wraparound/null pointers cleanly with -EFAULT without touching hardware
+    if uaccess_zero_user(0xFFFF_FFFF_FFFF_F000u64, 0x2000u64) != uabi_neg_errno(EFAULT) { return false; }
+    if uaccess_zero_user(0x100u64, 8u64) != uabi_neg_errno(EFAULT) { return false; }
+
+    // 5. PMM Buddy allocator: init 256 frames, alloc order 0 + order 2 + order 3, verify conservation & double-free reject
+    let total = pmm_init(0x0100_0000u64, 256u32);
+    if total != 256u32 || pmm_free_pages() != 256u32 { return false; }
+    let p0 = pmm_alloc_order(0u32);
+    let p2 = pmm_alloc_order(2u32);
+    let p3 = pmm_alloc_order(3u32);
+    if p0 == PMM_ALLOC_FAIL || p2 == PMM_ALLOC_FAIL || p3 == PMM_ALLOC_FAIL { return false; }
+    if pmm_free_pages() != 243u32 { return false; }
+    if !pmm_free_order(p2, 2u32) { return false; }
+    // Double-free MUST be rejected!
+    if pmm_free_order(p2, 2u32) { return false; }
+    if !pmm_free_order(p0, 0u32) { return false; }
+    if !pmm_free_order(p3, 3u32) { return false; }
+    if pmm_free_pages() != 256u32 { return false; }
+
+    // 6. PTE W^X & Signal unmaskability & cBPF forward-jump verifier
+    let bad_x86 = cm_x86_pte_make(0x200000u64, X86_PTE_PRESENT | X86_PTE_WRITABLE);
+    if !cm_x86_pte_is_wx_violation(bad_x86) { return false; }
+    if cm_sig_next_deliverable(cm_sig_bit(SIGKILL) | cm_sig_bit(SIGTERM), U64_MAX_VAL) != SIGKILL { return false; }
+    if cm_cbpf_alu_div_safe(CBPF_ALU | CBPF_ALU_DIV, 0u32) { return false; }
+    if !sync_lock_order_ok(LOCK_RANK_MM_LOCK, LOCK_RANK_PMM_SLAB) { return false; }
+
+    // 7. VMM AddressSpace & Syscall Dispatcher: map, W^X reject, interior split unmap, -ENOSYS
+    vmm_reset();
+    let nr_mmap = if arch_id_tag() == EM_X86_64 { u64_from_u32(SYS_X86_MMAP) } else { u64_from_u32(SYS_GEN_MMAP) };
+    let nr_munmap = if arch_id_tag() == EM_X86_64 { u64_from_u32(SYS_X86_MUNMAP) } else { u64_from_u32(SYS_GEN_MUNMAP) };
+    // W^X violation via mmap MUST fail with -EINVAL
+    if sys_dispatch(nr_mmap, 0x400000u64, 0x8000u64, u64_from_u32(PROT_READ | PROT_WRITE | PROT_EXEC), u64_from_u32(MAP_PRIVATE | MAP_ANONYMOUS)) != 0i64 - EINVAL { return false; }
+    // Valid 32 KiB anonymous mapping
+    if sys_dispatch(nr_mmap, 0x400000u64, 0x8000u64, u64_from_u32(PROT_READ | PROT_WRITE), u64_from_u32(MAP_PRIVATE | MAP_ANONYMOUS)) != 0x400000i64 { return false; }
+    if vmm_count() != 1u32 { return false; }
+    // Interior unmap [0x402000, 0x404000) splits into 2 disjoint VMAs
+    if sys_dispatch(nr_munmap, 0x402000u64, 0x2000u64, 0u64, 0u64) != 0i64 { return false; }
+    if vmm_count() != 2u32 { return false; }
+    if vmm_find_vma(0x403000u64) != VMM_MAX_VMAS { return false; }
+    if vmm_find_vma(0x405000u64) == VMM_MAX_VMAS { return false; }
+    // Unimplemented syscall returns -ENOSYS
+    if sys_dispatch(999u64, 0u64, 0u64, 0u64, 0u64) != 0i64 - ENOSYS { return false; }
+
+    // 8. Kernel Slab Allocator: kmalloc/kfree/double-free rejection across size classes
+    slab_init();
+    let s1 = kmalloc(24u64);
+    let s2 = kmalloc(512u64);
+    if s1 == 0usize || s2 == 0usize || slab_live_allocs() != 2u32 { return false; }
+    if !kfree(s1, 24u64) { return false; }
+    if kfree(s1, 24u64) { return false; } // double-free MUST fail
+    if !kfree(s2, 512u64) || slab_live_allocs() != 0u32 { return false; }
+
+    // 9. Task/PID, Signals, FDs, EEVDF vruntime, and Pipe IPC via syscall dispatch
+    task_init();
+    if task_current_pid() != 1u64 { return false; }
+    let child_pid = task_spawn(0i32);
+    if child_pid < 2i64 { return false; }
+    if task_account_runtime(0u32, 1000000u64) != 1000000u64 { return false; }
+    let nr_sigmask = if arch_id_tag() == EM_X86_64 { u64_from_u32(SYS_X86_RT_SIGPROCMASK) } else { u64_from_u32(SYS_GEN_RT_SIGPROCMASK) };
+    let nr_kill = if arch_id_tag() == EM_X86_64 { u64_from_u32(SYS_X86_KILL) } else { u64_from_u32(SYS_GEN_KILL) };
+    if sys_dispatch(nr_sigmask, 2u64, U64_MAX_VAL, 0u64, 0u64) != 0i64 { return false; }
+    if sys_dispatch(nr_kill, 0u64, u64_from_u32(SIGKILL), 0u64, 0u64) != 0i64 { return false; }
+    if task_next_signal(0u32) != SIGKILL { return false; }
+    let fd3 = task_alloc_fd(0u32);
+    if fd3 != 3i64 { return false; }
+    if task_close_fd(0u32, 3u32) != 0i64 { return false; }
+    if task_close_fd(0u32, 3u32) != 0i64 - EBADF { return false; }
+
+    pipe_init_pool();
+    let p_idx = pipe_create();
+    if p_idx != 0i64 { return false; }
+    if pipe_write_byte(0u32, 65u8) != 1i64 { return false; }
+    if pipe_read_byte(0u32) != 65i64 { return false; }
+    if pipe_close_read(0u32) != 0i64 { return false; }
+    if pipe_write_byte(0u32, 66u8) != 0i64 - EPIPE { return false; }
+
+    // 10. Pure-core FS/Sched/Ext2/Net & Seccomp cBPF spot checks
+    if cm_symlink_depth_ok(40u32) { return false; }
+    if cm_sched_nice_weight(0i32) != 1024u64 { return false; }
+    if !cm_ext2_superblock_valid(EXT2_SUPER_MAGIC, 2u32, 32768u32, 8192u32, 8192u32, 2048u32) { return false; }
+    if !cm_tcp_transition_valid(TCP_CLOSED, TCP_SYN_SENT) || cm_tcp_transition_valid(TCP_CLOSED, TCP_ESTABLISHED) { return false; }
+    if seccomp_verify_prog(0usize, 1u32) != 0i64 - EINVAL { return false; }
+
+    prove total == 256u32;
+    true
+}
+
+export fn kmain(arg0: U64, arg1: U64) -> Unit {
+    klog_init();
+    k_print_banner();
+
+    klog_put4('a', '0', '=', 0u32);
+    klog_put_hex(arg0);
+    klog_put4(' ', 'a', '1', '=');
+    klog_put_hex(arg1);
+    klog_putc(10u8);
+
+    let ok = k_run_stage0_selftests();
+    if ok {
+        prove ok;
+        klog_put4('s', 'e', 'l', 'f');
+        klog_put4('t', 'e', 's', 't');
+        klog_put4('=', 'o', 'k', '\n');
+        arch_shutdown(0u64);
+    } else {
+        klog_put4('s', 'e', 'l', 'f');
+        klog_put4('t', 'e', 's', 't');
+        klog_put4('=', 'E', 'R', 'R');
+        klog_putc(10u8);
+        arch_shutdown(1u64);
+    }
+}

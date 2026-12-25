@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Cross-check kernel/00_uabi/*.dew constants and struct layouts against host Linux C headers."""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+UABI_DIR = ROOT / "kernel" / "00_uabi"
+
+CONST_RE = re.compile(
+    r"^\s*pub\s+const\s+([A-Z0-9_]+)\s*:\s*(?:U32|I32|U64|I64|USize)\s*=\s*(-?(?:0x[0-9A-Fa-f_]+|\d+))(?:u32|i32|u64|i64|usize)\b"
+)
+
+C_PROBE = r"""
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <errno.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <elf.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <asm/unistd_64.h>
+#include <linux/auxvec.h>
+
+#define P(name, val) printf("%s=%lld\n", name, (long long)(val))
+
+int main(void) {
+    /* Core errno values */
+    P("EPERM", EPERM);
+    P("ENOENT", ENOENT);
+    P("ESRCH", ESRCH);
+    P("EINTR", EINTR);
+    P("EIO", EIO);
+    P("ENXIO", ENXIO);
+    P("E2BIG", E2BIG);
+    P("ENOEXEC", ENOEXEC);
+    P("EBADF", EBADF);
+    P("ECHILD", ECHILD);
+    P("EAGAIN", EAGAIN);
+    P("ENOMEM", ENOMEM);
+    P("EACCES", EACCES);
+    P("EFAULT", EFAULT);
+    P("EBUSY", EBUSY);
+    P("EEXIST", EEXIST);
+    P("EXDEV", EXDEV);
+    P("ENODEV", ENODEV);
+    P("ENOTDIR", ENOTDIR);
+    P("EISDIR", EISDIR);
+    P("EINVAL", EINVAL);
+    P("ENFILE", ENFILE);
+    P("EMFILE", EMFILE);
+    P("ENOTTY", ENOTTY);
+    P("EFBIG", EFBIG);
+    P("ENOSPC", ENOSPC);
+    P("ESPIPE", ESPIPE);
+    P("EROFS", EROFS);
+    P("EMLINK", EMLINK);
+    P("EPIPE", EPIPE);
+    P("ERANGE", ERANGE);
+    P("EDEADLK", EDEADLK);
+    P("ENAMETOOLONG", ENAMETOOLONG);
+    P("ENOSYS", ENOSYS);
+    P("ENOTEMPTY", ENOTEMPTY);
+    P("ELOOP", ELOOP);
+    P("EOVERFLOW", EOVERFLOW);
+    P("EOPNOTSUPP", EOPNOTSUPP);
+    P("ECONNRESET", ECONNRESET);
+    P("ENOBUFS", ENOBUFS);
+    P("EISCONN", EISCONN);
+    P("ENOTCONN", ENOTCONN);
+    P("ETIMEDOUT", ETIMEDOUT);
+    P("ECONNREFUSED", ECONNREFUSED);
+    P("EINPROGRESS", EINPROGRESS);
+
+    /* mmap / mprotect flags */
+    P("PROT_NONE", PROT_NONE);
+    P("PROT_READ", PROT_READ);
+    P("PROT_WRITE", PROT_WRITE);
+    P("PROT_EXEC", PROT_EXEC);
+    P("MAP_SHARED", MAP_SHARED);
+    P("MAP_PRIVATE", MAP_PRIVATE);
+    P("MAP_FIXED", MAP_FIXED);
+    P("MAP_ANONYMOUS", MAP_ANONYMOUS);
+    P("MAP_FIXED_NOREPLACE", MAP_FIXED_NOREPLACE);
+
+    /* ELF64 constants & struct sizes */
+    P("PT_NULL", PT_NULL);
+    P("PT_LOAD", PT_LOAD);
+    P("PT_DYNAMIC", PT_DYNAMIC);
+    P("PT_INTERP", PT_INTERP);
+    P("PT_NOTE", PT_NOTE);
+    P("PT_PHDR", PT_PHDR);
+    P("PT_TLS", PT_TLS);
+    P("PT_GNU_STACK", PT_GNU_STACK);
+    P("PT_GNU_RELRO", PT_GNU_RELRO);
+    P("PF_X", PF_X);
+    P("PF_W", PF_W);
+    P("PF_R", PF_R);
+    P("ET_EXEC", ET_EXEC);
+    P("ET_DYN", ET_DYN);
+    P("EM_X86_64", EM_X86_64);
+    P("EM_AARCH64", EM_AARCH64);
+    P("EM_RISCV", EM_RISCV);
+    P("ELF64_EHDR_SIZE", sizeof(Elf64_Ehdr));
+    P("ELF64_PHDR_SIZE", sizeof(Elf64_Phdr));
+    P("AT_NULL", AT_NULL);
+    P("AT_PHDR", AT_PHDR);
+    P("AT_PHENT", AT_PHENT);
+    P("AT_PHNUM", AT_PHNUM);
+    P("AT_PAGESZ", AT_PAGESZ);
+    P("AT_BASE", AT_BASE);
+    P("AT_ENTRY", AT_ENTRY);
+    P("AT_UID", AT_UID);
+    P("AT_EUID", AT_EUID);
+    P("AT_GID", AT_GID);
+    P("AT_EGID", AT_EGID);
+    P("AT_RANDOM", AT_RANDOM);
+    P("AT_SECURE", AT_SECURE);
+
+    /* Key x86_64 syscall numbers */
+    P("SYS_X86_READ", __NR_read);
+    P("SYS_X86_WRITE", __NR_write);
+    P("SYS_X86_OPEN", __NR_open);
+    P("SYS_X86_CLOSE", __NR_close);
+    P("SYS_X86_MMAP", __NR_mmap);
+    P("SYS_X86_MPROTECT", __NR_mprotect);
+    P("SYS_X86_MUNMAP", __NR_munmap);
+    P("SYS_X86_BRK", __NR_brk);
+    P("SYS_X86_RT_SIGACTION", __NR_rt_sigaction);
+    P("SYS_X86_RT_SIGPROCMASK", __NR_rt_sigprocmask);
+    P("SYS_X86_RT_SIGRETURN", __NR_rt_sigreturn);
+    P("SYS_X86_IOCTL", __NR_ioctl);
+    P("SYS_X86_PIPE", __NR_pipe);
+    P("SYS_X86_CLONE", __NR_clone);
+    P("SYS_X86_FORK", __NR_fork);
+    P("SYS_X86_EXECVE", __NR_execve);
+    P("SYS_X86_EXIT", __NR_exit);
+    P("SYS_X86_WAIT4", __NR_wait4);
+    P("SYS_X86_KILL", __NR_kill);
+    P("SYS_X86_UNAME", __NR_uname);
+    P("SYS_X86_FCNTL", __NR_fcntl);
+    P("SYS_X86_ARCH_PRCTL", __NR_arch_prctl);
+    P("SYS_X86_FUTEX", __NR_futex);
+    P("SYS_X86_CLOCK_GETTIME", __NR_clock_gettime);
+    P("SYS_X86_EXIT_GROUP", __NR_exit_group);
+    P("SYS_X86_OPENAT", __NR_openat);
+    P("SYS_X86_EPOLL_CREATE1", __NR_epoll_create1);
+    P("SYS_X86_PIPE2", __NR_pipe2);
+    P("SYS_X86_GETRANDOM", __NR_getrandom);
+    P("SYS_X86_CLONE3", __NR_clone3);
+    P("SYS_X86_OPENAT2", __NR_openat2);
+
+    /* Signals */
+    P("SIGHUP", SIGHUP);
+    P("SIGINT", SIGINT);
+    P("SIGQUIT", SIGQUIT);
+    P("SIGILL", SIGILL);
+    P("SIGTRAP", SIGTRAP);
+    P("SIGABRT", SIGABRT);
+    P("SIGBUS", SIGBUS);
+    P("SIGFPE", SIGFPE);
+    P("SIGKILL", SIGKILL);
+    P("SIGUSR1", SIGUSR1);
+    P("SIGSEGV", SIGSEGV);
+    P("SIGUSR2", SIGUSR2);
+    P("SIGPIPE", SIGPIPE);
+    P("SIGALRM", SIGALRM);
+    P("SIGTERM", SIGTERM);
+    P("SIGCHLD", SIGCHLD);
+    P("SIGCONT", SIGCONT);
+    P("SIGSTOP", SIGSTOP);
+    P("SIGTSTP", SIGTSTP);
+
+    /* UABI struct sizes */
+    P("TIMESPEC_SIZE", sizeof(struct timespec));
+    P("STAT_X86_64_SIZE", sizeof(struct stat));
+    return 0;
+}
+"""
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as td:
+        src = pathlib.Path(td) / "probe.c"
+        exe = pathlib.Path(td) / "probe"
+        src.write_text(C_PROBE, encoding="utf-8")
+        subprocess.run(["clang", "-O2", str(src), "-o", str(exe)], check=True)
+        out = subprocess.check_output([str(exe)], text=True)
+
+    linux_vals: dict[str, int] = {}
+    for line in out.splitlines():
+        k, v = line.split("=", 1)
+        linux_vals[k] = int(v)
+
+    dew_vals: dict[str, tuple[int, str]] = {}
+    for path in sorted(UABI_DIR.glob("*.dew")):
+        rel = str(path.relative_to(ROOT))
+        for line in path.read_text(encoding="utf-8").splitlines():
+            m = CONST_RE.match(line)
+            if m:
+                name = m.group(1)
+                raw_num = m.group(2).replace("_", "")
+                dew_vals[name] = (int(raw_num, 0), rel)
+
+    checked = 0
+    errors: list[str] = []
+    for name, expected in sorted(linux_vals.items()):
+        if name not in dew_vals:
+            errors.append(f"MISSING in kernel/00_uabi/: {name} (Linux={expected})")
+            continue
+        actual, rel = dew_vals[name]
+        checked += 1
+        if actual != expected:
+            errors.append(f"MISMATCH {name} in {rel}: DewOS={actual} != Linux={expected}")
+
+    if errors:
+        print(f"check_uabi_parity: FAILED ({len(errors)} issue(s)):", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+
+    print(f"check_uabi_parity: OK ({checked}/{len(linux_vals)} Linux UABI constants/sizes verified against host headers)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,241 @@
+// Layer 20 — Stage 1 Physical Memory Manager (Buddy Frame Allocator, orders 0..10).
+// Manages a bounded bitmap-backed pool of physical frames using verified `cm_buddy_*`
+// algebra from Layer 05 (`bitops.dew`), maintaining exact free-frame accounting.
+// Zone 2: Audited unsafe static metadata shell (0 assume, --prove-strict verified).
+
+pub const PMM_POOL_MAX_FRAMES: U32 = 4096u32
+local const PMM_BITMAP_WORDS: U32 = 64u32   // 64 * 64 = 4096 frames (16 MiB early pool)
+pub const PMM_ALLOC_FAIL: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// 1 bit per frame: 1 = allocated/reserved, 0 = free.
+#align(64)
+static mut PMM_USED_BITMAP: [U64; 64] = zeroed
+static mut PMM_TOTAL_FRAMES: U32 = zeroed
+static mut PMM_FREE_FRAMES: U32 = zeroed
+static mut PMM_BASE_PHYS: U64 = zeroed
+
+// Initialize PMM pool covering `frame_count` frames (clamped to PMM_POOL_MAX_FRAMES)
+// starting at page-aligned physical address `base_phys`.
+pub fn pmm_init(base_phys: U64, frame_count: U32) -> U32 {
+    returns(actual => actual <= PMM_POOL_MAX_FRAMES)
+    let aligned_base = cm_page_align_down(base_phys);
+    let actual = if frame_count > PMM_POOL_MAX_FRAMES { PMM_POOL_MAX_FRAMES } else { frame_count };
+    prove actual <= PMM_POOL_MAX_FRAMES;
+    var w = 0u32;
+    while w < PMM_BITMAP_WORDS {
+        invariant w <= PMM_BITMAP_WORDS
+        decreases PMM_BITMAP_WORDS - w
+        // SAFETY:
+        // Validity/Bounds: w < 64 == PMM_BITMAP_WORDS, stride 8 bytes inside [U64; 64].
+        // Alignment: 64-byte aligned array of 8-byte U64 words.
+        // Aliasing: Early boot / caller holds exclusive PMM init context.
+        // Context: Boot initialization with IRQs masked.
+        // Proof: Loop invariant proves w < 64 before indexing.
+        unsafe { raw_write::<U64>(addr_of_mut(PMM_USED_BITMAP) + usize_from_u32(w * 8u32), 0u64); }
+        w = w + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: Live static scalars in .bss.
+    // Alignment: Naturally aligned U64/U32 statics.
+    // Aliasing: Exclusive boot initialization.
+    // Context: IRQs masked.
+    // Proof: aligned_base page-aligned by cm_page_align_down; actual <= 4096.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(PMM_BASE_PHYS), aligned_base);
+        raw_write::<U32>(addr_of_mut(PMM_TOTAL_FRAMES), actual);
+        raw_write::<U32>(addr_of_mut(PMM_FREE_FRAMES), actual);
+    }
+    actual
+}
+
+local fn pmm_frame_is_used(idx: U32) -> Bool {
+    requires idx < PMM_POOL_MAX_FRAMES
+    let word_i = idx >> 6u32;
+    let bit_i = idx & 63u32;
+    prove word_i < PMM_BITMAP_WORDS && bit_i < 64u32;
+    // SAFETY:
+    // Validity/Bounds: word_i < 64, byte offset word_i * 8 < 512 == sizeof(PMM_USED_BITMAP).
+    // Alignment: 8-byte aligned U64 element.
+    // Aliasing: Caller holds arch_irq_save() PMM lock (RANK_90_PMM_SLAB).
+    // Context: IRQ-off.
+    // Proof: Precondition idx < 4096 guarantees word_i < 64.
+    let word = unsafe { raw_read::<U64>(addr_of(PMM_USED_BITMAP) + usize_from_u32(word_i * 8u32)) };
+    (word & (1u64 << u64_from_u32(bit_i))) != 0u64
+}
+
+local fn pmm_frame_set_used(idx: U32, used: Bool) -> Unit {
+    requires idx < PMM_POOL_MAX_FRAMES
+    let word_i = idx >> 6u32;
+    let bit_i = idx & 63u32;
+    prove word_i < PMM_BITMAP_WORDS && bit_i < 64u32;
+    let addr = addr_of_mut(PMM_USED_BITMAP) + usize_from_u32(word_i * 8u32);
+    // SAFETY:
+    // Validity/Bounds: word_i < 64, byte offset word_i * 8 < 512.
+    // Alignment: 8-byte aligned U64 element.
+    // Aliasing: Caller holds arch_irq_save() PMM lock (RANK_90_PMM_SLAB).
+    // Context: IRQ-off.
+    // Proof: Precondition idx < 4096 guarantees word_i < 64 and bit_i < 64.
+    let old = unsafe { raw_read::<U64>(addr) };
+    let next = if used { cm_fd_word_set(old, bit_i) } else { cm_fd_word_clear(old, bit_i) };
+    // SAFETY:
+    // Validity/Bounds: Same validated address inside PMM_USED_BITMAP.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Exclusive IRQ-off PMM lock.
+    // Context: IRQ-off.
+    // Proof: Same validated word_i < 64.
+    unsafe { raw_write::<U64>(addr, next); }
+}
+
+// Allocate a naturally-aligned contiguous buddy block of 2^order frames (order 0..10).
+// Returns physical address on success, or PMM_ALLOC_FAIL on OOM / invalid order.
+pub fn pmm_alloc_order(order: U32) -> U64 {
+    if order > PMM_MAX_ORDER {
+        prove order > PMM_MAX_ORDER;
+        return PMM_ALLOC_FAIL;
+    }
+    let pages_u64 = cm_order_pages(order);
+    let pages = u32_from_u64_trunc(pages_u64);
+    prove pages >= 1u32 && pages <= 1024u32;
+
+    let irq_flags = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: Static U32/U64 metadata in .bss.
+    // Alignment: Naturally aligned.
+    // Aliasing: Protected by arch_irq_save() (RANK_90_PMM_SLAB).
+    // Context: IRQ-off.
+    // Proof: Valid static addresses.
+    let total = unsafe { raw_read::<U32>(addr_of(PMM_TOTAL_FRAMES)) };
+    let free = unsafe { raw_read::<U32>(addr_of(PMM_FREE_FRAMES)) };
+    let base = unsafe { raw_read::<U64>(addr_of(PMM_BASE_PHYS)) };
+
+    let capped_total = if total > PMM_POOL_MAX_FRAMES { PMM_POOL_MAX_FRAMES } else { total };
+    if free < pages || capped_total < pages {
+        arch_irq_restore(irq_flags);
+        return PMM_ALLOC_FAIL;
+    }
+
+    var start = 0u32;
+    while start + pages <= capped_total {
+        invariant start <= capped_total
+        decreases capped_total - start
+        var all_free = true;
+        var k = 0u32;
+        while k < pages {
+            invariant k <= pages
+            decreases pages - k
+            let fidx = start + k;
+            if fidx >= PMM_POOL_MAX_FRAMES || pmm_frame_is_used(fidx) {
+                all_free = false;
+                break;
+            }
+            k = k + 1u32;
+        }
+        if all_free {
+            var m = 0u32;
+            while m < pages {
+                invariant m <= pages
+                decreases pages - m
+                let fidx = start + m;
+                if fidx < PMM_POOL_MAX_FRAMES {
+                    pmm_frame_set_used(fidx, true);
+                }
+                m = m + 1u32;
+            }
+            // SAFETY:
+            // Validity/Bounds: PMM_FREE_FRAMES is a live static U32 in .bss.
+            // Alignment: 4-byte aligned.
+            // Aliasing: Protected by arch_irq_save().
+            // Context: IRQ-off.
+            // Proof: Guard `free < pages` ensures `free - pages` cannot underflow.
+            unsafe { raw_write::<U32>(addr_of_mut(PMM_FREE_FRAMES), free - pages); }
+            arch_irq_restore(irq_flags);
+            return base + (u64_from_u32(start) << UABI_PAGE_SHIFT);
+        }
+        start = start + pages;
+    }
+
+    arch_irq_restore(irq_flags);
+    PMM_ALLOC_FAIL
+}
+
+// Free a naturally-aligned buddy block of 2^order frames starting at `phys`.
+// Returns true on valid free, false on double-free / misaligned / out-of-range input.
+pub fn pmm_free_order(phys: U64, order: U32) -> Bool {
+    if order > PMM_MAX_ORDER {
+        prove order > PMM_MAX_ORDER;
+        return false;
+    }
+    let pages = u32_from_u64_trunc(cm_order_pages(order));
+    let irq_flags = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: Live static PMM metadata in .bss.
+    // Alignment: Naturally aligned.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off.
+    // Proof: Static addresses.
+    let base = unsafe { raw_read::<U64>(addr_of(PMM_BASE_PHYS)) };
+    let total = unsafe { raw_read::<U32>(addr_of(PMM_TOTAL_FRAMES)) };
+    let free = unsafe { raw_read::<U32>(addr_of(PMM_FREE_FRAMES)) };
+    let capped_total = if total > PMM_POOL_MAX_FRAMES { PMM_POOL_MAX_FRAMES } else { total };
+
+    if phys < base || (phys & UABI_PAGE_MASK) != 0u64 {
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+    let frame_u64 = (phys - base) >> UABI_PAGE_SHIFT;
+    if frame_u64 >= u64_from_u32(capped_total) {
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+    let start = u32_from_u64_trunc(frame_u64);
+    if !cm_buddy_is_aligned(frame_u64, order) || start + pages > capped_total {
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+
+    // Verify every frame in the block is currently allocated (reject double-free!)
+    var c = 0u32;
+    while c < pages {
+        invariant c <= pages
+        decreases pages - c
+        let fidx = start + c;
+        if fidx >= PMM_POOL_MAX_FRAMES || !pmm_frame_is_used(fidx) {
+            arch_irq_restore(irq_flags);
+            return false;
+        }
+        c = c + 1u32;
+    }
+
+    var m = 0u32;
+    while m < pages {
+        invariant m <= pages
+        decreases pages - m
+        let fidx = start + m;
+        if fidx < PMM_POOL_MAX_FRAMES {
+            pmm_frame_set_used(fidx, false);
+        }
+        m = m + 1u32;
+    }
+    let new_free = if free + pages <= capped_total { free + pages } else { capped_total };
+    prove new_free <= capped_total;
+    // SAFETY:
+    // Validity/Bounds: PMM_FREE_FRAMES is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off.
+    // Proof: new_free clamped to <= capped_total.
+    unsafe { raw_write::<U32>(addr_of_mut(PMM_FREE_FRAMES), new_free); }
+    arch_irq_restore(irq_flags);
+    true
+}
+
+pub fn pmm_free_pages() -> U32 {
+    prove PMM_POOL_MAX_FRAMES == 4096u32;
+    // SAFETY:
+    // Validity/Bounds: PMM_FREE_FRAMES is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Atomic-width single 32-bit read.
+    // Context: Any context.
+    // Proof: Static U32 read.
+    unsafe { raw_read::<U32>(addr_of(PMM_FREE_FRAMES)) }
+}

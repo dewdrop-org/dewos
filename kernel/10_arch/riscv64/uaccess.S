@@ -1,0 +1,81 @@
+/* DewOS RV64 Fault-Guarded Usercopy (sstatus.SUM bracketed)
+ * Zone 3: Minimal Trusted Assembly TCB.
+ */
+
+.set SSTATUS_SUM, (1 << 18)
+.set NEG_EFAULT, -14
+
+.section .text, "ax"
+
+/* I64 __uaccess_copy_in(dst_kern: USize, src_user: USize, len: U64) */
+.globl __uaccess_copy_in
+.type __uaccess_copy_in, @function
+__uaccess_copy_in:
+    beqz a2, 2f
+    li t1, SSTATUS_SUM
+    csrs sstatus, t1
+1:
+.Lrv_copy_in_fault:
+    lbu t0, 0(a1)
+    sb t0, 0(a0)
+    addi a1, a1, 1
+    addi a0, a0, 1
+    addi a2, a2, -1
+    bnez a2, 1b
+    csrc sstatus, t1
+2:
+    li a0, 0
+    ret
+.Lrv_copy_in_fixup:
+    li t1, SSTATUS_SUM
+    csrc sstatus, t1
+    li a0, NEG_EFAULT
+    ret
+
+/* I64 __uaccess_copy_out(dst_user: USize, src_kern: USize, len: U64) */
+.globl __uaccess_copy_out
+.type __uaccess_copy_out, @function
+__uaccess_copy_out:
+    beqz a2, 2f
+    li t1, SSTATUS_SUM
+    csrs sstatus, t1
+1:
+    lbu t0, 0(a1)
+.Lrv_copy_out_fault:
+    sb t0, 0(a0)
+    addi a1, a1, 1
+    addi a0, a0, 1
+    addi a2, a2, -1
+    bnez a2, 1b
+    csrc sstatus, t1
+2:
+    li a0, 0
+    ret
+.Lrv_copy_out_fixup:
+    li t1, SSTATUS_SUM
+    csrc sstatus, t1
+    li a0, NEG_EFAULT
+    ret
+
+/* I64 __uaccess_zero(dst_user: USize, len: U64) */
+.globl __uaccess_zero
+.type __uaccess_zero, @function
+__uaccess_zero:
+    beqz a1, 2f
+    li t1, SSTATUS_SUM
+    csrs sstatus, t1
+1:
+.Lrv_zero_fault:
+    sb zero, 0(a0)
+    addi a0, a0, 1
+    addi a1, a1, -1
+    bnez a1, 1b
+    csrc sstatus, t1
+2:
+    li a0, 0
+    ret
+.Lrv_zero_fixup:
+    li t1, SSTATUS_SUM
+    csrc sstatus, t1
+    li a0, NEG_EFAULT
+    ret

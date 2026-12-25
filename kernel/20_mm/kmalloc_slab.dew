@@ -1,0 +1,179 @@
+// Layer 20 — Stage 1 Kernel Slab Allocator (10 size classes: 16B..8192B).
+// Uses verified `cm_slab_class_for_size` / `cm_slab_class_bytes` (Layer 05) and
+// a static 64-slot-per-class early slab backing pool with strict double-free rejection.
+// Zone 2: Audited unsafe static slab backing shell (0 assume, --prove-strict verified).
+
+local const SLAB_SLOTS_PER_CLASS: U32 = 64u32
+local const SLAB_EARLY_POOL_BYTES: U32 = 65536u32  // 64 KiB early static slab arena
+
+#align(64)
+static mut SLAB_ARENA: [U8; 65536] = zeroed
+static mut SLAB_CLASS_BITMAP: [U64; 10] = zeroed
+static mut SLAB_ALLOC_COUNT: U32 = zeroed
+
+// Per-class arena offset inside SLAB_ARENA (64 KiB total):
+// classes 0..5 (16..512B) get 64 slots; classes 6..9 (1024..8192B) get bounded slot counts.
+pub fn slab_class_slot_cap(cls: U32) -> U32 {
+    requires cls < SLAB_NUM_CLASSES
+    returns(cap => cap >= 1u32 && cap <= SLAB_SLOTS_PER_CLASS)
+    if cls <= 4u32 { return 32u32; }
+    if cls == 5u32 { return 16u32; }
+    if cls == 6u32 { return 8u32; }
+    if cls == 7u32 { return 4u32; }
+    if cls == 8u32 { return 2u32; }
+    1u32
+}
+
+local fn slab_class_arena_offset(cls: U32) -> U32 {
+    requires cls < SLAB_NUM_CLASSES
+    returns(off => off <= 57344u32)
+    if cls == 0u32 { return 0u32; }      // 32 * 16   = 512
+    if cls == 1u32 { return 512u32; }    // 32 * 32   = 1024
+    if cls == 2u32 { return 1536u32; }   // 32 * 64   = 2048
+    if cls == 3u32 { return 3584u32; }   // 32 * 128  = 4096
+    if cls == 4u32 { return 7680u32; }   // 32 * 256  = 8192
+    if cls == 5u32 { return 15872u32; }  // 16 * 512  = 8192
+    if cls == 6u32 { return 24064u32; }  // 8 * 1024  = 8192
+    if cls == 7u32 { return 32256u32; }  // 4 * 2048  = 8192
+    if cls == 8u32 { return 40448u32; }  // 2 * 4096  = 8192
+    48640u32                             // 1 * 8192  = 8192 -> end 56832 <= 65536
+}
+
+pub fn slab_init() -> Unit {
+    var c = 0u32;
+    while c < SLAB_NUM_CLASSES {
+        invariant c <= SLAB_NUM_CLASSES
+        decreases SLAB_NUM_CLASSES - c
+        // SAFETY:
+        // Validity/Bounds: c < 10 == SLAB_NUM_CLASSES; byte offset c * 8 < 80.
+        // Alignment: 8-byte aligned U64 array.
+        // Aliasing: Early boot / exclusive slab init.
+        // Context: Boot with IRQs masked.
+        // Proof: Loop invariant proves c < 10.
+        unsafe { raw_write::<U64>(addr_of_mut(SLAB_CLASS_BITMAP) + usize_from_u32(c * 8u32), 0u64); }
+        c = c + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: SLAB_ALLOC_COUNT is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive boot init.
+    // Context: IRQs masked.
+    // Proof: Resets live count to 0.
+    unsafe { raw_write::<U32>(addr_of_mut(SLAB_ALLOC_COUNT), 0u32); }
+}
+
+// Allocate an object of `bytes` (1..8192) from the kernel slab. Returns 0usize on OOM/invalid size.
+pub fn kmalloc(bytes: U64) -> USize {
+    let cls = cm_slab_class_for_size(bytes);
+    if cls >= SLAB_NUM_CLASSES {
+        prove cls == SLAB_NUM_CLASSES;
+        return 0usize;
+    }
+    let cap = slab_class_slot_cap(cls);
+    let obj_sz = u32_from_u64_trunc(cm_slab_class_bytes(cls));
+    let base_off = slab_class_arena_offset(cls);
+
+    let irq_flags = arch_irq_save();
+    let bm_addr = addr_of_mut(SLAB_CLASS_BITMAP) + usize_from_u32(cls * 8u32);
+    // SAFETY:
+    // Validity/Bounds: cls < 10 => cls * 8 < 80 == sizeof(SLAB_CLASS_BITMAP).
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_PMM_SLAB).
+    // Context: IRQ-off.
+    // Proof: Guard `cls >= SLAB_NUM_CLASSES` ensures cls < 10.
+    let bm = unsafe { raw_read::<U64>(bm_addr) };
+    let slot = cm_fd_lowest_free_in_word(bm, 0u32, cap);
+    if slot >= cap {
+        arch_irq_restore(irq_flags);
+        return 0usize;
+    }
+    let byte_off = base_off + slot * obj_sz;
+    if byte_off >= SLAB_EARLY_POOL_BYTES {
+        arch_irq_restore(irq_flags);
+        return 0usize;
+    }
+    let next_bm = cm_fd_word_set(bm, slot);
+    // SAFETY:
+    // Validity/Bounds: bm_addr and SLAB_ALLOC_COUNT are live static .bss cells; byte_off < 65536.
+    // Alignment: Naturally aligned U64/U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off.
+    // Proof: slot < cap <= 64 and byte_off < SLAB_EARLY_POOL_BYTES.
+    unsafe {
+        raw_write::<U64>(bm_addr, next_bm);
+        let cur = raw_read::<U32>(addr_of(SLAB_ALLOC_COUNT));
+        raw_write::<U32>(addr_of_mut(SLAB_ALLOC_COUNT), cur + 1u32);
+    }
+    arch_irq_restore(irq_flags);
+    addr_of_mut(SLAB_ARENA) + usize_from_u32(byte_off)
+}
+
+// Free an object previously allocated via `kmalloc(bytes)`. Rejects double-free & bad pointers.
+pub fn kfree(ptr: USize, bytes: U64) -> Bool {
+    let cls = cm_slab_class_for_size(bytes);
+    if cls >= SLAB_NUM_CLASSES || ptr == 0usize {
+        return false;
+    }
+    let cap = slab_class_slot_cap(cls);
+    let obj_sz = u32_from_u64_trunc(cm_slab_class_bytes(cls));
+    let arena_base = addr_of_mut(SLAB_ARENA);
+    let cls_base = arena_base + usize_from_u32(slab_class_arena_offset(cls));
+    let cls_bytes = usize_from_u32(cap * obj_sz);
+    if ptr < cls_base || ptr - cls_base >= cls_bytes {
+        return false;
+    }
+    let rel = u32_from_usize_trunc(ptr - cls_base);
+    let mask = obj_sz - 1u32;
+    if (rel & mask) != 0u32 {
+        return false;
+    }
+    // Compute slot = rel >> (cls + 4) (zero division!)
+    let shift = cls + 4u32;
+    let slot = rel >> shift;
+    if slot >= cap {
+        return false;
+    }
+    let irq_flags = arch_irq_save();
+    let bm_addr = addr_of_mut(SLAB_CLASS_BITMAP) + usize_from_u32(cls * 8u32);
+    // SAFETY:
+    // Validity/Bounds: cls < 10 => bm_addr inside SLAB_CLASS_BITMAP.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off.
+    // Proof: cls < 10 and slot < cap <= 32.
+    let bm = unsafe { raw_read::<U64>(bm_addr) };
+    let bit_mask = 1u64 << u64_from_u32(slot);
+    if (bm & bit_mask) == 0u64 {
+        // Double-free rejected!
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+    let next_bm = cm_fd_word_clear(bm, slot);
+    // SAFETY:
+    // Validity/Bounds: Live static SLAB_CLASS_BITMAP and SLAB_ALLOC_COUNT.
+    // Alignment: Naturally aligned.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off.
+    // Proof: bit was set => live allocation existed; cur > 0 checked before decrement.
+    unsafe {
+        raw_write::<U64>(bm_addr, next_bm);
+        let cur = raw_read::<U32>(addr_of(SLAB_ALLOC_COUNT));
+        if cur > 0u32 {
+            raw_write::<U32>(addr_of_mut(SLAB_ALLOC_COUNT), cur - 1u32);
+        }
+    }
+    arch_irq_restore(irq_flags);
+    prove slot < cap;
+    true
+}
+
+pub fn slab_live_allocs() -> U32 {
+    prove SLAB_NUM_CLASSES == 10u32;
+    // SAFETY:
+    // Validity/Bounds: SLAB_ALLOC_COUNT is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Atomic-width 32-bit read.
+    // Context: Any context.
+    // Proof: Static U32 read.
+    unsafe { raw_read::<U32>(addr_of(SLAB_ALLOC_COUNT)) }
+}
