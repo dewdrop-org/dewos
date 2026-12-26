@@ -17,7 +17,8 @@ pub const FD_KIND_EPOLL: U32 = 5u32
 pub const FD_KIND_SOCKET: U32 = 6u32
 pub const FD_KIND_UIO: U32 = 7u32
 pub const FD_KIND_EXT2: U32 = 8u32
-pub const FD_KIND_MAX: U32 = 8u32
+pub const FD_KIND_DIR: U32 = 9u32
+pub const FD_KIND_MAX: U32 = 9u32
 
 local const FD_MAX_SOCKET_ID: U32 = 32u32 // Mirrors Layer 70 NET_MAX_SOCKS without upward ref
 local const FD_MAX_UIO_ID: U32 = 64u32    // io_uring / UIO object handle ceiling
@@ -77,6 +78,7 @@ local fn fd_default_flags_for_kind(kind: U32) -> U32 {
     if kind == FD_KIND_SOCKET { return FD_FLAG_READ | FD_FLAG_WRITE; }
     if kind == FD_KIND_UIO { return FD_FLAG_READ | FD_FLAG_WRITE; }
     if kind == FD_KIND_EXT2 { return FD_FLAG_READ; }
+    if kind == FD_KIND_DIR { return FD_FLAG_READ; }
     0u32
 }
 
@@ -119,6 +121,7 @@ local fn fd_obj_id_valid(kind: U32, obj_id: U32) -> Bool {
     if kind == FD_KIND_SOCKET { return obj_id < FD_MAX_SOCKET_ID; }
     if kind == FD_KIND_UIO { return obj_id < FD_MAX_UIO_ID; }
     if kind == FD_KIND_EXT2 { return obj_id >= 1u32 && obj_id < 65536u32; }
+    if kind == FD_KIND_DIR { return obj_id < 4u32; }
     false
 }
 
@@ -260,6 +263,133 @@ pub fn fd_obj_seek(cur: U32, fd: U32, new_off: U32) -> I64 {
     0i64
 }
 
+local fn fd_task_ensure_open(cur: U32, target_fd: U32) -> Bool {
+    requires cur < TASK_MAX_SLOTS && target_fd < FD_OBJ_MAX
+    returns(ok => !ok || (cur < TASK_MAX_SLOTS && target_fd < FD_OBJ_MAX))
+    if task_fd_is_open(cur, target_fd) {
+        return true;
+    }
+    var tmp_mask = 0u64;
+    var ok = false;
+    var steps = 0u32;
+    while steps < FD_OBJ_MAX {
+        invariant steps <= FD_OBJ_MAX
+        decreases FD_OBJ_MAX - steps
+        let a = task_alloc_fd(cur);
+        if a < 0i64 {
+            break;
+        }
+        let afd = u32_from_u64_trunc(u64_from_i64_bits(a));
+        if afd == target_fd {
+            ok = true;
+            break;
+        }
+        if afd < FD_OBJ_MAX {
+            tmp_mask = tmp_mask | (1u64 << u64_from_u32(afd));
+        }
+        steps = steps + 1u32;
+    }
+    var k = 0u32;
+    while k < FD_OBJ_MAX {
+        invariant k <= FD_OBJ_MAX
+        decreases FD_OBJ_MAX - k
+        if (tmp_mask & (1u64 << u64_from_u32(k))) != 0u64 {
+            let _ = task_close_fd(cur, k);
+        }
+        k = k + 1u32;
+    }
+    ok
+}
+
+local fn fd_obj_has_ref_in_task(cur: U32, kind: U32, oid: U32) -> Bool {
+    requires cur < TASK_MAX_SLOTS
+    returns(found => !found || cur < TASK_MAX_SLOTS)
+    let tbase = cur * FD_OBJ_MAX;
+    var f = 0u32;
+    while f < FD_OBJ_MAX {
+        invariant f <= FD_OBJ_MAX
+        decreases FD_OBJ_MAX - f
+        if task_fd_is_open(cur, f) {
+            let idx = tbase + f;
+            prove idx < FD_TOTAL_ENTRIES;
+            let irq = arch_irq_save();
+            let meta = fd_slot_read(addr_of(FD_OBJ_META), idx);
+            arch_irq_restore(irq);
+            if (meta & 0xFFu32) == kind && (meta >> 16u32) == oid {
+                return true;
+            }
+        }
+        f = f + 1u32;
+    }
+    false
+}
+
+// Duplicate open file descriptor `oldfd` onto `newfd` for task `cur` (`dup2` / `dup3`).
+// Preserves `oldfd` access-mode & nonblock status flags while applying `flags` (e.g. FD_FLAG_CLOEXEC),
+// marks `newfd` open in task's FD bitmap, increments tmpfs refcount when duplicating a tmpfs inode,
+// and releases any prior object bound to `newfd`. Returns `newfd` or negative Linux errno.
+pub fn fd_obj_dup2(cur: U32, oldfd: U32, newfd: U32, flags: U32) -> I64 {
+    returns(r => r >= -4095i64 && r < 64i64)
+    if cur >= TASK_MAX_SLOTS || oldfd >= FD_OBJ_MAX || newfd >= FD_OBJ_MAX {
+        return 0i64 - EBADF;
+    }
+    let old_kind = fd_obj_kind(cur, oldfd);
+    if old_kind == FD_KIND_NONE {
+        return 0i64 - EBADF;
+    }
+    if oldfd == newfd {
+        let r0 = i64_from_u64_bits(u64_from_u32(newfd));
+        // Retained for K_CORE bounds export across bitcast.
+        if r0 < 0i64 || r0 >= 64i64 { return 0i64 - EBADF; }
+        return r0;
+    }
+    let old_flags = fd_obj_flags(cur, oldfd);
+    let old_id = fd_obj_id(cur, oldfd);
+    let old_off = fd_obj_off(cur, oldfd);
+    if !fd_obj_id_valid(old_kind, old_id) {
+        return 0i64 - EBADF;
+    }
+    // Acquire tmpfs ref BEFORE overwriting/releasing newfd (handles same-inode dup2 safely).
+    if old_kind == FD_KIND_TMPFS {
+        if !tmpfs_inode_inc_ref(old_id) {
+            return 0i64 - ENOENT;
+        }
+    }
+    let was_open = task_fd_is_open(cur, newfd);
+    if !was_open {
+        if !fd_task_ensure_open(cur, newfd) {
+            if old_kind == FD_KIND_TMPFS {
+                tmpfs_inode_dec_ref(old_id);
+            }
+            return 0i64 - EMFILE;
+        }
+    }
+    let keep_flags = old_flags & (FD_FLAG_READ | FD_FLAG_WRITE | FD_FLAG_NONBLOCK);
+    let new_flags = keep_flags | (flags & 0xFFu32);
+    let new_idx = cur * FD_OBJ_MAX + newfd;
+    prove new_idx < FD_TOTAL_ENTRIES;
+    let irq = arch_irq_save();
+    let prev_meta = fd_slot_read(addr_of(FD_OBJ_META), new_idx);
+    fd_slot_write(addr_of_mut(FD_OBJ_META), new_idx, fd_pack_meta(old_kind, new_flags, old_id));
+    fd_slot_write(addr_of_mut(FD_OBJ_OFF), new_idx, old_off);
+    arch_irq_restore(irq);
+    if was_open {
+        let prev_kind = prev_meta & 0xFFu32;
+        let prev_oid = prev_meta >> 16u32;
+        if prev_kind == FD_KIND_TMPFS {
+            fd_obj_release_kind(prev_kind, prev_oid);
+        } else if prev_kind != FD_KIND_NONE && prev_kind != FD_KIND_CONSOLE {
+            if !fd_obj_has_ref_in_task(cur, prev_kind, prev_oid) {
+                fd_obj_release_kind(prev_kind, prev_oid);
+            }
+        }
+    }
+    let res = i64_from_u64_bits(u64_from_u32(newfd));
+    // Retained for K_CORE bounds export across bitcast.
+    if res < 0i64 || res >= 64i64 { return 0i64 - EBADF; }
+    res
+}
+
 // Close `fd` in task `cur`, releasing its object binding and closing pipe/epoll/tmpfs refs.
 pub fn fd_obj_close(cur: U32, fd: U32) -> I64 {
     returns(r => r >= -4095i64 && r <= 0i64)
@@ -276,7 +406,13 @@ pub fn fd_obj_close(cur: U32, fd: U32) -> I64 {
     arch_irq_restore(irq);
     let kind = meta & 0xFFu32;
     let oid = meta >> 16u32;
-    fd_obj_release_kind(kind, oid);
+    if kind == FD_KIND_TMPFS {
+        fd_obj_release_kind(kind, oid);
+    } else if kind != FD_KIND_NONE && kind != FD_KIND_CONSOLE {
+        if !fd_obj_has_ref_in_task(cur, kind, oid) {
+            fd_obj_release_kind(kind, oid);
+        }
+    }
     0i64
 }
 

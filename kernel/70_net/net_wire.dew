@@ -1,0 +1,684 @@
+// Layer 70 — Live Wire Ethernet / ARP / IPv4 / ICMP Ping / TCP HTTP Client over VirtIO-Net.
+// Built on Layer 05 `net_proto_model.dew` (`cm_eth_frame_min_pad`, `cm_arp_pkt_valid`,
+// `cm_ipv4_hdr_valid`, `cm_icmp_echo_valid`, `cm_tcp_hdr_len`, `cm_tcp_seq_ack_valid`,
+// `cm_inet_csum_fold`), Layer 60 `virtio_net.dew` (`drv_virtio_net_tx_frame`,
+// `drv_virtio_net_rx_poll`, `drv_virtio_net_mac_byte`), and Layer 70 `net_loopback.dew`
+// (`net_ipv4_hdr_checksum`).
+// Zone 2: Audited unsafe static wire frame buffers & protocol shell (0 assume, --prove-strict verified).
+
+local const WIRE_LOCAL_IP_BE: U32 = 0x0A00_020Fu32 // 10.0.2.15 (QEMU SLIRP guest IP)
+local const WIRE_POLL_LIMIT: U32 = 500000u32
+local const WIRE_TCP_IDLE_LIMIT: U32 = 50000u32
+local const WIRE_TX_CAP: U32 = 256u32
+local const WIRE_RX_CAP: U32 = 1600u32
+local const WIRE_HTTP_MAX_OUT: U32 = 512u32
+local const WIRE_TCP_SRC_PORT: U16 = 49152u16
+local const WIRE_TCP_INIT_SEQ: U32 = 0x1000_0001u32
+local const WIRE_HTTP_REQ_LEN: U32 = 34u32
+
+#align(16)
+static mut WIRE_TX_FRAME: [U8; 256] = zeroed
+#align(16)
+static mut WIRE_RX_FRAME: [U8; 1600] = zeroed
+#align(16)
+static mut WIRE_GW_MAC: [U8; 6] = zeroed
+static mut WIRE_GW_MAC_VALID: U32 = zeroed
+static mut WIRE_GW_IP: U32 = zeroed
+
+local fn wire_tx_put_u8(off: U32, v: U8) -> Unit {
+    requires off < WIRE_TX_CAP
+    prove off < WIRE_TX_CAP;
+    // SAFETY:
+    // Validity/Bounds: Precondition off < 256 == WIRE_TX_FRAME.len.
+    // Alignment: 1-byte U8 store has natural 1-byte alignment.
+    // Aliasing: Serialized Layer 70 wire TX frame construction (LOCK_RANK_NET_SOCK).
+    // Context: Kernel network protocol context (non-reentrant).
+    // Proof: off < WIRE_TX_CAP (256) proved above.
+    unsafe { raw_write::<U8>(addr_of_mut(WIRE_TX_FRAME) + usize_from_u32(off), v); }
+}
+
+local fn wire_tx_put_be16(off: U32, v: U16) -> Unit {
+    requires off <= WIRE_TX_CAP - 2u32
+    prove off + 1u32 < WIRE_TX_CAP;
+    let v32 = u32_from_u16(v);
+    wire_tx_put_u8(off, u8_from_u32_trunc(v32 >> 8u32));
+    wire_tx_put_u8(off + 1u32, u8_from_u32_trunc(v32 & 0xFFu32));
+}
+
+local fn wire_tx_put_be32(off: U32, v: U32) -> Unit {
+    requires off <= WIRE_TX_CAP - 4u32
+    prove off + 3u32 < WIRE_TX_CAP;
+    wire_tx_put_u8(off, u8_from_u32_trunc(v >> 24u32));
+    wire_tx_put_u8(off + 1u32, u8_from_u32_trunc((v >> 16u32) & 0xFFu32));
+    wire_tx_put_u8(off + 2u32, u8_from_u32_trunc((v >> 8u32) & 0xFFu32));
+    wire_tx_put_u8(off + 3u32, u8_from_u32_trunc(v & 0xFFu32));
+}
+
+local fn wire_tx_zero(len: U32) -> Unit {
+    requires len <= WIRE_TX_CAP
+    var i = 0u32;
+    while i < len {
+        invariant i <= len && len <= WIRE_TX_CAP
+        decreases len - i
+        wire_tx_put_u8(i, 0u8);
+        i = i + 1u32;
+    }
+}
+
+local fn wire_rx_get_u8(off: U32) -> U8 {
+    requires off < WIRE_RX_CAP
+    prove off < WIRE_RX_CAP;
+    // SAFETY:
+    // Validity/Bounds: Precondition off < 1600 == WIRE_RX_FRAME.len.
+    // Alignment: 1-byte U8 load has natural 1-byte alignment.
+    // Aliasing: Serialized Layer 70 wire RX frame inspection after drv_virtio_net_rx_poll (LOCK_RANK_NET_SOCK).
+    // Context: Kernel network protocol context.
+    // Proof: off < WIRE_RX_CAP (1600) proved above.
+    unsafe { raw_read::<U8>(addr_of(WIRE_RX_FRAME) + usize_from_u32(off)) }
+}
+
+local fn wire_rx_get_be16(off: U32) -> U16 {
+    requires off <= WIRE_RX_CAP - 2u32
+    prove off + 1u32 < WIRE_RX_CAP;
+    let hi = u32_from_u8(wire_rx_get_u8(off));
+    let lo = u32_from_u8(wire_rx_get_u8(off + 1u32));
+    u16_from_u32_trunc((hi << 8u32) | lo)
+}
+
+local fn wire_rx_get_be32(off: U32) -> U32 {
+    requires off <= WIRE_RX_CAP - 4u32
+    prove off + 3u32 < WIRE_RX_CAP;
+    let b0 = u32_from_u8(wire_rx_get_u8(off));
+    let b1 = u32_from_u8(wire_rx_get_u8(off + 1u32));
+    let b2 = u32_from_u8(wire_rx_get_u8(off + 2u32));
+    let b3 = u32_from_u8(wire_rx_get_u8(off + 3u32));
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+// Compute exact RFC 1071 ones-complement checksum over `[base, base + len)` with initial `seed`
+// (for TCP pseudo-header), handling both even and odd trailing byte lengths via `cm_inet_csum_fold`.
+local fn wire_rfc1071_csum(base: USize, len: U32, seed: U32) -> U16 {
+    returns(c => base != 0usize || c == 0u16)
+    if base == 0usize {
+        return 0u16;
+    }
+    if len > 1514u32 {
+        return 0u16;
+    }
+    let pairs = len >> 1u32;
+    if pairs > 757u32 {
+        return 0u16;
+    }
+    let even_len = pairs * 2u32;
+    if even_len > len {
+        return 0u16;
+    }
+    var acc = (seed & 0xFFFFu32) + (seed >> 16u32);
+    acc = (acc & 0xFFFFu32) + (acc >> 16u32);
+    var p = 0u32;
+    while p < pairs {
+        invariant p <= pairs
+        invariant pairs <= 757u32
+        decreases pairs - p
+        let off = p * 2u32;
+        prove p < pairs && pairs <= 757u32;
+        // SAFETY:
+        // Validity/Bounds: Caller supplies valid kernel packet buffer [base, base + len) with len <= 1514; p < pairs && pairs * 2 <= len => off + 1 < len.
+        // Alignment: 1-byte U8 load handles any buffer alignment safely.
+        // Aliasing: Immutable packet buffer during checksum computation (LOCK_RANK_NET_SOCK).
+        // Context: Kernel network TX checksum calculation.
+        // Proof: p < pairs <= 757 and even_len = pairs * 2 <= len proved above.
+        let hi = u32_from_u8(unsafe { raw_read::<U8>(base + usize_from_u32(off)) });
+        // SAFETY:
+        // Validity/Bounds: Caller supplies valid kernel packet buffer [base, base + len); off + 1 < even_len <= len <= 1514.
+        // Alignment: 1-byte U8 load handles any buffer alignment safely.
+        // Aliasing: Immutable packet buffer during checksum computation (LOCK_RANK_NET_SOCK).
+        // Context: Kernel network TX checksum calculation.
+        // Proof: p < pairs <= 757 and even_len = pairs * 2 <= len proved above.
+        let lo = u32_from_u8(unsafe { raw_read::<U8>(base + usize_from_u32(off + 1u32)) });
+        acc = acc + (hi * 256u32) + lo;
+        p = p + 1u32;
+    }
+    if even_len < len {
+        prove even_len < len && len <= 1514u32;
+        // SAFETY:
+        // Validity/Bounds: Odd trailing byte at even_len < len <= 1514 inside caller-validated packet buffer.
+        // Alignment: 1-byte U8 load handles any buffer alignment safely.
+        // Aliasing: Immutable packet buffer during checksum computation (LOCK_RANK_NET_SOCK).
+        // Context: Kernel network TX checksum calculation.
+        // Proof: Guard even_len < len <= 1514 proved above.
+        let tail = u32_from_u8(unsafe { raw_read::<U8>(base + usize_from_u32(even_len)) });
+        acc = acc + (tail * 256u32);
+    }
+    cm_inet_csum_fold(acc)
+}
+
+local fn wire_fill_eth_hdr(is_bcast: Bool, ethertype: U16) -> Unit {
+    var i = 0u32;
+    while i < 6u32 {
+        invariant i <= 6u32
+        decreases 6u32 - i
+        var dst_b = 0xFFu8;
+        if !is_bcast {
+            prove i < 6u32;
+            // SAFETY:
+            // Validity/Bounds: i < 6 == WIRE_GW_MAC.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read after ARP resolution under serialized Layer 70 net path (LOCK_RANK_NET_SOCK).
+            // Context: Kernel Ethernet TX header construction.
+            // Proof: i < 6u32 proved above.
+            dst_b = unsafe { raw_read::<U8>(addr_of(WIRE_GW_MAC) + usize_from_u32(i)) };
+        }
+        wire_tx_put_u8(i, dst_b);
+        wire_tx_put_u8(6u32 + i, drv_virtio_net_mac_byte(i));
+        i = i + 1u32;
+    }
+    wire_tx_put_be16(12u32, ethertype);
+}
+
+local fn wire_fill_ipv4_hdr(dst_ip_be: U32, proto: U8, total_len: U16, ip_id: U16) -> Unit {
+    prove ETH_HDR_LEN + IPV4_MIN_HDR_LEN <= WIRE_TX_CAP;
+    wire_tx_put_u8(14u32, 0x45u8);
+    wire_tx_put_u8(15u32, 0u8);
+    wire_tx_put_be16(16u32, total_len);
+    wire_tx_put_be16(18u32, ip_id);
+    wire_tx_put_be16(20u32, 0x4000u16); // Don't Fragment
+    wire_tx_put_u8(22u32, 64u8);        // TTL
+    wire_tx_put_u8(23u32, proto);
+    wire_tx_put_be16(24u32, 0u16);      // Checksum placeholder
+    wire_tx_put_be32(26u32, WIRE_LOCAL_IP_BE);
+    wire_tx_put_be32(30u32, dst_ip_be);
+    let hdr_csum = net_ipv4_hdr_checksum(addr_of(WIRE_TX_FRAME) + 14usize, IPV4_MIN_HDR_LEN);
+    wire_tx_put_be16(24u32, hdr_csum);
+}
+
+local fn wire_send_arp_request(target_ip_be: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EIO)
+    let flen = cm_eth_frame_min_pad(ETH_HDR_LEN + ARP_PKT_LEN);
+    if flen > WIRE_TX_CAP { return 0i64 - EIO; }
+    wire_tx_zero(flen);
+    wire_fill_eth_hdr(true, ETH_TYPE_ARP);
+    // 28-byte Ethernet/IPv4 ARP request at offset 14..41
+    wire_tx_put_be16(14u32, 1u16);             // HTYPE = Ethernet
+    wire_tx_put_be16(16u32, ETH_TYPE_IPV4);    // PTYPE = IPv4
+    wire_tx_put_u8(18u32, 6u8);                // HLEN = 6
+    wire_tx_put_u8(19u32, 4u8);                // PLEN = 4
+    wire_tx_put_be16(20u32, ARP_OP_REQUEST);   // OPER = Request (1)
+    var m = 0u32;
+    while m < 6u32 {
+        invariant m <= 6u32
+        decreases 6u32 - m
+        wire_tx_put_u8(22u32 + m, drv_virtio_net_mac_byte(m));
+        m = m + 1u32;
+    }
+    wire_tx_put_be32(28u32, WIRE_LOCAL_IP_BE); // SPA = 10.0.2.15
+    wire_tx_put_be32(38u32, target_ip_be);     // TPA = target_ip_be
+    let tx_rc = drv_virtio_net_tx_frame(addr_of(WIRE_TX_FRAME), flen);
+    if tx_rc < 0i64 { return 0i64 - EIO; }
+    0i64
+}
+
+// Resolve `target_ip_be` to a 6-byte Ethernet MAC via live ARP Request/Reply over VirtIO-Net.
+pub fn net_wire_arp_resolve(target_ip_be: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - ENODEV || r == 0i64 - ETIMEDOUT || r == 0i64 - EIO)
+    if !drv_virtio_net_is_ready() {
+        return 0i64 - ENODEV;
+    }
+    let send_rc = wire_send_arp_request(target_ip_be);
+    if send_rc != 0i64 {
+        return 0i64 - EIO;
+    }
+
+    let rx_va = addr_of_mut(WIRE_RX_FRAME);
+    var polls = 0u32;
+    while polls < WIRE_POLL_LIMIT {
+        invariant polls <= WIRE_POLL_LIMIT
+        decreases WIRE_POLL_LIMIT - polls
+        if polls == 250000u32 {
+            let _ = wire_send_arp_request(target_ip_be);
+        }
+        let rx_rc = drv_virtio_net_rx_poll(rx_va, VIRTIO_ETH_MAX_FRAME);
+        if rx_rc >= 42i64 && rx_rc <= 1514i64 {
+            let rlen = u32_from_u64_trunc(u64_from_i64_bits(rx_rc));
+            if rlen >= 42u32 && rlen <= VIRTIO_ETH_MAX_FRAME {
+                let ethertype = wire_rx_get_be16(12u32);
+                let htype = wire_rx_get_be16(14u32);
+                let ptype = wire_rx_get_be16(16u32);
+                let hlen = wire_rx_get_u8(18u32);
+                let plen = wire_rx_get_u8(19u32);
+                if cm_arp_pkt_valid(rlen, ethertype, htype, ptype, hlen, plen) {
+                    let oper = wire_rx_get_be16(20u32);
+                    let spa = wire_rx_get_be32(28u32);
+                    if oper == ARP_OP_REPLY && spa == target_ip_be {
+                        var k = 0u32;
+                        while k < 6u32 {
+                            invariant k <= 6u32
+                            decreases 6u32 - k
+                            let mb = wire_rx_get_u8(22u32 + k);
+                            prove k < 6u32;
+                            // SAFETY:
+                            // Validity/Bounds: k < 6 == WIRE_GW_MAC.len.
+                            // Alignment: 1-byte U8 store.
+                            // Aliasing: Serialized Layer 70 ARP cache update (LOCK_RANK_NET_SOCK).
+                            // Context: Kernel ARP reply handler.
+                            // Proof: k < 6u32 proved above.
+                            unsafe { raw_write::<U8>(addr_of_mut(WIRE_GW_MAC) + usize_from_u32(k), mb); }
+                            k = k + 1u32;
+                        }
+                        prove sizeof::<U32>() == 4usize;
+                        // SAFETY:
+                        // Validity/Bounds: WIRE_GW_MAC_VALID and WIRE_GW_IP are live static U32s in .bss.
+                        // Alignment: 4-byte aligned U32 statics.
+                        // Aliasing: Serialized Layer 70 ARP cache update (LOCK_RANK_NET_SOCK).
+                        // Context: Kernel ARP reply commit.
+                        // Proof: All 6 bytes of WIRE_GW_MAC written above before setting valid flag.
+                        unsafe {
+                            raw_write::<U32>(addr_of_mut(WIRE_GW_IP), target_ip_be);
+                            raw_write::<U32>(addr_of_mut(WIRE_GW_MAC_VALID), 1u32);
+                        }
+                        return 0i64;
+                    }
+                }
+            }
+        }
+        polls = polls + 1u32;
+    }
+    0i64 - ETIMEDOUT
+}
+
+local fn wire_ensure_arp(target_ip_be: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - ENODEV || r == 0i64 - ETIMEDOUT || r == 0i64 - EIO)
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: WIRE_GW_MAC_VALID and WIRE_GW_IP are live static U32s in .bss.
+    // Alignment: 4-byte aligned U32 statics.
+    // Aliasing: Serialized Layer 70 ARP cache check (LOCK_RANK_NET_SOCK).
+    // Context: Kernel network wire TX precondition check.
+    // Proof: Typed static U32 addresses via addr_of.
+    let valid = unsafe { raw_read::<U32>(addr_of(WIRE_GW_MAC_VALID)) };
+    // SAFETY:
+    // Validity/Bounds: WIRE_GW_IP is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 static.
+    // Aliasing: Serialized Layer 70 ARP cache check (LOCK_RANK_NET_SOCK).
+    // Context: Kernel network wire TX precondition check.
+    // Proof: Typed static U32 address via addr_of.
+    let cached_ip = unsafe { raw_read::<U32>(addr_of(WIRE_GW_IP)) };
+    if valid != 0u32 && cached_ip == target_ip_be {
+        return 0i64;
+    }
+    let rc = net_wire_arp_resolve(target_ip_be);
+    if rc == 0i64 { return 0i64; }
+    if rc == 0i64 - ENODEV { return 0i64 - ENODEV; }
+    if rc == 0i64 - ETIMEDOUT { return 0i64 - ETIMEDOUT; }
+    0i64 - EIO
+}
+
+// Send an ICMPv4 Echo Request (8-byte payload "DewOSNet") over live VirtIO-Net and wait for Echo Reply.
+pub fn net_wire_icmp_ping(target_ip_be: U32, ident: U16, seq: U16) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - ENODEV || r == 0i64 - ETIMEDOUT || r == 0i64 - EIO)
+    if !drv_virtio_net_is_ready() {
+        return 0i64 - ENODEV;
+    }
+    let arp_rc = wire_ensure_arp(target_ip_be);
+    if arp_rc == 0i64 - ENODEV { return 0i64 - ENODEV; }
+    if arp_rc == 0i64 - ETIMEDOUT { return 0i64 - ETIMEDOUT; }
+    if arp_rc != 0i64 { return 0i64 - EIO; }
+
+    // Ethernet (14B) + IPv4 (20B) + ICMP Echo (16B) = 50B -> padded to 60B
+    let flen = cm_eth_frame_min_pad(50u32);
+    if flen > WIRE_TX_CAP { return 0i64 - EIO; }
+    wire_tx_zero(flen);
+    wire_fill_eth_hdr(false, ETH_TYPE_IPV4);
+    wire_fill_ipv4_hdr(target_ip_be, IP_PROTO_ICMP, 36u16, seq);
+
+    // ICMP Echo Request at offsets 34..49
+    wire_tx_put_u8(34u32, ICMP_ECHO_REQUEST);
+    wire_tx_put_u8(35u32, 0u8);
+    wire_tx_put_be16(36u32, 0u16);
+    wire_tx_put_be16(38u32, ident);
+    wire_tx_put_be16(40u32, seq);
+    // 8-byte payload "DewOSNet"
+    wire_tx_put_u8(42u32, 0x44u8); // 'D'
+    wire_tx_put_u8(43u32, 0x65u8); // 'e'
+    wire_tx_put_u8(44u32, 0x77u8); // 'w'
+    wire_tx_put_u8(45u32, 0x4Fu8); // 'O'
+    wire_tx_put_u8(46u32, 0x53u8); // 'S'
+    wire_tx_put_u8(47u32, 0x4Eu8); // 'N'
+    wire_tx_put_u8(48u32, 0x65u8); // 'e'
+    wire_tx_put_u8(49u32, 0x74u8); // 't'
+
+    let icmp_csum = wire_rfc1071_csum(addr_of(WIRE_TX_FRAME) + 34usize, 16u32, 0u32);
+    wire_tx_put_be16(36u32, icmp_csum);
+
+    let tx_rc = drv_virtio_net_tx_frame(addr_of(WIRE_TX_FRAME), flen);
+    if tx_rc < 0i64 {
+        return 0i64 - EIO;
+    }
+
+    let rx_va = addr_of_mut(WIRE_RX_FRAME);
+    var polls = 0u32;
+    while polls < WIRE_POLL_LIMIT {
+        invariant polls <= WIRE_POLL_LIMIT
+        decreases WIRE_POLL_LIMIT - polls
+        let rx_rc = drv_virtio_net_rx_poll(rx_va, VIRTIO_ETH_MAX_FRAME);
+        if rx_rc >= 42i64 && rx_rc <= 1514i64 {
+            let rlen = u32_from_u64_trunc(u64_from_i64_bits(rx_rc));
+            if rlen >= 42u32 && rlen <= VIRTIO_ETH_MAX_FRAME {
+                let ethertype = wire_rx_get_be16(12u32);
+                if ethertype == ETH_TYPE_IPV4 {
+                    let ver_ihl = wire_rx_get_u8(14u32);
+                    let ip_total = u32_from_u16(wire_rx_get_be16(16u32));
+                    let ip_proto = wire_rx_get_u8(23u32);
+                    let ip_avail = rlen - ETH_HDR_LEN;
+                    if ip_proto == IP_PROTO_ICMP && cm_ipv4_hdr_valid(ver_ihl, ip_total, ip_avail) {
+                        let ihl_bytes = (u32_from_u8(ver_ihl) - 0x40u32) * 4u32;
+                        if ihl_bytes >= IPV4_MIN_HDR_LEN && ihl_bytes <= 60u32 && ip_total >= ihl_bytes + ICMP_MIN_LEN {
+                            let icmp_off = ETH_HDR_LEN + ihl_bytes;
+                            let icmp_len = ip_total - ihl_bytes;
+                            if icmp_off + ICMP_MIN_LEN <= rlen && icmp_off + ICMP_MIN_LEN <= WIRE_RX_CAP {
+                                let itype = wire_rx_get_u8(icmp_off);
+                                let icode = wire_rx_get_u8(icmp_off + 1u32);
+                                if cm_icmp_echo_valid(icmp_len, itype, icode) && itype == ICMP_ECHO_REPLY {
+                                    let r_ident = wire_rx_get_be16(icmp_off + 4u32);
+                                    let r_seq = wire_rx_get_be16(icmp_off + 6u32);
+                                    if r_ident == ident && r_seq == seq {
+                                        return 0i64;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        polls = polls + 1u32;
+    }
+    0i64 - ETIMEDOUT
+}
+
+local fn wire_write_http_get_payload(base_off: U32) -> Unit {
+    requires base_off <= WIRE_TX_CAP - WIRE_HTTP_REQ_LEN
+    let req_ptr = bytes_ptr(b"GET / HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n");
+    var i = 0u32;
+    while i < WIRE_HTTP_REQ_LEN {
+        invariant i <= WIRE_HTTP_REQ_LEN && base_off <= WIRE_TX_CAP - WIRE_HTTP_REQ_LEN
+        decreases WIRE_HTTP_REQ_LEN - i
+        prove i < WIRE_HTTP_REQ_LEN && base_off + i < WIRE_TX_CAP;
+        // SAFETY:
+        // Validity/Bounds: req_ptr points to static 34-byte .rodata literal "GET / HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n"; i < 34.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Immutable static .rodata byte slice.
+        // Context: Kernel TCP HTTP payload construction.
+        // Proof: i < WIRE_HTTP_REQ_LEN (34) and base_off + i < 256 proved above.
+        let ch = unsafe { raw_read::<U8>(req_ptr + usize_from_u32(i)) };
+        wire_tx_put_u8(base_off + i, ch);
+        i = i + 1u32;
+    }
+}
+
+// Build and transmit one Ethernet + IPv4 + TCP segment (with exact IPv4 header checksum and
+// RFC 9293 TCP pseudo-header + segment checksum). Optionally carries the 34-byte HTTP/1.0 GET request.
+local fn wire_send_tcp_seg(
+    dst_ip_be: U32,
+    dst_port: U16,
+    seq: U32,
+    ack: U32,
+    flags: U8,
+    has_http_get: Bool
+) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EIO)
+    let payload_len = if has_http_get { WIRE_HTTP_REQ_LEN } else { 0u32 };
+    let tcp_len = TCP_MIN_HDR_LEN + payload_len;
+    let ip_total_len = IPV4_MIN_HDR_LEN + tcp_len;
+    let raw_eth_len = ETH_HDR_LEN + ip_total_len;
+    let tx_len = cm_eth_frame_min_pad(raw_eth_len);
+    if tx_len > WIRE_TX_CAP {
+        return 0i64 - EIO;
+    }
+
+    wire_tx_zero(tx_len);
+    wire_fill_eth_hdr(false, ETH_TYPE_IPV4);
+    wire_fill_ipv4_hdr(
+        dst_ip_be,
+        IP_PROTO_TCP,
+        u16_from_u32_trunc(ip_total_len),
+        u16_from_u32_trunc(seq & 0xFFFFu32)
+    );
+
+    // 20-byte TCP header at offsets 34..53
+    wire_tx_put_be16(34u32, WIRE_TCP_SRC_PORT);
+    wire_tx_put_be16(36u32, dst_port);
+    wire_tx_put_be32(38u32, seq);
+    wire_tx_put_be32(42u32, ack);
+    wire_tx_put_u8(46u32, 0x50u8); // Data offset = 5 words (20 bytes)
+    wire_tx_put_u8(47u32, flags);
+    wire_tx_put_be16(48u32, 4096u16); // Receive window = 4096 bytes
+    wire_tx_put_be16(50u32, 0u16);    // Checksum placeholder
+    wire_tx_put_be16(52u32, 0u16);    // Urgent pointer = 0
+
+    if has_http_get {
+        wire_write_http_get_payload(54u32);
+    }
+
+    // TCP pseudo-header 16-bit word sum + TCP header & payload checksum
+    let p_src = (WIRE_LOCAL_IP_BE >> 16u32) + (WIRE_LOCAL_IP_BE & 0xFFFFu32);
+    let p_dst = (dst_ip_be >> 16u32) + (dst_ip_be & 0xFFFFu32);
+    let psum = p_src + p_dst + u32_from_u8(IP_PROTO_TCP) + tcp_len;
+    let tcp_csum = wire_rfc1071_csum(addr_of(WIRE_TX_FRAME) + 34usize, tcp_len, psum);
+    wire_tx_put_be16(50u32, tcp_csum);
+
+    let tx_rc = drv_virtio_net_tx_frame(addr_of(WIRE_TX_FRAME), tx_len);
+    if tx_rc < 0i64 {
+        return 0i64 - EIO;
+    }
+    0i64
+}
+
+// Copy `copy_n` received TCP payload bytes from `WIRE_RX_FRAME[src_off..]` to `dst_buf[dst_off..]`.
+local fn wire_rx_copy_to_buf(src_off: U32, dst_buf: USize, dst_off: U32, copy_n: U32, out_cap: U32) -> Unit {
+    if dst_buf == 0usize { return; }
+    if out_cap > WIRE_HTTP_MAX_OUT { return; }
+    if copy_n > WIRE_HTTP_MAX_OUT { return; }
+    var ci = 0u32;
+    while ci < copy_n {
+        invariant ci <= copy_n && copy_n <= WIRE_HTTP_MAX_OUT && out_cap <= WIRE_HTTP_MAX_OUT
+        decreases copy_n - ci
+        if src_off >= WIRE_RX_CAP || ci >= WIRE_RX_CAP - src_off { break; }
+        let ro = src_off + ci;
+        if ro >= WIRE_RX_CAP { break; }
+        if dst_off >= out_cap || ci >= out_cap - dst_off { break; }
+        let wo = dst_off + ci;
+        if wo >= out_cap { break; }
+        let b = wire_rx_get_u8(ro);
+        prove wo < out_cap && out_cap <= WIRE_HTTP_MAX_OUT;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid kernel dst_buf of size >= out_cap; wo = dst_off + ci < out_cap <= 512.
+        // Alignment: 1-byte U8 store handles any output buffer alignment.
+        // Aliasing: Exclusive destination write into caller's response buffer (LOCK_RANK_NET_SOCK).
+        // Context: Kernel TCP HTTP response assembly.
+        // Proof: wo < out_cap <= 512 proved above.
+        unsafe { raw_write::<U8>(dst_buf + usize_from_u32(wo), b); }
+        ci = ci + 1u32;
+    }
+}
+
+// Perform a live TCP 3-way handshake, send HTTP/1.0 GET, collect up to `min(max_len, 512)` bytes
+// of response payload into `out_buf`, send FIN|ACK, and return bytes received (or negative errno).
+pub fn net_wire_tcp_http_get(target_ip_be: U32, dst_port: U16, out_buf: USize, max_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 512i64)
+    if !drv_virtio_net_is_ready() {
+        return 0i64 - ENODEV;
+    }
+    if out_buf == 0usize || max_len == 0u32 {
+        return 0i64 - EINVAL;
+    }
+    let out_cap = if max_len > WIRE_HTTP_MAX_OUT { WIRE_HTTP_MAX_OUT } else { max_len };
+
+    let arp_rc = wire_ensure_arp(target_ip_be);
+    if arp_rc == 0i64 - ENODEV { return 0i64 - ENODEV; }
+    if arp_rc == 0i64 - ETIMEDOUT { return 0i64 - ETIMEDOUT; }
+    if arp_rc != 0i64 { return 0i64 - EIO; }
+
+    // Step 1: Send SYN (sport=49152, dport=dst_port, seq=0x1000_0001, win=4096)
+    let syn_rc = wire_send_tcp_seg(target_ip_be, dst_port, WIRE_TCP_INIT_SEQ, 0u32, TCP_FLAG_SYN, false);
+    if syn_rc != 0i64 {
+        return 0i64 - EIO;
+    }
+
+    // Step 2: Poll RX up to 500,000 iterations for SYN|ACK matching sport/dport and seq+1
+    let rx_va = addr_of_mut(WIRE_RX_FRAME);
+    var established = false;
+    var peer_seq = 0u32;
+    var syn_polls = 0u32;
+    while syn_polls < WIRE_POLL_LIMIT {
+        invariant syn_polls <= WIRE_POLL_LIMIT
+        decreases WIRE_POLL_LIMIT - syn_polls
+        if syn_polls == 250000u32 {
+            let _ = wire_send_tcp_seg(target_ip_be, dst_port, WIRE_TCP_INIT_SEQ, 0u32, TCP_FLAG_SYN, false);
+        }
+        let rx_rc = drv_virtio_net_rx_poll(rx_va, VIRTIO_ETH_MAX_FRAME);
+        if rx_rc >= 54i64 && rx_rc <= 1514i64 {
+            let rlen = u32_from_u64_trunc(u64_from_i64_bits(rx_rc));
+            if rlen >= 54u32 && rlen <= VIRTIO_ETH_MAX_FRAME {
+                let ethertype = wire_rx_get_be16(12u32);
+                if ethertype == ETH_TYPE_IPV4 {
+                    let ver_ihl = wire_rx_get_u8(14u32);
+                    let ip_total = u32_from_u16(wire_rx_get_be16(16u32));
+                    let ip_proto = wire_rx_get_u8(23u32);
+                    let ip_avail = rlen - ETH_HDR_LEN;
+                    if ip_proto == IP_PROTO_TCP && cm_ipv4_hdr_valid(ver_ihl, ip_total, ip_avail) {
+                        let ihl_bytes = (u32_from_u8(ver_ihl) - 0x40u32) * 4u32;
+                        if ihl_bytes >= IPV4_MIN_HDR_LEN && ihl_bytes <= 60u32 && ip_total >= ihl_bytes + TCP_MIN_HDR_LEN {
+                            let tcp_off = ETH_HDR_LEN + ihl_bytes;
+                            if tcp_off + TCP_MIN_HDR_LEN <= rlen && tcp_off + TCP_MIN_HDR_LEN <= WIRE_RX_CAP {
+                                let sport = wire_rx_get_be16(tcp_off);
+                                let dport = wire_rx_get_be16(tcp_off + 2u32);
+                                let seg_seq = wire_rx_get_be32(tcp_off + 4u32);
+                                let seg_ack = wire_rx_get_be32(tcp_off + 8u32);
+                                let tflags = wire_rx_get_u8(tcp_off + 13u32);
+                                let syn_ack_mask = TCP_FLAG_SYN | TCP_FLAG_ACK;
+                                if sport == dst_port && dport == WIRE_TCP_SRC_PORT {
+                                    if (tflags & syn_ack_mask) == syn_ack_mask && cm_tcp_seq_ack_valid(WIRE_TCP_INIT_SEQ, seg_ack, 1u32) {
+                                        peer_seq = seg_seq + 1u32;
+                                        established = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        syn_polls = syn_polls + 1u32;
+    }
+
+    if !established {
+        return 0i64 - ETIMEDOUT;
+    }
+
+    // Step 3: Complete handshake with ACK, then send PSH|ACK carrying 34-byte HTTP/1.0 GET request
+    var my_seq = WIRE_TCP_INIT_SEQ + 1u32;
+    let ack_rc = wire_send_tcp_seg(target_ip_be, dst_port, my_seq, peer_seq, TCP_FLAG_ACK, false);
+    if ack_rc != 0i64 {
+        return 0i64 - EIO;
+    }
+    let get_rc = wire_send_tcp_seg(target_ip_be, dst_port, my_seq, peer_seq, TCP_FLAG_PSH | TCP_FLAG_ACK, true);
+    if get_rc != 0i64 {
+        return 0i64 - EIO;
+    }
+    my_seq = my_seq + WIRE_HTTP_REQ_LEN;
+
+    // Step 4: Poll RX up to 500,000 iterations collecting incoming HTTP response payload
+    var got = 0u32;
+    var idle = 0u32;
+    var data_polls = 0u32;
+    while data_polls < WIRE_POLL_LIMIT {
+        invariant data_polls <= WIRE_POLL_LIMIT && got <= out_cap && out_cap <= WIRE_HTTP_MAX_OUT
+        decreases WIRE_POLL_LIMIT - data_polls
+        let rx_rc = drv_virtio_net_rx_poll(rx_va, VIRTIO_ETH_MAX_FRAME);
+        if rx_rc < 54i64 || rx_rc > 1514i64 {
+            if got > 0u32 {
+                idle = idle + 1u32;
+                if idle >= WIRE_TCP_IDLE_LIMIT {
+                    break;
+                }
+            }
+            data_polls = data_polls + 1u32;
+            continue;
+        }
+
+        let rlen = u32_from_u64_trunc(u64_from_i64_bits(rx_rc));
+        if rlen >= 54u32 && rlen <= VIRTIO_ETH_MAX_FRAME {
+            let ethertype = wire_rx_get_be16(12u32);
+            if ethertype == ETH_TYPE_IPV4 {
+                let ver_ihl = wire_rx_get_u8(14u32);
+                let ip_total = u32_from_u16(wire_rx_get_be16(16u32));
+                let ip_proto = wire_rx_get_u8(23u32);
+                let ip_avail = rlen - ETH_HDR_LEN;
+                if ip_proto == IP_PROTO_TCP && cm_ipv4_hdr_valid(ver_ihl, ip_total, ip_avail) {
+                    let ihl_bytes = (u32_from_u8(ver_ihl) - 0x40u32) * 4u32;
+                    if ihl_bytes >= IPV4_MIN_HDR_LEN && ihl_bytes <= 60u32 && ip_total >= ihl_bytes + TCP_MIN_HDR_LEN {
+                        let tcp_off = ETH_HDR_LEN + ihl_bytes;
+                        let tcp_seg_len = ip_total - ihl_bytes;
+                        if tcp_off + TCP_MIN_HDR_LEN <= rlen && tcp_off + TCP_MIN_HDR_LEN <= WIRE_RX_CAP {
+                            let sport = wire_rx_get_be16(tcp_off);
+                            let dport = wire_rx_get_be16(tcp_off + 2u32);
+                            if sport == dst_port && dport == WIRE_TCP_SRC_PORT {
+                                let seg_seq = wire_rx_get_be32(tcp_off + 4u32);
+                                let doff_byte = wire_rx_get_u8(tcp_off + 12u32);
+                                let tflags = wire_rx_get_u8(tcp_off + 13u32);
+                                let tcp_hlen = cm_tcp_hdr_len(doff_byte, tcp_seg_len);
+                                if (tflags & TCP_FLAG_RST) != 0u8 {
+                                    break;
+                                }
+                                if tcp_hlen >= TCP_MIN_HDR_LEN && tcp_hlen <= tcp_seg_len {
+                                    let data_off = tcp_off + tcp_hlen;
+                                    let data_len = tcp_seg_len - tcp_hlen;
+                                    var need_ack = false;
+                                    if data_len > 0u32 && data_off <= rlen && data_len <= rlen - data_off && data_off <= WIRE_RX_CAP && data_len <= WIRE_RX_CAP - data_off {
+                                        if seg_seq == peer_seq {
+                                            let rem_cap = out_cap - got;
+                                            let copy_n = if data_len > rem_cap { rem_cap } else { data_len };
+                                            if copy_n <= WIRE_RX_CAP - data_off && copy_n <= out_cap - got {
+                                                wire_rx_copy_to_buf(data_off, out_buf, got, copy_n, out_cap);
+                                                got = got + copy_n;
+                                                peer_seq = peer_seq + data_len;
+                                                idle = 0u32;
+                                            }
+                                        }
+                                        need_ack = true;
+                                    }
+                                    if (tflags & TCP_FLAG_FIN) != 0u8 {
+                                        peer_seq = peer_seq + 1u32;
+                                        let _ = wire_send_tcp_seg(target_ip_be, dst_port, my_seq, peer_seq, TCP_FLAG_ACK, false);
+                                        break;
+                                    }
+                                    if need_ack {
+                                        let _ = wire_send_tcp_seg(target_ip_be, dst_port, my_seq, peer_seq, TCP_FLAG_ACK, false);
+                                        if got >= out_cap {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        data_polls = data_polls + 1u32;
+    }
+
+    // Step 5: Send FIN|ACK to close the TCP connection cleanly
+    let _ = wire_send_tcp_seg(target_ip_be, dst_port, my_seq, peer_seq, TCP_FLAG_FIN | TCP_FLAG_ACK, false);
+
+    if got == 0u32 {
+        return 0i64 - ETIMEDOUT;
+    }
+    let ret = i64_from_u64_bits(u64_from_u32(got));
+    if ret < 1i64 || ret > 512i64 {
+        return 0i64 - EIO;
+    }
+    ret
+}

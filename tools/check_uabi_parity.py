@@ -13,7 +13,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 UABI_DIR = ROOT / "kernel" / "00_uabi"
 
 CONST_RE = re.compile(
-    r"^\s*pub\s+const\s+([A-Z0-9_]+)\s*:\s*(?:U32|I32|U64|I64|USize)\s*=\s*(-?(?:0x[0-9A-Fa-f_]+|\d+))(?:u32|i32|u64|i64|usize)\b"
+    r"^\s*pub\s+const\s+([A-Z0-9_]+)\s*:\s*(?:U8|U16|U32|I32|U64|I64|USize)\s*=\s*(-?(?:0x[0-9A-Fa-f_]+|\d+))(?:u8|u16|u32|i32|u64|i64|usize)\b"
 )
 
 C_PROBE = r"""
@@ -24,7 +24,11 @@ C_PROBE = r"""
 #include <errno.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <termios.h>
 #include <elf.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -133,6 +137,9 @@ int main(void) {
     P("SYS_X86_WRITE", __NR_write);
     P("SYS_X86_OPEN", __NR_open);
     P("SYS_X86_CLOSE", __NR_close);
+    P("SYS_X86_STAT", __NR_stat);
+    P("SYS_X86_FSTAT", __NR_fstat);
+    P("SYS_X86_LSEEK", __NR_lseek);
     P("SYS_X86_MMAP", __NR_mmap);
     P("SYS_X86_MPROTECT", __NR_mprotect);
     P("SYS_X86_MUNMAP", __NR_munmap);
@@ -143,6 +150,7 @@ int main(void) {
     P("SYS_X86_IOCTL", __NR_ioctl);
     P("SYS_X86_PIPE", __NR_pipe);
     P("SYS_X86_SCHED_YIELD", __NR_sched_yield);
+    P("SYS_X86_DUP2", __NR_dup2);
     P("SYS_X86_GETPID", __NR_getpid);
     P("SYS_X86_SOCKET", __NR_socket);
     P("SYS_X86_CONNECT", __NR_connect);
@@ -159,13 +167,19 @@ int main(void) {
     P("SYS_X86_KILL", __NR_kill);
     P("SYS_X86_UNAME", __NR_uname);
     P("SYS_X86_FCNTL", __NR_fcntl);
+    P("SYS_X86_GETCWD", __NR_getcwd);
+    P("SYS_X86_CHDIR", __NR_chdir);
     P("SYS_X86_GETPPID", __NR_getppid);
     P("SYS_X86_ARCH_PRCTL", __NR_arch_prctl);
     P("SYS_X86_FUTEX", __NR_futex);
+    P("SYS_X86_GETDENTS64", __NR_getdents64);
+    P("SYS_X86_SET_TID_ADDRESS", __NR_set_tid_address);
     P("SYS_X86_CLOCK_GETTIME", __NR_clock_gettime);
     P("SYS_X86_EXIT_GROUP", __NR_exit_group);
     P("SYS_X86_OPENAT", __NR_openat);
+    P("SYS_X86_NEWFSTATAT", __NR_newfstatat);
     P("SYS_X86_EPOLL_CREATE1", __NR_epoll_create1);
+    P("SYS_X86_DUP3", __NR_dup3);
     P("SYS_X86_PIPE2", __NR_pipe2);
     P("SYS_X86_GETRANDOM", __NR_getrandom);
     P("SYS_X86_CLONE3", __NR_clone3);
@@ -191,6 +205,17 @@ int main(void) {
     P("SIGCONT", SIGCONT);
     P("SIGSTOP", SIGSTOP);
     P("SIGTSTP", SIGTSTP);
+
+    /* POSIX seek / dirent / TTY ioctl constants & winsize */
+    P("UABI_SEEK_SET", SEEK_SET);
+    P("UABI_SEEK_CUR", SEEK_CUR);
+    P("UABI_SEEK_END", SEEK_END);
+    P("UABI_DT_CHR", DT_CHR);
+    P("UABI_DT_DIR", DT_DIR);
+    P("UABI_DT_REG", DT_REG);
+    P("UABI_TCGETS", TCGETS);
+    P("UABI_TIOCGWINSZ", TIOCGWINSZ);
+    P("UABI_WINSIZE_SIZE", sizeof(struct winsize));
 
     /* Socket / net UABI constants & struct sizes */
     P("UABI_AF_INET", AF_INET);

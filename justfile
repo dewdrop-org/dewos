@@ -146,6 +146,25 @@ build-all: build-x86_64 build-riscv64 build-aarch64
 test-qemu arch="all": build-all
     {{PYTHON}} tools/run_qemu.py --arch {{arch}}
 
+# Run upstream Linux UABI conformance suite natively on host Linux AND inside DewOS x86_64 QEMU.
+test-upstream: build-x86_64
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/upstream
+    echo "==> Building and running upstream Linux UABI conformance suite on host Linux x86_64"
+    {{CLANG}} -nostdlib -static -fno-builtin -fno-stack-protector -Os \
+        tests/upstream/linux_uabi_conformance.c -o build/upstream/linux_uabi_conformance_host
+    ./build/upstream/linux_uabi_conformance_host
+    echo "==> Building temporary DewOS x86_64 image with upstream conformance /sbin/init"
+    {{PYTHON}} userspace/init/build_initramfs.py --arch x86_64 \
+        --init-src tests/upstream/linux_uabi_conformance.c \
+        --out-dir build/upstream
+    {{LD_LLD}} -T kernel/10_arch/x86_64/linker.ld --nostdlib --gc-sections \
+        build/x86_64/boot.o build/x86_64/trap.o build/x86_64/uaccess.o \
+        build/upstream/initramfs_blob.o build/x86_64/kernel_dew.o \
+        -o build/upstream/dewos-upstream-x86_64.elf
+    {{PYTHON}} tools/run_qemu.py --arch x86_64 --upstream --elf build/upstream/dewos-upstream-x86_64.elf
+
 # Benchmark identical static ELF64 syscalls on DewOS (QEMU-KVM -cpu host) vs isolated Linux/UML/gVisor.
 bench: build-x86_64
     {{PYTHON}} tools/run_bench.py

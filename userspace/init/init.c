@@ -18,16 +18,35 @@ typedef long i64;
 #define CLOCK_MONOTONIC 1
 #define PROT_READ   1
 #define PROT_WRITE  2
+#define PROT_EXEC   4
 #define MAP_PRIVATE 2
 #define MAP_ANON    0x20
 #define AT_FDCWD    (-100L)
+
+#define O_RDONLY    0
+#define O_WRONLY    1
+#define O_CREAT     0x40
+
+#define SEEK_SET    0
+#define SEEK_CUR    1
+#define SEEK_END    2
+
+#define EACCES      13
+#define EINVAL      22
 
 #define AF_INET     2
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
 #define WNOHANG     1
+#define SIGKILL     9
+#define SIGUSR1     10
 #define SIGTERM     15
+#define SIGSTOP     19
+#define SIG_DFL     0UL
+#define SIG_IGN     1UL
 
+#define TCGETS            0x5401UL
+#define TIOCGWINSZ        0x5413UL
 #define UIO_IOC_GET_INFO  0x5501UL
 #define UIO_IOC_ALLOC_DMA 0x5502UL
 #define UIO_IOC_MAP_BAR   0x5503UL
@@ -72,37 +91,62 @@ struct uio_map_req {
     u64 phys_addr;
 };
 
+struct k_sigaction {
+    u64 sa_handler;
+    u64 sa_flags;
+    u64 sa_restorer;
+    u64 sa_mask;
+};
+
+struct winsize {
+    u16 ws_row;
+    u16 ws_col;
+    u16 ws_xpixel;
+    u16 ws_ypixel;
+};
+
 #if defined(__x86_64__)
-#define SYS_read          0
-#define SYS_write         1
-#define SYS_close         3
-#define SYS_mmap          9
-#define SYS_munmap        11
-#define SYS_brk           12
-#define SYS_ioctl         16
-#define SYS_sched_yield   24
-#define SYS_getpid        39
-#define SYS_socket        41
-#define SYS_connect       42
-#define SYS_accept        43
-#define SYS_sendto        44
-#define SYS_recvfrom      45
-#define SYS_bind          49
-#define SYS_listen        50
-#define SYS_clone         56
-#define SYS_fork          57
-#define SYS_execve        59
-#define SYS_wait4         61
-#define SYS_kill          62
-#define SYS_uname         63
-#define SYS_getppid       110
-#define SYS_clock_gettime 228
-#define SYS_exit_group    231
-#define SYS_openat        257
-#define SYS_pipe2         293
-#define SYS_getrandom     318
-#define EXPECTED_MACHINE  "x86_64"
-#define EXPECTED_MMAP_VA  0x00410000UL
+#define SYS_read            0
+#define SYS_write           1
+#define SYS_close           3
+#define SYS_fstat           5
+#define SYS_lseek           8
+#define SYS_mmap            9
+#define SYS_mprotect        10
+#define SYS_munmap          11
+#define SYS_brk             12
+#define SYS_rt_sigaction    13
+#define SYS_ioctl           16
+#define SYS_sched_yield     24
+#define SYS_dup2            33
+#define SYS_getpid          39
+#define SYS_socket          41
+#define SYS_connect         42
+#define SYS_accept          43
+#define SYS_sendto          44
+#define SYS_recvfrom        45
+#define SYS_bind            49
+#define SYS_listen          50
+#define SYS_clone           56
+#define SYS_fork            57
+#define SYS_execve          59
+#define SYS_wait4           61
+#define SYS_kill            62
+#define SYS_uname           63
+#define SYS_getcwd          79
+#define SYS_chdir           80
+#define SYS_getppid         110
+#define SYS_getdents64      217
+#define SYS_set_tid_address 218
+#define SYS_clock_gettime   228
+#define SYS_exit_group      231
+#define SYS_openat          257
+#define SYS_newfstatat      262
+#define SYS_dup3            292
+#define SYS_pipe2           293
+#define SYS_getrandom       318
+#define EXPECTED_MACHINE    "x86_64"
+#define EXPECTED_MMAP_VA    0x00410000UL
 
 static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     i64 ret;
@@ -118,35 +162,45 @@ static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a
     return ret;
 }
 #elif defined(__riscv)
-#define SYS_ioctl         29
-#define SYS_openat        56
-#define SYS_close         57
-#define SYS_pipe2         59
-#define SYS_read          63
-#define SYS_write         64
-#define SYS_exit_group    94
-#define SYS_clock_gettime 113
-#define SYS_sched_yield   124
-#define SYS_kill          129
-#define SYS_uname         160
-#define SYS_getpid        172
-#define SYS_getppid       173
-#define SYS_socket        198
-#define SYS_bind          200
-#define SYS_listen        201
-#define SYS_accept        202
-#define SYS_connect       203
-#define SYS_sendto        206
-#define SYS_recvfrom      207
-#define SYS_brk           214
-#define SYS_munmap        215
-#define SYS_clone         220
-#define SYS_execve        221
-#define SYS_mmap          222
-#define SYS_wait4         260
-#define SYS_getrandom     278
-#define EXPECTED_MACHINE  "riscv64"
-#define EXPECTED_MMAP_VA  0x80410000UL
+#define SYS_getcwd          17
+#define SYS_dup3            24
+#define SYS_ioctl           29
+#define SYS_chdir           49
+#define SYS_openat          56
+#define SYS_close           57
+#define SYS_pipe2           59
+#define SYS_getdents64      61
+#define SYS_lseek           62
+#define SYS_read            63
+#define SYS_write           64
+#define SYS_newfstatat      79
+#define SYS_fstat           80
+#define SYS_exit_group      94
+#define SYS_set_tid_address 96
+#define SYS_clock_gettime   113
+#define SYS_sched_yield     124
+#define SYS_kill            129
+#define SYS_rt_sigaction    134
+#define SYS_uname           160
+#define SYS_getpid          172
+#define SYS_getppid         173
+#define SYS_socket          198
+#define SYS_bind            200
+#define SYS_listen          201
+#define SYS_accept          202
+#define SYS_connect         203
+#define SYS_sendto          206
+#define SYS_recvfrom        207
+#define SYS_brk             214
+#define SYS_munmap          215
+#define SYS_clone           220
+#define SYS_execve          221
+#define SYS_mmap            222
+#define SYS_mprotect        226
+#define SYS_wait4           260
+#define SYS_getrandom       278
+#define EXPECTED_MACHINE    "riscv64"
+#define EXPECTED_MMAP_VA    0x80410000UL
 
 static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     register u64 x0 __asm__("a0") = a0;
@@ -165,35 +219,45 @@ static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a
     return (i64)x0;
 }
 #elif defined(__aarch64__)
-#define SYS_ioctl         29
-#define SYS_openat        56
-#define SYS_close         57
-#define SYS_pipe2         59
-#define SYS_read          63
-#define SYS_write         64
-#define SYS_exit_group    94
-#define SYS_clock_gettime 113
-#define SYS_sched_yield   124
-#define SYS_kill          129
-#define SYS_uname         160
-#define SYS_getpid        172
-#define SYS_getppid       173
-#define SYS_socket        198
-#define SYS_bind          200
-#define SYS_listen        201
-#define SYS_accept        202
-#define SYS_connect       203
-#define SYS_sendto        206
-#define SYS_recvfrom      207
-#define SYS_brk           214
-#define SYS_munmap        215
-#define SYS_clone         220
-#define SYS_execve        221
-#define SYS_mmap          222
-#define SYS_wait4         260
-#define SYS_getrandom     278
-#define EXPECTED_MACHINE  "aarch64"
-#define EXPECTED_MMAP_VA  0x40410000UL
+#define SYS_getcwd          17
+#define SYS_dup3            24
+#define SYS_ioctl           29
+#define SYS_chdir           49
+#define SYS_openat          56
+#define SYS_close           57
+#define SYS_pipe2           59
+#define SYS_getdents64      61
+#define SYS_lseek           62
+#define SYS_read            63
+#define SYS_write           64
+#define SYS_newfstatat      79
+#define SYS_fstat           80
+#define SYS_exit_group      94
+#define SYS_set_tid_address 96
+#define SYS_clock_gettime   113
+#define SYS_sched_yield     124
+#define SYS_kill            129
+#define SYS_rt_sigaction    134
+#define SYS_uname           160
+#define SYS_getpid          172
+#define SYS_getppid         173
+#define SYS_socket          198
+#define SYS_bind            200
+#define SYS_listen          201
+#define SYS_accept          202
+#define SYS_connect         203
+#define SYS_sendto          206
+#define SYS_recvfrom        207
+#define SYS_brk             214
+#define SYS_munmap          215
+#define SYS_clone           220
+#define SYS_execve          221
+#define SYS_mmap            222
+#define SYS_mprotect        226
+#define SYS_wait4           260
+#define SYS_getrandom       278
+#define EXPECTED_MACHINE    "aarch64"
+#define EXPECTED_MMAP_VA    0x40410000UL
 
 static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
     register u64 x0 __asm__("x0") = a0;
@@ -246,10 +310,11 @@ static inline u32 ipv4_be(u8 a, u8 b, u8 c, u8 d) {
 }
 
 static void fail(u64 code) {
-    char msg[16] = "init FAIL: #00\n";
-    msg[12] = (char)('0' + (code / 10));
-    msg[13] = (char)('0' + (code % 10));
-    (void)syscall6(SYS_write, 1, (u64)msg, 15, 0, 0, 0);
+    char msg[17] = "init FAIL: #000\n";
+    msg[12] = (char)('0' + ((code / 100) % 10));
+    msg[13] = (char)('0' + ((code / 10) % 10));
+    msg[14] = (char)('0' + (code % 10));
+    (void)syscall6(SYS_write, 1, (u64)msg, 16, 0, 0, 0);
     (void)syscall6(SYS_exit_group, code, 0, 0, 0, 0, 0);
     for (;;) {}
 }
@@ -472,10 +537,130 @@ void init_main(u64 *sp) {
         check(syscall6(SYS_close, (u64)ufd2, 0, 0, 0, 0, 0) == 0, 89);
     }
 
+    /* 16. Writable Persistent ext2 over VirtIO-Blk */
+    {
+        static const char persist_msg[] = "DewOS persistent ext2 write!\n";
+        i64 wfd = syscall6(SYS_openat, (u64)AT_FDCWD, (u64)"/mnt/ext2/persist.txt",
+                           O_WRONLY | O_CREAT, 0644, 0, 0);
+        check(wfd >= 3, 90);
+        check(syscall6(SYS_write, (u64)wfd, (u64)persist_msg, 29, 0, 0, 0) == 29, 91);
+        check(syscall6(SYS_close, (u64)wfd, 0, 0, 0, 0, 0) == 0, 92);
+        check_read_file("/mnt/ext2/persist.txt", persist_msg, 29, 93);
+    }
+
+    /* 17. New POSIX syscalls: fstat, newfstatat, lseek, dup3/dup2, getcwd/chdir,
+     *     getdents64, mprotect, rt_sigaction, set_tid_address, TTY ioctl
+     */
+    {
+        i64 mfd = syscall6(SYS_openat, (u64)AT_FDCWD, (u64)"/etc/motd", O_RDONLY, 0, 0, 0);
+        check(mfd >= 3, 96);
+        u64 st_words[20];
+        c_zero(st_words, sizeof(st_words));
+        check(syscall6(SYS_fstat, (u64)mfd, (u64)st_words, 0, 0, 0, 0) == 0, 97);
+        check((i64)st_words[6] == 19, 98);
+        c_zero(st_words, sizeof(st_words));
+        check(syscall6(SYS_newfstatat, (u64)AT_FDCWD, (u64)"/etc/motd", (u64)st_words, 0, 0, 0) == 0, 100);
+        check((i64)st_words[6] == 19, 101);
+
+        check(syscall6(SYS_lseek, (u64)mfd, 6, SEEK_SET, 0, 0, 0) == 6, 102);
+        check(syscall6(SYS_lseek, (u64)mfd, 3, SEEK_CUR, 0, 0, 0) == 9, 103);
+        check(syscall6(SYS_lseek, (u64)mfd, 0, SEEK_END, 0, 0, 0) == 19, 104);
+        check(syscall6(SYS_lseek, (u64)mfd, 0, SEEK_SET, 0, 0, 0) == 0, 105);
+        char lbuf[8];
+        c_zero(lbuf, sizeof(lbuf));
+        check(syscall6(SYS_read, (u64)mfd, (u64)lbuf, 5, 0, 0, 0) == 5 && c_streq(lbuf, "DewOS"), 106);
+        check(syscall6(SYS_close, (u64)mfd, 0, 0, 0, 0, 0) == 0, 107);
+
+        u32 dpfd[2] = { 99, 99 };
+        check(syscall6(SYS_pipe2, (u64)dpfd, 0, 0, 0, 0, 0) == 0, 108);
+        check(syscall6(SYS_dup3, dpfd[1], 20, 0, 0, 0, 0) == 20, 109);
+        check(syscall6(SYS_dup3, dpfd[1], dpfd[1], 0, 0, 0, 0) == -EINVAL, 110);
+        check(syscall6(SYS_write, 20, (u64)"dup3", 4, 0, 0, 0) == 4, 111);
+        char dbuf[16];
+        c_zero(dbuf, sizeof(dbuf));
+#if defined(__x86_64__)
+        check(syscall6(SYS_dup2, dpfd[1], 21, 0, 0, 0, 0) == 21, 112);
+        check(syscall6(SYS_write, 21, (u64)"dup2", 4, 0, 0, 0) == 4, 113);
+        check(syscall6(SYS_close, 21, 0, 0, 0, 0, 0) == 0, 114);
+        check(syscall6(SYS_read, dpfd[0], (u64)dbuf, 8, 0, 0, 0) == 8 && c_streq(dbuf, "dup3dup2"), 115);
+#else
+        check(syscall6(SYS_read, dpfd[0], (u64)dbuf, 4, 0, 0, 0) == 4 && c_streq(dbuf, "dup3"), 115);
+#endif
+        check(syscall6(SYS_close, 20, 0, 0, 0, 0, 0) == 0, 116);
+        check(syscall6(SYS_close, dpfd[0], 0, 0, 0, 0, 0) == 0, 117);
+        check(syscall6(SYS_close, dpfd[1], 0, 0, 0, 0, 0) == 0, 118);
+
+        char cwd[64];
+        c_zero(cwd, sizeof(cwd));
+        check(syscall6(SYS_getcwd, (u64)cwd, sizeof(cwd), 0, 0, 0, 0) > 0 && cwd[0] == '/', 119);
+        check(syscall6(SYS_chdir, (u64)"/mnt/ext2", 0, 0, 0, 0, 0) == 0, 120);
+        c_zero(cwd, sizeof(cwd));
+        check(syscall6(SYS_getcwd, (u64)cwd, sizeof(cwd), 0, 0, 0, 0) > 0 && c_streq(cwd, "/mnt/ext2"), 121);
+        check(syscall6(SYS_chdir, (u64)"/", 0, 0, 0, 0, 0) == 0, 122);
+        c_zero(cwd, sizeof(cwd));
+        check(syscall6(SYS_getcwd, (u64)cwd, sizeof(cwd), 0, 0, 0, 0) > 0 && c_streq(cwd, "/"), 123);
+
+        i64 dfd = syscall6(SYS_openat, (u64)AT_FDCWD, (u64)"/mnt/ext2", O_RDONLY, 0, 0, 0);
+        check(dfd >= 3, 124);
+        u8 dent_buf[512];
+        int entries = 0;
+        int found_file = 0;
+        for (;;) {
+            i64 n = syscall6(SYS_getdents64, (u64)dfd, (u64)dent_buf, sizeof(dent_buf), 0, 0, 0);
+            check(n >= 0, 125);
+            if (n == 0) break;
+            i64 pos = 0;
+            while (pos + 20 <= n) {
+                u16 reclen = (u16)((u16)dent_buf[pos + 16] | ((u16)dent_buf[pos + 17] << 8));
+                check(reclen >= 20 && pos + (i64)reclen <= n, 126);
+                const char *name = (const char *)(dent_buf + pos + 19);
+                if (c_streq(name, "hello.txt") || c_streq(name, "persist.txt")) {
+                    found_file = 1;
+                }
+                entries++;
+                pos += (i64)reclen;
+            }
+        }
+        check(entries >= 2 && found_file, 127);
+        check(syscall6(SYS_close, (u64)dfd, 0, 0, 0, 0, 0) == 0, 128);
+
+        i64 va = syscall6(SYS_mmap, EXPECTED_MMAP_VA, 4096, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANON, (u64)(-1L), 0);
+        check(va == (i64)EXPECTED_MMAP_VA, 129);
+        volatile u64 *mp = (volatile u64 *)(u64)va;
+        *mp = 0x55AA123456789ABFULL;
+        check(syscall6(SYS_mprotect, (u64)va, 4096, PROT_READ, 0, 0, 0) == 0, 130);
+        check(*mp == 0x55AA123456789ABFULL, 131);
+        i64 wx_rc = syscall6(SYS_mprotect, (u64)va, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, 0, 0, 0);
+        check(wx_rc == -EACCES || wx_rc == -EINVAL, 132);
+        check(syscall6(SYS_munmap, (u64)va, 4096, 0, 0, 0, 0) == 0, 133);
+
+        struct k_sigaction act, oldact;
+        c_zero(&act, sizeof(act));
+        c_zero(&oldact, sizeof(oldact));
+        act.sa_handler = SIG_IGN;
+        check(syscall6(SYS_rt_sigaction, SIGKILL, (u64)&act, 0, 8, 0, 0) == -EINVAL, 134);
+        check(syscall6(SYS_rt_sigaction, SIGSTOP, (u64)&act, 0, 8, 0, 0) == -EINVAL, 135);
+        check(syscall6(SYS_rt_sigaction, SIGUSR1, (u64)&act, (u64)&oldact, 8, 0, 0) == 0, 136);
+        act.sa_handler = SIG_DFL;
+        check(syscall6(SYS_rt_sigaction, SIGUSR1, (u64)&act, 0, 8, 0, 0) == 0, 137);
+
+        u32 tid_clear = 0;
+        check(syscall6(SYS_set_tid_address, (u64)&tid_clear, 0, 0, 0, 0, 0) == 1, 138);
+
+        u8 termios_buf[64];
+        c_zero(termios_buf, sizeof(termios_buf));
+        check(syscall6(SYS_ioctl, 1, TCGETS, (u64)termios_buf, 0, 0, 0) == 0, 139);
+        struct winsize ws;
+        c_zero(&ws, sizeof(ws));
+        check(syscall6(SYS_ioctl, 1, TIOCGWINSZ, (u64)&ws, 0, 0, 0) == 0, 140);
+        check(ws.ws_row == 24 && ws.ws_col == 80, 141);
+    }
+
     puts_stdout("init: ext2+fork+sockets+uio=ok\n");
     puts_stdout("init: elf64+cpio+auxv+syscalls=ok\n");
-    (void)syscall6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
-    for (;;) {}
+    (void)syscall6(SYS_execve, (u64)"/bin/sh", 0, 0, 0, 0, 0);
+    fail(99);
 }
 
 /* Raw entry point: pass initial SP to init_main(u64 *sp) */

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Build real static W^X ELF64 /sbin/init + CPIO newc initramfs for x86_64, riscv64, and aarch64."""
+"""Build real static W^X ELF64 userspace binaries (/sbin/init, /bin/sh, /bin/cat, /bin/wc)
++ CPIO newc initramfs for x86_64, riscv64, and aarch64.
+"""
 
 from __future__ import annotations
 
 import argparse
 import pathlib
 import subprocess
-import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
-INIT_C = ROOT / "userspace" / "init" / "init.c"
+INIT_DIR = ROOT / "userspace" / "init"
+TMPFS_MAX_FILE_BYTES = 16384
 
 ARCH_CFG = {
     "x86_64": {
@@ -28,6 +30,14 @@ ARCH_CFG = {
         "data_base": 0x40404000,
     },
 }
+
+# (source_name, obj_stem, cpio_path, strict_warnings)
+USER_BINS = [
+    ("init.c", "init_user", "sbin/init", True),
+    ("sh.c", "sh_user", "bin/sh", True),
+    ("cat.c", "cat_user", "bin/cat", True),
+    ("wc.c", "wc_user", "bin/wc", True),
+]
 
 
 def make_cpio_newc(entries: list[tuple[str, int, bytes]]) -> bytes:
@@ -72,26 +82,88 @@ def make_cpio_newc(entries: list[tuple[str, int, bytes]]) -> bytes:
     return bytes(out)
 
 
-def build_arch(arch: str) -> None:
+def compile_user_elf(
+    arch: str,
+    src_path: pathlib.Path,
+    obj_path: pathlib.Path,
+    elf_path: pathlib.Path,
+    ld_path: pathlib.Path,
+    strict_warnings: bool,
+) -> bytes:
     cfg = ARCH_CFG[arch]
-    out_dir = ROOT / "build" / arch
+    warn_flags = ["-Wall", "-Wextra", "-Werror"] if strict_warnings else []
+    subprocess.check_call(
+        [
+            "clang",
+            *cfg["clang"],
+            *warn_flags,
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-stack-protector",
+            "-fno-pic",
+            "-fno-pie",
+            "-Os",
+            "-c",
+            str(src_path),
+            "-o",
+            str(obj_path),
+        ]
+    )
+    subprocess.check_call(
+        [
+            "ld.lld",
+            "--nostdlib",
+            "--no-pie",
+            "--strip-all",
+            "-z",
+            "max-page-size=4096",
+            "-T",
+            str(ld_path),
+            str(obj_path),
+            "-o",
+            str(elf_path),
+        ]
+    )
+    elf_bytes = elf_path.read_bytes()
+    if len(elf_bytes) >= TMPFS_MAX_FILE_BYTES:
+        raise RuntimeError(
+            f"{elf_path.name} ({arch}) is {len(elf_bytes)} B >= tmpfs limit {TMPFS_MAX_FILE_BYTES} B"
+        )
+    return elf_bytes
+
+
+def _resolve_path(raw: str) -> pathlib.Path:
+    p = pathlib.Path(raw)
+    if p.is_absolute():
+        return p
+    if p.exists():
+        return p.resolve()
+    return (ROOT / p).resolve()
+
+
+def build_arch(
+    arch: str,
+    init_src: pathlib.Path | None = None,
+    out_dir: pathlib.Path | None = None,
+) -> None:
+    cfg = ARCH_CFG[arch]
+    if out_dir is None:
+        out_dir = ROOT / "build" / arch
     out_dir.mkdir(parents=True, exist_ok=True)
-    init_obj = out_dir / "init_user.o"
-    init_elf = out_dir / "init_user.elf"
     init_ld = out_dir / "init_user.ld"
     cpio_path = out_dir / "initramfs.cpio"
     cpio_s = out_dir / "initramfs_blob.S"
     cpio_obj = out_dir / "initramfs_blob.o"
 
-    # Strict W^X two-segment ELF64 linker script (RX code+rodata, RW data+bss)
+    # Strict W^X two-segment ELF64 linker script (RX text+rodata with ELF headers, RW data+bss)
     init_ld.write_text(
         f"""ENTRY(_start)
 PHDRS {{
-    text PT_LOAD FLAGS(5);
+    text PT_LOAD FLAGS(5) FILEHDR PHDRS;
     data PT_LOAD FLAGS(6);
 }}
 SECTIONS {{
-    . = 0x{cfg['text_base']:x};
+    . = 0x{cfg['text_base']:x} + SIZEOF_HEADERS;
     .text : {{ *(.text .text.*) }} :text
     .rodata : ALIGN(16) {{ *(.rodata .rodata.*) }} :text
     . = 0x{cfg['data_base']:x};
@@ -103,45 +175,24 @@ SECTIONS {{
         encoding="utf-8",
     )
 
-    subprocess.check_call(
-        [
-            "clang",
-            *cfg["clang"],
-            "-ffreestanding",
-            "-fno-builtin",
-            "-fno-stack-protector",
-            "-fno-pic",
-            "-fno-pie",
-            "-Os",
-            "-c",
-            str(INIT_C),
-            "-o",
-            str(init_obj),
-        ]
-    )
-    subprocess.check_call(
-        [
-            "ld.lld",
-            "--nostdlib",
-            "--no-pie",
-            "-z",
-            "max-page-size=4096",
-            "-T",
-            str(init_ld),
-            str(init_obj),
-            "-o",
-            str(init_elf),
-        ]
-    )
+    cpio_entries: list[tuple[str, int, bytes]] = []
+    size_parts: list[str] = []
+    for src_name, stem, cpio_name, strict_warn in USER_BINS:
+        src_path = init_src if (cpio_name == "sbin/init" and init_src is not None) else (INIT_DIR / src_name)
+        elf_bytes = compile_user_elf(
+            arch,
+            src_path,
+            out_dir / f"{stem}.o",
+            out_dir / f"{stem}.elf",
+            init_ld,
+            strict_warn,
+        )
+        cpio_entries.append((cpio_name, 0o100755, elf_bytes))
+        size_parts.append(f"{cpio_name.split('/')[-1]}={len(elf_bytes)} B")
 
-    elf_bytes = init_elf.read_bytes()
     motd_bytes = b"DewOS initramfs ok\n"
-    cpio_bytes = make_cpio_newc(
-        [
-            ("sbin/init", 0o100755, elf_bytes),
-            ("etc/motd", 0o100644, motd_bytes),
-        ]
-    )
+    cpio_entries.append(("etc/motd", 0o100644, motd_bytes))
+    cpio_bytes = make_cpio_newc(cpio_entries)
     cpio_path.write_bytes(cpio_bytes)
 
     cpio_s.write_text(
@@ -156,14 +207,27 @@ __initramfs_end:
         encoding="utf-8",
     )
     subprocess.check_call(["clang", *cfg["clang"], "-c", str(cpio_s), "-o", str(cpio_obj)])
-    print(f"build_initramfs ({arch}): OK (init={len(elf_bytes)} B, cpio={len(cpio_bytes)} B)")
+    summary = ", ".join(size_parts)
+    print(f"build_initramfs ({arch}): OK ({summary}, cpio={len(cpio_bytes)} B)")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", required=True, choices=["x86_64", "riscv64", "aarch64"])
+    ap.add_argument(
+        "--init-src",
+        default=None,
+        help="Optional C source path to compile as /sbin/init (default: userspace/init/init.c)",
+    )
+    ap.add_argument(
+        "--out-dir",
+        default=None,
+        help="Optional output directory for build artifacts (default: build/<arch>)",
+    )
     args = ap.parse_args()
-    build_arch(args.arch)
+    init_src = _resolve_path(args.init_src) if args.init_src else None
+    out_dir = _resolve_path(args.out_dir) if args.out_dir else None
+    build_arch(args.arch, init_src=init_src, out_dir=out_dir)
     return 0
 
 

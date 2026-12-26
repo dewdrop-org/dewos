@@ -6,6 +6,14 @@ local const EXT2_SB_OFFSET: U32 = 1024u32
 local const EXT2_SB_MIN_IMAGE: U32 = 2048u32
 local const EXT2_MAX_DIRENT_STEPS: U32 = 128u32
 local const EXT2_MAX_READ_BYTES: U32 = 4096u32
+local const EXT2_WRITABLE_MIN_IMAGE: U32 = 65536u32
+local const EXT2_WRITABLE_BS: U32 = 1024u32
+local const EXT2_WRITABLE_BGDT_OFF: U32 = 2048u32
+local const EXT2_WRITABLE_MAX_NAME: U32 = 60u32
+local const EXT2_WRITABLE_MAX_DATA: U32 = 1024u32
+local const EXT2_INODE_SIZE_128: U32 = 128u32
+local const EXT2_MODE_REG_0644: U16 = 0x81A4u16
+local const EXT2_FT_REG_FILE: U8 = 1u8
 
 static mut EXT2_MOUNT_BASE: USize = zeroed
 static mut EXT2_MOUNT_LEN: U32 = zeroed
@@ -17,10 +25,41 @@ local fn ext2_buf_u8(base: USize, off: U32, len: U32) -> U8 {
     // SAFETY:
     // Validity/Bounds: Caller verified ext2 disk buffer spans [base, base + len) and off < len.
     // Alignment: 1-byte U8 load.
-    // Aliasing: Immutable block-device/ramdisk buffer.
-    // Context: Thread context during ext2 mount/read.
+    // Aliasing: Protected by caller synchronization on mounted ext2 image buffer.
+    // Context: Thread context during ext2 mount/read/write.
     // Proof: Guard `off >= len` guarantees off < len right before raw_read.
     unsafe { raw_read::<U8>(base + usize_from_u32(off)) }
+}
+
+local fn ext2_buf_write_u8(base: USize, off: U32, len: U32, val: U8) -> Unit {
+    if off >= len { return; }
+    prove off < len;
+    // SAFETY:
+    // Validity/Bounds: Caller verified writable ext2 image buffer spans [base, base + len) and off < len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive arch_irq_save() during ext2 image mutation.
+    // Context: IRQ-safe writable ext2 commit path.
+    // Proof: Guard `off >= len` guarantees off < len immediately before raw_write.
+    unsafe { raw_write::<U8>(base + usize_from_u32(off), val); }
+}
+
+local fn ext2_buf_write_le16(base: USize, off: U32, len: U32, val: U16) -> Unit {
+    if len < 2u32 { return; }
+    let limit = len - 2u32;
+    if off > limit { return; }
+    prove off <= limit && len >= 2u32;
+    let v32 = u32_from_u16(val);
+    ext2_buf_write_u8(base, off, len, u8_from_u32_trunc(v32 & 0xFFu32));
+    ext2_buf_write_u8(base, off + 1u32, len, u8_from_u32_trunc((v32 >> 8u32) & 0xFFu32));
+}
+
+local fn ext2_buf_write_le32(base: USize, off: U32, len: U32, val: U32) -> Unit {
+    if len < 4u32 { return; }
+    let limit = len - 4u32;
+    if off > limit { return; }
+    prove off <= limit && len >= 4u32;
+    ext2_buf_write_le16(base, off, len, u16_from_u32_trunc(val & 0xFFFFu32));
+    ext2_buf_write_le16(base, off + 2u32, len, u16_from_u32_trunc((val >> 16u32) & 0xFFFFu32));
 }
 
 local fn ext2_buf_le16(base: USize, off: U32, len: U32) -> U16 {
@@ -427,4 +466,520 @@ pub fn vfs_ext2_read_mounted_name(name_ptr: USize, name_len: U32, out_ptr: USize
     let rd = vfs_ext2_read_file(base, len, ino, out_ptr, max_len);
     if rd < -4095i64 || rd > 4096i64 { return 0i64 - EIO; }
     rd
+}
+
+// Stat a filename `[name_ptr, name_ptr + name_len)` in the mounted ext2 root directory.
+// Returns file `i_size` (0..4096) on success, -ENODEV if unmounted, -ENOENT if missing, or -EINVAL/-EIO.
+pub fn vfs_ext2_stat_mounted_name(name_ptr: USize, name_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 4096i64)
+    let irq_flags = arch_irq_save();
+    prove sizeof::<USize>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BASE is a live static USize in .bss.
+    // Alignment: 8-byte aligned USize.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 image base.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let base = unsafe { raw_read::<USize>(addr_of(EXT2_MOUNT_BASE)) };
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_LEN is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 image length.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let len = unsafe { raw_read::<U32>(addr_of(EXT2_MOUNT_LEN)) };
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BS is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 block size.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let bs = unsafe { raw_read::<U32>(addr_of(EXT2_MOUNT_BS)) };
+    arch_irq_restore(irq_flags);
+
+    if base == 0usize || len < EXT2_SB_MIN_IMAGE || (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) {
+        return 0i64 - ENODEV;
+    }
+    let ino_ret = vfs_ext2_lookup_root(base, len, name_ptr, name_len);
+    if ino_ret < 0i64 {
+        if ino_ret < -4095i64 { return 0i64 - EIO; }
+        return ino_ret;
+    }
+    if ino_ret == 0i64 {
+        return 0i64 - ENOENT;
+    }
+    let ino = u32_from_u64_trunc(u64_from_i64_bits(ino_ret));
+    let loc_packed = vfs_ext2_locate_inode(base, len, ino);
+    if loc_packed < 0i64 {
+        return loc_packed;
+    }
+    let loc_u64 = u64_from_i64_bits(loc_packed);
+    let grp = u32_from_u64_trunc(loc_u64 >> 32u64);
+    let local_idx = u32_from_u64_trunc(loc_u64 & 0xFFFF_FFFFu64);
+
+    let log_block_size = ext2_buf_le32(base, EXT2_SB_OFFSET + 24u32, len);
+    if log_block_size > 2u32 {
+        return 0i64 - EINVAL;
+    }
+    let bgdt_blk = cm_ext2_bgdt_block(log_block_size);
+    let bgdt_off = cm_ext2_block_byte_offset(bgdt_blk, bs, len);
+    if bgdt_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+    let bgd_off64 = u64_from_u32(bgdt_off) + u64_from_u32(grp) * 32u64;
+    let img_len64 = u64_from_u32(len);
+    if bgd_off64 >= img_len64 || img_len64 - bgd_off64 < 32u64 {
+        return 0i64 - EINVAL;
+    }
+    let bgd_off = u32_from_u64_trunc(bgd_off64);
+    if len < 32u32 || bgd_off > len - 32u32 {
+        return 0i64 - EINVAL;
+    }
+    let inode_table_blk = ext2_buf_le32(base, bgd_off + 8u32, len);
+    let inode_size = ext2_inode_size_from_sb(base, len);
+    let ino_off = cm_ext2_inode_byte_offset(inode_table_blk, local_idx, inode_size, bs, len);
+    if ino_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+    let i_size = ext2_buf_le32(base, ino_off + 4u32, len);
+    let clamped = if i_size > EXT2_MAX_READ_BYTES { EXT2_MAX_READ_BYTES } else { i_size };
+    let res = i64_from_u64_bits(u64_from_u32(clamped));
+    // Retained for K_CORE bounds export across bitcast.
+    if res < 0i64 || res > 4096i64 { return 0i64 - EIO; }
+    res
+}
+
+// List the `entry_idx`-th valid non-zero-inode directory entry in the mounted ext2 root directory
+// (inode #2 `i_block[0]`). Copies up to `min(d_nlen, max_name)` bytes into `[out_name, out_name + n)`.
+// Returns `n` (>= 1) on hit, `0` if past end, -ENODEV if unmounted, or -EINVAL/-EIO.
+pub fn vfs_ext2_list_root_dirent(entry_idx: U32, out_name: USize, max_name: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 255i64)
+    let irq_flags = arch_irq_save();
+    prove sizeof::<USize>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BASE is a live static USize in .bss.
+    // Alignment: 8-byte aligned USize.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 image base.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let base = unsafe { raw_read::<USize>(addr_of(EXT2_MOUNT_BASE)) };
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_LEN is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 image length.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let len = unsafe { raw_read::<U32>(addr_of(EXT2_MOUNT_LEN)) };
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BS is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 block size.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let bs = unsafe { raw_read::<U32>(addr_of(EXT2_MOUNT_BS)) };
+    arch_irq_restore(irq_flags);
+
+    if base == 0usize || len < EXT2_SB_MIN_IMAGE || (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) {
+        return 0i64 - ENODEV;
+    }
+    if out_name == 0usize || max_name == 0u32 {
+        return 0i64 - EINVAL;
+    }
+    let cap = if max_name > 255u32 { 255u32 } else { max_name };
+    if u64_from_u32(cap) > U64_MAX_VAL - u64_from_usize(out_name) {
+        return 0i64 - EINVAL;
+    }
+    if vfs_ext2_validate_image(base, len) < 0i64 {
+        return 0i64 - EINVAL;
+    }
+    let log_block_size = ext2_buf_le32(base, EXT2_SB_OFFSET + 24u32, len);
+    if log_block_size > 2u32 {
+        return 0i64 - EINVAL;
+    }
+    let bgdt_blk = cm_ext2_bgdt_block(log_block_size);
+    let bgdt_off = cm_ext2_block_byte_offset(bgdt_blk, bs, len);
+    if bgdt_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+    let inode_table_blk = ext2_buf_le32(base, bgdt_off + 8u32, len);
+    let inode_size = ext2_inode_size_from_sb(base, len);
+    let root_off = cm_ext2_inode_byte_offset(inode_table_blk, 1u32, inode_size, bs, len);
+    if root_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+    let dir_blk = ext2_buf_le32(base, root_off + 40u32, len);
+    let dir_off = cm_ext2_block_byte_offset(dir_blk, bs, len);
+    if dir_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+
+    var pos = 0u32;
+    var steps = 0u32;
+    var seen = 0u32;
+    while steps < EXT2_MAX_DIRENT_STEPS && pos < bs {
+        invariant steps <= EXT2_MAX_DIRENT_STEPS && pos <= bs && cap >= 1u32 && cap <= 255u32
+        decreases EXT2_MAX_DIRENT_STEPS - steps
+        let rem = bs - pos;
+        if rem < 8u32 { break; }
+        let ent_off = dir_off + pos;
+        let d_ino = ext2_buf_le32(base, ent_off, len);
+        let rec_len = u32_from_u16(ext2_buf_le16(base, ent_off + 4u32, len));
+        let d_nlen = u32_from_u8(ext2_buf_u8(base, ent_off + 6u32, len));
+        if !cm_ext2_dirent_valid(rec_len, d_nlen, rem) {
+            break;
+        }
+        if rec_len < 8u32 || rec_len > rem {
+            break;
+        }
+        if d_ino != 0u32 && d_nlen >= 1u32 {
+            if seen == entry_idx {
+                let n = if d_nlen < cap { d_nlen } else { cap };
+                var k = 0u32;
+                while k < n {
+                    invariant k <= n && n <= cap && cap <= 255u32
+                    decreases n - k
+                    let eb = ext2_buf_u8(base, ent_off + 8u32 + k, len);
+                    prove k < cap;
+                    // SAFETY:
+                    // Validity/Bounds: Caller supplied valid writable [out_name, out_name + cap), non-null and non-wrapping, and k < cap.
+                    // Alignment: 1-byte U8 store handles any caller alignment.
+                    // Aliasing: Exclusive write into caller dirent filename output buffer.
+                    // Context: Thread context during ext2 root directory listing.
+                    // Proof: Loop invariant k < n <= cap proved immediately above.
+                    unsafe { raw_write::<U8>(out_name + usize_from_u32(k), eb); }
+                    k = k + 1u32;
+                }
+                let res = i64_from_u64_bits(u64_from_u32(n));
+                // Retained for K_CORE bounds export across bitcast.
+                if res < 1i64 || res > 255i64 { return 0i64 - EIO; }
+                return res;
+            }
+            seen = seen + 1u32;
+        }
+        pos = pos + rec_len;
+        steps = steps + 1u32;
+    }
+    0i64
+}
+
+local fn ext2_name_bytes_valid(name_ptr: USize, name_len: U32) -> Bool {
+    requires name_ptr != 0usize && name_len >= 1u32 && name_len <= EXT2_WRITABLE_MAX_NAME
+    returns(ok => !ok || name_len <= EXT2_WRITABLE_MAX_NAME)
+    var k = 0u32;
+    while k < name_len {
+        invariant k <= name_len
+        decreases name_len - k
+        prove k < name_len;
+        // SAFETY:
+        // Validity/Bounds: Caller validated non-null, non-wrapping [name_ptr, name_ptr + name_len) and k < name_len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Immutable filename input buffer.
+        // Context: Thread context validating ext2 filename bytes.
+        // Proof: Loop invariant k < name_len proved immediately above.
+        let ch = unsafe { raw_read::<U8>(name_ptr + usize_from_u32(k)) };
+        if ch == 0u8 || ch == 47u8 {
+            return false;
+        }
+        k = k + 1u32;
+    }
+    true
+}
+
+// Create a new regular file in the mounted 1024-byte-block ext2 image and write `data_len` (0..1024)
+// bytes into its freshly allocated direct block, preserving 100% `e2fsck -fn` invariants across
+// superblock, BGDT, block/inode bitmaps, inode table, data block, and root directory entries.
+// Returns `data_len` on success, or negative Linux errno (-ENODEV/-EINVAL/-EEXIST/-ENOSPC/-EIO).
+pub fn vfs_ext2_create_and_write_mounted(name_ptr: USize, name_len: U32, data_ptr: USize, data_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 1024i64)
+    if name_ptr == 0usize || name_len == 0u32 || name_len > EXT2_WRITABLE_MAX_NAME {
+        return 0i64 - EINVAL;
+    }
+    if u64_from_u32(name_len) > U64_MAX_VAL - u64_from_usize(name_ptr) {
+        return 0i64 - EINVAL;
+    }
+    if data_len > EXT2_WRITABLE_MAX_DATA {
+        return 0i64 - EINVAL;
+    }
+    if data_len > 0u32 && (data_ptr == 0usize || u64_from_u32(data_len) > U64_MAX_VAL - u64_from_usize(data_ptr)) {
+        return 0i64 - EINVAL;
+    }
+    if !ext2_name_bytes_valid(name_ptr, name_len) {
+        return 0i64 - EINVAL;
+    }
+
+    let irq_snap = arch_irq_save();
+    prove sizeof::<USize>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BASE is a live static USize in .bss.
+    // Alignment: 8-byte aligned USize.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 image base.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let base = unsafe { raw_read::<USize>(addr_of(EXT2_MOUNT_BASE)) };
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_LEN is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 image length.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let len = unsafe { raw_read::<U32>(addr_of(EXT2_MOUNT_LEN)) };
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BS is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 block size.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let bs = unsafe { raw_read::<U32>(addr_of(EXT2_MOUNT_BS)) };
+    arch_irq_restore(irq_snap);
+
+    if base == 0usize || len < EXT2_SB_MIN_IMAGE || (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) {
+        return 0i64 - ENODEV;
+    }
+    if bs != EXT2_WRITABLE_BS || len < EXT2_WRITABLE_MIN_IMAGE {
+        return 0i64 - EINVAL;
+    }
+    if vfs_ext2_validate_image(base, len) != 1024i64 {
+        return 0i64 - EINVAL;
+    }
+
+    // Reject duplicate filename before any allocation or mutation.
+    let dup = vfs_ext2_lookup_root(base, len, name_ptr, name_len);
+    if dup >= 1i64 {
+        return 0i64 - EEXIST;
+    }
+    if dup < 0i64 && dup != 0i64 - ENOENT {
+        return 0i64 - EINVAL;
+    }
+
+    // Read superblock geometry & free counts (block 1 = offset 1024).
+    let inodes_count = ext2_buf_le32(base, EXT2_SB_OFFSET + 0u32, len);
+    let blocks_count = ext2_buf_le32(base, EXT2_SB_OFFSET + 4u32, len);
+    let sb_free_blks = ext2_buf_le32(base, EXT2_SB_OFFSET + 12u32, len);
+    let sb_free_inos = ext2_buf_le32(base, EXT2_SB_OFFSET + 16u32, len);
+    let first_data_block = ext2_buf_le32(base, EXT2_SB_OFFSET + 20u32, len);
+    let inode_size = ext2_inode_size_from_sb(base, len);
+    if first_data_block != 1u32 || inode_size != EXT2_INODE_SIZE_128 {
+        return 0i64 - EINVAL;
+    }
+    if inodes_count < 11u32 || inodes_count > 32u32 || blocks_count < 12u32 || blocks_count > 64u32 {
+        return 0i64 - EINVAL;
+    }
+    if sb_free_blks == 0u32 || sb_free_inos == 0u32 {
+        return 0i64 - ENOSPC;
+    }
+
+    // Read Block Group 0 descriptor at block 2 (offset 2048).
+    let blk_bmp_blk = ext2_buf_le32(base, EXT2_WRITABLE_BGDT_OFF + 0u32, len);
+    let ino_bmp_blk = ext2_buf_le32(base, EXT2_WRITABLE_BGDT_OFF + 4u32, len);
+    let ino_tbl_blk = ext2_buf_le32(base, EXT2_WRITABLE_BGDT_OFF + 8u32, len);
+    let bg_free_blks = u32_from_u16(ext2_buf_le16(base, EXT2_WRITABLE_BGDT_OFF + 12u32, len));
+    let bg_free_inos = u32_from_u16(ext2_buf_le16(base, EXT2_WRITABLE_BGDT_OFF + 14u32, len));
+    if bg_free_blks == 0u32 || bg_free_inos == 0u32 {
+        return 0i64 - ENOSPC;
+    }
+
+    let blk_bmp_off = cm_ext2_block_byte_offset(blk_bmp_blk, EXT2_WRITABLE_BS, len);
+    let ino_bmp_off = cm_ext2_block_byte_offset(ino_bmp_blk, EXT2_WRITABLE_BS, len);
+    if blk_bmp_off == 0xFFFF_FFFFu32 || ino_bmp_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+
+    // Locate root directory (inode #2 -> local_idx 1) and verify space for new dirent BEFORE mutating.
+    let root_off = cm_ext2_inode_byte_offset(ino_tbl_blk, 1u32, EXT2_INODE_SIZE_128, EXT2_WRITABLE_BS, len);
+    if root_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+    let dir_blk = ext2_buf_le32(base, root_off + 40u32, len);
+    let dir_off = cm_ext2_block_byte_offset(dir_blk, EXT2_WRITABLE_BS, len);
+    if dir_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+
+    var pos = 0u32;
+    var steps = 0u32;
+    var last_pos = 0xFFFF_FFFFu32;
+    var last_rec_len = 0u32;
+    var last_nlen = 0u32;
+    while steps < EXT2_MAX_DIRENT_STEPS && pos < EXT2_WRITABLE_BS {
+        invariant steps <= EXT2_MAX_DIRENT_STEPS && pos <= EXT2_WRITABLE_BS
+        decreases EXT2_MAX_DIRENT_STEPS - steps
+        let rem = EXT2_WRITABLE_BS - pos;
+        if rem < 8u32 { break; }
+        let ent_off = dir_off + pos;
+        let rec_len = u32_from_u16(ext2_buf_le16(base, ent_off + 4u32, len));
+        let d_nlen = u32_from_u8(ext2_buf_u8(base, ent_off + 6u32, len));
+        if !cm_ext2_dirent_valid(rec_len, d_nlen, rem) {
+            break;
+        }
+        if rec_len < 8u32 || rec_len > rem {
+            break;
+        }
+        if pos + rec_len == EXT2_WRITABLE_BS {
+            last_pos = pos;
+            last_rec_len = rec_len;
+            last_nlen = d_nlen;
+            break;
+        }
+        pos = pos + rec_len;
+        steps = steps + 1u32;
+    }
+    if last_pos >= EXT2_WRITABLE_BS || last_nlen == 0u32 || last_nlen > 255u32 {
+        return 0i64 - EINVAL;
+    }
+    if last_rec_len < 8u32 || last_rec_len > EXT2_WRITABLE_BS - last_pos || last_pos + last_rec_len != EXT2_WRITABLE_BS {
+        return 0i64 - EINVAL;
+    }
+    let used_len = cm_ext2_dirent_aligned_len(last_nlen);
+    let need_len = cm_ext2_dirent_aligned_len(name_len);
+    if used_len > last_rec_len || need_len > last_rec_len - used_len {
+        return 0i64 - ENOSPC;
+    }
+    let new_ent_pos = last_pos + used_len;
+    let new_rec_len = last_rec_len - used_len;
+    if new_ent_pos >= EXT2_WRITABLE_BS || new_rec_len < need_len || new_ent_pos + new_rec_len != EXT2_WRITABLE_BS {
+        return 0i64 - ENOSPC;
+    }
+
+    // Allocate first free inode in 11..=inodes_count (bit = ino - 1 in inode bitmap).
+    let ino_limit = inodes_count + 1u32;
+    var alloc_ino = 0u32;
+    var alloc_ino_bidx = 0u32;
+    var alloc_ino_mask = 0u8;
+    var cand_ino = 11u32;
+    while cand_ino < ino_limit {
+        invariant cand_ino >= 11u32 && cand_ino <= ino_limit
+        decreases ino_limit - cand_ino
+        let bit = cand_ino - 1u32;
+        let bidx = cm_ext2_bitmap_byte_idx(bit, EXT2_WRITABLE_BS);
+        let mask = cm_ext2_bitmap_bit_mask(bit);
+        if bidx != 0xFFFF_FFFFu32 && (ext2_buf_u8(base, ino_bmp_off + bidx, len) & mask) == 0u8 {
+            alloc_ino = cand_ino;
+            alloc_ino_bidx = bidx;
+            alloc_ino_mask = mask;
+            break;
+        }
+        cand_ino = cand_ino + 1u32;
+    }
+    if alloc_ino < 11u32 || alloc_ino > inodes_count || alloc_ino_bidx >= EXT2_WRITABLE_BS {
+        return 0i64 - ENOSPC;
+    }
+
+    // Allocate first free data block in 1..blocks_count (bit = blk - 1 in block bitmap for s_first_data_block == 1).
+    var alloc_blk = 0u32;
+    var alloc_blk_bidx = 0u32;
+    var alloc_blk_mask = 0u8;
+    var cand_blk = 1u32;
+    while cand_blk < blocks_count {
+        invariant cand_blk >= 1u32 && cand_blk <= blocks_count
+        decreases blocks_count - cand_blk
+        let bit = cand_blk - 1u32;
+        let bidx = cm_ext2_bitmap_byte_idx(bit, EXT2_WRITABLE_BS);
+        let mask = cm_ext2_bitmap_bit_mask(bit);
+        if bidx != 0xFFFF_FFFFu32 && (ext2_buf_u8(base, blk_bmp_off + bidx, len) & mask) == 0u8 {
+            alloc_blk = cand_blk;
+            alloc_blk_bidx = bidx;
+            alloc_blk_mask = mask;
+            break;
+        }
+        cand_blk = cand_blk + 1u32;
+    }
+    if alloc_blk == 0u32 || alloc_blk >= blocks_count || alloc_blk_bidx >= EXT2_WRITABLE_BS {
+        return 0i64 - ENOSPC;
+    }
+
+    let ino_off = cm_ext2_inode_byte_offset(ino_tbl_blk, alloc_ino - 1u32, EXT2_INODE_SIZE_128, EXT2_WRITABLE_BS, len);
+    let data_blk_off = cm_ext2_block_byte_offset(alloc_blk, EXT2_WRITABLE_BS, len);
+    if ino_off == 0xFFFF_FFFFu32 || data_blk_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+
+    // Commit all ext2 metadata and data mutations atomically under IRQ-off protection.
+    let irq_mut = arch_irq_save();
+
+    // 1. Mark inode & block bitmap bits allocated.
+    let cur_ibyte = ext2_buf_u8(base, ino_bmp_off + alloc_ino_bidx, len);
+    ext2_buf_write_u8(base, ino_bmp_off + alloc_ino_bidx, len, cur_ibyte | alloc_ino_mask);
+    let cur_bbyte = ext2_buf_u8(base, blk_bmp_off + alloc_blk_bidx, len);
+    ext2_buf_write_u8(base, blk_bmp_off + alloc_blk_bidx, len, cur_bbyte | alloc_blk_mask);
+
+    // 2. Decrement superblock and BGDT free block/inode counters.
+    ext2_buf_write_le32(base, EXT2_SB_OFFSET + 12u32, len, sb_free_blks - 1u32);
+    ext2_buf_write_le32(base, EXT2_SB_OFFSET + 16u32, len, sb_free_inos - 1u32);
+    ext2_buf_write_le16(base, EXT2_WRITABLE_BGDT_OFF + 12u32, len, u16_from_u32_trunc(bg_free_blks - 1u32));
+    ext2_buf_write_le16(base, EXT2_WRITABLE_BGDT_OFF + 14u32, len, u16_from_u32_trunc(bg_free_inos - 1u32));
+
+    // 3. Zero the 128-byte inode slot and write S_IFREG|0644 regular file inode metadata.
+    var zi = 0u32;
+    while zi < EXT2_INODE_SIZE_128 {
+        invariant zi <= EXT2_INODE_SIZE_128
+        decreases EXT2_INODE_SIZE_128 - zi
+        ext2_buf_write_u8(base, ino_off + zi, len, 0u8);
+        zi = zi + 1u32;
+    }
+    ext2_buf_write_le16(base, ino_off + 0u32, len, EXT2_MODE_REG_0644); // i_mode = S_IFREG | 0644
+    ext2_buf_write_le32(base, ino_off + 4u32, len, data_len);           // i_size
+    ext2_buf_write_le16(base, ino_off + 26u32, len, 1u16);              // i_links_count
+    ext2_buf_write_le32(base, ino_off + 28u32, len, 2u32);              // i_blocks = 2 x 512B sectors
+    ext2_buf_write_le32(base, ino_off + 40u32, len, alloc_blk);         // i_block[0]
+
+    // 4. Zero the 1024-byte data block and copy `data_len` bytes from `data_ptr`.
+    var zb = 0u32;
+    while zb < EXT2_WRITABLE_BS {
+        invariant zb <= EXT2_WRITABLE_BS
+        decreases EXT2_WRITABLE_BS - zb
+        ext2_buf_write_u8(base, data_blk_off + zb, len, 0u8);
+        zb = zb + 1u32;
+    }
+    var di = 0u32;
+    while di < data_len {
+        invariant di <= data_len
+        decreases data_len - di
+        prove di < data_len;
+        // SAFETY:
+        // Validity/Bounds: Caller supplied non-null, non-wrapping [data_ptr, data_ptr + data_len) when data_len > 0, and di < data_len.
+        // Alignment: 1-byte U8 load handles any caller source alignment.
+        // Aliasing: Immutable caller payload buffer copied into mounted ext2 data block.
+        // Context: IRQ-safe writable ext2 commit path.
+        // Proof: Loop invariant di < data_len proved immediately above.
+        let db = unsafe { raw_read::<U8>(data_ptr + usize_from_u32(di)) };
+        ext2_buf_write_u8(base, data_blk_off + di, len, db);
+        di = di + 1u32;
+    }
+
+    // 5. Split last root dirent and append new directory entry at `dir_off + new_ent_pos`.
+    ext2_buf_write_le16(base, dir_off + last_pos + 4u32, len, u16_from_u32_trunc(used_len));
+    var zd = 0u32;
+    while zd < new_rec_len {
+        invariant zd <= new_rec_len
+        decreases new_rec_len - zd
+        ext2_buf_write_u8(base, dir_off + new_ent_pos + zd, len, 0u8);
+        zd = zd + 1u32;
+    }
+    let ne_off = dir_off + new_ent_pos;
+    ext2_buf_write_le32(base, ne_off + 0u32, len, alloc_ino);
+    ext2_buf_write_le16(base, ne_off + 4u32, len, u16_from_u32_trunc(new_rec_len));
+    ext2_buf_write_u8(base, ne_off + 6u32, len, u8_from_u32_trunc(name_len));
+    ext2_buf_write_u8(base, ne_off + 7u32, len, EXT2_FT_REG_FILE);
+    var ni = 0u32;
+    while ni < name_len {
+        invariant ni <= name_len
+        decreases name_len - ni
+        prove ni < name_len;
+        // SAFETY:
+        // Validity/Bounds: Caller supplied non-null, non-wrapping [name_ptr, name_ptr + name_len) and ni < name_len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Immutable filename buffer copied into root directory block.
+        // Context: IRQ-safe writable ext2 commit path.
+        // Proof: Loop invariant ni < name_len proved immediately above.
+        let nb = unsafe { raw_read::<U8>(name_ptr + usize_from_u32(ni)) };
+        ext2_buf_write_u8(base, ne_off + 8u32 + ni, len, nb);
+        ni = ni + 1u32;
+    }
+
+    arch_irq_restore(irq_mut);
+
+    let res = i64_from_u64_bits(u64_from_u32(data_len));
+    // Retained for K_CORE bounds export across bitcast.
+    if res < 0i64 || res > 1024i64 { return 0i64 - EIO; }
+    res
 }
