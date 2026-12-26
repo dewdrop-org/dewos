@@ -26,6 +26,7 @@ C_PROBE = r"""
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <poll.h>
 #include <termios.h>
 #include <elf.h>
 #include <sys/ioctl.h>
@@ -33,9 +34,13 @@ C_PROBE = r"""
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <asm/prctl.h>
 #include <asm/unistd_64.h>
 #include <linux/auxvec.h>
+#include <linux/fb.h>
 
 #define P(name, val) printf("%s=%lld\n", name, (long long)(val))
 
@@ -139,6 +144,7 @@ int main(void) {
     P("SYS_X86_CLOSE", __NR_close);
     P("SYS_X86_STAT", __NR_stat);
     P("SYS_X86_FSTAT", __NR_fstat);
+    P("SYS_X86_POLL", __NR_poll);
     P("SYS_X86_LSEEK", __NR_lseek);
     P("SYS_X86_MMAP", __NR_mmap);
     P("SYS_X86_MPROTECT", __NR_mprotect);
@@ -148,17 +154,24 @@ int main(void) {
     P("SYS_X86_RT_SIGPROCMASK", __NR_rt_sigprocmask);
     P("SYS_X86_RT_SIGRETURN", __NR_rt_sigreturn);
     P("SYS_X86_IOCTL", __NR_ioctl);
+    P("SYS_X86_WRITEV", __NR_writev);
     P("SYS_X86_PIPE", __NR_pipe);
     P("SYS_X86_SCHED_YIELD", __NR_sched_yield);
     P("SYS_X86_DUP2", __NR_dup2);
+    P("SYS_X86_NANOSLEEP", __NR_nanosleep);
     P("SYS_X86_GETPID", __NR_getpid);
     P("SYS_X86_SOCKET", __NR_socket);
     P("SYS_X86_CONNECT", __NR_connect);
     P("SYS_X86_ACCEPT", __NR_accept);
     P("SYS_X86_SENDTO", __NR_sendto);
     P("SYS_X86_RECVFROM", __NR_recvfrom);
+    P("SYS_X86_SHUTDOWN", __NR_shutdown);
     P("SYS_X86_BIND", __NR_bind);
     P("SYS_X86_LISTEN", __NR_listen);
+    P("SYS_X86_GETSOCKNAME", __NR_getsockname);
+    P("SYS_X86_GETPEERNAME", __NR_getpeername);
+    P("SYS_X86_SETSOCKOPT", __NR_setsockopt);
+    P("SYS_X86_GETSOCKOPT", __NR_getsockopt);
     P("SYS_X86_CLONE", __NR_clone);
     P("SYS_X86_FORK", __NR_fork);
     P("SYS_X86_EXECVE", __NR_execve);
@@ -169,6 +182,10 @@ int main(void) {
     P("SYS_X86_FCNTL", __NR_fcntl);
     P("SYS_X86_GETCWD", __NR_getcwd);
     P("SYS_X86_CHDIR", __NR_chdir);
+    P("SYS_X86_GETUID", __NR_getuid);
+    P("SYS_X86_GETGID", __NR_getgid);
+    P("SYS_X86_GETEUID", __NR_geteuid);
+    P("SYS_X86_GETEGID", __NR_getegid);
     P("SYS_X86_GETPPID", __NR_getppid);
     P("SYS_X86_ARCH_PRCTL", __NR_arch_prctl);
     P("SYS_X86_FUTEX", __NR_futex);
@@ -178,6 +195,7 @@ int main(void) {
     P("SYS_X86_EXIT_GROUP", __NR_exit_group);
     P("SYS_X86_OPENAT", __NR_openat);
     P("SYS_X86_NEWFSTATAT", __NR_newfstatat);
+    P("SYS_X86_PPOLL", __NR_ppoll);
     P("SYS_X86_EPOLL_CREATE1", __NR_epoll_create1);
     P("SYS_X86_DUP3", __NR_dup3);
     P("SYS_X86_PIPE2", __NR_pipe2);
@@ -206,16 +224,35 @@ int main(void) {
     P("SIGSTOP", SIGSTOP);
     P("SIGTSTP", SIGTSTP);
 
-    /* POSIX seek / dirent / TTY ioctl constants & winsize */
+    /* POSIX seek / dirent / FB / TTY / poll / fcntl / arch_prctl constants & structs */
     P("UABI_SEEK_SET", SEEK_SET);
     P("UABI_SEEK_CUR", SEEK_CUR);
     P("UABI_SEEK_END", SEEK_END);
     P("UABI_DT_CHR", DT_CHR);
     P("UABI_DT_DIR", DT_DIR);
     P("UABI_DT_REG", DT_REG);
+    P("UABI_FBIOGET_VSCREENINFO", FBIOGET_VSCREENINFO);
+    P("UABI_FBIOGET_FSCREENINFO", FBIOGET_FSCREENINFO);
     P("UABI_TCGETS", TCGETS);
+    P("UABI_TCSETS", TCSETS);
     P("UABI_TIOCGWINSZ", TIOCGWINSZ);
     P("UABI_WINSIZE_SIZE", sizeof(struct winsize));
+    P("UABI_POLLIN", POLLIN);
+    P("UABI_POLLOUT", POLLOUT);
+    P("UABI_POLLERR", POLLERR);
+    P("UABI_POLLHUP", POLLHUP);
+    P("UABI_POLLNVAL", POLLNVAL);
+    P("UABI_POLLFD_SIZE", sizeof(struct pollfd));
+    P("UABI_IOVEC_SIZE", sizeof(struct iovec));
+    P("UABI_F_DUPFD", F_DUPFD);
+    P("UABI_F_GETFD", F_GETFD);
+    P("UABI_F_SETFD", F_SETFD);
+    P("UABI_F_GETFL", F_GETFL);
+    P("UABI_F_SETFL", F_SETFL);
+    P("UABI_F_DUPFD_CLOEXEC", F_DUPFD_CLOEXEC);
+    P("UABI_FD_CLOEXEC", FD_CLOEXEC);
+    P("UABI_ARCH_SET_FS", ARCH_SET_FS);
+    P("UABI_ARCH_GET_FS", ARCH_GET_FS);
 
     /* Socket / net UABI constants & struct sizes */
     P("UABI_AF_INET", AF_INET);
@@ -223,10 +260,45 @@ int main(void) {
     P("UABI_SOCK_DGRAM", SOCK_DGRAM);
     P("UABI_MSG_DONTWAIT", MSG_DONTWAIT);
     P("UABI_SOCKADDR_IN_SIZE", sizeof(struct sockaddr_in));
+    P("UABI_SOL_SOCKET", SOL_SOCKET);
+    P("UABI_SO_REUSEADDR", SO_REUSEADDR);
+    P("UABI_SO_ERROR", SO_ERROR);
+    P("UABI_SO_RCVTIMEO", SO_RCVTIMEO);
+    P("UABI_SO_SNDTIMEO", SO_SNDTIMEO);
+    P("UABI_IPPROTO_TCP", IPPROTO_TCP);
+    P("UABI_TCP_NODELAY", TCP_NODELAY);
+    P("UABI_SHUT_RD", SHUT_RD);
+    P("UABI_SHUT_WR", SHUT_WR);
+    P("UABI_SHUT_RDWR", SHUT_RDWR);
 
     /* UABI struct sizes */
     P("TIMESPEC_SIZE", sizeof(struct timespec));
     P("STAT_X86_64_SIZE", sizeof(struct stat));
+    return 0;
+}
+"""
+
+C_PROBE_GENERIC = r"""
+#include <stdio.h>
+#include <asm-generic/unistd.h>
+
+#define P(name, val) printf("%s=%lld\n", name, (long long)(val))
+
+int main(void) {
+    /* Linux asm-generic syscall numbers (RISC-V 64 / AArch64) */
+    P("SYS_GEN_FCNTL", __NR_fcntl);
+    P("SYS_GEN_WRITEV", __NR_writev);
+    P("SYS_GEN_PPOLL", __NR_ppoll);
+    P("SYS_GEN_NANOSLEEP", __NR_nanosleep);
+    P("SYS_GEN_GETUID", __NR_getuid);
+    P("SYS_GEN_GETEUID", __NR_geteuid);
+    P("SYS_GEN_GETGID", __NR_getgid);
+    P("SYS_GEN_GETEGID", __NR_getegid);
+    P("SYS_GEN_GETSOCKNAME", __NR_getsockname);
+    P("SYS_GEN_GETPEERNAME", __NR_getpeername);
+    P("SYS_GEN_SETSOCKOPT", __NR_setsockopt);
+    P("SYS_GEN_GETSOCKOPT", __NR_getsockopt);
+    P("SYS_GEN_SHUTDOWN", __NR_shutdown);
     return 0;
 }
 """
@@ -239,6 +311,12 @@ def main() -> int:
         src.write_text(C_PROBE, encoding="utf-8")
         subprocess.run(["clang", "-O2", str(src), "-o", str(exe)], check=True)
         out = subprocess.check_output([str(exe)], text=True)
+
+        src_gen = pathlib.Path(td) / "probe_gen.c"
+        exe_gen = pathlib.Path(td) / "probe_gen"
+        src_gen.write_text(C_PROBE_GENERIC, encoding="utf-8")
+        subprocess.run(["clang", "-O2", str(src_gen), "-o", str(exe_gen)], check=True)
+        out += subprocess.check_output([str(exe_gen)], text=True)
 
     linux_vals: dict[str, int] = {}
     for line in out.splitlines():

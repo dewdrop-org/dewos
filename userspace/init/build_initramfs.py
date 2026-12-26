@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build real static W^X ELF64 userspace binaries (/sbin/init, /bin/sh, /bin/cat, /bin/wc)
+"""Build real static W^X ELF64 userspace binaries (/sbin/init, /bin/sh, /bin/cat, /bin/wc, /bin/doom)
 + CPIO newc initramfs for x86_64, riscv64, and aarch64.
 """
 
@@ -31,12 +31,13 @@ ARCH_CFG = {
     },
 }
 
-# (source_name, obj_stem, cpio_path, strict_warnings)
+# (source_path, obj_stem, cpio_path, strict_warnings)
 USER_BINS = [
-    ("init.c", "init_user", "sbin/init", True),
-    ("sh.c", "sh_user", "bin/sh", True),
-    ("cat.c", "cat_user", "bin/cat", True),
-    ("wc.c", "wc_user", "bin/wc", True),
+    (INIT_DIR / "init.c", "init_user", "sbin/init", True),
+    (INIT_DIR / "sh.c", "sh_user", "bin/sh", True),
+    (INIT_DIR / "cat.c", "cat_user", "bin/cat", True),
+    (INIT_DIR / "wc.c", "wc_user", "bin/wc", True),
+    (ROOT / "userspace" / "doom" / "doom.c", "doom_user", "bin/doom", True),
 ]
 
 
@@ -177,8 +178,8 @@ SECTIONS {{
 
     cpio_entries: list[tuple[str, int, bytes]] = []
     size_parts: list[str] = []
-    for src_name, stem, cpio_name, strict_warn in USER_BINS:
-        src_path = init_src if (cpio_name == "sbin/init" and init_src is not None) else (INIT_DIR / src_name)
+    for default_src, stem, cpio_name, strict_warn in USER_BINS:
+        src_path = init_src if (cpio_name == "sbin/init" and init_src is not None) else default_src
         elf_bytes = compile_user_elf(
             arch,
             src_path,

@@ -1,0 +1,457 @@
+// Layer 60 — Bochs VGA / VBE Linear Framebuffer (`/dev/fb0`) & PS/2 Keyboard Driver.
+// Supports:
+//   - x86_64: PCI bus 0 discovery of Bochs VGA (0x1234:0x1111) or VGA class (0x03),
+//     Bochs VBE mode programming (320x200x32bpp LFB via ports 0x01CE/0x01CF),
+//     direct uncacheable NX userspace BAR0 mapping via `arch_hw_map_user_mmio_page`,
+//     with graceful headless fallback to zeroed anonymous RW VMM pages when `-vga std`
+//     is absent, plus PS/2 Set-1 keyboard polling (`0x0060`/`0x0064`) with serial fallback.
+//   - riscv64 / aarch64: Zero-.bss virtual 320x200x32bpp framebuffer placed at
+//     `arch_user_window_base() + 0x080000` (inside the 2 MiB user window) mapped via
+//     `vmm_map_region`, plus UART console input polling.
+// Zone 2: Audited unsafe hardware/state shell (0 assume, --prove-strict verified).
+
+pub const VBE_DISPI_IOPORT_INDEX: U16 = 0x01CEu16
+pub const VBE_DISPI_IOPORT_DATA: U16 = 0x01CFu16
+
+pub const VBE_DISPI_INDEX_ID: U16 = 0u16
+pub const VBE_DISPI_INDEX_XRES: U16 = 1u16
+pub const VBE_DISPI_INDEX_YRES: U16 = 2u16
+pub const VBE_DISPI_INDEX_BPP: U16 = 3u16
+pub const VBE_DISPI_INDEX_ENABLE: U16 = 4u16
+pub const VBE_DISPI_INDEX_VIRT_WIDTH: U16 = 6u16
+pub const VBE_DISPI_INDEX_VIRT_HEIGHT: U16 = 7u16
+pub const VBE_DISPI_INDEX_X_OFFSET: U16 = 8u16
+pub const VBE_DISPI_INDEX_Y_OFFSET: U16 = 9u16
+
+pub const VBE_DISPI_ENABLED: U16 = 0x0001u16
+pub const VBE_DISPI_LFB_ENABLED: U16 = 0x0040u16
+pub const VBE_DISPI_NOCLEARMEM: U16 = 0x0080u16
+
+pub const PS2_DATA_PORT: U16 = 0x0060u16
+pub const PS2_STATUS_PORT: U16 = 0x0064u16
+
+local const FB_WIDTH_PX: U32 = 320u32
+local const FB_HEIGHT_PX: U32 = 200u32
+local const FB_BPP_BITS: U32 = 32u32
+local const FB_STRIDE_BYTES: U32 = 1280u32
+local const FB_SIZE_BYTES: U32 = 256000u32
+local const FB_MAP_MIN_BYTES: U64 = 256000u64
+local const FB_MAP_MAX_BYTES: U64 = 262144u64
+local const FB_MIN_HW_BAR_PHYS: U64 = 0x0100_0000u64
+local const FB_VIRT_WIN_OFFSET: U64 = 0x0008_0000u64
+local const FB_VAR_INFO_WORDS: U32 = 40u32 // sizeof(struct fb_var_screeninfo) == 160 bytes
+local const FB_VAR_INFO_BYTES: U64 = 160u64
+
+local const PCI_VENDOR_BOCHS: U32 = 0x1234u32
+local const PCI_DEVICE_BOCHS_VGA: U32 = 0x1111u32
+local const PCI_CLASS_DISPLAY: U32 = 0x03u32
+local const PCI_CMD_MEM_SPACE: U32 = 0x0002u32
+
+local const VBE_ID_MIN: U16 = 0xB0C0u16
+local const VBE_ID_MAX: U16 = 0xB0C5u16
+
+local const PS2_STATUS_OBF: U8 = 0x01u8
+local const PS2_STATUS_AUX: U8 = 0x20u8
+
+static mut FB_PHYS_ADDR: U64 = zeroed
+static mut FB_MAPPED_VA: U64 = zeroed
+static mut FB_READY: U32 = zeroed
+static mut FB_IS_HW: U32 = zeroed
+
+local fn fb_vbe_write(idx: U16, val: U16) -> Unit {
+    requires idx <= VBE_DISPI_INDEX_Y_OFFSET
+    prove idx <= VBE_DISPI_INDEX_Y_OFFSET;
+    arch_ioport_out16(VBE_DISPI_IOPORT_INDEX, idx);
+    arch_ioport_out16(VBE_DISPI_IOPORT_DATA, val);
+}
+
+local fn fb_vbe_read(idx: U16) -> U16 {
+    requires idx <= VBE_DISPI_INDEX_Y_OFFSET
+    prove idx <= VBE_DISPI_INDEX_Y_OFFSET;
+    arch_ioport_out16(VBE_DISPI_IOPORT_INDEX, idx);
+    arch_ioport_in16(VBE_DISPI_IOPORT_DATA)
+}
+
+local fn fb_set_state(phys: U64, ready: U32, is_hw: U32) -> Unit {
+    requires ready <= 1u32 && is_hw <= 1u32
+    let irq = arch_irq_save();
+    prove ready <= 1u32 && is_hw <= 1u32;
+    // SAFETY:
+    // Validity/Bounds: FB_PHYS_ADDR, FB_MAPPED_VA, FB_READY, and FB_IS_HW are live statics in .bss.
+    // Alignment: Naturally aligned U64 and U32 statics.
+    // Aliasing: Exclusive arch_irq_save() critical section (LOCK_RANK_DRIVER_MMIO).
+    // Context: Kernel init / driver context (IRQ-off, non-sleeping).
+    // Proof: Precondition ready <= 1u32 && is_hw <= 1u32 proved above.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(FB_PHYS_ADDR), phys);
+        raw_write::<U64>(addr_of_mut(FB_MAPPED_VA), 0u64);
+        raw_write::<U32>(addr_of_mut(FB_READY), ready);
+        raw_write::<U32>(addr_of_mut(FB_IS_HW), is_hw);
+    }
+    arch_irq_restore(irq);
+}
+
+// Discover & initialize the linear framebuffer device (`/dev/fb0`).
+// Returns `1` when live hardware Bochs VBE LFB is active (x86_64 `-vga std`),
+// or `0` when operating in verified headless / virtual-window framebuffer mode.
+pub fn drv_fb_init() -> I64 {
+    returns(r => r >= -4095i64 && r <= 1i64)
+    if arch_id_tag() == EM_X86_64 {
+        var bochs_bar0 = 0u64;
+        var fallback_bar0 = 0u64;
+        var dev = 0u32;
+        while dev < 32u32 {
+            invariant dev <= 32u32
+            decreases 32u32 - dev
+            let id_reg = arch_pci_cfg_read32(0u32, dev, 0u32, 0x00u32);
+            let vendor = id_reg & 0xFFFFu32;
+            let device = id_reg >> 16u32;
+            if vendor != 0xFFFFu32 && vendor != 0u32 {
+                let class_reg = arch_pci_cfg_read32(0u32, dev, 0u32, 0x08u32);
+                let class_code = (class_reg >> 24u32) & 0xFFu32;
+                let is_bochs = vendor == PCI_VENDOR_BOCHS && device == PCI_DEVICE_BOCHS_VGA;
+                let is_vga_class = class_code == PCI_CLASS_DISPLAY;
+                if is_bochs || is_vga_class {
+                    let bar0_raw = arch_pci_cfg_read32(0u32, dev, 0u32, 0x10u32);
+                    // Bit 0 == 0 selects a memory-space BAR; mask low 4 type/prefetch bits.
+                    if (bar0_raw & 1u32) == 0u32 {
+                        let bar0 = u64_from_u32(bar0_raw & 0xFFFF_FFF0u32);
+                        if cm_is_page_aligned(bar0) && bar0 >= FB_MIN_HW_BAR_PHYS && bar0 <= X86_PTE_ADDR_MASK - FB_MAP_MAX_BYTES {
+                            // Ensure PCI Memory Space Enable (command register bit 1) is set.
+                            let cmd_reg = arch_pci_cfg_read32(0u32, dev, 0u32, 0x04u32);
+                            if (cmd_reg & PCI_CMD_MEM_SPACE) == 0u32 {
+                                arch_pci_cfg_write32(0u32, dev, 0u32, 0x04u32, cmd_reg | PCI_CMD_MEM_SPACE);
+                            }
+                            if is_bochs {
+                                bochs_bar0 = bar0;
+                                break;
+                            } else if fallback_bar0 == 0u64 {
+                                fallback_bar0 = bar0;
+                            }
+                        }
+                    }
+                }
+            }
+            dev = dev + 1u32;
+        }
+
+        let found_bar0 = if bochs_bar0 >= FB_MIN_HW_BAR_PHYS { bochs_bar0 } else { fallback_bar0 };
+        if found_bar0 >= FB_MIN_HW_BAR_PHYS {
+            let irq = arch_irq_save();
+            let vbe_id = fb_vbe_read(VBE_DISPI_INDEX_ID);
+            if vbe_id >= VBE_ID_MIN && vbe_id <= VBE_ID_MAX {
+                fb_vbe_write(VBE_DISPI_INDEX_ENABLE, 0u16);
+                fb_vbe_write(VBE_DISPI_INDEX_XRES, 320u16);
+                fb_vbe_write(VBE_DISPI_INDEX_YRES, 200u16);
+                fb_vbe_write(VBE_DISPI_INDEX_BPP, 32u16);
+                fb_vbe_write(VBE_DISPI_INDEX_VIRT_WIDTH, 320u16);
+                fb_vbe_write(VBE_DISPI_INDEX_VIRT_HEIGHT, 200u16);
+                fb_vbe_write(VBE_DISPI_INDEX_X_OFFSET, 0u16);
+                fb_vbe_write(VBE_DISPI_INDEX_Y_OFFSET, 0u16);
+                fb_vbe_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED);
+                arch_irq_restore(irq);
+                fb_set_state(found_bar0, 1u32, 1u32);
+                return 1i64;
+            }
+            arch_irq_restore(irq);
+        }
+
+        // Headless x86_64 VM without Bochs VGA/VBE: remain ready in anonymous VMM shadow mode.
+        fb_set_state(0u64, 1u32, 0u32);
+        return 0i64;
+    }
+
+    // riscv64 / aarch64: zero-.bss virtual framebuffer inside the 2 MiB user window.
+    let vfb_phys = arch_user_window_base() + FB_VIRT_WIN_OFFSET;
+    fb_set_state(vfb_phys, 1u32, 0u32);
+    0i64
+}
+
+pub fn drv_fb_is_ready() -> Bool {
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: FB_READY is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 static.
+    // Aliasing: Atomic-width 32-bit read of framebuffer readiness flag.
+    // Context: Any kernel context (IRQ-safe).
+    // Proof: Typed static U32 address obtained via addr_of.
+    unsafe { raw_read::<U32>(addr_of(FB_READY)) != 0u32 }
+}
+
+pub fn drv_fb_is_hw() -> Bool {
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: FB_IS_HW is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 static.
+    // Aliasing: Atomic-width 32-bit read of hardware-LFB active flag.
+    // Context: Any kernel context (IRQ-safe).
+    // Proof: Typed static U32 address obtained via addr_of.
+    unsafe { raw_read::<U32>(addr_of(FB_IS_HW)) != 0u32 }
+}
+
+pub fn drv_fb_width() -> U32 {
+    returns(w => w == 320u32)
+    FB_WIDTH_PX
+}
+
+pub fn drv_fb_height() -> U32 {
+    returns(h => h == 200u32)
+    FB_HEIGHT_PX
+}
+
+pub fn drv_fb_bpp() -> U32 {
+    returns(b => b == 32u32)
+    FB_BPP_BITS
+}
+
+pub fn drv_fb_stride() -> U32 {
+    returns(s => s == 1280u32)
+    FB_STRIDE_BYTES
+}
+
+pub fn drv_fb_size() -> U32 {
+    returns(sz => sz == 256000u32)
+    FB_SIZE_BYTES
+}
+
+pub fn drv_fb_phys_addr() -> U64 {
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: FB_PHYS_ADDR is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64 static.
+    // Aliasing: Atomic-width 64-bit read of framebuffer physical base address.
+    // Context: Any kernel context (IRQ-safe).
+    // Proof: Typed static U64 address obtained via addr_of.
+    unsafe { raw_read::<U64>(addr_of(FB_PHYS_ADDR)) }
+}
+
+// Map the `/dev/fb0` linear framebuffer into userspace at `[user_va, user_va + len)`.
+// Enforces 4 KiB alignment, 256000 <= len <= 262144, strict user-window containment, and NX RW.
+pub fn drv_fb_map_user(user_va: U64, len: U64) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    if !cm_is_page_aligned(user_va) || !cm_is_page_aligned(len) {
+        return 0i64 - EINVAL;
+    }
+    if len < FB_MAP_MIN_BYTES || len > FB_MAP_MAX_BYTES {
+        return 0i64 - EINVAL;
+    }
+    let wbase = arch_user_window_base();
+    let wend = arch_user_window_end();
+    if user_va < wbase || user_va >= wend || len > wend - user_va {
+        return 0i64 - EINVAL;
+    }
+
+    if arch_uses_pmm_backing() {
+        let irq0 = arch_irq_save();
+        prove sizeof::<U64>() == 8usize && sizeof::<U32>() == 4usize;
+        // SAFETY:
+        // Validity/Bounds: FB_IS_HW and FB_PHYS_ADDR are live statics in .bss.
+        // Alignment: Naturally aligned U32 and U64 statics.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+        // Context: Thread context during mmap syscall with IRQs masked.
+        // Proof: Typed static addresses obtained via addr_of.
+        let is_hw = unsafe { raw_read::<U32>(addr_of(FB_IS_HW)) };
+        // SAFETY:
+        // Validity/Bounds: FB_PHYS_ADDR is a live static U64 in .bss.
+        // Alignment: 8-byte aligned U64 static.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+        // Context: Thread context during mmap syscall with IRQs masked.
+        // Proof: Typed static address obtained via addr_of.
+        let phys_base = unsafe { raw_read::<U64>(addr_of(FB_PHYS_ADDR)) };
+        arch_irq_restore(irq0);
+
+        if is_hw != 0u32 && phys_base >= FB_MIN_HW_BAR_PHYS && cm_is_page_aligned(phys_base) && phys_base <= X86_PTE_ADDR_MASK - len {
+            let pages = len >> 12u64;
+            var k = 0u64;
+            while k < pages {
+                invariant k <= pages && pages <= 64u64
+                decreases pages - k
+                let page_va = user_va + (k << 12u64);
+                let page_phys = phys_base + (k << 12u64);
+                let mrc = arch_hw_map_user_mmio_page(page_va, page_phys, PROT_READ | PROT_WRITE);
+                if mrc < 0i64 {
+                    var rb = 0u64;
+                    while rb < k {
+                        invariant rb <= k && k <= pages
+                        decreases k - rb
+                        let _ = arch_hw_unmap_user_page(user_va + (rb << 12u64));
+                        rb = rb + 1u64;
+                    }
+                    if mrc >= -4095i64 { return mrc; }
+                    return 0i64 - EINVAL;
+                }
+                k = k + 1u64;
+            }
+            let irq1 = arch_irq_save();
+            prove user_va >= wbase && user_va < wend;
+            // SAFETY:
+            // Validity/Bounds: FB_MAPPED_VA is a live static U64 in .bss.
+            // Alignment: 8-byte aligned U64 static.
+            // Aliasing: Exclusive arch_irq_save() critical section (LOCK_RANK_DRIVER_MMIO).
+            // Context: Syscall mmap completion with IRQs masked.
+            // Proof: user_va verified inside [wbase, wend) above.
+            unsafe { raw_write::<U64>(addr_of_mut(FB_MAPPED_VA), user_va); }
+            arch_irq_restore(irq1);
+            return 0i64;
+        }
+    }
+
+    // Headless x86_64 or virtual-window riscv64/aarch64: map zeroed RW anonymous pages via VMM.
+    let vrc = vmm_map_region(user_va, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    if vrc < 0i64 {
+        if vrc >= -4095i64 { return vrc; }
+        return 0i64 - ENOMEM;
+    }
+    let irq2 = arch_irq_save();
+    prove user_va >= wbase && user_va < wend;
+    // SAFETY:
+    // Validity/Bounds: FB_MAPPED_VA is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64 static.
+    // Aliasing: Exclusive arch_irq_save() critical section (LOCK_RANK_DRIVER_MMIO).
+    // Context: Syscall mmap completion with IRQs masked.
+    // Proof: user_va verified inside [wbase, wend) above.
+    unsafe { raw_write::<U64>(addr_of_mut(FB_MAPPED_VA), user_va); }
+    arch_irq_restore(irq2);
+    0i64
+}
+
+// Populate a 160-byte Linux `<linux/fb.h>` `struct fb_var_screeninfo` at kernel scratch buffer `dst_ptr`.
+// Zeroes all 40 U32 fields first to prevent kernel memory disclosure, then writes exact UABI offsets:
+//   +0  xres=320, +4 yres=200, +8 xres_virtual=320, +12 yres_virtual=200,
+//   +24 bits_per_pixel=32,
+//   +32 red(offset=16, length=8, msb_right=0),
+//   +44 green(offset=8, length=8, msb_right=0),
+//   +56 blue(offset=0, length=8, msb_right=0),
+//   +68 transp(offset=24, length=8, msb_right=0).
+pub fn drv_fb_fill_var_screeninfo(dst_ptr: USize) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if dst_ptr < 4usize || (dst_ptr & 3usize) != 0usize {
+        return 0i64 - EINVAL;
+    }
+    let dst_u64 = u64_from_usize(dst_ptr);
+    if dst_u64 > U64_MAX_VAL - FB_VAR_INFO_BYTES {
+        return 0i64 - EINVAL;
+    }
+    var i = 0u32;
+    while i < FB_VAR_INFO_WORDS {
+        invariant i <= FB_VAR_INFO_WORDS
+        decreases FB_VAR_INFO_WORDS - i
+        prove i < FB_VAR_INFO_WORDS && dst_ptr >= 4usize;
+        // SAFETY:
+        // Validity/Bounds: Caller supplies a 4-byte aligned 160-byte kernel scratch buffer; i < 40 => i * 4 + 4 <= 160 and no address wraparound.
+        // Alignment: (dst_ptr & 3) == 0 verified above and i * 4 preserves 4-byte U32 alignment.
+        // Aliasing: Caller-owned kernel scratch buffer; no concurrent writers.
+        // Context: Kernel ioctl (FBIOGET_VSCREENINFO) thread context.
+        // Proof: i < 40 and dst_ptr >= 4usize proved above.
+        unsafe { raw_write::<U32>(dst_ptr + usize_from_u32(i * 4u32), 0u32); }
+        i = i + 1u32;
+    }
+    prove dst_ptr >= 4usize && dst_u64 <= U64_MAX_VAL - FB_VAR_INFO_BYTES;
+    // SAFETY:
+    // Validity/Bounds: All written byte offsets (0..76) lie strictly within the verified 160-byte kernel buffer [dst_ptr, dst_ptr + 160).
+    // Alignment: (dst_ptr & 3) == 0 verified above and every field offset is a multiple of 4 bytes.
+    // Aliasing: Caller-owned kernel scratch buffer; no concurrent writers.
+    // Context: Kernel ioctl (FBIOGET_VSCREENINFO) thread context.
+    // Proof: Non-null, 4-byte alignment, and non-wrapping 160-byte span proved above.
+    unsafe {
+        raw_write::<U32>(dst_ptr + 0usize, FB_WIDTH_PX);    // xres = 320
+        raw_write::<U32>(dst_ptr + 4usize, FB_HEIGHT_PX);   // yres = 200
+        raw_write::<U32>(dst_ptr + 8usize, FB_WIDTH_PX);    // xres_virtual = 320
+        raw_write::<U32>(dst_ptr + 12usize, FB_HEIGHT_PX);  // yres_virtual = 200
+        raw_write::<U32>(dst_ptr + 24usize, FB_BPP_BITS);   // bits_per_pixel = 32
+        raw_write::<U32>(dst_ptr + 32usize, 16u32);         // red.offset = 16
+        raw_write::<U32>(dst_ptr + 36usize, 8u32);          // red.length = 8
+        raw_write::<U32>(dst_ptr + 44usize, 8u32);          // green.offset = 8
+        raw_write::<U32>(dst_ptr + 48usize, 8u32);          // green.length = 8
+        raw_write::<U32>(dst_ptr + 56usize, 0u32);          // blue.offset = 0
+        raw_write::<U32>(dst_ptr + 60usize, 8u32);          // blue.length = 8
+        raw_write::<U32>(dst_ptr + 68usize, 24u32);         // transp.offset = 24
+        raw_write::<U32>(dst_ptr + 72usize, 8u32);          // transp.length = 8
+    }
+    0i64
+}
+
+// Translate an IBM PC AT PS/2 Set-1 make scancode to 7-bit ASCII (or -1 for break/unmapped codes).
+local fn ps2_set1_to_ascii(sc: U8) -> I64 {
+    returns(r => r >= -1i64 && r <= 127i64)
+    if (sc & 0x80u8) != 0u8 { return -1i64; }
+    if sc == 0x01u8 { return 27i64; }   // ESC
+    if sc == 0x02u8 { return 49i64; }   // '1'
+    if sc == 0x03u8 { return 50i64; }   // '2'
+    if sc == 0x04u8 { return 51i64; }   // '3'
+    if sc == 0x05u8 { return 52i64; }   // '4'
+    if sc == 0x06u8 { return 53i64; }   // '5'
+    if sc == 0x07u8 { return 54i64; }   // '6'
+    if sc == 0x08u8 { return 55i64; }   // '7'
+    if sc == 0x09u8 { return 56i64; }   // '8'
+    if sc == 0x0Au8 { return 57i64; }   // '9'
+    if sc == 0x0Bu8 { return 48i64; }   // '0'
+    if sc == 0x0Cu8 { return 45i64; }   // '-'
+    if sc == 0x0Du8 { return 61i64; }   // '='
+    if sc == 0x0Eu8 { return 8i64; }    // Backspace
+    if sc == 0x0Fu8 { return 9i64; }    // Tab
+    if sc == 0x10u8 { return 113i64; }  // 'q'
+    if sc == 0x11u8 { return 119i64; }  // 'w'
+    if sc == 0x12u8 { return 101i64; }  // 'e'
+    if sc == 0x13u8 { return 114i64; }  // 'r'
+    if sc == 0x14u8 { return 116i64; }  // 't'
+    if sc == 0x15u8 { return 121i64; }  // 'y'
+    if sc == 0x16u8 { return 117i64; }  // 'u'
+    if sc == 0x17u8 { return 105i64; }  // 'i'
+    if sc == 0x18u8 { return 111i64; }  // 'o'
+    if sc == 0x19u8 { return 112i64; }  // 'p'
+    if sc == 0x1Cu8 { return 10i64; }   // Enter ('\n')
+    if sc == 0x1Du8 { return 102i64; }  // Left Ctrl -> 'f' (fire)
+    if sc == 0x1Eu8 { return 97i64; }   // 'a'
+    if sc == 0x1Fu8 { return 115i64; }  // 's'
+    if sc == 0x20u8 { return 100i64; }  // 'd'
+    if sc == 0x21u8 { return 102i64; }  // 'f'
+    if sc == 0x22u8 { return 103i64; }  // 'g'
+    if sc == 0x23u8 { return 104i64; }  // 'h'
+    if sc == 0x24u8 { return 106i64; }  // 'j'
+    if sc == 0x25u8 { return 107i64; }  // 'k'
+    if sc == 0x26u8 { return 108i64; }  // 'l'
+    if sc == 0x2Cu8 { return 122i64; }  // 'z'
+    if sc == 0x2Du8 { return 120i64; }  // 'x'
+    if sc == 0x2Eu8 { return 99i64; }   // 'c'
+    if sc == 0x2Fu8 { return 118i64; }  // 'v'
+    if sc == 0x30u8 { return 98i64; }   // 'b'
+    if sc == 0x31u8 { return 110i64; }  // 'n'
+    if sc == 0x32u8 { return 109i64; }  // 'm'
+    if sc == 0x39u8 { return 32i64; }   // Space (' ')
+    if sc == 0x48u8 { return 119i64; }  // Up arrow -> 'w'
+    if sc == 0x4Bu8 { return 97i64; }   // Left arrow -> 'a'
+    if sc == 0x4Du8 { return 100i64; }  // Right arrow -> 'd'
+    if sc == 0x50u8 { return 115i64; }  // Down arrow -> 's'
+    -1i64
+}
+
+// Non-blocking keyboard poll returning 7-bit ASCII (0..127) or -1 if no key is pending.
+// On x86_64 polls PS/2 i8042 keyboard first (filtering mouse AUX bit 0x20), falling back to serial UART.
+// On riscv64/aarch64 polls the architecture serial/SBI console.
+pub fn drv_kbd_poll_key() -> I64 {
+    returns(r => r >= -1i64 && r <= 127i64)
+    if arch_id_tag() == EM_X86_64 {
+        let st = arch_ioport_in8(PS2_STATUS_PORT);
+        if (st & PS2_STATUS_OBF) != 0u8 && (st & PS2_STATUS_AUX) == 0u8 {
+            var sc = arch_ioport_in8(PS2_DATA_PORT);
+            if sc == 0xE0u8 {
+                let st2 = arch_ioport_in8(PS2_STATUS_PORT);
+                if (st2 & PS2_STATUS_OBF) != 0u8 && (st2 & PS2_STATUS_AUX) == 0u8 {
+                    sc = arch_ioport_in8(PS2_DATA_PORT);
+                } else {
+                    return -1i64;
+                }
+            }
+            let key = ps2_set1_to_ascii(sc);
+            if key >= 0i64 {
+                return key;
+            }
+        }
+    }
+    let ch = arch_console_try_getc();
+    if ch >= 0i64 && ch <= 127i64 {
+        return ch;
+    }
+    -1i64
+}

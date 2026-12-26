@@ -366,6 +366,23 @@ static int run_pipeline(const char *cmd1_path, const char *cmd1_arg, const char 
     return (w1 == pid1 && w2 == pid2 && st1 == 0 && st2 == 0) ? 0 : -1;
 }
 
+static int run_prog(const char *path, const char *arg1) {
+    i64 pid = syscall6(SYS_clone, 0, 0, 0, 0, 0, 0);
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        const char *argv[3];
+        argv[0] = path;
+        argv[1] = (arg1 && arg1[0]) ? arg1 : 0;
+        argv[2] = 0;
+        (void)syscall4(SYS_execve, (u64)path, (u64)argv, 0, 0);
+        (void)syscall4(SYS_exit_group, 127, 0, 0, 0);
+        for (;;) {}
+    }
+    u32 st = 0xFFFFFFFFU;
+    i64 w = syscall4(SYS_wait4, (u64)pid, (u64)&st, 0, 0);
+    return (w == pid && st == 0) ? 0 : -1;
+}
+
 static char *trim_ws(char *s) {
     while (*s == ' ' || *s == '\t') s++;
     u64 len = s_len(s);
@@ -424,6 +441,8 @@ static int dispatch_line(char *line) {
         cmd_cat(arg);
     } else if (s_eq(cmd, "echo")) {
         cmd_echo(arg);
+    } else if (s_eq(cmd, "doom") || s_eq(cmd, "/bin/doom")) {
+        (void)run_prog("/bin/doom", (arg && arg[0]) ? arg : "--ansi");
     } else if (s_eq(cmd, "exit")) {
         u64 code = (arg && arg[0]) ? parse_u64(arg) : 0;
         (void)syscall4(SYS_exit_group, code, 0, 0, 0);
@@ -440,6 +459,10 @@ static void run_smoke_sequence(void) {
     cmd_cat("/mnt/ext2/hello.txt");
     if (run_pipeline("/bin/cat", "/mnt/ext2/hello.txt", "/bin/wc") == 0) {
         puts_out("sh: pipeline=ok\n");
+    }
+    if (run_prog("/bin/doom", "--smoke") != 0) {
+        (void)syscall4(SYS_exit_group, 1, 0, 0, 0);
+        for (;;) {}
     }
     puts_out("sh: posix-shell=ok\n");
 }

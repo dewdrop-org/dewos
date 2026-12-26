@@ -165,6 +165,62 @@ test-upstream: build-x86_64
         -o build/upstream/dewos-upstream-x86_64.elf
     {{PYTHON}} tools/run_qemu.py --arch x86_64 --upstream --elf build/upstream/dewos-upstream-x86_64.elf
 
+# Play 3D DOOM (E1M1 Hangar) interactively in your terminal over DewOS x86_64 + Bochs VGA `/dev/fb0`!
+play-doom: build-x86_64
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/play_doom
+    {{PYTHON}} tools/mk_ext2_disk.py --out build/test_disk.ext2
+    cat <<'EOF' > build/play_doom/doom_launcher.c
+    typedef unsigned long u64;
+    typedef long i64;
+    static inline i64 sc(u64 nr, u64 a0, u64 a1, u64 a2) {
+        i64 ret;
+        __asm__ volatile("syscall" : "=a"(ret) : "a"(nr), "D"(a0), "S"(a1), "d"(a2) : "rcx", "r11", "memory");
+        return ret;
+    }
+    void launcher_main(void) {
+        const char *argv[3] = { "/bin/doom", "--ansi", 0 };
+        (void)sc(59, (u64)"/bin/doom", (u64)argv, 0);
+        (void)sc(231, 1, 0, 0);
+        for (;;) {}
+    }
+    __asm__(".globl _start\n_start:\n  and $-16, %rsp\n  call launcher_main\n1: jmp 1b\n");
+    EOF
+    {{PYTHON}} userspace/init/build_initramfs.py --arch x86_64 \
+        --init-src build/play_doom/doom_launcher.c \
+        --out-dir build/play_doom
+    {{LD_LLD}} -T kernel/10_arch/x86_64/linker.ld --nostdlib --gc-sections \
+        build/x86_64/boot.o build/x86_64/trap.o build/x86_64/uaccess.o \
+        build/play_doom/initramfs_blob.o build/x86_64/kernel_dew.o \
+        -o build/play_doom/dewos-doom-x86_64.elf
+    if [ -t 0 ]; then
+        orig_stty="$(stty -g)"
+        trap 'stty "$orig_stty" 2>/dev/null || stty sane' EXIT
+        stty raw -echo
+    fi
+    set +e
+    qemu-system-x86_64 \
+        -machine q35 \
+        -cpu qemu64,+smap,+smep \
+        -m 128M \
+        -display none \
+        -vga std \
+        -monitor none \
+        -serial stdio \
+        -no-reboot \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -drive if=none,file=build/test_disk.ext2,format=raw,id=hd0 \
+        -device virtio-blk-pci,disable-legacy=off,drive=hd0 \
+        -netdev user,id=net0 \
+        -device virtio-net-pci,disable-legacy=off,netdev=net0 \
+        -kernel build/play_doom/dewos-doom-x86_64.elf
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 33 ]; then
+        exit "$rc"
+    fi
+
 # Benchmark identical static ELF64 syscalls on DewOS (QEMU-KVM -cpu host) vs isolated Linux/UML/gVisor.
 bench: build-x86_64
     {{PYTHON}} tools/run_bench.py

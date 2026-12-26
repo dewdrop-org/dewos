@@ -8,6 +8,7 @@ import contextlib
 import http.server
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -18,6 +19,8 @@ EXT2_DISK = ROOT / "build" / "test_disk.ext2"
 
 WIRE_HTTP_HOST = "127.0.0.1"
 WIRE_HTTP_PORT = 18080
+WIRE_UDP_HOST = "127.0.0.1"
+WIRE_UDP_PORT = 18081
 WIRE_HTTP_RESPONSE = (
     b"HTTP/1.0 200 OK\r\n"
     b"Content-Type: text/plain\r\n"
@@ -58,9 +61,34 @@ def wire_http_server() -> Iterator[_ReuseThreadingHTTPServer]:
     srv = _ReuseThreadingHTTPServer((WIRE_HTTP_HOST, WIRE_HTTP_PORT), _WireTCPHandler)
     th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     th.start()
+
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    udp_sock.bind((WIRE_UDP_HOST, WIRE_UDP_PORT))
+    udp_sock.settimeout(0.1)
+    udp_stop = threading.Event()
+
+    def _udp_echo_loop() -> None:
+        while not udp_stop.is_set():
+            try:
+                data, addr = udp_sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                udp_sock.sendto(data, addr)
+            except OSError:
+                break
+
+    udp_th = threading.Thread(target=_udp_echo_loop, daemon=True)
+    udp_th.start()
     try:
         yield srv
     finally:
+        udp_stop.set()
+        udp_sock.close()
+        udp_th.join(timeout=2.0)
         srv.shutdown()
         srv.server_close()
         th.join(timeout=2.0)
@@ -153,6 +181,7 @@ def run_arch(
             "-cpu", "qemu64,+smap,+smep",
             "-m", "128M",
             "-nographic",
+            "-vga", "std",
             "-monitor", "none",
             "-serial", "stdio",
             "-no-reboot",
@@ -172,6 +201,7 @@ def run_arch(
             "-machine", "virt",
             "-m", "128M",
             "-nographic",
+            "-vga", "std",
             "-monitor", "none",
             "-serial", "stdio",
             "-bios", "default",
@@ -207,6 +237,7 @@ def run_arch(
             "-cpu", "cortex-a72",
             "-m", "128M",
             "-nographic",
+            "-vga", "std",
             "-monitor", "none",
             "-serial", "stdio",
             "-drive", f"if=none,file={arch_disk},format=raw,id=hd0",
@@ -236,12 +267,15 @@ def run_arch(
     else:
         expected.extend(
             [
+                "fb0=ok",
                 "init: user-wire-tcp=ok",
                 "init: real-fork-cow=ok",
+                "init: full-sockets+posix=ok",
                 "init: ext2+fork+sockets+uio=ok",
                 "init: elf64+cpio+auxv+syscalls=ok",
                 "wc: bytes=39 lines=1",
                 "sh: pipeline=ok",
+                "doom: fb0+320x200+udp=ok",
                 "sh: posix-shell=ok",
             ]
         )
