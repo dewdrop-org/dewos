@@ -221,6 +221,44 @@ play-doom: build-x86_64
         exit "$rc"
     fi
 
+# Fetch & build upstream ozkl/doomgeneric + Freedoom v0.13.0 ext2 image and smoke-test live on DewOS x86_64!
+test-real-doom: build-x86_64
+    {{PYTHON}} tools/build_real_doom.py --test-smoke
+
+# Play ACTUAL upstream id Software DOOM (ozkl/doomgeneric + Freedoom Phase 1 WAD) live on DewOS x86_64!
+play-real-doom: build-x86_64
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{PYTHON}} tools/build_real_doom.py --extra-init-arg="-ansi" --build-kernel build/real_doom/dewos-real-doom-x86_64.elf
+    if [ -t 0 ]; then
+        orig_stty="$(stty -g)"
+        trap 'stty "$orig_stty" 2>/dev/null || stty sane' EXIT
+        stty raw -echo
+    fi
+    KVM_ARGS=(-cpu qemu64,+smap,+smep)
+    if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+        KVM_ARGS=(-enable-kvm -cpu host)
+    fi
+    set +e
+    qemu-system-x86_64 \
+        -machine q35 \
+        "${KVM_ARGS[@]}" \
+        -m 256M \
+        -display none \
+        -vga std \
+        -monitor none \
+        -serial stdio \
+        -no-reboot \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -drive if=none,file=build/real_doom/doom_disk.ext2,format=raw,id=hd0 \
+        -device virtio-blk-pci,disable-legacy=off,drive=hd0 \
+        -kernel build/real_doom/dewos-real-doom-x86_64.elf
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 33 ]; then
+        exit "$rc"
+    fi
+
 # Benchmark identical static ELF64 syscalls on DewOS (QEMU-KVM -cpu host) vs isolated Linux/UML/gVisor.
 bench: build-x86_64
     {{PYTHON}} tools/run_bench.py

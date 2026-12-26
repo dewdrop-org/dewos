@@ -155,6 +155,7 @@ int main(void) {
     P("SYS_X86_RT_SIGRETURN", __NR_rt_sigreturn);
     P("SYS_X86_IOCTL", __NR_ioctl);
     P("SYS_X86_WRITEV", __NR_writev);
+    P("SYS_X86_ACCESS", __NR_access);
     P("SYS_X86_PIPE", __NR_pipe);
     P("SYS_X86_SCHED_YIELD", __NR_sched_yield);
     P("SYS_X86_DUP2", __NR_dup2);
@@ -182,6 +183,8 @@ int main(void) {
     P("SYS_X86_FCNTL", __NR_fcntl);
     P("SYS_X86_GETCWD", __NR_getcwd);
     P("SYS_X86_CHDIR", __NR_chdir);
+    P("SYS_X86_MKDIR", __NR_mkdir);
+    P("SYS_X86_UNLINK", __NR_unlink);
     P("SYS_X86_GETUID", __NR_getuid);
     P("SYS_X86_GETGID", __NR_getgid);
     P("SYS_X86_GETEUID", __NR_geteuid);
@@ -287,6 +290,9 @@ C_PROBE_GENERIC = r"""
 int main(void) {
     /* Linux asm-generic syscall numbers (RISC-V 64 / AArch64) */
     P("SYS_GEN_FCNTL", __NR_fcntl);
+    P("SYS_GEN_MKDIRAT", __NR_mkdirat);
+    P("SYS_GEN_UNLINKAT", __NR_unlinkat);
+    P("SYS_GEN_FACCESSAT", __NR_faccessat);
     P("SYS_GEN_WRITEV", __NR_writev);
     P("SYS_GEN_PPOLL", __NR_ppoll);
     P("SYS_GEN_NANOSLEEP", __NR_nanosleep);

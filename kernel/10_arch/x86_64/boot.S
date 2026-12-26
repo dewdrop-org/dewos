@@ -47,7 +47,7 @@ boot_pd_high:
     .space 4096
 .global boot_pt_user
 boot_pt_user:
-    .space 4096
+    .space 131072
 boot_pt_kern:
     .space 4096
 
@@ -61,9 +61,9 @@ _start:
     movl %eax, %esi
     movl %ebx, %edi
 
-    /* Zero early boot page tables (7 * 4096 bytes = 7168 dwords) */
+    /* Zero early boot page tables (38 * 4096 bytes = 38912 dwords) */
     movl $boot_pml4, %edx
-    movl $7168, %ecx
+    movl $38912, %ecx
     xorl %eax, %eax
 1:
     movl %eax, (%edx)
@@ -90,8 +90,8 @@ _start:
     orl $0x03, %eax
     movl %eax, boot_pdpt_high + 510 * 8
 
-    /* Higher-half boot_pd_high[0..7]: map physical [0, 16 MiB) supervisor-only (U=0, NO boot_pt_user alias).
-     * All non-kernel slots ([0], [2..7]) are marked NX; slot [1] ([2 MiB, 4 MiB)) is replaced with
+    /* Higher-half boot_pd_high[0..63]: map physical [0, 128 MiB) supervisor-only (U=0, NO boot_pt_user alias).
+     * All non-kernel slots ([0], [2..63]) are marked NX; slot [1] ([2 MiB, 4 MiB)) is replaced with
      * 4 KiB W^X page table boot_pt_kern immediately upon entering _start64_high. */
     xorl %ecx, %ecx
 2:
@@ -106,17 +106,24 @@ _start:
 3:
     movl %edx, boot_pd_high + 4(,%ecx,8)
     incl %ecx
-    cmpl $8, %ecx
+    cmpl $64, %ecx
     jl 2b
 
     /* Low-half boot_pd_user: temporarily identity-map [0, 4 MiB) for the 32->64-bit trampoline,
-     * and map PD[2] (0x400000..0x600000) via live 4 KiB page table boot_pt_user (P|RW|U = 0x07).
-     * [0, 4 MiB) is unmapped immediately upon entering _start64_high; [6, 16 MiB) is never mapped low. */
+     * and map PD[2..33] ([0x0040_0000, 0x0440_0000)) via 32 contiguous 4 KiB PTs at boot_pt_user.
+     * [0, 4 MiB) is unmapped immediately upon entering _start64_high. */
     movl $0x00000083, boot_pd_user
     movl $0x00200083, boot_pd_user + 1 * 8
-    movl $boot_pt_user, %eax
+    xorl %ecx, %ecx
+.Lmap_upt:
+    movl %ecx, %eax
+    shll $12, %eax
+    addl $boot_pt_user, %eax
     orl $0x07, %eax
-    movl %eax, boot_pd_user + 2 * 8
+    movl %eax, boot_pd_user + 16(,%ecx,8)
+    incl %ecx
+    cmpl $32, %ecx
+    jl .Lmap_upt
 
     /* Load CR3 = boot_pml4 */
     movl $boot_pml4, %eax
@@ -234,16 +241,11 @@ _start64_high:
     orq $0x03, %rdx
     movq %rdx, 8(%rax)
 
-    /* Immediately unmap low-half identity entries [0, 4 MiB) and [6, 16 MiB) in boot_pd_user,
-     * keeping ONLY boot_pd_user[2] (boot_pt_user for [0x400000, 0x600000)), and flush TLB. */
+    /* Immediately unmap low-half identity entries [0, 4 MiB) in boot_pd_user,
+     * keeping boot_pd_user[2..33] (boot_pt_user for [0x0040_0000, 0x0440_0000)), and flush TLB. */
     movabs $(KERNEL_VMA + boot_pd_user), %rax
     movq $0, 0(%rax)
     movq $0, 8(%rax)
-    movq $0, 24(%rax)
-    movq $0, 32(%rax)
-    movq $0, 40(%rax)
-    movq $0, 48(%rax)
-    movq $0, 56(%rax)
     movq %cr3, %rax
     movq %rax, %cr3
 
