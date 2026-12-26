@@ -30,13 +30,18 @@ PERSIST_PAYLOAD = b"DewOS persistent ext2 write!\n"
 
 class _WireTCPHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
+    timeout = 5.0
 
     def do_GET(self) -> None:
-        if self.path == "/":
-            self.wfile.write(WIRE_HTTP_RESPONSE)
-            self.wfile.flush()
-        else:
-            self.send_error(404)
+        self.close_connection = True
+        try:
+            if self.path == "/":
+                self.wfile.write(WIRE_HTTP_RESPONSE)
+                self.wfile.flush()
+            else:
+                self.send_error(404)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def log_message(self, format: str, *args: object) -> None:
         # Suppress per-request stderr spam during automated QEMU runs.
@@ -231,8 +236,12 @@ def run_arch(
     else:
         expected.extend(
             [
+                "init: user-wire-tcp=ok",
+                "init: real-fork-cow=ok",
                 "init: ext2+fork+sockets+uio=ok",
                 "init: elf64+cpio+auxv+syscalls=ok",
+                "wc: bytes=39 lines=1",
+                "sh: pipeline=ok",
                 "sh: posix-shell=ok",
             ]
         )

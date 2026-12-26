@@ -682,3 +682,693 @@ pub fn net_wire_tcp_http_get(target_ip_be: U32, dst_port: U16, out_buf: USize, m
     }
     ret
 }
+
+// ============================================================================
+// Stateful Multi-Call Wire TCP Socket Sessions over Live VirtIO-Net
+// ============================================================================
+
+pub const WIRE_TCP_MAX_SESSIONS: U32 = 4u32
+
+local const WIRE_SESS_FIELDS: U32 = 10u32
+local const WIRE_SESS_META_LEN: U32 = 40u32    // 4 sessions * 10 U32 fields
+local const WIRE_SESS_RX_CAP: U32 = 512u32     // 512-byte RX staging ring per session
+local const WIRE_SESS_RX_MASK: U32 = 511u32    // WIRE_SESS_RX_CAP - 1
+local const WIRE_SESS_RX_TOTAL: U32 = 2048u32  // 4 * 512 bytes
+local const WIRE_TCP_SEND_MAX: U32 = 200u32    // 54B Eth+IP+TCP + 200B payload = 254B <= 256B
+local const WIRE_TCP_EPHEM_BASE: U32 = 49200u32
+
+// Per-session metadata field indices (0..9)
+local const WS_ACTIVE: U32 = 0u32
+local const WS_DST_IP: U32 = 1u32
+local const WS_DST_PORT: U32 = 2u32
+local const WS_SRC_PORT: U32 = 3u32
+local const WS_MY_SEQ: U32 = 4u32
+local const WS_PEER_SEQ: U32 = 5u32
+local const WS_FIN_SEEN: U32 = 6u32
+local const WS_RX_HEAD: U32 = 7u32
+local const WS_RX_COUNT: U32 = 8u32
+local const WS_WIN_ZERO: U32 = 9u32
+
+#align(16)
+static mut WIRE_TCP_SESS_META: [U32; 40] = zeroed
+#align(16)
+static mut WIRE_TCP_SESS_RX: [U8; 2048] = zeroed
+static mut WIRE_TCP_PORT_BUMP: U32 = zeroed
+
+local fn wire_sess_get(sid: U32, field: U32) -> U32 {
+    requires sid < WIRE_TCP_MAX_SESSIONS && field < WIRE_SESS_FIELDS
+    let idx = sid * WIRE_SESS_FIELDS + field;
+    prove idx < WIRE_SESS_META_LEN;
+    // SAFETY:
+    // Validity/Bounds: sid < 4 && field < 10 => idx < 40 == WIRE_TCP_SESS_META.len.
+    // Alignment: 4-byte aligned U32 static array.
+    // Aliasing: Serialized Layer 70 wire TCP session table access (LOCK_RANK_NET_SOCK).
+    // Context: Kernel network wire socket context.
+    // Proof: idx < WIRE_SESS_META_LEN (40) proved above.
+    unsafe { raw_read::<U32>(addr_of(WIRE_TCP_SESS_META) + usize_from_u32(idx * 4u32)) }
+}
+
+local fn wire_sess_set(sid: U32, field: U32, val: U32) -> Unit {
+    requires sid < WIRE_TCP_MAX_SESSIONS && field < WIRE_SESS_FIELDS
+    let idx = sid * WIRE_SESS_FIELDS + field;
+    prove idx < WIRE_SESS_META_LEN;
+    // SAFETY:
+    // Validity/Bounds: sid < 4 && field < 10 => idx < 40 == WIRE_TCP_SESS_META.len.
+    // Alignment: 4-byte aligned U32 static array.
+    // Aliasing: Serialized Layer 70 wire TCP session table mutation (LOCK_RANK_NET_SOCK).
+    // Context: Kernel network wire socket context.
+    // Proof: idx < WIRE_SESS_META_LEN (40) proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(WIRE_TCP_SESS_META) + usize_from_u32(idx * 4u32), val); }
+}
+
+local fn wire_sess_rx_get(sid: U32, slot: U32) -> U8 {
+    requires sid < WIRE_TCP_MAX_SESSIONS && slot < WIRE_SESS_RX_CAP
+    let off = sid * WIRE_SESS_RX_CAP + slot;
+    prove off < WIRE_SESS_RX_TOTAL;
+    // SAFETY:
+    // Validity/Bounds: sid < 4 && slot < 512 => off < 2048 == WIRE_TCP_SESS_RX.len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Serialized Layer 70 wire TCP RX ring read (LOCK_RANK_NET_SOCK).
+    // Context: Kernel network wire socket recv context.
+    // Proof: off < WIRE_SESS_RX_TOTAL (2048) proved above.
+    unsafe { raw_read::<U8>(addr_of(WIRE_TCP_SESS_RX) + usize_from_u32(off)) }
+}
+
+local fn wire_sess_rx_set(sid: U32, slot: U32, b: U8) -> Unit {
+    requires sid < WIRE_TCP_MAX_SESSIONS && slot < WIRE_SESS_RX_CAP
+    let off = sid * WIRE_SESS_RX_CAP + slot;
+    prove off < WIRE_SESS_RX_TOTAL;
+    // SAFETY:
+    // Validity/Bounds: sid < 4 && slot < 512 => off < 2048 == WIRE_TCP_SESS_RX.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Serialized Layer 70 wire TCP RX ring write (LOCK_RANK_NET_SOCK).
+    // Context: Kernel network wire socket recv/init context.
+    // Proof: off < WIRE_SESS_RX_TOTAL (2048) proved above.
+    unsafe { raw_write::<U8>(addr_of_mut(WIRE_TCP_SESS_RX) + usize_from_u32(off), b); }
+}
+
+local fn wire_sess_zero_slot(sid: U32) -> Unit {
+    requires sid < WIRE_TCP_MAX_SESSIONS
+    var f = 0u32;
+    while f < WIRE_SESS_FIELDS {
+        invariant f <= WIRE_SESS_FIELDS && sid < WIRE_TCP_MAX_SESSIONS
+        decreases WIRE_SESS_FIELDS - f
+        wire_sess_set(sid, f, 0u32);
+        f = f + 1u32;
+    }
+    var i = 0u32;
+    while i < WIRE_SESS_RX_CAP {
+        invariant i <= WIRE_SESS_RX_CAP && sid < WIRE_TCP_MAX_SESSIONS
+        decreases WIRE_SESS_RX_CAP - i
+        wire_sess_rx_set(sid, i, 0u8);
+        i = i + 1u32;
+    }
+}
+
+local fn wire_alloc_port_bump() -> U32 {
+    returns(b => b <= 0x1FFFu32)
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: WIRE_TCP_PORT_BUMP is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 static.
+    // Aliasing: Serialized Layer 70 ephemeral port allocator (LOCK_RANK_NET_SOCK).
+    // Context: Kernel wire TCP connect context.
+    // Proof: Typed static U32 address via addr_of_mut; result masked to <= 0x1FFF.
+    let cur = unsafe { raw_read::<U32>(addr_of(WIRE_TCP_PORT_BUMP)) };
+    // SAFETY:
+    // Validity/Bounds: WIRE_TCP_PORT_BUMP is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 static.
+    // Aliasing: Serialized Layer 70 ephemeral port allocator (LOCK_RANK_NET_SOCK).
+    // Context: Kernel wire TCP connect context.
+    // Proof: Monotonic wrapping increment of static U32 counter.
+    unsafe { raw_write::<U32>(addr_of_mut(WIRE_TCP_PORT_BUMP), cur + 1u32); }
+    cur & 0x1FFFu32
+}
+
+local fn wire_pack_ports(src_port: U16, dst_port: U16) -> U32 {
+    let s = u32_from_u16(src_port);
+    let d = u32_from_u16(dst_port);
+    prove s <= 65535u32 && d <= 65535u32;
+    (s << 16u32) | d
+}
+
+local fn wire_pack_flags_win(flags: U8, win: U16) -> U32 {
+    returns(fw => fw <= 0x00FF_FFFFu32)
+    let w = u32_from_u16(win);
+    let f = u32_from_u8(flags);
+    prove w <= 65535u32 && f <= 255u32;
+    let res = (w << 8u32) | f;
+    if res > 0x00FF_FFFFu32 {
+        return 0x00FF_FFFFu32;
+    }
+    res
+}
+
+// Build and transmit one Ethernet + IPv4 + TCP frame using `payload_len` bytes already
+// written at `WIRE_TX_FRAME[54 .. 54 + payload_len)`.
+local fn wire_tx_tcp_frame(
+    dst_ip_be: U32,
+    ports_sd: U32,
+    seq: U32,
+    ack: U32,
+    flags_win: U32,
+    payload_len: U32
+) -> I64 {
+    requires payload_len <= WIRE_TCP_SEND_MAX
+    returns(r => r == 0i64 || r == 0i64 - EIO)
+    let tcp_len = TCP_MIN_HDR_LEN + payload_len;
+    let ip_total_len = IPV4_MIN_HDR_LEN + tcp_len;
+    let raw_eth_len = ETH_HDR_LEN + ip_total_len;
+    let tx_len = cm_eth_frame_min_pad(raw_eth_len);
+    if tx_len > WIRE_TX_CAP {
+        return 0i64 - EIO;
+    }
+
+    var pad_i = if raw_eth_len > tx_len { tx_len } else { raw_eth_len };
+    while pad_i < tx_len {
+        invariant pad_i <= tx_len && tx_len <= WIRE_TX_CAP
+        decreases tx_len - pad_i
+        wire_tx_put_u8(pad_i, 0u8);
+        pad_i = pad_i + 1u32;
+    }
+
+    let src_port = u16_from_u32_trunc((ports_sd >> 16u32) & 0xFFFFu32);
+    let dst_port = u16_from_u32_trunc(ports_sd & 0xFFFFu32);
+    let flags = u8_from_u32_trunc(flags_win & 0xFFu32);
+    let win = u16_from_u32_trunc((flags_win >> 8u32) & 0xFFFFu32);
+
+    wire_fill_eth_hdr(false, ETH_TYPE_IPV4);
+    wire_fill_ipv4_hdr(
+        dst_ip_be,
+        IP_PROTO_TCP,
+        u16_from_u32_trunc(ip_total_len),
+        u16_from_u32_trunc(seq & 0xFFFFu32)
+    );
+
+    // 20-byte TCP header at offsets 34..53
+    wire_tx_put_be16(34u32, src_port);
+    wire_tx_put_be16(36u32, dst_port);
+    wire_tx_put_be32(38u32, seq);
+    wire_tx_put_be32(42u32, ack);
+    wire_tx_put_u8(46u32, 0x50u8); // Data offset = 5 words (20 bytes)
+    wire_tx_put_u8(47u32, flags);
+    wire_tx_put_be16(48u32, win);
+    wire_tx_put_be16(50u32, 0u16); // Checksum placeholder
+    wire_tx_put_be16(52u32, 0u16); // Urgent pointer = 0
+
+    let p_src = (WIRE_LOCAL_IP_BE >> 16u32) + (WIRE_LOCAL_IP_BE & 0xFFFFu32);
+    let p_dst = (dst_ip_be >> 16u32) + (dst_ip_be & 0xFFFFu32);
+    let psum = p_src + p_dst + u32_from_u8(IP_PROTO_TCP) + tcp_len;
+    let tcp_csum = wire_rfc1071_csum(addr_of(WIRE_TX_FRAME) + 34usize, tcp_len, psum);
+    wire_tx_put_be16(50u32, tcp_csum);
+
+    let tx_rc = drv_virtio_net_tx_frame(addr_of(WIRE_TX_FRAME), tx_len);
+    if tx_rc < 0i64 {
+        return 0i64 - EIO;
+    }
+    0i64
+}
+
+local fn wire_sess_send_ack(sid: U32) -> I64 {
+    requires sid < WIRE_TCP_MAX_SESSIONS
+    returns(r => r == 0i64 || r == 0i64 - EIO)
+    let dst_ip = wire_sess_get(sid, WS_DST_IP);
+    let dst_port = u16_from_u32_trunc(wire_sess_get(sid, WS_DST_PORT));
+    let src_port = u16_from_u32_trunc(wire_sess_get(sid, WS_SRC_PORT));
+    let my_seq = wire_sess_get(sid, WS_MY_SEQ);
+    let peer_seq = wire_sess_get(sid, WS_PEER_SEQ);
+    let cur_cnt = wire_sess_get(sid, WS_RX_COUNT);
+    let cur_win = if cur_cnt >= WIRE_SESS_RX_CAP { 0u32 } else { WIRE_SESS_RX_CAP - cur_cnt };
+    if cur_win == 0u32 {
+        wire_sess_set(sid, WS_WIN_ZERO, 1u32);
+    } else {
+        wire_sess_set(sid, WS_WIN_ZERO, 0u32);
+    }
+    let ports_sd = wire_pack_ports(src_port, dst_port);
+    let fw = wire_pack_flags_win(TCP_FLAG_ACK, u16_from_u32_trunc(cur_win));
+    let rc = wire_tx_tcp_frame(dst_ip, ports_sd, my_seq, peer_seq, fw, 0u32);
+    if rc == 0i64 {
+        return 0i64;
+    }
+    0i64 - EIO
+}
+
+// Append up to `n` payload bytes from `WIRE_RX_FRAME[src_off..]` into session `sid`'s 512-byte RX ring.
+local fn wire_sess_rx_push(sid: U32, src_off: U32, n: U32) -> U32 {
+    requires sid < WIRE_TCP_MAX_SESSIONS
+    returns(pushed => pushed <= n)
+    returns(pushed => pushed <= WIRE_SESS_RX_CAP)
+    if src_off >= WIRE_RX_CAP {
+        return 0u32;
+    }
+    let rx_head = wire_sess_get(sid, WS_RX_HEAD) & WIRE_SESS_RX_MASK;
+    let rx_count = wire_sess_get(sid, WS_RX_COUNT);
+    if rx_count >= WIRE_SESS_RX_CAP {
+        return 0u32;
+    }
+    let free = WIRE_SESS_RX_CAP - rx_count;
+    let src_avail = WIRE_RX_CAP - src_off;
+    var take = if n > free { free } else { n };
+    if take > src_avail {
+        take = src_avail;
+    }
+    var i = 0u32;
+    while i < take {
+        invariant i <= take
+        invariant take <= n && take <= WIRE_SESS_RX_CAP && take <= src_avail
+        invariant sid < WIRE_TCP_MAX_SESSIONS
+        decreases take - i
+        let ro = src_off + i;
+        if ro < WIRE_RX_CAP {
+            let b = wire_rx_get_u8(ro);
+            let slot = (rx_head + rx_count + i) & WIRE_SESS_RX_MASK;
+            prove slot < WIRE_SESS_RX_CAP;
+            wire_sess_rx_set(sid, slot, b);
+        }
+        i = i + 1u32;
+    }
+    wire_sess_set(sid, WS_RX_HEAD, rx_head);
+    wire_sess_set(sid, WS_RX_COUNT, rx_count + take);
+    take
+}
+
+// Drain up to `max_len` buffered bytes from session `sid`'s 512-byte RX ring into `dst_ptr`.
+local fn wire_sess_rx_drain(sid: U32, dst_ptr: USize, max_len: U32) -> U32 {
+    requires sid < WIRE_TCP_MAX_SESSIONS
+    returns(drained => drained <= max_len)
+    returns(drained => drained <= WIRE_SESS_RX_CAP)
+    if dst_ptr == 0usize || max_len == 0u32 {
+        return 0u32;
+    }
+    let rx_head = wire_sess_get(sid, WS_RX_HEAD) & WIRE_SESS_RX_MASK;
+    let rx_count = wire_sess_get(sid, WS_RX_COUNT);
+    if rx_count == 0u32 {
+        return 0u32;
+    }
+    let capped_count = if rx_count > WIRE_SESS_RX_CAP { WIRE_SESS_RX_CAP } else { rx_count };
+    let take = if max_len > capped_count { capped_count } else { max_len };
+    var i = 0u32;
+    while i < take {
+        invariant i <= take
+        invariant take <= max_len && take <= capped_count && capped_count <= WIRE_SESS_RX_CAP
+        invariant sid < WIRE_TCP_MAX_SESSIONS
+        decreases take - i
+        let slot = (rx_head + i) & WIRE_SESS_RX_MASK;
+        prove slot < WIRE_SESS_RX_CAP;
+        let b = wire_sess_rx_get(sid, slot);
+        prove i < take && take <= WIRE_SESS_RX_CAP;
+        // SAFETY:
+        // Validity/Bounds: Caller supplies valid kernel dst_ptr of size >= max_len; i < take <= min(max_len, 512).
+        // Alignment: 1-byte U8 store handles any output buffer alignment.
+        // Aliasing: Exclusive destination write into caller's recv buffer (LOCK_RANK_NET_SOCK).
+        // Context: Kernel wire TCP recv drain context.
+        // Proof: i < take <= WIRE_SESS_RX_CAP (512) proved above.
+        unsafe { raw_write::<U8>(dst_ptr + usize_from_u32(i), b); }
+        i = i + 1u32;
+    }
+    let new_head = (rx_head + take) & WIRE_SESS_RX_MASK;
+    let new_count = capped_count - take;
+    wire_sess_set(sid, WS_RX_HEAD, new_head);
+    wire_sess_set(sid, WS_RX_COUNT, new_count);
+    take
+}
+
+// Zero all 4 stateful wire TCP session slots and their 512-byte RX staging rings.
+pub fn net_wire_sessions_init() -> Unit {
+    var sid = 0u32;
+    while sid < WIRE_TCP_MAX_SESSIONS {
+        invariant sid <= WIRE_TCP_MAX_SESSIONS
+        decreases WIRE_TCP_MAX_SESSIONS - sid
+        wire_sess_zero_slot(sid);
+        sid = sid + 1u32;
+    }
+}
+
+// Establish a stateful RFC 9293 outbound TCP connection over live VirtIO-Net and return session ID 0..3.
+pub fn net_wire_tcp_connect(dst_ip_be: U32, dst_port: U16) -> I64 {
+    returns(r => r >= -4095i64 && r < 4i64)
+    if !drv_virtio_net_is_ready() {
+        return 0i64 - ENODEV;
+    }
+    if dst_port == 0u16 {
+        return 0i64 - EINVAL;
+    }
+
+    var slot = WIRE_TCP_MAX_SESSIONS;
+    var s = 0u32;
+    while s < WIRE_TCP_MAX_SESSIONS {
+        invariant s <= WIRE_TCP_MAX_SESSIONS && slot <= WIRE_TCP_MAX_SESSIONS
+        decreases WIRE_TCP_MAX_SESSIONS - s
+        if wire_sess_get(s, WS_ACTIVE) == 0u32 {
+            slot = s;
+            break;
+        }
+        s = s + 1u32;
+    }
+    if slot >= WIRE_TCP_MAX_SESSIONS {
+        return 0i64 - ENOMEM;
+    }
+
+    let arp_rc = wire_ensure_arp(dst_ip_be);
+    if arp_rc == 0i64 - ENODEV { return 0i64 - ENODEV; }
+    if arp_rc == 0i64 - ETIMEDOUT { return 0i64 - ETIMEDOUT; }
+    if arp_rc != 0i64 { return 0i64 - EIO; }
+
+    let bump = wire_alloc_port_bump();
+    let src_port_u32 = WIRE_TCP_EPHEM_BASE + bump;
+    let src_port = u16_from_u32_trunc(src_port_u32);
+    let init_seq = WIRE_TCP_INIT_SEQ + ((bump + 1u32) << 16u32);
+    let ports_sd = wire_pack_ports(src_port, dst_port);
+    let syn_fw = wire_pack_flags_win(TCP_FLAG_SYN, u16_from_u32_trunc(WIRE_SESS_RX_CAP));
+
+    let syn_rc = wire_tx_tcp_frame(dst_ip_be, ports_sd, init_seq, 0u32, syn_fw, 0u32);
+    if syn_rc != 0i64 {
+        return 0i64 - EIO;
+    }
+
+    let rx_va = addr_of_mut(WIRE_RX_FRAME);
+    var established = false;
+    var refused = false;
+    var peer_seq = 0u32;
+    var syn_polls = 0u32;
+    while syn_polls < WIRE_POLL_LIMIT {
+        invariant syn_polls <= WIRE_POLL_LIMIT
+        decreases WIRE_POLL_LIMIT - syn_polls
+        if syn_polls == 250000u32 {
+            let _ = wire_tx_tcp_frame(dst_ip_be, ports_sd, init_seq, 0u32, syn_fw, 0u32);
+        }
+        let rx_rc = drv_virtio_net_rx_poll(rx_va, VIRTIO_ETH_MAX_FRAME);
+        if rx_rc >= 54i64 && rx_rc <= 1514i64 {
+            let rlen = u32_from_u64_trunc(u64_from_i64_bits(rx_rc));
+            if rlen >= 54u32 && rlen <= VIRTIO_ETH_MAX_FRAME {
+                let ethertype = wire_rx_get_be16(12u32);
+                if ethertype == ETH_TYPE_IPV4 {
+                    let ver_ihl = wire_rx_get_u8(14u32);
+                    let ip_total = u32_from_u16(wire_rx_get_be16(16u32));
+                    let ip_proto = wire_rx_get_u8(23u32);
+                    let src_ip = wire_rx_get_be32(26u32);
+                    let ip_avail = rlen - ETH_HDR_LEN;
+                    if ip_proto == IP_PROTO_TCP && src_ip == dst_ip_be && cm_ipv4_hdr_valid(ver_ihl, ip_total, ip_avail) {
+                        let ihl_bytes = (u32_from_u8(ver_ihl) - 0x40u32) * 4u32;
+                        if ihl_bytes >= IPV4_MIN_HDR_LEN && ihl_bytes <= 60u32 && ip_total >= ihl_bytes + TCP_MIN_HDR_LEN {
+                            let tcp_off = ETH_HDR_LEN + ihl_bytes;
+                            if tcp_off + TCP_MIN_HDR_LEN <= rlen && tcp_off + TCP_MIN_HDR_LEN <= WIRE_RX_CAP {
+                                let sport = wire_rx_get_be16(tcp_off);
+                                let dport = wire_rx_get_be16(tcp_off + 2u32);
+                                let seg_seq = wire_rx_get_be32(tcp_off + 4u32);
+                                let seg_ack = wire_rx_get_be32(tcp_off + 8u32);
+                                let tflags = wire_rx_get_u8(tcp_off + 13u32);
+                                let syn_ack_mask = TCP_FLAG_SYN | TCP_FLAG_ACK;
+                                if sport == dst_port && dport == src_port {
+                                    if (tflags & TCP_FLAG_RST) != 0u8 {
+                                        refused = true;
+                                        break;
+                                    }
+                                    if (tflags & syn_ack_mask) == syn_ack_mask && cm_tcp_seq_ack_valid(init_seq, seg_ack, 1u32) {
+                                        peer_seq = seg_seq + 1u32;
+                                        established = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        syn_polls = syn_polls + 1u32;
+    }
+
+    if refused {
+        return 0i64 - ECONNREFUSED;
+    }
+    if !established {
+        return 0i64 - ETIMEDOUT;
+    }
+
+    let my_seq = init_seq + 1u32;
+    let ack_fw = wire_pack_flags_win(TCP_FLAG_ACK, u16_from_u32_trunc(WIRE_SESS_RX_CAP));
+    let ack_rc = wire_tx_tcp_frame(dst_ip_be, ports_sd, my_seq, peer_seq, ack_fw, 0u32);
+    if ack_rc != 0i64 {
+        return 0i64 - EIO;
+    }
+
+    wire_sess_zero_slot(slot);
+    wire_sess_set(slot, WS_ACTIVE, 1u32);
+    wire_sess_set(slot, WS_DST_IP, dst_ip_be);
+    wire_sess_set(slot, WS_DST_PORT, u32_from_u16(dst_port));
+    wire_sess_set(slot, WS_SRC_PORT, u32_from_u16(src_port));
+    wire_sess_set(slot, WS_MY_SEQ, my_seq);
+    wire_sess_set(slot, WS_PEER_SEQ, peer_seq);
+
+    let ret = i64_from_u64_bits(u64_from_u32(slot));
+    if ret < 0i64 || ret >= 4i64 {
+        return 0i64 - EIO;
+    }
+    ret
+}
+
+// Transmit up to 200 payload bytes on an established wire TCP session as a PSH|ACK segment.
+pub fn net_wire_tcp_send(sess_id: U32, src_ptr: USize, len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 256i64)
+    if !drv_virtio_net_is_ready() {
+        return 0i64 - ENODEV;
+    }
+    if sess_id >= WIRE_TCP_MAX_SESSIONS {
+        return 0i64 - EINVAL;
+    }
+    if wire_sess_get(sess_id, WS_ACTIVE) == 0u32 {
+        return 0i64 - ENOTCONN;
+    }
+    if len == 0u32 {
+        return 0i64;
+    }
+    if src_ptr == 0usize {
+        return 0i64 - EFAULT;
+    }
+
+    let dst_ip_be = wire_sess_get(sess_id, WS_DST_IP);
+    let arp_rc = wire_ensure_arp(dst_ip_be);
+    if arp_rc == 0i64 - ENODEV { return 0i64 - ENODEV; }
+    if arp_rc == 0i64 - ETIMEDOUT { return 0i64 - ETIMEDOUT; }
+    if arp_rc != 0i64 { return 0i64 - EIO; }
+
+    let chunk_len = if len > WIRE_TCP_SEND_MAX { WIRE_TCP_SEND_MAX } else { len };
+    var i = 0u32;
+    while i < chunk_len {
+        invariant i <= chunk_len && chunk_len <= WIRE_TCP_SEND_MAX
+        decreases chunk_len - i
+        prove i < chunk_len && 54u32 + i < WIRE_TX_CAP;
+        // SAFETY:
+        // Validity/Bounds: Caller supplies valid kernel src_ptr of size >= len; i < chunk_len <= min(len, 200) and 54 + i < 256.
+        // Alignment: 1-byte U8 load handles any source buffer alignment.
+        // Aliasing: Immutable caller payload buffer read into serialized Layer 70 WIRE_TX_FRAME (LOCK_RANK_NET_SOCK).
+        // Context: Kernel wire TCP send context.
+        // Proof: i < chunk_len <= 200 and 54 + i < WIRE_TX_CAP (256) proved above.
+        let b = unsafe { raw_read::<U8>(src_ptr + usize_from_u32(i)) };
+        wire_tx_put_u8(54u32 + i, b);
+        i = i + 1u32;
+    }
+
+    let dst_port = u16_from_u32_trunc(wire_sess_get(sess_id, WS_DST_PORT));
+    let src_port = u16_from_u32_trunc(wire_sess_get(sess_id, WS_SRC_PORT));
+    let my_seq = wire_sess_get(sess_id, WS_MY_SEQ);
+    let peer_seq = wire_sess_get(sess_id, WS_PEER_SEQ);
+    let cur_cnt = wire_sess_get(sess_id, WS_RX_COUNT);
+    let cur_win = if cur_cnt >= WIRE_SESS_RX_CAP { 0u32 } else { WIRE_SESS_RX_CAP - cur_cnt };
+
+    let ports_sd = wire_pack_ports(src_port, dst_port);
+    let fw = wire_pack_flags_win(TCP_FLAG_PSH | TCP_FLAG_ACK, u16_from_u32_trunc(cur_win));
+    let tx_rc = wire_tx_tcp_frame(dst_ip_be, ports_sd, my_seq, peer_seq, fw, chunk_len);
+    if tx_rc != 0i64 {
+        return 0i64 - EIO;
+    }
+
+    wire_sess_set(sess_id, WS_MY_SEQ, my_seq + chunk_len);
+    let ret = i64_from_u64_bits(u64_from_u32(chunk_len));
+    if ret < 0i64 || ret > 256i64 {
+        return 0i64 - EIO;
+    }
+    ret
+}
+
+// Receive up to `min(max_len, 512)` bytes on an established wire TCP session, draining any
+// buffered RX ring bytes first and returning 0 cleanly on peer FIN/EOF once drained.
+pub fn net_wire_tcp_recv(sess_id: U32, dst_ptr: USize, max_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 512i64)
+    if !drv_virtio_net_is_ready() {
+        return 0i64 - ENODEV;
+    }
+    if sess_id >= WIRE_TCP_MAX_SESSIONS {
+        return 0i64 - EINVAL;
+    }
+    if wire_sess_get(sess_id, WS_ACTIVE) == 0u32 {
+        return 0i64 - ENOTCONN;
+    }
+    if dst_ptr == 0usize {
+        return 0i64 - EFAULT;
+    }
+    if max_len == 0u32 {
+        return 0i64 - EINVAL;
+    }
+
+    let want = if max_len > WIRE_SESS_RX_CAP { WIRE_SESS_RX_CAP } else { max_len };
+
+    // Fast path: drain already-buffered bytes before touching the NIC
+    if wire_sess_get(sess_id, WS_RX_COUNT) > 0u32 {
+        let copied = wire_sess_rx_drain(sess_id, dst_ptr, want);
+        if wire_sess_get(sess_id, WS_WIN_ZERO) != 0u32 && wire_sess_get(sess_id, WS_RX_COUNT) < WIRE_SESS_RX_CAP && wire_sess_get(sess_id, WS_FIN_SEEN) == 0u32 {
+            let _ = wire_sess_send_ack(sess_id);
+        }
+        let ret = i64_from_u64_bits(u64_from_u32(copied));
+        if ret < 0i64 || ret > 512i64 {
+            return 0i64 - EIO;
+        }
+        return ret;
+    }
+
+    if wire_sess_get(sess_id, WS_FIN_SEEN) != 0u32 {
+        return 0i64;
+    }
+
+    let dst_ip_be = wire_sess_get(sess_id, WS_DST_IP);
+    let _ = wire_ensure_arp(dst_ip_be);
+
+    if wire_sess_get(sess_id, WS_WIN_ZERO) != 0u32 {
+        let _ = wire_sess_send_ack(sess_id);
+    }
+
+    let dst_port = u16_from_u32_trunc(wire_sess_get(sess_id, WS_DST_PORT));
+    let src_port = u16_from_u32_trunc(wire_sess_get(sess_id, WS_SRC_PORT));
+    let rx_va = addr_of_mut(WIRE_RX_FRAME);
+
+    var got_any = false;
+    var idle = 0u32;
+    var polls = 0u32;
+    while polls < WIRE_POLL_LIMIT {
+        invariant polls <= WIRE_POLL_LIMIT && sess_id < WIRE_TCP_MAX_SESSIONS
+        decreases WIRE_POLL_LIMIT - polls
+        let rx_rc = drv_virtio_net_rx_poll(rx_va, VIRTIO_ETH_MAX_FRAME);
+        if rx_rc < 54i64 || rx_rc > 1514i64 {
+            if got_any {
+                idle = idle + 1u32;
+                if idle >= WIRE_TCP_IDLE_LIMIT {
+                    break;
+                }
+            }
+            polls = polls + 1u32;
+            continue;
+        }
+
+        let rlen = u32_from_u64_trunc(u64_from_i64_bits(rx_rc));
+        if rlen >= 54u32 && rlen <= VIRTIO_ETH_MAX_FRAME {
+            let ethertype = wire_rx_get_be16(12u32);
+            if ethertype == ETH_TYPE_IPV4 {
+                let ver_ihl = wire_rx_get_u8(14u32);
+                let ip_total = u32_from_u16(wire_rx_get_be16(16u32));
+                let ip_proto = wire_rx_get_u8(23u32);
+                let src_ip = wire_rx_get_be32(26u32);
+                let ip_avail = rlen - ETH_HDR_LEN;
+                if ip_proto == IP_PROTO_TCP && src_ip == dst_ip_be && cm_ipv4_hdr_valid(ver_ihl, ip_total, ip_avail) {
+                    let ihl_bytes = (u32_from_u8(ver_ihl) - 0x40u32) * 4u32;
+                    if ihl_bytes >= IPV4_MIN_HDR_LEN && ihl_bytes <= 60u32 && ip_total >= ihl_bytes + TCP_MIN_HDR_LEN {
+                        let tcp_off = ETH_HDR_LEN + ihl_bytes;
+                        let tcp_seg_len = ip_total - ihl_bytes;
+                        if tcp_off + TCP_MIN_HDR_LEN <= rlen && tcp_off + TCP_MIN_HDR_LEN <= WIRE_RX_CAP {
+                            let sport = wire_rx_get_be16(tcp_off);
+                            let dport = wire_rx_get_be16(tcp_off + 2u32);
+                            if sport == dst_port && dport == src_port {
+                                let seg_seq = wire_rx_get_be32(tcp_off + 4u32);
+                                let doff_byte = wire_rx_get_u8(tcp_off + 12u32);
+                                let tflags = wire_rx_get_u8(tcp_off + 13u32);
+                                let tcp_hlen = cm_tcp_hdr_len(doff_byte, tcp_seg_len);
+                                if (tflags & TCP_FLAG_RST) != 0u8 {
+                                    wire_sess_set(sess_id, WS_FIN_SEEN, 1u32);
+                                    break;
+                                }
+                                if tcp_hlen >= TCP_MIN_HDR_LEN && tcp_hlen <= tcp_seg_len {
+                                    let data_off = tcp_off + tcp_hlen;
+                                    let data_len = tcp_seg_len - tcp_hlen;
+                                    var peer_seq = wire_sess_get(sess_id, WS_PEER_SEQ);
+                                    let in_order = seg_seq == peer_seq;
+                                    var need_ack = false;
+                                    var all_accepted = true;
+                                    if data_len > 0u32 && data_off <= rlen && data_len <= rlen - data_off && data_off <= WIRE_RX_CAP && data_len <= WIRE_RX_CAP - data_off {
+                                        if in_order {
+                                            let pushed = wire_sess_rx_push(sess_id, data_off, data_len);
+                                            peer_seq = peer_seq + pushed;
+                                            wire_sess_set(sess_id, WS_PEER_SEQ, peer_seq);
+                                            if pushed > 0u32 {
+                                                got_any = true;
+                                                idle = 0u32;
+                                            }
+                                            if pushed < data_len {
+                                                all_accepted = false;
+                                            }
+                                        }
+                                        need_ack = true;
+                                    }
+                                    if (tflags & TCP_FLAG_FIN) != 0u8 && in_order && all_accepted {
+                                        peer_seq = peer_seq + 1u32;
+                                        wire_sess_set(sess_id, WS_PEER_SEQ, peer_seq);
+                                        wire_sess_set(sess_id, WS_FIN_SEEN, 1u32);
+                                        let _ = wire_sess_send_ack(sess_id);
+                                        break;
+                                    }
+                                    if need_ack {
+                                        let _ = wire_sess_send_ack(sess_id);
+                                        let cur_cnt = wire_sess_get(sess_id, WS_RX_COUNT);
+                                        if cur_cnt >= want || cur_cnt >= WIRE_SESS_RX_CAP {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        polls = polls + 1u32;
+    }
+
+    if wire_sess_get(sess_id, WS_RX_COUNT) > 0u32 {
+        let copied = wire_sess_rx_drain(sess_id, dst_ptr, want);
+        if wire_sess_get(sess_id, WS_WIN_ZERO) != 0u32 && wire_sess_get(sess_id, WS_RX_COUNT) < WIRE_SESS_RX_CAP && wire_sess_get(sess_id, WS_FIN_SEEN) == 0u32 {
+            let _ = wire_sess_send_ack(sess_id);
+        }
+        let ret = i64_from_u64_bits(u64_from_u32(copied));
+        if ret < 0i64 || ret > 512i64 {
+            return 0i64 - EIO;
+        }
+        return ret;
+    }
+
+    if wire_sess_get(sess_id, WS_FIN_SEEN) != 0u32 {
+        return 0i64;
+    }
+    0i64 - EAGAIN
+}
+
+// Gracefully close a wire TCP session (sending FIN|ACK if active) and zero its slot and RX ring.
+pub fn net_wire_tcp_close(sess_id: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    if sess_id >= WIRE_TCP_MAX_SESSIONS {
+        return 0i64 - EINVAL;
+    }
+    if wire_sess_get(sess_id, WS_ACTIVE) != 0u32 {
+        if drv_virtio_net_is_ready() {
+            let dst_ip_be = wire_sess_get(sess_id, WS_DST_IP);
+            let _ = wire_ensure_arp(dst_ip_be);
+            let dst_port = u16_from_u32_trunc(wire_sess_get(sess_id, WS_DST_PORT));
+            let src_port = u16_from_u32_trunc(wire_sess_get(sess_id, WS_SRC_PORT));
+            let my_seq = wire_sess_get(sess_id, WS_MY_SEQ);
+            let peer_seq = wire_sess_get(sess_id, WS_PEER_SEQ);
+            let ports_sd = wire_pack_ports(src_port, dst_port);
+            let fw = wire_pack_flags_win(TCP_FLAG_FIN | TCP_FLAG_ACK, u16_from_u32_trunc(WIRE_SESS_RX_CAP));
+            let _ = wire_tx_tcp_frame(dst_ip_be, ports_sd, my_seq, peer_seq, fw, 0u32);
+        }
+        wire_sess_zero_slot(sess_id);
+    }
+    0i64
+}

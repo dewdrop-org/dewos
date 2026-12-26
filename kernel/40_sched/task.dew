@@ -6,8 +6,10 @@
 // Zone 2: Audited unsafe static task table shell (0 assume, --prove-strict verified).
 
 pub const TASK_MAX_SLOTS: U32 = 64u32
+pub const TASK_PROC_CTX_SLOTS: U32 = 4u32
 local const TASK_WORDS: U32 = 8u32
 local const TASK_EXTRA_WORDS: U32 = 2u32
+local const TASK_FRAME_MAX_WORDS: U32 = 40u32
 // Per-task 8-word (64-byte) record in TASK_TABLE:
 //   0: pid (U64, 0 = unused slot)
 //   1: state (TASK_STATE_*)
@@ -27,6 +29,21 @@ static mut TASK_TABLE: [U64; 512] = zeroed // 64 * 8 U64s = 4096 bytes
 static mut TASK_EXTRA: [U64; 128] = zeroed // 64 * 2 U64s = 1024 bytes
 static mut TASK_CURRENT_SLOT: U32 = zeroed
 static mut TASK_NEXT_PID: U32 = zeroed
+
+// Per-process live user syscall frame, saved return value, wait context, and brk state
+// for up to TASK_PROC_CTX_SLOTS (4) concurrent Ring-3/U-mode/EL0 processes (~1.5 KiB total).
+#align(64)
+static mut TASK_USER_FRAMES: [U64; 160] = zeroed // 4 * 40 U64s
+#align(16)
+static mut TASK_HAS_USER_CTX: [U32; 4] = zeroed
+#align(16)
+static mut TASK_SAVED_RET: [I64; 4] = zeroed
+#align(16)
+static mut TASK_WAIT_PID: [I64; 4] = zeroed // 0 = not waiting, -1 = any child, >= 2 = specific PID
+#align(16)
+static mut TASK_WAIT_STATUS_UPTR: [U64; 4] = zeroed
+#align(16)
+static mut TASK_BRK_SAVED: [U64; 12] = zeroed // 4 * 3 U64s: [base, cur, limit]
 
 local fn task_read_word(slot: U32, field: U32) -> U64 {
     requires slot < TASK_MAX_SLOTS && field < TASK_WORDS
@@ -147,6 +164,7 @@ pub fn task_init() -> Unit {
         raw_write::<U32>(addr_of_mut(TASK_CURRENT_SLOT), 0u32);
         raw_write::<U32>(addr_of_mut(TASK_NEXT_PID), 2u32);
     }
+    task_ctx_reset_all();
     arch_irq_restore(irq);
 }
 
@@ -336,6 +354,8 @@ pub fn task_reap(slot: U32) -> I64 {
         }
         task_extra_write(slot, 0u32, 0u64);
         task_extra_write(slot, 1u32, 0u64);
+        task_ctx_clear(slot);
+        task_ctx_save_brk(slot, 0u64, 0u64, 0u64);
     }
     arch_irq_restore(irq2);
     0i64
@@ -744,4 +764,417 @@ pub fn task_close_fd(slot: U32, fd: U32) -> I64 {
     task_write_word(slot, 6u32, cm_fd_word_clear(bm, fd));
     arch_irq_restore(irq);
     0i64
+}
+
+// ---------------------------------------------------------------------------
+// Per-process live user syscall frame, saved return, wait, and brk context
+// ---------------------------------------------------------------------------
+
+local fn task_ctx_has_locked(slot: U32) -> Bool {
+    requires slot < TASK_PROC_CTX_SLOTS
+    prove slot < TASK_PROC_CTX_SLOTS;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 == TASK_HAS_USER_CTX.len; byte offset slot * 4 < 16.
+    // Alignment: 4-byte aligned U32 in #align(16) static array.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Non-sleeping task context operation with IRQs disabled.
+    // Proof: Precondition slot < TASK_PROC_CTX_SLOTS (4).
+    let v = unsafe { raw_read::<U32>(addr_of(TASK_HAS_USER_CTX) + usize_from_u32(slot * 4u32)) };
+    v != 0u32
+}
+
+// Zero all per-process saved user syscall frames, wait contexts, and saved brk records.
+pub fn task_ctx_reset_all() -> Unit {
+    let irq = arch_irq_save();
+    var i = 0u32;
+    while i < 160u32 {
+        invariant i <= 160u32
+        decreases 160u32 - i
+        prove i < 160u32;
+        // SAFETY:
+        // Validity/Bounds: i < 160 == TASK_USER_FRAMES.len; byte offset i * 8 < 1280.
+        // Alignment: 8-byte aligned U64 in #align(64) static array.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+        // Context: Non-sleeping boot/reset initialization with IRQs disabled.
+        // Proof: Loop guard guarantees i < 160.
+        unsafe { raw_write::<U64>(addr_of_mut(TASK_USER_FRAMES) + usize_from_u32(i * 8u32), 0u64); }
+        i = i + 1u32;
+    }
+    var s = 0u32;
+    while s < TASK_PROC_CTX_SLOTS {
+        invariant s <= TASK_PROC_CTX_SLOTS
+        decreases TASK_PROC_CTX_SLOTS - s
+        prove s < TASK_PROC_CTX_SLOTS;
+        // SAFETY:
+        // Validity/Bounds: s < 4 == len of TASK_HAS_USER_CTX, TASK_SAVED_RET, TASK_WAIT_PID, TASK_WAIT_STATUS_UPTR.
+        // Alignment: 4-byte aligned U32 and 8-byte aligned I64/U64 in #align(16) static arrays.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+        // Context: Non-sleeping boot/reset initialization with IRQs disabled.
+        // Proof: Loop guard guarantees s < TASK_PROC_CTX_SLOTS (4).
+        unsafe {
+            raw_write::<U32>(addr_of_mut(TASK_HAS_USER_CTX) + usize_from_u32(s * 4u32), 0u32);
+            raw_write::<I64>(addr_of_mut(TASK_SAVED_RET) + usize_from_u32(s * 8u32), 0i64);
+            raw_write::<I64>(addr_of_mut(TASK_WAIT_PID) + usize_from_u32(s * 8u32), 0i64);
+            raw_write::<U64>(addr_of_mut(TASK_WAIT_STATUS_UPTR) + usize_from_u32(s * 8u32), 0u64);
+        }
+        s = s + 1u32;
+    }
+    var b = 0u32;
+    while b < 12u32 {
+        invariant b <= 12u32
+        decreases 12u32 - b
+        prove b < 12u32;
+        // SAFETY:
+        // Validity/Bounds: b < 12 == TASK_BRK_SAVED.len; byte offset b * 8 < 96.
+        // Alignment: 8-byte aligned U64 in #align(16) static array.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+        // Context: Non-sleeping boot/reset initialization with IRQs disabled.
+        // Proof: Loop guard guarantees b < 12.
+        unsafe { raw_write::<U64>(addr_of_mut(TASK_BRK_SAVED) + usize_from_u32(b * 8u32), 0u64); }
+        b = b + 1u32;
+    }
+    arch_irq_restore(irq);
+}
+
+// Return true iff `slot < TASK_PROC_CTX_SLOTS` and a live user syscall context is saved for `slot`.
+pub fn task_ctx_has(slot: U32) -> Bool {
+    returns(has => !has || slot < TASK_PROC_CTX_SLOTS)
+    if slot >= TASK_PROC_CTX_SLOTS { return false; }
+    let irq = arch_irq_save();
+    let has = task_ctx_has_locked(slot);
+    arch_irq_restore(irq);
+    has
+}
+
+// Clear saved user syscall context presence, wait state, and saved return value for `slot`.
+pub fn task_ctx_clear(slot: U32) -> Unit {
+    if slot >= TASK_PROC_CTX_SLOTS { return; }
+    let irq = arch_irq_save();
+    prove slot < TASK_PROC_CTX_SLOTS;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 == len of TASK_HAS_USER_CTX, TASK_SAVED_RET, TASK_WAIT_PID, TASK_WAIT_STATUS_UPTR.
+    // Alignment: 4-byte aligned U32 and 8-byte aligned I64/U64 in #align(16) static arrays.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Non-sleeping task lifecycle cleanup with IRQs disabled.
+    // Proof: Guard `slot >= TASK_PROC_CTX_SLOTS` ensures slot < 4.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(TASK_HAS_USER_CTX) + usize_from_u32(slot * 4u32), 0u32);
+        raw_write::<I64>(addr_of_mut(TASK_SAVED_RET) + usize_from_u32(slot * 8u32), 0i64);
+        raw_write::<I64>(addr_of_mut(TASK_WAIT_PID) + usize_from_u32(slot * 8u32), 0i64);
+        raw_write::<U64>(addr_of_mut(TASK_WAIT_STATUS_UPTR) + usize_from_u32(slot * 8u32), 0u64);
+    }
+    arch_irq_restore(irq);
+}
+
+// Snapshot the active hardware syscall register frame into `TASK_USER_FRAMES[slot]`
+// with saved syscall return value `ret_val`. Returns 0 on success or -EINVAL.
+pub fn task_ctx_save_frame(slot: U32, ret_val: I64) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if slot >= TASK_PROC_CTX_SLOTS { return 0i64 - EINVAL; }
+    let fptr = arch_syscall_frame_ptr();
+    let fptr_mis = fptr & 7usize;
+    if fptr == 0usize || fptr_mis != 0usize { return 0i64 - EINVAL; }
+    let nwords = arch_syscall_frame_words();
+    if nwords == 0u32 || nwords > TASK_FRAME_MAX_WORDS { return 0i64 - EINVAL; }
+    let frame_bytes = u64_from_u32(nwords * 8u32);
+    if u64_from_usize(fptr) > U64_MAX_VAL - frame_bytes { return 0i64 - EINVAL; }
+
+    let irq = arch_irq_save();
+    let base_idx = slot * TASK_FRAME_MAX_WORDS;
+    var i = 0u32;
+    while i < nwords {
+        invariant i <= nwords && nwords <= TASK_FRAME_MAX_WORDS && base_idx <= 120u32 && fptr != 0usize && fptr_mis == 0usize
+        decreases nwords - i
+        let dst_idx = base_idx + i;
+        let off = usize_from_u32(i * 8u32);
+        prove dst_idx < 160u32 && fptr != 0usize && fptr_mis == 0usize;
+        // SAFETY:
+        // Validity/Bounds: fptr points to the active arch syscall frame of nwords U64s (i < nwords <= 40); dst_idx < 160 == TASK_USER_FRAMES.len.
+        // Alignment: fptr_mis == 0 proves 8-byte alignment for fptr + i * 8; TASK_USER_FRAMES is #align(64).
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK); live trap frame and static .bss buffer are disjoint.
+        // Context: Syscall dispatch context with IRQs disabled.
+        // Proof: base_idx <= 120 && i < nwords <= 40 => dst_idx < 160; non-null & 8-byte alignment proven above.
+        unsafe {
+            let w = raw_read::<U64>(fptr + off);
+            raw_write::<U64>(addr_of_mut(TASK_USER_FRAMES) + usize_from_u32(dst_idx * 8u32), w);
+        }
+        i = i + 1u32;
+    }
+    prove slot < TASK_PROC_CTX_SLOTS;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 == TASK_HAS_USER_CTX.len == TASK_SAVED_RET.len.
+    // Alignment: 4-byte aligned U32 and 8-byte aligned I64 in #align(16) static arrays.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Syscall dispatch context with IRQs disabled.
+    // Proof: Guard `slot >= TASK_PROC_CTX_SLOTS` guarantees slot < 4.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(TASK_HAS_USER_CTX) + usize_from_u32(slot * 4u32), 1u32);
+        raw_write::<I64>(addr_of_mut(TASK_SAVED_RET) + usize_from_u32(slot * 8u32), ret_val);
+    }
+    arch_irq_restore(irq);
+    0i64
+}
+
+// Capture the parent's active syscall register frame for a newly forked child in `child_slot`
+// with saved return value 0 so the child returns 0 from `fork()`/`clone()`.
+pub fn task_ctx_clone_frame_for_child(child_slot: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    let rc = task_ctx_save_frame(child_slot, 0i64);
+    if rc == 0i64 { return 0i64; }
+    0i64 - EINVAL
+}
+
+// Restore `TASK_USER_FRAMES[slot]` into the active hardware syscall register frame and return
+// the process's saved syscall return value (>= -4095), or -EINVAL/-EIO on error.
+pub fn task_ctx_load_frame(slot: U32) -> I64 {
+    returns(r => r >= -4095i64)
+    if slot >= TASK_PROC_CTX_SLOTS { return 0i64 - EINVAL; }
+    let fptr = arch_syscall_frame_ptr();
+    let fptr_mis = fptr & 7usize;
+    if fptr == 0usize || fptr_mis != 0usize { return 0i64 - EINVAL; }
+    let nwords = arch_syscall_frame_words();
+    if nwords == 0u32 || nwords > TASK_FRAME_MAX_WORDS { return 0i64 - EINVAL; }
+    let frame_bytes = u64_from_u32(nwords * 8u32);
+    if u64_from_usize(fptr) > U64_MAX_VAL - frame_bytes { return 0i64 - EINVAL; }
+
+    let irq = arch_irq_save();
+    if !task_ctx_has_locked(slot) {
+        arch_irq_restore(irq);
+        return 0i64 - EINVAL;
+    }
+    let base_idx = slot * TASK_FRAME_MAX_WORDS;
+    var i = 0u32;
+    while i < nwords {
+        invariant i <= nwords && nwords <= TASK_FRAME_MAX_WORDS && base_idx <= 120u32 && fptr != 0usize && fptr_mis == 0usize
+        decreases nwords - i
+        let src_idx = base_idx + i;
+        let off = usize_from_u32(i * 8u32);
+        prove src_idx < 160u32 && fptr != 0usize && fptr_mis == 0usize;
+        // SAFETY:
+        // Validity/Bounds: src_idx < 160 == TASK_USER_FRAMES.len; fptr points to active arch syscall frame of nwords U64s.
+        // Alignment: TASK_USER_FRAMES is #align(64); fptr_mis == 0 proves 8-byte alignment for fptr + i * 8.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK); static .bss buffer and live trap frame are disjoint.
+        // Context: Syscall dispatch context switch with IRQs disabled.
+        // Proof: base_idx <= 120 && i < nwords <= 40 => src_idx < 160; non-null & 8-byte alignment proven above.
+        unsafe {
+            let w = raw_read::<U64>(addr_of(TASK_USER_FRAMES) + usize_from_u32(src_idx * 8u32));
+            raw_write::<U64>(fptr + off, w);
+        }
+        i = i + 1u32;
+    }
+    prove slot < TASK_PROC_CTX_SLOTS;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 == TASK_SAVED_RET.len; byte offset slot * 8 < 32.
+    // Alignment: 8-byte aligned I64 in #align(16) static array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Syscall dispatch context switch with IRQs disabled.
+    // Proof: Guard `slot >= TASK_PROC_CTX_SLOTS` guarantees slot < 4.
+    let rv = unsafe { raw_read::<I64>(addr_of(TASK_SAVED_RET) + usize_from_u32(slot * 8u32)) };
+    arch_irq_restore(irq);
+    if rv < -4095i64 { return 0i64 - EIO; }
+    rv
+}
+
+// Record `wait4` target PID and user `wstatus` pointer for blocked parent `slot`.
+pub fn task_ctx_set_wait(slot: U32, target_pid: I64, status_uptr: U64) -> Unit {
+    if slot >= TASK_PROC_CTX_SLOTS { return; }
+    let irq = arch_irq_save();
+    prove slot < TASK_PROC_CTX_SLOTS;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 == TASK_WAIT_PID.len == TASK_WAIT_STATUS_UPTR.len.
+    // Alignment: 8-byte aligned I64 and U64 in #align(16) static arrays.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Non-sleeping wait4 context update with IRQs disabled.
+    // Proof: Guard `slot >= TASK_PROC_CTX_SLOTS` ensures slot < 4.
+    unsafe {
+        raw_write::<I64>(addr_of_mut(TASK_WAIT_PID) + usize_from_u32(slot * 8u32), target_pid);
+        raw_write::<U64>(addr_of_mut(TASK_WAIT_STATUS_UPTR) + usize_from_u32(slot * 8u32), status_uptr);
+    }
+    arch_irq_restore(irq);
+}
+
+// Read saved `wait4` target PID for `slot` (0 = not waiting, -1 = any child, >= 2 = specific PID).
+pub fn task_ctx_wait_pid(slot: U32) -> I64 {
+    returns(p => slot < TASK_PROC_CTX_SLOTS || p == 0i64)
+    if slot >= TASK_PROC_CTX_SLOTS { return 0i64; }
+    let irq = arch_irq_save();
+    prove slot < TASK_PROC_CTX_SLOTS;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 == TASK_WAIT_PID.len; byte offset slot * 8 < 32.
+    // Alignment: 8-byte aligned I64 in #align(16) static array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Non-sleeping wait4 query with IRQs disabled.
+    // Proof: Guard `slot >= TASK_PROC_CTX_SLOTS` ensures slot < 4.
+    let p = unsafe { raw_read::<I64>(addr_of(TASK_WAIT_PID) + usize_from_u32(slot * 8u32)) };
+    arch_irq_restore(irq);
+    p
+}
+
+// Read saved `wait4` user `wstatus` pointer for `slot` (0 if none or out-of-range).
+pub fn task_ctx_wait_status_uptr(slot: U32) -> U64 {
+    returns(u => slot < TASK_PROC_CTX_SLOTS || u == 0u64)
+    if slot >= TASK_PROC_CTX_SLOTS { return 0u64; }
+    let irq = arch_irq_save();
+    prove slot < TASK_PROC_CTX_SLOTS;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 == TASK_WAIT_STATUS_UPTR.len; byte offset slot * 8 < 32.
+    // Alignment: 8-byte aligned U64 in #align(16) static array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Non-sleeping wait4 query with IRQs disabled.
+    // Proof: Guard `slot >= TASK_PROC_CTX_SLOTS` ensures slot < 4.
+    let u = unsafe { raw_read::<U64>(addr_of(TASK_WAIT_STATUS_UPTR) + usize_from_u32(slot * 8u32)) };
+    arch_irq_restore(irq);
+    u
+}
+
+// Save per-process brk bounds `[base, cur, lim]` for `slot`.
+pub fn task_ctx_save_brk(slot: U32, base: U64, cur: U64, lim: U64) -> Unit {
+    if slot >= TASK_PROC_CTX_SLOTS { return; }
+    let irq = arch_irq_save();
+    let idx = slot * 3u32;
+    prove idx + 2u32 < 12u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 => idx in {0, 3, 6, 9}, so idx, idx+1, idx+2 < 12 == TASK_BRK_SAVED.len.
+    // Alignment: 8-byte aligned U64s in #align(16) static array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Non-sleeping brk context save with IRQs disabled.
+    // Proof: slot < 4 => slot * 3 + 2 <= 11 < 12.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(TASK_BRK_SAVED) + usize_from_u32(idx * 8u32), base);
+        raw_write::<U64>(addr_of_mut(TASK_BRK_SAVED) + usize_from_u32((idx + 1u32) * 8u32), cur);
+        raw_write::<U64>(addr_of_mut(TASK_BRK_SAVED) + usize_from_u32((idx + 2u32) * 8u32), lim);
+    }
+    arch_irq_restore(irq);
+}
+
+// Read saved per-process brk field (`0 = base`, `1 = cur`, `2 = limit`) for `slot`.
+pub fn task_ctx_get_brk(slot: U32, field: U32) -> U64 {
+    returns(v => (slot < TASK_PROC_CTX_SLOTS && field < 3u32) || v == 0u64)
+    if slot >= TASK_PROC_CTX_SLOTS || field >= 3u32 { return 0u64; }
+    let irq = arch_irq_save();
+    let idx = slot * 3u32 + field;
+    prove idx < 12u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 && field < 3 => idx < 12 == TASK_BRK_SAVED.len.
+    // Alignment: 8-byte aligned U64 in #align(16) static array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Non-sleeping brk context query with IRQs disabled.
+    // Proof: slot < 4 && field < 3 => slot * 3 + field <= 11 < 12.
+    let v = unsafe { raw_read::<U64>(addr_of(TASK_BRK_SAVED) + usize_from_u32(idx * 8u32)) };
+    arch_irq_restore(irq);
+    v
+}
+
+// Find a runnable child slot in `1..TASK_PROC_CTX_SLOTS` owned by `parent_pid` matching
+// `target_pid` (`-1` or `0` = any child, or specific child PID) that has a saved user context.
+// Returns matching slot index (`1..3`) or `-1`.
+pub fn task_ctx_find_runnable_child(parent_pid: U64, target_pid: I64) -> I64 {
+    returns(r => r >= -1i64 && r < 4i64)
+    if parent_pid == 0u64 || target_pid < -1i64 || target_pid >= 32768i64 {
+        return -1i64;
+    }
+    let irq = arch_irq_save();
+    var found_slot = TASK_PROC_CTX_SLOTS;
+    var slot = 1u32;
+    while slot < TASK_PROC_CTX_SLOTS {
+        invariant slot >= 1u32 && slot <= TASK_PROC_CTX_SLOTS && found_slot <= TASK_PROC_CTX_SLOTS
+        decreases TASK_PROC_CTX_SLOTS - slot
+        if found_slot == TASK_PROC_CTX_SLOTS {
+            let cpid = task_read_word(slot, 0u32);
+            let cppid = task_extra_read(slot, 0u32);
+            let st = u32_from_u64_trunc(task_read_word(slot, 1u32));
+            if cpid >= 2u64 && cppid == parent_pid && st == TASK_STATE_RUNNABLE && task_ctx_has_locked(slot) {
+                let matches = if target_pid == -1i64 || target_pid == 0i64 {
+                    true
+                } else {
+                    cpid == u64_from_i64_bits(target_pid)
+                };
+                if matches {
+                    found_slot = slot;
+                }
+            }
+        }
+        slot = slot + 1u32;
+    }
+    arch_irq_restore(irq);
+    if found_slot >= TASK_PROC_CTX_SLOTS { return -1i64; }
+    let r = i64_from_u64_bits(u64_from_u32(found_slot));
+    // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
+    if r < 1i64 { return -1i64; }
+    if r >= 4i64 { return -1i64; }
+    r
+}
+
+local fn task_ctx_slot_wrap(x: U32) -> U32 {
+    returns(s => s < TASK_PROC_CTX_SLOTS)
+    let m = x & 3u32;
+    if m == 0u32 { return 0u32; }
+    if m == 1u32 { return 1u32; }
+    if m == 2u32 { return 2u32; }
+    3u32
+}
+
+// Round-robin scan starting at `(cur_slot + 1) & 3` across `TASK_PROC_CTX_SLOTS` for the
+// next runnable process slot (`cand != cur_slot`) with an active PID and saved user context.
+// Returns candidate slot (`0..3`) or `-1`.
+pub fn task_ctx_find_next_runnable(cur_slot: U32) -> I64 {
+    returns(r => r >= -1i64 && r < 4i64)
+    let start = task_ctx_slot_wrap(task_ctx_slot_wrap(cur_slot) + 1u32);
+    let irq = arch_irq_save();
+    var found_slot = TASK_PROC_CTX_SLOTS;
+    var step = 0u32;
+    while step < TASK_PROC_CTX_SLOTS {
+        invariant step <= TASK_PROC_CTX_SLOTS && found_slot <= TASK_PROC_CTX_SLOTS
+        decreases TASK_PROC_CTX_SLOTS - step
+        let cand = task_ctx_slot_wrap(start + step);
+        if found_slot == TASK_PROC_CTX_SLOTS && cand != cur_slot {
+            let pid = task_read_word(cand, 0u32);
+            let st = u32_from_u64_trunc(task_read_word(cand, 1u32));
+            if pid >= 1u64 && st == TASK_STATE_RUNNABLE && task_ctx_has_locked(cand) {
+                found_slot = cand;
+            }
+        }
+        step = step + 1u32;
+    }
+    arch_irq_restore(irq);
+    if found_slot >= TASK_PROC_CTX_SLOTS { return -1i64; }
+    let r = i64_from_u64_bits(u64_from_u32(found_slot));
+    // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
+    if r < 0i64 { return -1i64; }
+    if r >= 4i64 { return -1i64; }
+    r
+}
+
+// Find the active parent slot (`0..3`) matching `slot`'s recorded `ppid` (`1..32767`), or `-1`.
+pub fn task_parent_slot(slot: U32) -> I64 {
+    returns(r => r >= -1i64 && r < 4i64)
+    if slot >= TASK_MAX_SLOTS { return -1i64; }
+    let irq = arch_irq_save();
+    let ppid = task_extra_read(slot, 0u32);
+    if ppid < 1u64 || ppid >= u64_from_u32(SCHED_PID_MAX) {
+        arch_irq_restore(irq);
+        return -1i64;
+    }
+    var found_slot = TASK_PROC_CTX_SLOTS;
+    var p = 0u32;
+    while p < TASK_PROC_CTX_SLOTS {
+        invariant p <= TASK_PROC_CTX_SLOTS && found_slot <= TASK_PROC_CTX_SLOTS
+        decreases TASK_PROC_CTX_SLOTS - p
+        if found_slot == TASK_PROC_CTX_SLOTS && task_read_word(p, 0u32) == ppid {
+            let st = u32_from_u64_trunc(task_read_word(p, 1u32));
+            if st != TASK_STATE_DEAD {
+                found_slot = p;
+            }
+        }
+        p = p + 1u32;
+    }
+    arch_irq_restore(irq);
+    if found_slot >= TASK_PROC_CTX_SLOTS { return -1i64; }
+    let r = i64_from_u64_bits(u64_from_u32(found_slot));
+    // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
+    if r < 0i64 { return -1i64; }
+    if r >= 4i64 { return -1i64; }
+    r
 }

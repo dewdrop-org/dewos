@@ -292,6 +292,16 @@ static int c_streq(const char *a, const char *b) {
     return a[i] == b[i];
 }
 
+static int c_contains(const char *hay, const char *needle) {
+    if (!needle[0]) return 1;
+    for (u64 i = 0; hay[i]; i++) {
+        u64 j = 0;
+        while (needle[j] && hay[i + j] == needle[j]) j++;
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
 static void puts_stdout(const char *s) {
     (void)syscall6(SYS_write, 1, (u64)s, c_strlen(s), 0, 0, 0);
 }
@@ -655,6 +665,64 @@ void init_main(u64 *sp) {
         c_zero(&ws, sizeof(ws));
         check(syscall6(SYS_ioctl, 1, TIOCGWINSZ, (u64)&ws, 0, 0, 0) == 0, 140);
         check(ws.ws_row == 24 && ws.ws_col == 80, 141);
+    }
+
+    /* 18. Real Userspace Wire TCP/HTTP over virtio-net */
+    {
+        static const char http_req[] = "GET / HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n";
+        i64 wfd = syscall6(SYS_socket, AF_INET, SOCK_STREAM, 0, 0, 0, 0);
+        check(wfd >= 3, 150);
+        struct sockaddr_in wsa;
+        init_sockaddr(&wsa, 18080, ipv4_be(10, 0, 2, 2));
+        check(syscall6(SYS_connect, (u64)wfd, (u64)&wsa, sizeof(wsa), 0, 0, 0) == 0, 151);
+        check(syscall6(SYS_write, (u64)wfd, (u64)http_req, 34, 0, 0, 0) == 34, 152);
+        char hbuf[256];
+        c_zero(hbuf, sizeof(hbuf));
+        u64 htot = 0;
+        while (htot < 255) {
+            i64 n = syscall6(SYS_read, (u64)wfd, (u64)(hbuf + htot), 255 - htot, 0, 0, 0);
+            if (n <= 0) break;
+            htot += (u64)n;
+        }
+        hbuf[htot] = '\0';
+        check(htot > 0 && c_contains(hbuf, "DewOS-Wire-TCP"), 153);
+        check(syscall6(SYS_close, (u64)wfd, 0, 0, 0, 0, 0) == 0, 154);
+        puts_stdout("init: user-wire-tcp=ok\n");
+    }
+
+    /* 19. Real Multi-Process fork() + Memory Isolation + Pipe IPC + sched_yield() + wait4() */
+    {
+        u32 fpfd[2] = { 0, 0 };
+        check(syscall6(SYS_pipe2, (u64)fpfd, 0, 0, 0, 0, 0) == 0, 155);
+        volatile u64 iso = 0x1111222233334444ULL;
+        i64 cpid = syscall6(SYS_clone, 0, 0, 0, 0, 0, 0);
+        check(cpid >= 0, 156);
+        if (cpid == 0) {
+            check(syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0) >= 2, 157);
+            check(syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0) == 1, 158);
+            iso = 0xAAAABBBBCCCCDDDDULL;
+            check(syscall6(SYS_write, fpfd[1], (u64)"fork-child", 10, 0, 0, 0) == 10, 159);
+            check(syscall6(SYS_close, fpfd[1], 0, 0, 0, 0, 0) == 0, 160);
+            check(syscall6(SYS_close, fpfd[0], 0, 0, 0, 0, 0) == 0, 161);
+            (void)syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+            (void)syscall6(SYS_exit_group, 42, 0, 0, 0, 0, 0);
+            for (;;) {}
+        } else {
+            check(cpid >= 2, 162);
+            check(syscall6(SYS_close, fpfd[1], 0, 0, 0, 0, 0) == 0, 163);
+            (void)syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+            u32 wst = 0;
+            check(syscall6(SYS_wait4, (u64)cpid, (u64)&wst, 0, 0, 0, 0) == cpid, 164);
+            check(wst == (42U << 8), 165);
+            check(iso == 0x1111222233334444ULL, 166);
+            char fbuf[16];
+            c_zero(fbuf, sizeof(fbuf));
+            check(syscall6(SYS_read, fpfd[0], (u64)fbuf, 10, 0, 0, 0) == 10 &&
+                  c_streq(fbuf, "fork-child"), 167);
+            check(syscall6(SYS_read, fpfd[0], (u64)fbuf, 10, 0, 0, 0) == 0, 168);
+            check(syscall6(SYS_close, fpfd[0], 0, 0, 0, 0, 0) == 0, 169);
+            puts_stdout("init: real-fork-cow=ok\n");
+        }
     }
 
     puts_stdout("init: ext2+fork+sockets+uio=ok\n");

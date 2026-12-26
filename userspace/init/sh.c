@@ -17,12 +17,17 @@ typedef long i64;
 #define SYS_write      1
 #define SYS_close      3
 #define SYS_fstat      5
+#define SYS_clone      56
+#define SYS_execve     59
+#define SYS_wait4      61
 #define SYS_getcwd     79
 #define SYS_chdir      80
 #define SYS_getdents64 217
 #define SYS_exit_group 231
 #define SYS_openat     257
 #define SYS_newfstatat 262
+#define SYS_dup3       292
+#define SYS_pipe2      293
 
 static inline i64 syscall4(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     i64 ret;
@@ -35,17 +40,36 @@ static inline i64 syscall4(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     );
     return ret;
 }
+
+static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    i64 ret;
+    register u64 r10 __asm__("r10") = a3;
+    register u64 r8  __asm__("r8")  = a4;
+    register u64 r9  __asm__("r9")  = a5;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
 #elif defined(__riscv)
 #define SYS_getcwd     17
+#define SYS_dup3       24
 #define SYS_chdir      49
 #define SYS_openat     56
 #define SYS_close      57
+#define SYS_pipe2      59
 #define SYS_getdents64 61
 #define SYS_read       63
 #define SYS_write      64
 #define SYS_newfstatat 79
 #define SYS_fstat      80
 #define SYS_exit_group 94
+#define SYS_clone      220
+#define SYS_execve     221
+#define SYS_wait4      260
 
 static inline i64 syscall4(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     register u64 x0 __asm__("a0") = a0;
@@ -61,17 +85,39 @@ static inline i64 syscall4(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     );
     return (i64)x0;
 }
+
+static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    register u64 x0 __asm__("a0") = a0;
+    register u64 x1 __asm__("a1") = a1;
+    register u64 x2 __asm__("a2") = a2;
+    register u64 x3 __asm__("a3") = a3;
+    register u64 x4 __asm__("a4") = a4;
+    register u64 x5 __asm__("a5") = a5;
+    register u64 x7 __asm__("a7") = nr;
+    __asm__ volatile(
+        "ecall"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x7)
+        : "memory"
+    );
+    return (i64)x0;
+}
 #elif defined(__aarch64__)
 #define SYS_getcwd     17
+#define SYS_dup3       24
 #define SYS_chdir      49
 #define SYS_openat     56
 #define SYS_close      57
+#define SYS_pipe2      59
 #define SYS_getdents64 61
 #define SYS_read       63
 #define SYS_write      64
 #define SYS_newfstatat 79
 #define SYS_fstat      80
 #define SYS_exit_group 94
+#define SYS_clone      220
+#define SYS_execve     221
+#define SYS_wait4      260
 
 static inline i64 syscall4(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
     register u64 x0 __asm__("x0") = a0;
@@ -83,6 +129,23 @@ static inline i64 syscall4(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3) {
         "svc #0"
         : "+r"(x0)
         : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
+        : "memory"
+    );
+    return (i64)x0;
+}
+
+static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    register u64 x0 __asm__("x0") = a0;
+    register u64 x1 __asm__("x1") = a1;
+    register u64 x2 __asm__("x2") = a2;
+    register u64 x3 __asm__("x3") = a3;
+    register u64 x4 __asm__("x4") = a4;
+    register u64 x5 __asm__("x5") = a5;
+    register u64 x8 __asm__("x8") = nr;
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
         : "memory"
     );
     return (i64)x0;
@@ -242,22 +305,112 @@ static void cmd_echo(const char *arg) {
     puts_out("\n");
 }
 
-static int dispatch_line(char *line) {
-    while (*line == ' ' || *line == '\t') line++;
-    u64 len = s_len(line);
-    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' ||
-                       line[len - 1] == ' ' || line[len - 1] == '\t')) {
-        line[--len] = '\0';
+static int run_pipeline(const char *cmd1_path, const char *cmd1_arg, const char *cmd2_path) {
+    u32 pfd[2] = { 0, 0 };
+    if (syscall4(SYS_pipe2, (u64)pfd, 0, 0, 0) != 0) {
+        return -1;
     }
-    if (len == 0) return 0;
 
-    char *cmd = line;
-    char *arg = line;
+    i64 pid1 = syscall6(SYS_clone, 0, 0, 0, 0, 0, 0);
+    if (pid1 < 0) {
+        (void)syscall4(SYS_close, pfd[0], 0, 0, 0);
+        (void)syscall4(SYS_close, pfd[1], 0, 0, 0);
+        return -1;
+    }
+    if (pid1 == 0) {
+        if (syscall4(SYS_dup3, pfd[1], 1, 0, 0) != 1) {
+            (void)syscall4(SYS_exit_group, 127, 0, 0, 0);
+            for (;;) {}
+        }
+        (void)syscall4(SYS_close, pfd[0], 0, 0, 0);
+        (void)syscall4(SYS_close, pfd[1], 0, 0, 0);
+        const char *argv1[3];
+        argv1[0] = cmd1_path;
+        if (cmd1_arg && cmd1_arg[0]) {
+            argv1[1] = cmd1_arg;
+            argv1[2] = 0;
+        } else {
+            argv1[1] = 0;
+            argv1[2] = 0;
+        }
+        (void)syscall4(SYS_execve, (u64)cmd1_path, (u64)argv1, 0, 0);
+        (void)syscall4(SYS_exit_group, 127, 0, 0, 0);
+        for (;;) {}
+    }
+
+    (void)syscall4(SYS_close, pfd[1], 0, 0, 0);
+    u32 st1 = 0xFFFFFFFFU;
+    i64 w1 = syscall4(SYS_wait4, (u64)pid1, (u64)&st1, 0, 0);
+
+    i64 pid2 = syscall6(SYS_clone, 0, 0, 0, 0, 0, 0);
+    if (pid2 < 0) {
+        (void)syscall4(SYS_close, pfd[0], 0, 0, 0);
+        return -1;
+    }
+    if (pid2 == 0) {
+        if (syscall4(SYS_dup3, pfd[0], 0, 0, 0) != 0) {
+            (void)syscall4(SYS_exit_group, 127, 0, 0, 0);
+            for (;;) {}
+        }
+        (void)syscall4(SYS_close, pfd[0], 0, 0, 0);
+        const char *argv2[2] = { cmd2_path, 0 };
+        (void)syscall4(SYS_execve, (u64)cmd2_path, (u64)argv2, 0, 0);
+        (void)syscall4(SYS_exit_group, 127, 0, 0, 0);
+        for (;;) {}
+    }
+
+    (void)syscall4(SYS_close, pfd[0], 0, 0, 0);
+    u32 st2 = 0xFFFFFFFFU;
+    i64 w2 = syscall4(SYS_wait4, (u64)pid2, (u64)&st2, 0, 0);
+
+    return (w1 == pid1 && w2 == pid2 && st1 == 0 && st2 == 0) ? 0 : -1;
+}
+
+static char *trim_ws(char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    u64 len = s_len(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' ||
+                       s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static char *split_cmd_arg(char *s, char **out_arg) {
+    char *arg = s;
     while (*arg && *arg != ' ' && *arg != '\t') arg++;
     if (*arg) {
         *arg++ = '\0';
         while (*arg == ' ' || *arg == '\t') arg++;
     }
+    *out_arg = arg;
+    return s;
+}
+
+static int dispatch_line(char *line) {
+    line = trim_ws(line);
+    if (!line[0]) return 0;
+
+    for (char *p = line; *p; p++) {
+        if (*p == '|') {
+            *p = '\0';
+            char *left = trim_ws(line);
+            char *right = trim_ws(p + 1);
+            char *larg = 0;
+            char *rarg = 0;
+            char *lcmd = split_cmd_arg(left, &larg);
+            char *rcmd = split_cmd_arg(right, &rarg);
+            (void)rarg;
+            if ((s_eq(lcmd, "cat") || s_eq(lcmd, "/bin/cat")) &&
+                (s_eq(rcmd, "wc") || s_eq(rcmd, "/bin/wc"))) {
+                return run_pipeline("/bin/cat", larg, "/bin/wc");
+            }
+            return 0;
+        }
+    }
+
+    char *arg = 0;
+    char *cmd = split_cmd_arg(line, &arg);
 
     if (s_eq(cmd, "pwd")) {
         cmd_pwd();
@@ -285,6 +438,9 @@ static void run_smoke_sequence(void) {
     cmd_pwd();
     cmd_ls("");
     cmd_cat("/mnt/ext2/hello.txt");
+    if (run_pipeline("/bin/cat", "/mnt/ext2/hello.txt", "/bin/wc") == 0) {
+        puts_out("sh: pipeline=ok\n");
+    }
     puts_out("sh: posix-shell=ok\n");
 }
 

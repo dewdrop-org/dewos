@@ -198,6 +198,7 @@ arch_x86_syscall_entry:
     pushq %r9
     pushq %r10
     subq $8, %rsp                   /* 15 pushes (120B) + 8B = 128B (16-byte aligned) */
+    movq %rsp, saved_x86_syscall_frame(%rip)
 
     movq %r8, %r9                   /* a4 -> SysV arg 6 */
     movq %r10, %r8                  /* a3 -> SysV arg 5 */
@@ -278,6 +279,12 @@ arch_x86_syscall_entry:
 .type arch_x86_syscall_arg5, @function
 arch_x86_syscall_arg5:
     movq %gs:8, %rax
+    ret
+
+.global arch_x86_syscall_frame_ptr
+.type arch_x86_syscall_frame_ptr, @function
+arch_x86_syscall_frame_ptr:
+    movq saved_x86_syscall_frame(%rip), %rax
     ret
 
 /* Helper: encode 16-byte IDT gate at RDI for handler RSI with IST in DL (0 or 1). */
@@ -479,6 +486,7 @@ idt64_ptr:
     .quad 0
 
 .section .bss, "aw", @nobits
+.balign 8; saved_x86_syscall_frame: .space 8
 .balign 64
 percpu_cpu0:
     .space 64

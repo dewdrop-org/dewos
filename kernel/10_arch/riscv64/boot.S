@@ -65,10 +65,10 @@ _rv64_trap_entry:
     bnez sp, .Lrv_trap_kstack
     csrrw sp, sscratch, sp
 .Lrv_trap_kstack:
-    /* 176-byte 16-byte-aligned trap frame:
+    /* 272-byte 16-byte-aligned trap frame (34 U64 words):
      * [0..120]=ra,t0..t6,a0..a7; [128]=saved sscratch (user sp);
-     * [144]=saved sepc; [152]=saved sstatus; [160]=saved tp */
-    addi sp, sp, -176
+     * [144]=saved sepc; [152]=saved sstatus; [160]=saved tp; [168..256]=s0..s11 */
+    addi sp, sp, -272
     sd ra,   0(sp)
     sd t0,   8(sp)
     sd t1,  16(sp)
@@ -92,6 +92,18 @@ _rv64_trap_entry:
     csrr t0, sstatus
     sd t0, 152(sp)
     sd tp, 160(sp)
+    sd s0,  168(sp)
+    sd s1,  176(sp)
+    sd s2,  184(sp)
+    sd s3,  192(sp)
+    sd s4,  200(sp)
+    sd s5,  208(sp)
+    sd s6,  216(sp)
+    sd s7,  224(sp)
+    sd s8,  232(sp)
+    sd s9,  240(sp)
+    sd s10, 248(sp)
+    sd s11, 256(sp)
     csrw sscratch, zero
     la tp, __rv64_per_hart_scratch
     /* Clear sstatus.SUM (bit 18) immediately so trap handlers cannot touch user pages */
@@ -107,6 +119,13 @@ _rv64_trap_entry:
     la t3, saved_rv64_a5
     sd t2, 0(t3)
 
+    /* Advance saved U-mode sepc past 4-byte ecall BEFORE syscall so fork() captures post-ecall sepc */
+    ld t0, 144(sp)
+    addi t0, t0, 4
+    sd t0, 144(sp)
+    la t3, saved_rv64_syscall_frame
+    sd sp, 0(t3)
+
     ld a0, 120(sp)                  /* nr = user a7 */
     ld a1,  64(sp)                  /* a0 */
     ld a2,  72(sp)                  /* a1 */
@@ -115,9 +134,6 @@ _rv64_trap_entry:
     ld a5,  96(sp)                  /* a4 */
     call k_syscall_entry
     sd a0,  64(sp)                  /* return value in user a0 */
-    ld t0, 144(sp)                  /* advance saved U-mode sepc past 4-byte ecall */
-    addi t0, t0, 4
-    sd t0, 144(sp)
     j .Lrv_trap_ret
 
 .Lrv_non_syscall:
@@ -137,48 +153,72 @@ _rv64_trap_entry:
     andi t1, t0, (1 << 8)           /* sstatus.SPP: 0 = returning to U-mode */
     bnez t1, .Lrv_ret_smode
 
-    /* Re-arm sscratch with kernel trap stack top and restore user tp/GPRs/sp */
-    addi t2, sp, 176
+    /* Re-arm sscratch with kernel trap stack top and restore user tp/s0..s11/GPRs/sp */
+    addi t2, sp, 272
     csrw sscratch, t2
-    ld tp, 160(sp)
-    ld ra,   0(sp)
-    ld t0,   8(sp)
-    ld t1,  16(sp)
-    ld t2,  24(sp)
-    ld t3,  32(sp)
-    ld t4,  40(sp)
-    ld t5,  48(sp)
-    ld t6,  56(sp)
-    ld a0,  64(sp)
-    ld a1,  72(sp)
-    ld a2,  80(sp)
-    ld a3,  88(sp)
-    ld a4,  96(sp)
-    ld a5, 104(sp)
-    ld a6, 112(sp)
-    ld a7, 120(sp)
-    ld sp, 128(sp)
+    ld s11, 256(sp)
+    ld s10, 248(sp)
+    ld s9,  240(sp)
+    ld s8,  232(sp)
+    ld s7,  224(sp)
+    ld s6,  216(sp)
+    ld s5,  208(sp)
+    ld s4,  200(sp)
+    ld s3,  192(sp)
+    ld s2,  184(sp)
+    ld s1,  176(sp)
+    ld s0,  168(sp)
+    ld tp,  160(sp)
+    ld ra,    0(sp)
+    ld t0,    8(sp)
+    ld t1,   16(sp)
+    ld t2,   24(sp)
+    ld t3,   32(sp)
+    ld t4,   40(sp)
+    ld t5,   48(sp)
+    ld t6,   56(sp)
+    ld a0,   64(sp)
+    ld a1,   72(sp)
+    ld a2,   80(sp)
+    ld a3,   88(sp)
+    ld a4,   96(sp)
+    ld a5,  104(sp)
+    ld a6,  112(sp)
+    ld a7,  120(sp)
+    ld sp,  128(sp)
     sret
 
 .Lrv_ret_smode:
-    ld tp, 160(sp)
-    ld ra,   0(sp)
-    ld t0,   8(sp)
-    ld t1,  16(sp)
-    ld t2,  24(sp)
-    ld t3,  32(sp)
-    ld t4,  40(sp)
-    ld t5,  48(sp)
-    ld t6,  56(sp)
-    ld a0,  64(sp)
-    ld a1,  72(sp)
-    ld a2,  80(sp)
-    ld a3,  88(sp)
-    ld a4,  96(sp)
-    ld a5, 104(sp)
-    ld a6, 112(sp)
-    ld a7, 120(sp)
-    addi sp, sp, 176
+    ld s11, 256(sp)
+    ld s10, 248(sp)
+    ld s9,  240(sp)
+    ld s8,  232(sp)
+    ld s7,  224(sp)
+    ld s6,  216(sp)
+    ld s5,  208(sp)
+    ld s4,  200(sp)
+    ld s3,  192(sp)
+    ld s2,  184(sp)
+    ld s1,  176(sp)
+    ld s0,  168(sp)
+    ld tp,  160(sp)
+    ld ra,    0(sp)
+    ld t0,    8(sp)
+    ld t1,   16(sp)
+    ld t2,   24(sp)
+    ld t3,   32(sp)
+    ld t4,   40(sp)
+    ld t5,   48(sp)
+    ld t6,   56(sp)
+    ld a0,   64(sp)
+    ld a1,   72(sp)
+    ld a2,   80(sp)
+    ld a3,   88(sp)
+    ld a4,   96(sp)
+    ld a5,  104(sp)
+    ld a6,  112(sp)
+    ld a7,  120(sp)
+    addi sp, sp, 272
     sret
 
 /* Drop S-mode -> U-mode via sret: arch_rv64_enter_userspace(entry: a0, user_sp: a1) */
@@ -207,6 +247,19 @@ arch_rv64_syscall_arg5:
     ld a0, 0(t0)
     ret
 
+.globl arch_rv64_syscall_frame_ptr
+.type arch_rv64_syscall_frame_ptr, @function
+arch_rv64_syscall_frame_ptr:
+    la t0, saved_rv64_syscall_frame
+    ld a0, 0(t0)
+    ret
+
+.globl arch_rv64_fence_i
+.type arch_rv64_fence_i, @function
+arch_rv64_fence_i:
+    fence.i
+    ret
+
 .globl arch_rv64_rdtime
 .type arch_rv64_rdtime, @function
 arch_rv64_rdtime:
@@ -228,6 +281,9 @@ __rv64_per_hart_scratch:
     .space 64
 .balign 8
 saved_rv64_a5:
+    .space 8
+.balign 8
+saved_rv64_syscall_frame:
     .space 8
 .balign 16
 __rv64_trap_stack:

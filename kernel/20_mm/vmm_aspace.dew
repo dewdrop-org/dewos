@@ -421,3 +421,363 @@ pub fn vmm_unmap_region(start: U64, len: U64) -> I64 {
     arch_irq_restore(irq_flags);
     0i64
 }
+
+// ============================================================================
+// 4-Slot Isolated Multi-Process Address Space Manager (`vmm_proc_*`)
+// ============================================================================
+// Maintains up to 4 isolated user address spaces (`slot in 0..3`).
+// - On PMM-backed ISAs (`x86_64`), snapshots/restores all 512 hardware 4 KiB
+//   user PTEs (`boot_pt_user`) and deep-clones PMM RAM frames on fork while
+//   stripping parent-exclusive MMIO BARs and preserving strict W^X.
+// - On non-PMM ISAs (`riscv64`/`aarch64`), snapshots/restores the 128 KiB
+//   active user image+stack window `[wbase, wbase + 0x20000)` into disjoint
+//   upper-window slots `[wbase + 0x100000 + slot * 0x20000, ...)` (zero .bss bloat).
+
+pub const VMM_PROC_MAX: U32 = 4u32
+local const VMM_PROC_PT_ENTRIES: U32 = 512u32
+local const VMM_PROC_VMA_WORDS: U32 = 512u32 // VMM_MAX_VMAS (128) * 4 U64s, matching VMM_SLOTS
+local const VMM_PROC_SNAP_BYTES: U64 = 0x0002_0000u64 // 128 KiB active user image+stack window
+local const VMM_PROC_SNAP_OFFSET: U64 = 0x0010_0000u64 // Upper 1 MiB of 2 MiB user window (RV64/ARM64)
+local const VMM_X86_PTE_SW_PROT_NONE: U64 = 1u64 << 9u64
+
+#align(64)
+static mut VMM_PROC_PTS: [U64; 2048] = zeroed // 4 * 512 x86_64 PTEs = 16 KiB
+#align(64)
+static mut VMM_PROC_VMAS: [U64; 2048] = zeroed // 4 * 128 * 4 U64 VMA words = 16 KiB
+#align(16)
+static mut VMM_PROC_VMA_COUNTS: [U32; 4] = zeroed
+
+local fn vmm_proc_pt_read(slot: U32, idx: U32) -> U64 {
+    requires slot < VMM_PROC_MAX && idx < VMM_PROC_PT_ENTRIES
+    let off = slot * VMM_PROC_PT_ENTRIES + idx;
+    prove off < 2048u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 && idx < 512 => off < 2048 == VMM_PROC_PTS.len; byte offset < 16384.
+    // Alignment: 64-byte aligned array, 8-byte aligned U64 PTE element.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_MM_LOCK).
+    // Context: IRQ-off address-space table read.
+    // Proof: off < 2048u32 proved above from requires precondition.
+    unsafe { raw_read::<U64>(addr_of(VMM_PROC_PTS) + usize_from_u32(off * 8u32)) }
+}
+
+local fn vmm_proc_pt_write(slot: U32, idx: U32, val: U64) -> Unit {
+    requires slot < VMM_PROC_MAX && idx < VMM_PROC_PT_ENTRIES
+    let off = slot * VMM_PROC_PT_ENTRIES + idx;
+    prove off < 2048u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 && idx < 512 => off < 2048 == VMM_PROC_PTS.len; byte offset < 16384.
+    // Alignment: 64-byte aligned array, 8-byte aligned U64 PTE element.
+    // Aliasing: Caller holds exclusive arch_irq_save() (LOCK_RANK_MM_LOCK).
+    // Context: IRQ-off address-space table write.
+    // Proof: off < 2048u32 proved above from requires precondition.
+    unsafe { raw_write::<U64>(addr_of_mut(VMM_PROC_PTS) + usize_from_u32(off * 8u32), val); }
+}
+
+local fn vmm_proc_vma_read(slot: U32, word_idx: U32) -> U64 {
+    requires slot < VMM_PROC_MAX && word_idx < VMM_PROC_VMA_WORDS
+    let off = slot * VMM_PROC_VMA_WORDS + word_idx;
+    prove off < 2048u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 && word_idx < 512 => off < 2048 == VMM_PROC_VMAS.len; byte offset < 16384.
+    // Alignment: 64-byte aligned array, 8-byte aligned U64 VMA word.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_MM_LOCK).
+    // Context: IRQ-off saved VMA table read.
+    // Proof: off < 2048u32 proved above from requires precondition.
+    unsafe { raw_read::<U64>(addr_of(VMM_PROC_VMAS) + usize_from_u32(off * 8u32)) }
+}
+
+local fn vmm_proc_vma_write(slot: U32, word_idx: U32, val: U64) -> Unit {
+    requires slot < VMM_PROC_MAX && word_idx < VMM_PROC_VMA_WORDS
+    let off = slot * VMM_PROC_VMA_WORDS + word_idx;
+    prove off < 2048u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 && word_idx < 512 => off < 2048 == VMM_PROC_VMAS.len; byte offset < 16384.
+    // Alignment: 64-byte aligned array, 8-byte aligned U64 VMA word.
+    // Aliasing: Caller holds exclusive arch_irq_save() (LOCK_RANK_MM_LOCK).
+    // Context: IRQ-off saved VMA table write.
+    // Proof: off < 2048u32 proved above from requires precondition.
+    unsafe { raw_write::<U64>(addr_of_mut(VMM_PROC_VMAS) + usize_from_u32(off * 8u32), val); }
+}
+
+local fn vmm_proc_vma_count_read(slot: U32) -> U32 {
+    requires slot < VMM_PROC_MAX
+    returns(c => c <= VMM_MAX_VMAS)
+    prove slot < 4u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 == VMM_PROC_VMA_COUNTS.len; byte offset < 16.
+    // Alignment: 16-byte aligned array, 4-byte aligned U32 count.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_MM_LOCK).
+    // Context: IRQ-off saved VMA count read.
+    // Proof: slot < 4u32 proved above; result clamped to VMM_MAX_VMAS below.
+    let raw = unsafe { raw_read::<U32>(addr_of(VMM_PROC_VMA_COUNTS) + usize_from_u32(slot * 4u32)) };
+    if raw > VMM_MAX_VMAS { return VMM_MAX_VMAS; }
+    raw
+}
+
+local fn vmm_proc_vma_count_write(slot: U32, cnt: U32) -> Unit {
+    requires slot < VMM_PROC_MAX && cnt <= VMM_MAX_VMAS
+    prove slot < 4u32 && cnt <= VMM_MAX_VMAS;
+    // SAFETY:
+    // Validity/Bounds: slot < 4 == VMM_PROC_VMA_COUNTS.len; byte offset < 16.
+    // Alignment: 16-byte aligned array, 4-byte aligned U32 count.
+    // Aliasing: Caller holds exclusive arch_irq_save() (LOCK_RANK_MM_LOCK).
+    // Context: IRQ-off saved VMA count write.
+    // Proof: slot < 4u32 && cnt <= VMM_MAX_VMAS proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(VMM_PROC_VMA_COUNTS) + usize_from_u32(slot * 4u32), cnt); }
+}
+
+// Initialize all 4 per-process address-space slots (PTEs, VMAs, and counts) to zero.
+pub fn vmm_proc_init() -> Unit {
+    let irq_flags = arch_irq_save();
+    var s = 0u32;
+    while s < VMM_PROC_MAX {
+        invariant s <= VMM_PROC_MAX
+        decreases VMM_PROC_MAX - s
+        vmm_proc_vma_count_write(s, 0u32);
+        var i = 0u32;
+        while i < VMM_PROC_PT_ENTRIES {
+            invariant i <= VMM_PROC_PT_ENTRIES
+            decreases VMM_PROC_PT_ENTRIES - i
+            vmm_proc_pt_write(s, i, 0u64);
+            i = i + 1u32;
+        }
+        var w = 0u32;
+        while w < VMM_PROC_VMA_WORDS {
+            invariant w <= VMM_PROC_VMA_WORDS
+            decreases VMM_PROC_VMA_WORDS - w
+            vmm_proc_vma_write(s, w, 0u64);
+            w = w + 1u32;
+        }
+        s = s + 1u32;
+    }
+    arch_irq_restore(irq_flags);
+}
+
+// Save the currently active address space (VMA table + hardware PTEs or user window snapshot) into `slot`.
+pub fn vmm_proc_save_active(slot: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if slot >= VMM_PROC_MAX {
+        return 0i64 - EINVAL;
+    }
+    let irq_flags = arch_irq_save();
+    let cnt = vmm_count();
+    vmm_proc_vma_count_write(slot, cnt);
+    var idx = 0u32;
+    while idx < VMM_MAX_VMAS {
+        invariant idx <= VMM_MAX_VMAS && cnt <= VMM_MAX_VMAS
+        decreases VMM_MAX_VMAS - idx
+        let base_w = idx * 4u32;
+        if idx < cnt {
+            vmm_proc_vma_write(slot, base_w, vmm_slot_read(idx, 0u32));
+            vmm_proc_vma_write(slot, base_w + 1u32, vmm_slot_read(idx, 1u32));
+            vmm_proc_vma_write(slot, base_w + 2u32, vmm_slot_read(idx, 2u32));
+            vmm_proc_vma_write(slot, base_w + 3u32, vmm_slot_read(idx, 3u32));
+        } else {
+            vmm_proc_vma_write(slot, base_w, 0u64);
+            vmm_proc_vma_write(slot, base_w + 1u32, 0u64);
+            vmm_proc_vma_write(slot, base_w + 2u32, 0u64);
+            vmm_proc_vma_write(slot, base_w + 3u32, 0u64);
+        }
+        idx = idx + 1u32;
+    }
+    if arch_uses_pmm_backing() {
+        var i = 0u32;
+        while i < VMM_PROC_PT_ENTRIES {
+            invariant i <= VMM_PROC_PT_ENTRIES
+            decreases VMM_PROC_PT_ENTRIES - i
+            let pte = arch_hw_read_user_pte(i);
+            vmm_proc_pt_write(slot, i, pte);
+            i = i + 1u32;
+        }
+        arch_irq_restore(irq_flags);
+        return 0i64;
+    }
+    let wbase = arch_user_window_base();
+    let dst_va = wbase + VMM_PROC_SNAP_OFFSET + (u64_from_u32(slot) * VMM_PROC_SNAP_BYTES);
+    let rc = arch_hw_copy_user_window(dst_va, wbase, VMM_PROC_SNAP_BYTES);
+    arch_irq_restore(irq_flags);
+    if rc < 0i64 {
+        return 0i64 - EINVAL;
+    }
+    0i64
+}
+
+// Release all PMM-backed frames stored in `slot`, clear its saved PTEs, and reset its VMA count.
+pub fn vmm_proc_free(slot: U32) -> Unit {
+    if slot >= VMM_PROC_MAX {
+        return;
+    }
+    let irq_flags = arch_irq_save();
+    if arch_uses_pmm_backing() {
+        var i = 0u32;
+        while i < VMM_PROC_PT_ENTRIES {
+            invariant i <= VMM_PROC_PT_ENTRIES
+            decreases VMM_PROC_PT_ENTRIES - i
+            let pte = vmm_proc_pt_read(slot, i);
+            if (pte & (X86_PTE_PRESENT | VMM_X86_PTE_SW_PROT_NONE)) != 0u64 {
+                let phys = cm_x86_pte_phys(pte);
+                if phys >= 0x0060_0000u64 && phys < 0x0100_0000u64 {
+                    let _ = pmm_free_order(phys, 0u32);
+                }
+            }
+            vmm_proc_pt_write(slot, i, 0u64);
+            i = i + 1u32;
+        }
+    }
+    vmm_proc_vma_count_write(slot, 0u32);
+    arch_irq_restore(irq_flags);
+}
+
+// Deep-clone `parent_slot` into `child_slot` with full PMM rollback on OOM/error and W^X enforcement.
+pub fn vmm_proc_fork_clone(parent_slot: U32, child_slot: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - ENOMEM)
+    if parent_slot >= VMM_PROC_MAX || child_slot >= VMM_PROC_MAX || parent_slot == child_slot {
+        return 0i64 - EINVAL;
+    }
+    let irq_flags = arch_irq_save();
+    let sav_rc = vmm_proc_save_active(parent_slot);
+    if sav_rc < 0i64 {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EINVAL;
+    }
+    // Free any stale frames & state in child_slot before populating child VMAs and PTEs.
+    vmm_proc_free(child_slot);
+
+    let pcnt = vmm_proc_vma_count_read(parent_slot);
+    vmm_proc_vma_count_write(child_slot, pcnt);
+    var w = 0u32;
+    while w < VMM_PROC_VMA_WORDS {
+        invariant w <= VMM_PROC_VMA_WORDS
+        decreases VMM_PROC_VMA_WORDS - w
+        vmm_proc_vma_write(child_slot, w, vmm_proc_vma_read(parent_slot, w));
+        w = w + 1u32;
+    }
+
+    if arch_uses_pmm_backing() {
+        var i = 0u32;
+        while i < VMM_PROC_PT_ENTRIES {
+            invariant i <= VMM_PROC_PT_ENTRIES
+            decreases VMM_PROC_PT_ENTRIES - i
+            let pte = vmm_proc_pt_read(parent_slot, i);
+            if (pte & (X86_PTE_PRESENT | VMM_X86_PTE_SW_PROT_NONE)) != 0u64 {
+                let old_phys = cm_x86_pte_phys(pte);
+                if old_phys >= 0x0060_0000u64 && old_phys < 0x0100_0000u64 {
+                    let new_phys = pmm_alloc_order(0u32);
+                    if new_phys == PMM_ALLOC_FAIL {
+                        vmm_proc_free(child_slot);
+                        arch_irq_restore(irq_flags);
+                        return 0i64 - ENOMEM;
+                    }
+                    if new_phys > X86_PTE_ADDR_MASK {
+                        let _ = pmm_free_order(new_phys, 0u32);
+                        vmm_proc_free(child_slot);
+                        arch_irq_restore(irq_flags);
+                        return 0i64 - ENOMEM;
+                    }
+                    let cp_rc = arch_hw_copy_phys_page(new_phys, old_phys);
+                    if cp_rc < 0i64 {
+                        let _ = pmm_free_order(new_phys, 0u32);
+                        vmm_proc_free(child_slot);
+                        arch_irq_restore(irq_flags);
+                        return 0i64 - ENOMEM;
+                    }
+                    let flags = pte & 0xFFF0_0000_0000_0FFFu64;
+                    let child_pte = cm_x86_pte_make(new_phys, flags);
+                    if cm_x86_pte_is_wx_violation(child_pte) {
+                        let _ = pmm_free_order(new_phys, 0u32);
+                        vmm_proc_free(child_slot);
+                        arch_irq_restore(irq_flags);
+                        return 0i64 - EINVAL;
+                    }
+                    vmm_proc_pt_write(child_slot, i, child_pte);
+                } else {
+                    // Never alias parent's exclusive MMIO BAR into child.
+                    vmm_proc_pt_write(child_slot, i, 0u64);
+                }
+            } else {
+                vmm_proc_pt_write(child_slot, i, 0u64);
+            }
+            i = i + 1u32;
+        }
+        arch_irq_restore(irq_flags);
+        return 0i64;
+    }
+
+    let wbase = arch_user_window_base();
+    let child_va = wbase + VMM_PROC_SNAP_OFFSET + (u64_from_u32(child_slot) * VMM_PROC_SNAP_BYTES);
+    let cp_rc = arch_hw_copy_user_window(child_va, wbase, VMM_PROC_SNAP_BYTES);
+    if cp_rc < 0i64 {
+        vmm_proc_free(child_slot);
+        arch_irq_restore(irq_flags);
+        return 0i64 - EINVAL;
+    }
+    arch_irq_restore(irq_flags);
+    0i64
+}
+
+// Switch active address space from `from_slot` to `to_slot` (saving `from_slot`, restoring `to_slot`).
+pub fn vmm_proc_switch(from_slot: U32, to_slot: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if from_slot >= VMM_PROC_MAX || to_slot >= VMM_PROC_MAX {
+        return 0i64 - EINVAL;
+    }
+    if from_slot == to_slot {
+        return 0i64;
+    }
+    let irq_flags = arch_irq_save();
+    let sav_rc = vmm_proc_save_active(from_slot);
+    if sav_rc < 0i64 {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EINVAL;
+    }
+
+    let to_cnt = vmm_proc_vma_count_read(to_slot);
+    var idx = 0u32;
+    while idx < VMM_MAX_VMAS {
+        invariant idx <= VMM_MAX_VMAS && to_cnt <= VMM_MAX_VMAS
+        decreases VMM_MAX_VMAS - idx
+        let base_w = idx * 4u32;
+        if idx < to_cnt {
+            vmm_slot_write(idx, 0u32, vmm_proc_vma_read(to_slot, base_w));
+            vmm_slot_write(idx, 1u32, vmm_proc_vma_read(to_slot, base_w + 1u32));
+            vmm_slot_write(idx, 2u32, vmm_proc_vma_read(to_slot, base_w + 2u32));
+            vmm_slot_write(idx, 3u32, vmm_proc_vma_read(to_slot, base_w + 3u32));
+        } else {
+            vmm_slot_write(idx, 0u32, 0u64);
+            vmm_slot_write(idx, 1u32, 0u64);
+            vmm_slot_write(idx, 2u32, 0u64);
+            vmm_slot_write(idx, 3u32, 0u64);
+        }
+        idx = idx + 1u32;
+    }
+    prove to_cnt <= VMM_MAX_VMAS;
+    // SAFETY:
+    // Validity/Bounds: VMM_COUNT is a live static U32 in .bss.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_LOCK).
+    // Context: IRQ-off address-space context switch.
+    // Proof: to_cnt <= VMM_MAX_VMAS proved above via vmm_proc_vma_count_read contract.
+    unsafe { raw_write::<U32>(addr_of_mut(VMM_COUNT), to_cnt); }
+
+    if arch_uses_pmm_backing() {
+        var i = 0u32;
+        while i < VMM_PROC_PT_ENTRIES {
+            invariant i <= VMM_PROC_PT_ENTRIES
+            decreases VMM_PROC_PT_ENTRIES - i
+            let pte = vmm_proc_pt_read(to_slot, i);
+            arch_hw_write_user_pte(i, pte);
+            i = i + 1u32;
+        }
+        arch_irq_restore(irq_flags);
+        return 0i64;
+    }
+
+    let wbase = arch_user_window_base();
+    let src_va = wbase + VMM_PROC_SNAP_OFFSET + (u64_from_u32(to_slot) * VMM_PROC_SNAP_BYTES);
+    let rc = arch_hw_copy_user_window(wbase, src_va, VMM_PROC_SNAP_BYTES);
+    arch_irq_restore(irq_flags);
+    if rc < 0i64 {
+        return 0i64 - EINVAL;
+    }
+    0i64
+}

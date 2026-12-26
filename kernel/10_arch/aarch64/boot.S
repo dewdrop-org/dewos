@@ -150,7 +150,7 @@ _arm64_el1h_sync:
     eret
 
 _arm64_el0_sync:
-    sub sp, sp, #192
+    sub sp, sp, #288
     stp x0,  x1,  [sp, #0]
     stp x2,  x3,  [sp, #16]
     stp x4,  x5,  [sp, #32]
@@ -166,6 +166,13 @@ _arm64_el0_sync:
     mrs x10, elr_el1
     str x10,      [sp, #160]
     stp x29, x30, [sp, #176]
+    stp x19, x20, [sp, #192]
+    stp x21, x22, [sp, #208]
+    stp x23, x24, [sp, #224]
+    stp x25, x26, [sp, #240]
+    stp x27, x28, [sp, #256]
+    mrs x9,  sp_el0
+    str x9,       [sp, #272]
 
     /* Verify ESR_EL1.EC == 0x15 (SVC from AArch64 EL0) */
     mrs x9, esr_el1
@@ -173,10 +180,14 @@ _arm64_el0_sync:
     cmp x9, #0x15
     b.ne _arm64_trap_unhandled
 
-    /* Save user x5 (a5) and marshal (x8=nr, x0..x4=a0..a4) -> k_syscall_entry */
+    /* Save user x5 (a5) and live syscall frame ptr, then marshal (x8=nr, x0..x4=a0..a4) -> k_syscall_entry */
     adrp x9, saved_arm64_a5
     add  x9, x9, :lo12:saved_arm64_a5
     str  x5, [x9]
+    adrp x9, saved_arm64_syscall_frame
+    add  x9, x9, :lo12:saved_arm64_syscall_frame
+    mov  x10, sp
+    str  x10, [x9]
     mov x5, x4
     mov x4, x3
     mov x3, x2
@@ -186,6 +197,13 @@ _arm64_el0_sync:
     bl  k_syscall_entry
     str x0, [sp, #0]
 
+    ldr x9,       [sp, #272]
+    msr sp_el0,   x9
+    ldp x27, x28, [sp, #256]
+    ldp x25, x26, [sp, #240]
+    ldp x23, x24, [sp, #224]
+    ldp x21, x22, [sp, #208]
+    ldp x19, x20, [sp, #192]
     ldp x29, x30, [sp, #176]
     ldr x10,      [sp, #160]
     msr elr_el1,  x10
@@ -201,7 +219,7 @@ _arm64_el0_sync:
     ldp x4,  x5,  [sp, #32]
     ldp x2,  x3,  [sp, #16]
     ldp x0,  x1,  [sp, #0]
-    add sp, sp, #192
+    add sp, sp, #288
     eret
 
 /* Drop EL1 -> EL0 via eret: arch_arm64_enter_userspace(entry: x0, user_sp: x1) */
@@ -236,12 +254,32 @@ arch_arm64_syscall_arg5:
     ldr  x0, [x0]
     ret
 
+.global arch_arm64_syscall_frame_ptr
+.type arch_arm64_syscall_frame_ptr, @function
+arch_arm64_syscall_frame_ptr:
+    adrp x0, saved_arm64_syscall_frame
+    add  x0, x0, :lo12:saved_arm64_syscall_frame
+    ldr  x0, [x0]
+    ret
+
+.global arch_arm64_icache_sync
+.type arch_arm64_icache_sync, @function
+arch_arm64_icache_sync:
+    dsb ish
+    ic  iallu
+    dsb ish
+    isb
+    ret
+
 _arm64_trap_unhandled:
     b arch_arm64_psci_off
 
 .section .bss.stack, "aw", @nobits
 .balign 8
 saved_arm64_a5:
+    .space 8
+.balign 8
+saved_arm64_syscall_frame:
     .space 8
 .balign 16
 __boot_stack:

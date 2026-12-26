@@ -22,8 +22,13 @@ typedef long i64;
 #define SYS_munmap         11
 #define SYS_brk            12
 #define SYS_rt_sigprocmask 14
+#define SYS_sched_yield    24
 #define SYS_getpid         39
+#define SYS_clone          56
+#define SYS_fork           57
+#define SYS_execve         59
 #define SYS_exit           60
+#define SYS_wait4          61
 #define SYS_kill           62
 #define SYS_uname          63
 #define SYS_getuid         102
@@ -722,7 +727,9 @@ void fuzz_main(void) {
     for (u64 iter = 0ULL; iter < (u64)FUZZ_ITERS; iter++) {
         u64 r0 = next_u64(), r1 = next_u64(), r2 = next_u64();
         u64 nr = (r0 & 7) == 0 ? ((r0 >> 8) & 1023) : valid_nrs[(r0 >> 8) % 17];
-        if (nr == SYS_exit || nr == SYS_exit_group || nr == SYS_seccomp) nr = SYS_getrandom;
+        if ((nr >= SYS_clone && nr <= SYS_wait4) || nr == SYS_exit_group || nr == SYS_seccomp) {
+            nr = SYS_getrandom;
+        }
         u64 a0 = (r1 & 1) ? ptr_pool[(r1 >> 4) & 7] : (r1 >> 12);
         u64 a1 = (r1 & 2) ? ptr_pool[(r1 >> 8) & 7] : (r2 & 0x1FFFF);
         u64 a2 = (r2 >> 16) & 0xFFFF;
