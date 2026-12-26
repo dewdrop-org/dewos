@@ -6,11 +6,14 @@
 // Zone 2: Audited unsafe static runqueue shell (0 assume, --prove-strict verified).
 
 local const SCHED_RQ_SLOTS: U32 = 64u32
+local const SCHED_QUANTUM_NS: U64 = 1000000u64 // 1 ms yield quantum
 
 #align(64)
 static mut SCHED_RQ_ENQUEUED: [U32; 64] = zeroed
 static mut SCHED_RQ_VRUNTIME: [U64; 64] = zeroed
 static mut SCHED_RQ_NICE: [I32; 64] = zeroed
+static mut SCHED_PREEMPT_TICKS: U64 = zeroed
+static mut SCHED_SWITCH_COUNT: U64 = zeroed
 
 local fn sched_rq_is_enqueued(slot: U32) -> U32 {
     requires slot < SCHED_RQ_SLOTS
@@ -90,6 +93,17 @@ pub fn sched_rq_init() -> Unit {
             raw_write::<I32>(addr_of_mut(SCHED_RQ_NICE) + usize_from_u32(i * 4u32), 0i32);
         }
         i = i + 1u32;
+    }
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: SCHED_PREEMPT_TICKS and SCHED_SWITCH_COUNT are live static U64s in .bss.
+    // Alignment: 8-byte aligned U64s.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_SCHED_RQ).
+    // Context: Boot / reset init with IRQs disabled.
+    // Proof: Static U64 addresses are valid and 8-byte aligned.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(SCHED_PREEMPT_TICKS), 0u64);
+        raw_write::<U64>(addr_of_mut(SCHED_SWITCH_COUNT), 0u64);
     }
     arch_irq_restore(flags);
 }
@@ -223,4 +237,106 @@ pub fn sched_rq_pick_next() -> I64 {
     if r < 0i64 { return 0i64; }
     if r >= 64i64 { return 63i64; }
     r
+}
+
+local fn sched_inc_preempt_ticks() -> Unit {
+    let flags = arch_irq_save();
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: SCHED_PREEMPT_TICKS is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_SCHED_RQ).
+    // Context: Timer tick IRQ / non-sleeping scheduler path.
+    // Proof: Saturating cm_time_add_sat_u64 prevents overflow; static U64 is live.
+    unsafe {
+        let cur = raw_read::<U64>(addr_of(SCHED_PREEMPT_TICKS));
+        raw_write::<U64>(addr_of_mut(SCHED_PREEMPT_TICKS), cm_time_add_sat_u64(cur, 1u64));
+    }
+    arch_irq_restore(flags);
+}
+
+local fn sched_inc_switch_count() -> Unit {
+    let flags = arch_irq_save();
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: SCHED_SWITCH_COUNT is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_SCHED_RQ).
+    // Context: Non-sleeping scheduler switch path with IRQs disabled.
+    // Proof: Saturating cm_time_add_sat_u64 prevents overflow; static U64 is live.
+    unsafe {
+        let cur = raw_read::<U64>(addr_of(SCHED_SWITCH_COUNT));
+        raw_write::<U64>(addr_of_mut(SCHED_SWITCH_COUNT), cm_time_add_sat_u64(cur, 1u64));
+    }
+    arch_irq_restore(flags);
+}
+
+// Hardware timer-driven EEVDF preemption tick: advances monotonic clock & hrtimers via
+// Layer 30 `time_on_timer_tick`, charges current slot's vruntime, selects the lowest-vruntime
+// runnable task via `sched_rq_pick_next`, records preemption demand when another slot is
+// strictly preferred (leaving `TASK_CURRENT_SLOT` pinned to the hardware CPU context until
+// an actual register/address-space `context_switch` occurs), and returns `0..63` or `-EAGAIN`.
+pub fn sched_timer_tick(delta_ns: U64) -> I64 {
+    returns(r => r >= -4095i64 && r < 64i64)
+    returns(r => r == 0i64 - EAGAIN || (r >= 0i64 && r < 64i64))
+    let _ = time_on_timer_tick(delta_ns);
+    sched_inc_preempt_ticks();
+    let cur_slot = task_current_slot();
+    let _ = sched_rq_charge_tick(cur_slot, delta_ns);
+    let _ = task_account_runtime(cur_slot, delta_ns);
+    let next_slot = sched_rq_pick_next();
+    if next_slot < 0i64 {
+        return 0i64 - EAGAIN;
+    }
+    let next_u32 = u32_from_u64_trunc(u64_from_i64_bits(next_slot));
+    if next_u32 != cur_slot {
+        sched_inc_switch_count();
+    }
+    next_slot
+}
+
+// Voluntary Linux `sched_yield`: charges 1 ms quantum to current task's vruntime,
+// selects the lowest-vruntime peer via `sched_rq_pick_next`, records preemption demand
+// without corrupting the active CPU context's task identity, and returns `0i64`.
+pub fn sched_yield_current() -> I64 {
+    returns(r => r == 0i64)
+    let cur_slot = task_current_slot();
+    let _ = sched_rq_charge_tick(cur_slot, SCHED_QUANTUM_NS);
+    let _ = task_account_runtime(cur_slot, SCHED_QUANTUM_NS);
+    let next_slot = sched_rq_pick_next();
+    if next_slot >= 0i64 {
+        let next_u32 = u32_from_u64_trunc(u64_from_i64_bits(next_slot));
+        if next_u32 != cur_slot {
+            sched_inc_switch_count();
+        }
+    }
+    0i64
+}
+
+pub fn sched_stats_ticks() -> U64 {
+    let flags = arch_irq_save();
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: SCHED_PREEMPT_TICKS is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_SCHED_RQ).
+    // Context: Read-only telemetry query with IRQs disabled.
+    // Proof: Static U64 address is valid and 8-byte aligned.
+    let v = unsafe { raw_read::<U64>(addr_of(SCHED_PREEMPT_TICKS)) };
+    arch_irq_restore(flags);
+    v
+}
+
+pub fn sched_stats_switches() -> U64 {
+    let flags = arch_irq_save();
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: SCHED_SWITCH_COUNT is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_SCHED_RQ).
+    // Context: Read-only telemetry query with IRQs disabled.
+    // Proof: Static U64 address is valid and 8-byte aligned.
+    let v = unsafe { raw_read::<U64>(addr_of(SCHED_SWITCH_COUNT)) };
+    arch_irq_restore(flags);
+    v
 }

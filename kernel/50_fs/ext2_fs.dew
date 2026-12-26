@@ -4,6 +4,12 @@
 
 local const EXT2_SB_OFFSET: U32 = 1024u32
 local const EXT2_SB_MIN_IMAGE: U32 = 2048u32
+local const EXT2_MAX_DIRENT_STEPS: U32 = 128u32
+local const EXT2_MAX_READ_BYTES: U32 = 4096u32
+
+static mut EXT2_MOUNT_BASE: USize = zeroed
+static mut EXT2_MOUNT_LEN: U32 = zeroed
+static mut EXT2_MOUNT_BS: U32 = zeroed
 
 local fn ext2_buf_u8(base: USize, off: U32, len: U32) -> U8 {
     if off >= len { return 0u8; }
@@ -89,4 +95,336 @@ pub fn vfs_ext2_locate_inode(img_base: USize, img_len: U32, ino: U32) -> I64 {
     // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
     if r < 0i64 { return 0i64 - EINVAL; }
     r
+}
+
+local fn ext2_inode_size_from_sb(img_base: USize, img_len: U32) -> U32 {
+    returns(sz => sz <= 0xFFFFu32)
+    let rev_level = ext2_buf_le32(img_base, EXT2_SB_OFFSET + 76u32, img_len);
+    let raw_inode_size = u32_from_u16(ext2_buf_le16(img_base, EXT2_SB_OFFSET + 88u32, img_len));
+    if rev_level == 0u32 && raw_inode_size == 0u32 { return 128u32; }
+    raw_inode_size
+}
+
+// Validate and mount a read-only ext2 image at `[img_base, img_base + img_len)`.
+// Returns block size (1024 / 2048 / 4096) on success, or -EINVAL.
+pub fn vfs_ext2_mount_image(img_base: USize, img_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 4096i64)
+    returns(r => r == 0i64 - EINVAL || r == 1024i64 || r == 2048i64 || r == 4096i64)
+    let bs_ret = vfs_ext2_validate_image(img_base, img_len);
+    if bs_ret < 0i64 {
+        return 0i64 - EINVAL;
+    }
+    let bs_u32 = if bs_ret == 1024i64 {
+        1024u32
+    } else if bs_ret == 2048i64 {
+        2048u32
+    } else {
+        4096u32
+    };
+    let irq_flags = arch_irq_save();
+    prove bs_u32 >= 1024u32 && bs_u32 <= 4096u32;
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BASE, EXT2_MOUNT_LEN, and EXT2_MOUNT_BS are live static scalars in .bss.
+    // Alignment: Naturally aligned USize and U32 statics.
+    // Aliasing: Exclusive arch_irq_save() protecting mounted ext2 image state.
+    // Context: IRQ-safe mount update after vfs_ext2_validate_image succeeded.
+    // Proof: bs_u32 in {1024, 2048, 4096} proved above; img_base != 0 && img_len >= 2048 validated by vfs_ext2_validate_image.
+    unsafe {
+        raw_write::<USize>(addr_of_mut(EXT2_MOUNT_BASE), img_base);
+        raw_write::<U32>(addr_of_mut(EXT2_MOUNT_LEN), img_len);
+        raw_write::<U32>(addr_of_mut(EXT2_MOUNT_BS), bs_u32);
+    }
+    arch_irq_restore(irq_flags);
+    bs_ret
+}
+
+// Query whether a validated read-only ext2 disk image is currently mounted.
+pub fn vfs_ext2_is_mounted() -> Bool {
+    let irq_flags = arch_irq_save();
+    prove sizeof::<USize>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BASE is a live static USize in .bss.
+    // Alignment: 8-byte aligned USize.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe mount state query.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let base = unsafe { raw_read::<USize>(addr_of(EXT2_MOUNT_BASE)) };
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_LEN is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe mount state query.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let len = unsafe { raw_read::<U32>(addr_of(EXT2_MOUNT_LEN)) };
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BS is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe mount state query.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let bs = unsafe { raw_read::<U32>(addr_of(EXT2_MOUNT_BS)) };
+    arch_irq_restore(irq_flags);
+    base != 0usize && len >= EXT2_SB_MIN_IMAGE && (bs == 1024u32 || bs == 2048u32 || bs == 4096u32)
+}
+
+// Lookup a filename `[name_ptr, name_ptr + name_len)` in the ext2 root directory (inode #2).
+// Returns the matching inode number (>= 1) on success, or -ENOENT / -EINVAL.
+pub fn vfs_ext2_lookup_root(img_base: USize, img_len: U32, name_ptr: USize, name_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0xFFFF_FFFFi64)
+    if name_ptr == 0usize || name_len == 0u32 || name_len > 255u32 {
+        return 0i64 - EINVAL;
+    }
+    if u64_from_u32(name_len) > U64_MAX_VAL - u64_from_usize(name_ptr) {
+        return 0i64 - EINVAL;
+    }
+    let bs_ret = vfs_ext2_validate_image(img_base, img_len);
+    if bs_ret < 0i64 {
+        return 0i64 - EINVAL;
+    }
+    let bs = if bs_ret == 1024i64 {
+        1024u32
+    } else if bs_ret == 2048i64 {
+        2048u32
+    } else {
+        4096u32
+    };
+    let log_block_size = ext2_buf_le32(img_base, EXT2_SB_OFFSET + 24u32, img_len);
+    if log_block_size > 2u32 {
+        return 0i64 - EINVAL;
+    }
+    let bgdt_blk = cm_ext2_bgdt_block(log_block_size);
+    let bgdt_off = cm_ext2_block_byte_offset(bgdt_blk, bs, img_len);
+    if bgdt_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+    // Group 0 descriptor: bg_inode_table is at byte offset 8.
+    let inode_table_blk = ext2_buf_le32(img_base, bgdt_off + 8u32, img_len);
+    let inode_size = ext2_inode_size_from_sb(img_base, img_len);
+    // Root directory is inode #2 -> group 0, local_idx = 1.
+    let root_off = cm_ext2_inode_byte_offset(inode_table_blk, 1u32, inode_size, bs, img_len);
+    if root_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+    // i_block[0] is at offset 40 inside the inode structure.
+    let dir_blk = ext2_buf_le32(img_base, root_off + 40u32, img_len);
+    let dir_off = cm_ext2_block_byte_offset(dir_blk, bs, img_len);
+    if dir_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+
+    var pos = 0u32;
+    var steps = 0u32;
+    while steps < EXT2_MAX_DIRENT_STEPS && pos < bs {
+        invariant steps <= EXT2_MAX_DIRENT_STEPS && pos <= bs
+        decreases EXT2_MAX_DIRENT_STEPS - steps
+        let rem = bs - pos;
+        if rem < 8u32 { break; }
+        let ent_off = dir_off + pos;
+        let d_ino = ext2_buf_le32(img_base, ent_off, img_len);
+        let rec_len = u32_from_u16(ext2_buf_le16(img_base, ent_off + 4u32, img_len));
+        let d_nlen = u32_from_u8(ext2_buf_u8(img_base, ent_off + 6u32, img_len));
+        if !cm_ext2_dirent_valid(rec_len, d_nlen, rem) {
+            break;
+        }
+        if rec_len < 8u32 || rec_len > rem {
+            break;
+        }
+        if d_ino != 0u32 && d_nlen == name_len {
+            var eq = true;
+            var k = 0u32;
+            while k < name_len {
+                invariant k <= name_len
+                decreases name_len - k
+                let eb = ext2_buf_u8(img_base, ent_off + 8u32 + k, img_len);
+                prove k < name_len;
+                // SAFETY:
+                // Validity/Bounds: Caller supplied valid name slice [name_ptr, name_ptr + name_len), non-null and non-wrapping, and k < name_len.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Immutable lookup name buffer.
+                // Context: Thread context during ext2 root directory lookup.
+                // Proof: Loop invariant k < name_len proved immediately above.
+                let nb = unsafe { raw_read::<U8>(name_ptr + usize_from_u32(k)) };
+                if eb != nb {
+                    eq = false;
+                    break;
+                }
+                k = k + 1u32;
+            }
+            if eq {
+                let r = i64_from_u64_bits(u64_from_u32(d_ino));
+                // Retained for K_CORE bounds export across bitcast.
+                if r < 1i64 || r > 0xFFFF_FFFFi64 { return 0i64 - EINVAL; }
+                return r;
+            }
+        }
+        pos = pos + rec_len;
+        steps = steps + 1u32;
+    }
+    0i64 - ENOENT
+}
+
+// Read up to `min(i_size, min(max_len, 4096))` bytes of file `ino` from direct blocks `i_block[0..11]`
+// into `[out_ptr, out_ptr + to_read)`. Returns exact bytes read, or negative Linux errno.
+pub fn vfs_ext2_read_file(img_base: USize, img_len: U32, ino: U32, out_ptr: USize, max_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 4096i64)
+    if out_ptr == 0usize {
+        return 0i64 - EINVAL;
+    }
+    let cap = if max_len > EXT2_MAX_READ_BYTES { EXT2_MAX_READ_BYTES } else { max_len };
+    if u64_from_u32(cap) > U64_MAX_VAL - u64_from_usize(out_ptr) {
+        return 0i64 - EINVAL;
+    }
+    let bs_ret = vfs_ext2_validate_image(img_base, img_len);
+    if bs_ret < 0i64 {
+        return 0i64 - EINVAL;
+    }
+    let bs = if bs_ret == 1024i64 {
+        1024u32
+    } else if bs_ret == 2048i64 {
+        2048u32
+    } else {
+        4096u32
+    };
+    let loc_packed = vfs_ext2_locate_inode(img_base, img_len, ino);
+    if loc_packed < 0i64 {
+        return loc_packed;
+    }
+    let loc_u64 = u64_from_i64_bits(loc_packed);
+    let grp = u32_from_u64_trunc(loc_u64 >> 32u64);
+    let local_idx = u32_from_u64_trunc(loc_u64 & 0xFFFF_FFFFu64);
+
+    let log_block_size = ext2_buf_le32(img_base, EXT2_SB_OFFSET + 24u32, img_len);
+    if log_block_size > 2u32 {
+        return 0i64 - EINVAL;
+    }
+    let bgdt_blk = cm_ext2_bgdt_block(log_block_size);
+    let bgdt_off = cm_ext2_block_byte_offset(bgdt_blk, bs, img_len);
+    if bgdt_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+    let bgd_off64 = u64_from_u32(bgdt_off) + u64_from_u32(grp) * 32u64;
+    let img_len64 = u64_from_u32(img_len);
+    if bgd_off64 >= img_len64 || img_len64 - bgd_off64 < 32u64 {
+        return 0i64 - EINVAL;
+    }
+    let bgd_off = u32_from_u64_trunc(bgd_off64);
+    if img_len < 32u32 || bgd_off > img_len - 32u32 {
+        return 0i64 - EINVAL;
+    }
+    let inode_table_blk = ext2_buf_le32(img_base, bgd_off + 8u32, img_len);
+    let inode_size = ext2_inode_size_from_sb(img_base, img_len);
+    let ino_off = cm_ext2_inode_byte_offset(inode_table_blk, local_idx, inode_size, bs, img_len);
+    if ino_off == 0xFFFF_FFFFu32 {
+        return 0i64 - EINVAL;
+    }
+
+    let i_size = ext2_buf_le32(img_base, ino_off + 4u32, img_len);
+    let to_read = if i_size < cap { i_size } else { cap };
+    if to_read == 0u32 {
+        return 0i64;
+    }
+
+    var copied = 0u32;
+    var blk_idx = 0u32;
+    while blk_idx < 12u32 && copied < to_read {
+        invariant blk_idx <= 12u32 && copied <= to_read && to_read <= cap && cap <= EXT2_MAX_READ_BYTES
+        decreases 12u32 - blk_idx
+        let blk_num = ext2_buf_le32(img_base, ino_off + 40u32 + blk_idx * 4u32, img_len);
+        let rem = to_read - copied;
+        let chunk = if rem < bs { rem } else { bs };
+        if chunk > rem { break; }
+        let end_off = copied + chunk;
+        if end_off < copied || end_off > to_read { break; }
+        if blk_num == 0u32 {
+            var dst_off = copied;
+            while dst_off < end_off {
+                invariant dst_off <= end_off && end_off <= cap
+                decreases end_off - dst_off
+                prove dst_off < cap;
+                // SAFETY:
+                // Validity/Bounds: Caller supplied valid writable [out_ptr, out_ptr + cap), non-null and non-wrapping, and dst_off < cap.
+                // Alignment: 1-byte U8 store handles any caller alignment.
+                // Aliasing: Exclusive write into caller output buffer for sparse ext2 hole block.
+                // Context: Thread context during ext2 file read.
+                // Proof: Loop invariant dst_off < end_off <= cap proves dst_off < cap above.
+                unsafe { raw_write::<U8>(out_ptr + usize_from_u32(dst_off), 0u8); }
+                dst_off = dst_off + 1u32;
+            }
+        } else {
+            let blk_off = cm_ext2_block_byte_offset(blk_num, bs, img_len);
+            if blk_off == 0xFFFF_FFFFu32 {
+                return 0i64 - EIO;
+            }
+            var dst_off = copied;
+            var j = 0u32;
+            while dst_off < end_off {
+                invariant dst_off <= end_off && end_off <= cap
+                decreases end_off - dst_off
+                let b = ext2_buf_u8(img_base, blk_off + j, img_len);
+                prove dst_off < cap;
+                // SAFETY:
+                // Validity/Bounds: Caller supplied valid writable [out_ptr, out_ptr + cap), non-null and non-wrapping, and dst_off < cap.
+                // Alignment: 1-byte U8 store handles any caller alignment.
+                // Aliasing: Exclusive write into caller output buffer from immutable ext2 image.
+                // Context: Thread context during ext2 file read.
+                // Proof: Loop invariant dst_off < end_off <= cap proves dst_off < cap above.
+                unsafe { raw_write::<U8>(out_ptr + usize_from_u32(dst_off), b); }
+                dst_off = dst_off + 1u32;
+                j = j + 1u32;
+            }
+        }
+        copied = end_off;
+        blk_idx = blk_idx + 1u32;
+    }
+
+    let res = i64_from_u64_bits(u64_from_u32(copied));
+    // Retained for K_CORE bounds export across bitcast.
+    if res < 0i64 || res > 4096i64 { return 0i64 - EIO; }
+    res
+}
+
+// Look up `name` in the mounted ext2 root directory and read its contents into `[out_ptr, out_ptr + max_len)`.
+// Returns bytes read (0..4096) on success, -ENODEV if not mounted, or -ENOENT / -EINVAL / -EIO.
+pub fn vfs_ext2_read_mounted_name(name_ptr: USize, name_len: U32, out_ptr: USize, max_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 4096i64)
+    let irq_flags = arch_irq_save();
+    prove sizeof::<USize>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BASE is a live static USize in .bss.
+    // Alignment: 8-byte aligned USize.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 image base.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let base = unsafe { raw_read::<USize>(addr_of(EXT2_MOUNT_BASE)) };
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_LEN is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 image length.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let len = unsafe { raw_read::<U32>(addr_of(EXT2_MOUNT_LEN)) };
+    // SAFETY:
+    // Validity/Bounds: EXT2_MOUNT_BS is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-safe snapshot of mounted ext2 block size.
+    // Proof: Live static scalar; sizeof::<USize>() == 8 proved above.
+    let bs = unsafe { raw_read::<U32>(addr_of(EXT2_MOUNT_BS)) };
+    arch_irq_restore(irq_flags);
+
+    if base == 0usize || len < EXT2_SB_MIN_IMAGE || (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) {
+        return 0i64 - ENODEV;
+    }
+    let ino_ret = vfs_ext2_lookup_root(base, len, name_ptr, name_len);
+    if ino_ret < 0i64 {
+        if ino_ret < -4095i64 { return 0i64 - EIO; }
+        return ino_ret;
+    }
+    if ino_ret == 0i64 {
+        return 0i64 - ENOENT;
+    }
+    let ino = u32_from_u64_trunc(u64_from_i64_bits(ino_ret));
+    let rd = vfs_ext2_read_file(base, len, ino, out_ptr, max_len);
+    if rd < -4095i64 || rd > 4096i64 { return 0i64 - EIO; }
+    rd
 }

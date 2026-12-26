@@ -22,6 +22,17 @@ typedef long i64;
 #define MAP_ANON    0x20
 #define AT_FDCWD    (-100L)
 
+#define AF_INET     2
+#define SOCK_STREAM 1
+#define SOCK_DGRAM  2
+#define WNOHANG     1
+#define SIGTERM     15
+
+#define UIO_IOC_GET_INFO  0x5501UL
+#define UIO_IOC_ALLOC_DMA 0x5502UL
+#define UIO_IOC_MAP_BAR   0x5503UL
+#define UIO_IOC_ACK_IRQ   0x5504UL
+
 struct timespec {
     i64 tv_sec;
     i64 tv_nsec;
@@ -36,6 +47,31 @@ struct utsname {
     char domainname[65];
 };
 
+struct sockaddr_in {
+    u16 sin_family;
+    u16 sin_port;
+    u32 sin_addr;
+    u32 sin_zero0;
+    u32 sin_zero1;
+};
+
+struct uio_info {
+    u32 vendor_id;
+    u32 device_id;
+    u32 irq_num;
+    u32 flags;
+    u64 bar_phys;
+    u64 bar_size;
+    u64 dma_phys;
+    u64 dma_size;
+};
+
+struct uio_map_req {
+    u64 size;
+    u64 user_va;
+    u64 phys_addr;
+};
+
 #if defined(__x86_64__)
 #define SYS_read          0
 #define SYS_write         1
@@ -43,8 +79,23 @@ struct utsname {
 #define SYS_mmap          9
 #define SYS_munmap        11
 #define SYS_brk           12
+#define SYS_ioctl         16
+#define SYS_sched_yield   24
 #define SYS_getpid        39
+#define SYS_socket        41
+#define SYS_connect       42
+#define SYS_accept        43
+#define SYS_sendto        44
+#define SYS_recvfrom      45
+#define SYS_bind          49
+#define SYS_listen        50
+#define SYS_clone         56
+#define SYS_fork          57
+#define SYS_execve        59
+#define SYS_wait4         61
+#define SYS_kill          62
 #define SYS_uname         63
+#define SYS_getppid       110
 #define SYS_clock_gettime 228
 #define SYS_exit_group    231
 #define SYS_openat        257
@@ -67,6 +118,7 @@ static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a
     return ret;
 }
 #elif defined(__riscv)
+#define SYS_ioctl         29
 #define SYS_openat        56
 #define SYS_close         57
 #define SYS_pipe2         59
@@ -74,11 +126,24 @@ static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a
 #define SYS_write         64
 #define SYS_exit_group    94
 #define SYS_clock_gettime 113
+#define SYS_sched_yield   124
+#define SYS_kill          129
 #define SYS_uname         160
 #define SYS_getpid        172
+#define SYS_getppid       173
+#define SYS_socket        198
+#define SYS_bind          200
+#define SYS_listen        201
+#define SYS_accept        202
+#define SYS_connect       203
+#define SYS_sendto        206
+#define SYS_recvfrom      207
 #define SYS_brk           214
 #define SYS_munmap        215
+#define SYS_clone         220
+#define SYS_execve        221
 #define SYS_mmap          222
+#define SYS_wait4         260
 #define SYS_getrandom     278
 #define EXPECTED_MACHINE  "riscv64"
 #define EXPECTED_MMAP_VA  0x80410000UL
@@ -100,6 +165,7 @@ static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a
     return (i64)x0;
 }
 #elif defined(__aarch64__)
+#define SYS_ioctl         29
 #define SYS_openat        56
 #define SYS_close         57
 #define SYS_pipe2         59
@@ -107,11 +173,24 @@ static inline i64 syscall6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a
 #define SYS_write         64
 #define SYS_exit_group    94
 #define SYS_clock_gettime 113
+#define SYS_sched_yield   124
+#define SYS_kill          129
 #define SYS_uname         160
 #define SYS_getpid        172
+#define SYS_getppid       173
+#define SYS_socket        198
+#define SYS_bind          200
+#define SYS_listen        201
+#define SYS_accept        202
+#define SYS_connect       203
+#define SYS_sendto        206
+#define SYS_recvfrom      207
 #define SYS_brk           214
 #define SYS_munmap        215
+#define SYS_clone         220
+#define SYS_execve        221
 #define SYS_mmap          222
+#define SYS_wait4         260
 #define SYS_getrandom     278
 #define EXPECTED_MACHINE  "aarch64"
 #define EXPECTED_MMAP_VA  0x40410000UL
@@ -153,12 +232,48 @@ static void puts_stdout(const char *s) {
     (void)syscall6(SYS_write, 1, (u64)s, c_strlen(s), 0, 0, 0);
 }
 
-static void fail(const char *msg, u64 code) {
-    puts_stdout("init FAIL: ");
-    puts_stdout(msg);
-    puts_stdout("\n");
+static void c_zero(void *dst, u64 n) {
+    volatile u8 *p = (volatile u8 *)dst;
+    for (u64 i = 0; i < n; i++) p[i] = 0;
+}
+
+static inline u16 htons16(u16 x) {
+    return (u16)((x << 8) | (x >> 8));
+}
+
+static inline u32 ipv4_be(u8 a, u8 b, u8 c, u8 d) {
+    return (u32)a | ((u32)b << 8) | ((u32)c << 16) | ((u32)d << 24);
+}
+
+static void fail(u64 code) {
+    char msg[16] = "init FAIL: #00\n";
+    msg[12] = (char)('0' + (code / 10));
+    msg[13] = (char)('0' + (code % 10));
+    (void)syscall6(SYS_write, 1, (u64)msg, 15, 0, 0, 0);
     (void)syscall6(SYS_exit_group, code, 0, 0, 0, 0, 0);
     for (;;) {}
+}
+
+static void check(int cond, u64 code) {
+    if (!cond) fail(code);
+}
+
+static void init_sockaddr(struct sockaddr_in *sa, u16 port, u32 ip_be) {
+    sa->sin_family = AF_INET;
+    sa->sin_port = htons16(port);
+    sa->sin_addr = ip_be;
+    sa->sin_zero0 = 0;
+    sa->sin_zero1 = 0;
+}
+
+static void check_read_file(const char *path, const char *expected, i64 exp_len, u64 err_base) {
+    char buf[64];
+    i64 fd = syscall6(SYS_openat, (u64)AT_FDCWD, (u64)path, 0, 0, 0, 0);
+    check(fd >= 3, err_base);
+    c_zero(buf, sizeof(buf));
+    i64 n = syscall6(SYS_read, (u64)fd, (u64)buf, 63, 0, 0, 0);
+    check(n == exp_len && c_streq(buf, expected), err_base + 1);
+    check(syscall6(SYS_close, (u64)fd, 0, 0, 0, 0, 0) == 0, err_base + 2);
 }
 
 /* Verify static .bss zeroing and .data initialization (volatile keeps RW PT_LOAD live) */
@@ -167,16 +282,15 @@ volatile u64 g_data_check = 0xDEADBEEFCAFEBABEULL;
 
 void init_main(u64 *sp) {
     /* 1. Verify .bss zeroing & .data preservation by ELF64 loader */
-    if (g_bss_check != 0) fail("bss", 1);
-    if (g_data_check != 0xDEADBEEFCAFEBABEULL) fail("data", 2);
+    check(g_bss_check == 0, 1);
+    check(g_data_check == 0xDEADBEEFCAFEBABEULL, 2);
 
     /* 2. Verify Linux initial stack layout: argc, argv[], NULL, envp[], NULL, auxv[] */
-    u64 argc = sp[0];
-    if (argc != 1) fail("argc", 3);
+    check(sp[0] == 1, 3);
     const char *argv0 = (const char *)sp[1];
-    if (!argv0 || !c_streq(argv0, "/sbin/init")) fail("argv0", 4);
-    if (sp[2] != 0) fail("argv_null", 5);
-    if (sp[3] != 0) fail("envp_null", 6);
+    check(argv0 && c_streq(argv0, "/sbin/init"), 4);
+    check(sp[2] == 0, 5);
+    check(sp[3] == 0, 6);
     u64 *aux = &sp[4];
     u64 pagesz = 0;
     u64 got_entry = 0;
@@ -184,97 +298,181 @@ void init_main(u64 *sp) {
         if (aux[i * 2] == AT_PAGESZ) pagesz = aux[i * 2 + 1];
         if (aux[i * 2] == AT_ENTRY)  got_entry = aux[i * 2 + 1];
     }
-    if (pagesz != 4096 || got_entry == 0) fail("auxv", 7);
+    check(pagesz == 4096 && got_entry != 0, 7);
 
     /* 3. SYS_getpid */
-    if (syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0) != 1) fail("getpid", 8);
+    check(syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0) == 1, 8);
 
     /* 4. SYS_uname */
     struct utsname uts;
-    if (syscall6(SYS_uname, (u64)&uts, 0, 0, 0, 0, 0) != 0) fail("uname", 9);
-    if (!c_streq(uts.sysname, "DewOS")) fail("uname_sys", 10);
-    if (!c_streq(uts.machine, EXPECTED_MACHINE)) fail("uname_mach", 11);
+    check(syscall6(SYS_uname, (u64)&uts, 0, 0, 0, 0, 0) == 0, 9);
+    check(c_streq(uts.sysname, "DewOS"), 10);
+    check(c_streq(uts.machine, EXPECTED_MACHINE), 11);
 
     /* 5. SYS_clock_gettime */
     struct timespec ts;
     ts.tv_sec = -1;
     ts.tv_nsec = -1;
-    if (syscall6(SYS_clock_gettime, CLOCK_MONOTONIC, (u64)&ts, 0, 0, 0, 0) != 0) fail("clock", 12);
-    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) fail("clock_range", 13);
+    check(syscall6(SYS_clock_gettime, CLOCK_MONOTONIC, (u64)&ts, 0, 0, 0, 0) == 0, 12);
+    check(ts.tv_sec >= 0 && ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000L, 13);
 
     /* 6. SYS_getrandom + odd-length canary check (no OOB overwrite past requested len) */
     u8 rnd[24];
     for (int i = 0; i < 24; i++) rnd[i] = 0xCC;
-    if (syscall6(SYS_getrandom, (u64)rnd, 16, 0, 0, 0, 0) != 16) fail("getrandom", 14);
+    check(syscall6(SYS_getrandom, (u64)rnd, 16, 0, 0, 0, 0) == 16, 14);
     u8 acc = 0;
     for (int i = 0; i < 16; i++) acc |= rnd[i];
-    if (acc == 0) fail("getrandom_zero", 15);
-    for (int i = 16; i < 24; i++) {
-        if (rnd[i] != 0xCC) fail("getrandom_c16", 35);
-    }
+    check(acc != 0, 15);
+    for (int i = 16; i < 24; i++) check(rnd[i] == 0xCC, 35);
     for (u64 n = 1; n <= 7; n += 2) {
         for (int i = 0; i < 16; i++) rnd[i] = 0xCC;
-        if (syscall6(SYS_getrandom, (u64)rnd, n, 0, 0, 0, 0) != (i64)n) fail("getrandom_odd", 36);
-        for (u64 i = n; i < n + 8; i++) {
-            if (rnd[i] != 0xCC) fail("getrandom_oob", 37);
-        }
+        check(syscall6(SYS_getrandom, (u64)rnd, n, 0, 0, 0, 0) == (i64)n, 36);
+        for (u64 i = n; i < n + 8; i++) check(rnd[i] == 0xCC, 37);
     }
 
     /* 7. SYS_pipe2 + write + read + close */
     u32 pfd[2] = { 99, 99 };
-    if (syscall6(SYS_pipe2, (u64)pfd, 0, 0, 0, 0, 0) != 0) fail("pipe2", 16);
-    if (pfd[0] < 3 || pfd[1] < 3 || pfd[0] == pfd[1]) fail("pipe_fds", 17);
-    if (syscall6(SYS_write, pfd[1], (u64)"dewos-ipc", 9, 0, 0, 0) != 9) fail("pipe_wr", 18);
+    check(syscall6(SYS_pipe2, (u64)pfd, 0, 0, 0, 0, 0) == 0, 16);
+    check(pfd[0] >= 3 && pfd[1] >= 3 && pfd[0] != pfd[1], 17);
+    check(syscall6(SYS_write, pfd[1], (u64)"dewos-ipc", 9, 0, 0, 0) == 9, 18);
     char rbuf[16];
-    for (int i = 0; i < 16; i++) rbuf[i] = 0;
-    if (syscall6(SYS_read, pfd[0], (u64)rbuf, 9, 0, 0, 0) != 9) fail("pipe_rd", 19);
-    if (!c_streq(rbuf, "dewos-ipc")) fail("pipe_cmp", 20);
-    if (syscall6(SYS_close, pfd[0], 0, 0, 0, 0, 0) != 0) fail("pipe_cl0", 21);
-    if (syscall6(SYS_close, pfd[1], 0, 0, 0, 0, 0) != 0) fail("pipe_cl1", 22);
+    c_zero(rbuf, sizeof(rbuf));
+    check(syscall6(SYS_read, pfd[0], (u64)rbuf, 9, 0, 0, 0) == 9, 19);
+    check(c_streq(rbuf, "dewos-ipc"), 20);
+    check(syscall6(SYS_close, pfd[0], 0, 0, 0, 0, 0) == 0, 21);
+    check(syscall6(SYS_close, pfd[1], 0, 0, 0, 0, 0) == 0, 22);
 
     /* 8. SYS_openat + read + close on /etc/motd unpacked from CPIO initramfs */
-    i64 mfd = syscall6(SYS_openat, (u64)AT_FDCWD, (u64)"/etc/motd", 0, 0, 0, 0);
-    if (mfd < 3) fail("openat_motd", 23);
-    char mbuf[32];
-    for (int i = 0; i < 32; i++) mbuf[i] = 0;
-    i64 nread = syscall6(SYS_read, (u64)mfd, (u64)mbuf, 19, 0, 0, 0);
-    if (nread != 19 || !c_streq(mbuf, "DewOS initramfs ok\n")) fail("read_motd", 24);
-    if (syscall6(SYS_close, (u64)mfd, 0, 0, 0, 0, 0) != 0) fail("close_motd", 25);
+    check_read_file("/etc/motd", "DewOS initramfs ok\n", 19, 23);
 
     /* 9. SYS_brk heap allocation & write */
     i64 brk0 = syscall6(SYS_brk, 0, 0, 0, 0, 0, 0);
-    if (brk0 <= 0) fail("brk0", 26);
-    i64 brk1 = syscall6(SYS_brk, (u64)brk0 + 4096, 0, 0, 0, 0, 0);
-    if (brk1 != brk0 + 4096) fail("brk1", 27);
+    check(brk0 > 0, 26);
+    check(syscall6(SYS_brk, (u64)brk0 + 4096, 0, 0, 0, 0, 0) == brk0 + 4096, 27);
     volatile u64 *heap = (volatile u64 *)(u64)brk0;
     heap[0] = 0x123456789ABCDEF0ULL;
-    if (heap[0] != 0x123456789ABCDEF0ULL) fail("brk_rw", 28);
+    check(heap[0] == 0x123456789ABCDEF0ULL, 28);
 
     /* 10. 6-argument SYS_mmap + SYS_munmap (RW and PROT_READ zero-check) */
-    i64 m = syscall6(SYS_mmap, EXPECTED_MMAP_VA, 4096, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANON, (u64)(-1L), 0);
-    if (m != (i64)EXPECTED_MMAP_VA) fail("mmap", 29);
-    if (syscall6(SYS_munmap, EXPECTED_MMAP_VA, 4096, 0, 0, 0, 0) != 0) fail("munmap", 30);
+    check(syscall6(SYS_mmap, EXPECTED_MMAP_VA, 4096, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, (u64)(-1L), 0) == (i64)EXPECTED_MMAP_VA, 29);
+    check(syscall6(SYS_munmap, EXPECTED_MMAP_VA, 4096, 0, 0, 0, 0) == 0, 30);
 
-    i64 ro = syscall6(SYS_mmap, EXPECTED_MMAP_VA, 4096, PROT_READ,
-                      MAP_PRIVATE | MAP_ANON, (u64)(-1L), 0);
-    if (ro != (i64)EXPECTED_MMAP_VA) fail("mmap_ro", 38);
+    check(syscall6(SYS_mmap, EXPECTED_MMAP_VA, 4096, PROT_READ,
+                   MAP_PRIVATE | MAP_ANON, (u64)(-1L), 0) == (i64)EXPECTED_MMAP_VA, 38);
     const volatile u64 *ro_p = (const volatile u64 *)(u64)EXPECTED_MMAP_VA;
     u64 ro_or = 0;
     for (int i = 0; i < 512; i++) ro_or |= ro_p[i];
-    if (ro_or != 0) fail("mmap_ro_nz", 39);
-    if (syscall6(SYS_munmap, EXPECTED_MMAP_VA, 4096, 0, 0, 0, 0) != 0) fail("munmap_ro", 40);
+    check(ro_or == 0, 39);
+    check(syscall6(SYS_munmap, EXPECTED_MMAP_VA, 4096, 0, 0, 0, 0) == 0, 40);
 
     /* 11. Security hardening checks: W^X reject, kernel pointer -EFAULT, live unmapped-page #PF -> -EFAULT */
-    if (syscall6(SYS_mmap, EXPECTED_MMAP_VA, 4096, PROT_READ | PROT_WRITE | 4 /* PROT_EXEC */,
-                 MAP_PRIVATE | MAP_ANON, (u64)(-1L), 0) != -22) fail("wx_reject", 31);
-    if (syscall6(SYS_uname, 0xFFFFFFFF80200000ULL, 0, 0, 0, 0, 0) != -14) fail("kptr_efault", 32);
+    check(syscall6(SYS_mmap, EXPECTED_MMAP_VA, 4096, PROT_READ | PROT_WRITE | 4 /* PROT_EXEC */,
+                   MAP_PRIVATE | MAP_ANON, (u64)(-1L), 0) == -22, 31);
+    check(syscall6(SYS_uname, 0xFFFFFFFF80200000ULL, 0, 0, 0, 0, 0) == -14, 32);
 #if defined(__x86_64__)
     /* EXPECTED_MMAP_VA was just munmapped (P=0): uaccess MUST catch #PF via live IDT + .dew_extable -> -EFAULT */
-    if (syscall6(SYS_uname, EXPECTED_MMAP_VA, 0, 0, 0, 0, 0) != -14) fail("unmapped_efault", 33);
-    if (syscall6(SYS_write, 1, EXPECTED_MMAP_VA, 8, 0, 0, 0) != -14) fail("unmapped_wr_efault", 34);
+    check(syscall6(SYS_uname, EXPECTED_MMAP_VA, 0, 0, 0, 0, 0) == -14, 33);
+    check(syscall6(SYS_write, 1, EXPECTED_MMAP_VA, 8, 0, 0, 0) == -14, 34);
 #endif
 
+    /* 12. M1: Persistent ext2 over real VirtIO-Blk (/mnt/ext2/hello.txt & /mnt/ext2/ver.txt) */
+    check_read_file("/mnt/ext2/hello.txt", "Hello from DewOS ext2 over VirtIO-Blk!\n", 39, 41);
+    check_read_file("/mnt/ext2/ver.txt", "DewOS-ext2-v1\n", 14, 44);
+
+    /* 13. M2: Preemptive Scheduler + clone + kill + wait4 + getppid + sched_yield + execve */
+    {
+        check(syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0) == 0, 47);
+        check(syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0) == 0, 48);
+        i64 child_pid = syscall6(SYS_clone, 0, 0, 0, 0, 0, 0);
+        check(child_pid >= 2, 49);
+        u32 wstatus = 0xFFFFFFFFU;
+        check(syscall6(SYS_wait4, (u64)child_pid, (u64)&wstatus, WNOHANG, 0, 0, 0) == 0, 50);
+        check(syscall6(SYS_kill, (u64)child_pid, SIGTERM, 0, 0, 0, 0) == 0, 51);
+        check(syscall6(SYS_wait4, (u64)child_pid, (u64)&wstatus, 0, 0, 0, 0) == child_pid, 52);
+        check(wstatus == ((128U + SIGTERM) << 8), 53);
+        check(syscall6(SYS_wait4, (u64)child_pid, (u64)&wstatus, 0, 0, 0, 0) == -10, 54);
+        check(syscall6(SYS_execve, (u64)"/nonexistent", 0, 0, 0, 0, 0) == -2, 55);
+    }
+
+    /* 14. M3: Linux Sockets AF_INET TCP + UDP loopback + live VirtIO-Net TX */
+    {
+        char sbuf[32];
+        struct sockaddr_in sa;
+        init_sockaddr(&sa, 8080, ipv4_be(127, 0, 0, 1));
+
+        i64 srv = syscall6(SYS_socket, AF_INET, SOCK_STREAM, 0, 0, 0, 0);
+        check(srv >= 3, 56);
+        check(syscall6(SYS_bind, (u64)srv, (u64)&sa, sizeof(sa), 0, 0, 0) == 0, 57);
+        check(syscall6(SYS_listen, (u64)srv, 4, 0, 0, 0, 0) == 0, 58);
+        i64 cli = syscall6(SYS_socket, AF_INET, SOCK_STREAM, 0, 0, 0, 0);
+        check(cli >= 3, 59);
+        check(syscall6(SYS_connect, (u64)cli, (u64)&sa, sizeof(sa), 0, 0, 0) == 0, 60);
+        i64 acc = syscall6(SYS_accept, (u64)srv, 0, 0, 0, 0, 0);
+        check(acc >= 3, 61);
+        check(syscall6(SYS_sendto, (u64)cli, (u64)"dewos-tcp", 9, 0, 0, 0) == 9, 62);
+        c_zero(sbuf, sizeof(sbuf));
+        check(syscall6(SYS_recvfrom, (u64)acc, (u64)sbuf, 32, 0, 0, 0) == 9 && c_streq(sbuf, "dewos-tcp"), 63);
+        check(syscall6(SYS_close, (u64)acc, 0, 0, 0, 0, 0) == 0, 64);
+        check(syscall6(SYS_close, (u64)cli, 0, 0, 0, 0, 0) == 0, 65);
+        check(syscall6(SYS_close, (u64)srv, 0, 0, 0, 0, 0) == 0, 66);
+
+        init_sockaddr(&sa, 9090, ipv4_be(127, 0, 0, 1));
+        i64 u1 = syscall6(SYS_socket, AF_INET, SOCK_DGRAM, 0, 0, 0, 0);
+        check(u1 >= 3, 67);
+        check(syscall6(SYS_bind, (u64)u1, (u64)&sa, sizeof(sa), 0, 0, 0) == 0, 68);
+        i64 u2 = syscall6(SYS_socket, AF_INET, SOCK_DGRAM, 0, 0, 0, 0);
+        check(u2 >= 3, 69);
+        check(syscall6(SYS_sendto, (u64)u2, (u64)"udp-ok", 6, 0, (u64)&sa, sizeof(sa)) == 6, 70);
+        c_zero(sbuf, sizeof(sbuf));
+        check(syscall6(SYS_recvfrom, (u64)u1, (u64)sbuf, 32, 0, 0, 0) == 6 && c_streq(sbuf, "udp-ok"), 71);
+
+        init_sockaddr(&sa, 9999, ipv4_be(10, 0, 2, 2));
+        check(syscall6(SYS_sendto, (u64)u2, (u64)"virtio-net-tx!", 14, 0, (u64)&sa, sizeof(sa)) == 14, 72);
+        check(syscall6(SYS_close, (u64)u1, 0, 0, 0, 0, 0) == 0, 73);
+        check(syscall6(SYS_close, (u64)u2, 0, 0, 0, 0, 0) == 0, 74);
+    }
+
+    /* 15. M4: Verified /dev/uio0 Userspace Driver (exclusive open, GET_INFO, DMA, BAR, IRQ, close) */
+    {
+        i64 ufd = syscall6(SYS_openat, (u64)AT_FDCWD, (u64)"/dev/uio0", 0, 0, 0, 0);
+        check(ufd >= 0, 75);
+        check(syscall6(SYS_openat, (u64)AT_FDCWD, (u64)"/dev/uio0", 0, 0, 0, 0) == -16, 76);
+
+        struct uio_info uinfo;
+        c_zero(&uinfo, sizeof(uinfo));
+        check(syscall6(SYS_ioctl, (u64)ufd, UIO_IOC_GET_INFO, (u64)&uinfo, 0, 0, 0) == 0, 77);
+        check(uinfo.vendor_id == 0x1AF4U && uinfo.bar_phys >= 0x01000000UL && uinfo.bar_size == 4096UL, 78);
+
+        struct uio_map_req req;
+        req.size = 4096UL;
+        req.user_va = EXPECTED_MMAP_VA + 0x10000UL;
+        req.phys_addr = 0UL;
+        check(syscall6(SYS_ioctl, (u64)ufd, UIO_IOC_ALLOC_DMA, (u64)&req, 0, 0, 0) == 0, 79);
+        check(req.phys_addr != 0UL && (req.phys_addr & 4095UL) == 0UL, 80);
+
+        volatile u64 *dma = (volatile u64 *)req.user_va;
+        check(*dma == 0ULL, 81);
+        *dma = 0x4445574F5355494FULL;
+        check(*dma == 0x4445574F5355494FULL, 82);
+
+        req.size = 4096UL;
+        req.user_va = EXPECTED_MMAP_VA + 0x20000UL;
+        req.phys_addr = 0UL;
+        check(syscall6(SYS_ioctl, (u64)ufd, UIO_IOC_MAP_BAR, (u64)&req, 0, 0, 0) == 0, 83);
+
+        u32 irq_cnt = 0;
+        check(syscall6(SYS_read, (u64)ufd, (u64)&irq_cnt, 4, 0, 0, 0) == 4 && irq_cnt >= 1U, 84);
+        check(syscall6(SYS_ioctl, (u64)ufd, UIO_IOC_ACK_IRQ, 0, 0, 0, 0) == 0, 85);
+        check(syscall6(SYS_read, (u64)ufd, (u64)&irq_cnt, 4, 0, 0, 0) == 4 && irq_cnt == 0U, 86);
+        check(syscall6(SYS_close, (u64)ufd, 0, 0, 0, 0, 0) == 0, 87);
+
+        i64 ufd2 = syscall6(SYS_openat, (u64)AT_FDCWD, (u64)"/dev/uio0", 0, 0, 0, 0);
+        check(ufd2 >= 0, 88);
+        check(syscall6(SYS_close, (u64)ufd2, 0, 0, 0, 0, 0) == 0, 89);
+    }
+
+    puts_stdout("init: ext2+fork+sockets+uio=ok\n");
     puts_stdout("init: elf64+cpio+auxv+syscalls=ok\n");
     (void)syscall6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
     for (;;) {}

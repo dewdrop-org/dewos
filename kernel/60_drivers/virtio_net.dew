@@ -1,0 +1,844 @@
+// Layer 60 — Live Hardware VirtIO-Net 1.2 Driver (Dual-Transport: MMIO v2 + PCI Legacy BAR0).
+// Supports:
+//   - Transport 1 (riscv64 / aarch64 QEMU virt): VirtIO-MMIO v2 modern split virtqueues (RX Q0, TX Q1).
+//   - Transport 2 (x86_64 QEMU q35): VirtIO PCI Legacy BAR0 I/O ports (`vendor=0x1AF4, dev=0x1000`).
+// Built on Layer 05 `virtio_model.dew` (`cm_virtio_mmio_slot_addr`, `cm_virtio_mmio_hdr_valid`,
+// `cm_virtio_net_frame_len_valid`, `cm_virtq_size_valid`, `cm_virtq_ring_slot`).
+// Zone 2: Audited unsafe DMA ring & hardware MMIO/PIO driver shell (0 assume, --prove-strict verified).
+
+local const VNET_TRANSPORT_NONE: U32 = 0u32
+local const VNET_TRANSPORT_MMIO: U32 = 1u32
+local const VNET_TRANSPORT_PCI_LEGACY: U32 = 2u32
+local const VNET_TRANSPORT_MMIO_V1: U32 = 3u32
+
+local const VNET_MMIO_QSIZE: U32 = 16u32
+local const VNET_PCI_RING_BYTES: U32 = 16384u32
+local const VNET_BUF_BYTES: U32 = 2048u32
+local const VNET_POLL_SPINS: U32 = 1000000u32
+
+// VirtIO MMIO v1/v2 register offsets
+local const VMMIO_MAGIC: U64 = 0x000u64
+local const VMMIO_VERSION: U64 = 0x004u64
+local const VMMIO_DEVICE_ID: U64 = 0x008u64
+local const VMMIO_DEV_FEAT: U64 = 0x010u64
+local const VMMIO_DEV_FEAT_SEL: U64 = 0x014u64
+local const VMMIO_DRV_FEAT: U64 = 0x020u64
+local const VMMIO_DRV_FEAT_SEL: U64 = 0x024u64
+local const VMMIO_GUEST_PAGE_SIZE: U64 = 0x028u64
+local const VMMIO_QUEUE_SEL: U64 = 0x030u64
+local const VMMIO_QUEUE_NUM_MAX: U64 = 0x034u64
+local const VMMIO_QUEUE_NUM: U64 = 0x038u64
+local const VMMIO_QUEUE_ALIGN: U64 = 0x03Cu64
+local const VMMIO_QUEUE_PFN: U64 = 0x040u64
+local const VMMIO_QUEUE_READY: U64 = 0x044u64
+local const VMMIO_QUEUE_NOTIFY: U64 = 0x050u64
+local const VMMIO_STATUS: U64 = 0x070u64
+local const VMMIO_QUEUE_DESC_LO: U64 = 0x080u64
+local const VMMIO_QUEUE_DESC_HI: U64 = 0x084u64
+local const VMMIO_QUEUE_DRV_LO: U64 = 0x090u64
+local const VMMIO_QUEUE_DRV_HI: U64 = 0x094u64
+local const VMMIO_QUEUE_DEV_LO: U64 = 0x0A0u64
+local const VMMIO_QUEUE_DEV_HI: U64 = 0x0A4u64
+local const VMMIO_CONFIG_MAC: U64 = 0x100u64
+
+// VirtIO PCI Legacy BAR0 I/O port offsets
+local const VPCI_GUEST_FEAT: U16 = 0x0004u16
+local const VPCI_QUEUE_PFN: U16 = 0x0008u16
+local const VPCI_QUEUE_NUM: U16 = 0x000Cu16
+local const VPCI_QUEUE_SEL: U16 = 0x000Eu16
+local const VPCI_QUEUE_NOTIFY: U16 = 0x0010u16
+local const VPCI_STATUS: U16 = 0x0012u16
+local const VPCI_CONFIG_MAC: U16 = 0x0014u16
+
+// VirtIO-MMIO v2 page-aligned split virtqueue rings (16 entries each)
+#align(4096)
+static mut VNET_MMIO_RX_DESC: [U8; 256] = zeroed
+#align(4096)
+static mut VNET_MMIO_RX_AVAIL: [U8; 64] = zeroed
+#align(4096)
+static mut VNET_MMIO_RX_USED: [U8; 256] = zeroed
+#align(4096)
+static mut VNET_MMIO_TX_DESC: [U8; 256] = zeroed
+#align(4096)
+static mut VNET_MMIO_TX_AVAIL: [U8; 64] = zeroed
+#align(4096)
+static mut VNET_MMIO_TX_USED: [U8; 256] = zeroed
+
+// VirtIO PCI Legacy contiguous 4 KiB-aligned split virtqueues (dynamic qsize 8..256)
+#align(4096)
+static mut VNET_PCI_RX_RING: [U8; 16384] = zeroed
+#align(4096)
+static mut VNET_PCI_TX_RING: [U8; 16384] = zeroed
+
+// Static DMA packet buffers (4 KiB aligned for clean DMA & physical address translation)
+#align(4096)
+static mut VNET_RX_BUF: [U8; 2048] = zeroed
+#align(4096)
+static mut VNET_TX_BUF: [U8; 2048] = zeroed
+
+// Driver state
+static mut VNET_TRANSPORT: U32 = zeroed
+static mut VNET_MMIO_BASE: U64 = zeroed
+static mut VNET_PCI_IO_BASE: U16 = zeroed
+static mut VNET_TX_QSIZE: U32 = zeroed
+static mut VNET_TX_USED_OFF: U32 = zeroed
+static mut VNET_TX_AVAIL_IDX: U16 = zeroed
+static mut VNET_TX_COUNT: U64 = zeroed
+static mut VNET_MAC: [U8; 6] = zeroed
+
+local fn vnet_zero_bytes(base: USize, count: U32) -> Unit {
+    requires base != 0usize && count <= VNET_PCI_RING_BYTES
+    var i = 0u32;
+    while i < count {
+        invariant i <= count && count <= VNET_PCI_RING_BYTES
+        decreases count - i
+        prove i < count && count <= VNET_PCI_RING_BYTES;
+        // SAFETY:
+        // Validity/Bounds: Caller passes live static DMA ring/buffer base != 0 and count <= buffer length <= 16384; i < count.
+        // Alignment: 1-byte U8 store has natural 1-byte alignment.
+        // Aliasing: Exclusive arch_irq_save() driver initialization/TX (LOCK_RANK_DRIVER_MMIO).
+        // Context: Ring 0 / S-mode / EL1 IRQ-off driver operation.
+        // Proof: Precondition count <= 16384 and loop invariant i < count proved above.
+        unsafe { raw_write::<U8>(base + usize_from_u32(i), 0u8); }
+        i = i + 1u32;
+    }
+}
+
+// Write one 16-byte split virtqueue descriptor at `desc_base + idx * 16`.
+local fn vnet_write_desc(desc_base: USize, idx: U32, buf_phys: U64, buf_len: U32, flags: U16, next: U16) -> Unit {
+    requires desc_base != 0usize && idx < 256u32
+    let off = idx * 16u32;
+    prove off + 16u32 <= 4096u32;
+    let p = desc_base + usize_from_u32(off);
+    // SAFETY:
+    // Validity/Bounds: Caller supplies 4 KiB-aligned descriptor table with >= idx + 1 entries (off + 16 <= 4096).
+    // Alignment: Descriptor table is 4096-byte aligned; off is a multiple of 16 => +0 is 8-byte, +8 is 4-byte, +12/+14 are 2-byte aligned.
+    // Aliasing: Exclusive arch_irq_save() driver lock (LOCK_RANK_DRIVER_MMIO); written before advancing avail.idx.
+    // Context: IRQ-off DMA descriptor setup.
+    // Proof: idx < 256 => off + 16 <= 4096 proved above.
+    unsafe {
+        raw_write_volatile::<U64>(p, buf_phys);
+        raw_write_volatile::<U32>(p + 8usize, buf_len);
+        raw_write_volatile::<U16>(p + 12usize, flags);
+        raw_write_volatile::<U16>(p + 14usize, next);
+    }
+}
+
+// Compute legacy PCI used-ring byte offset `align_up(qsize * 16 + 6 + 2 * qsize, 4096)` for `8 <= qsize <= 256`.
+// Returns 0 if `qsize` is outside `[8, 256]`.
+// For `qsize <= 227`, `qsize * 18 + 6 <= 4092 <= 4096`; for `228 <= qsize <= 256`, `4110 <= qsize * 18 + 6 <= 4614 <= 8192`.
+local fn vnet_pci_used_offset(qsize: U32) -> U32 {
+    returns(off => off == 0u32 || off == 4096u32 || off == 8192u32)
+    returns(off => off == 0u32 || (qsize >= 8u32 && qsize <= 256u32 && off >= qsize * 18u32 + 6u32))
+    if qsize < 8u32 { return 0u32; }
+    if qsize > 256u32 { return 0u32; }
+    if qsize <= 227u32 {
+        prove qsize * 18u32 + 6u32 <= 4096u32;
+        return 4096u32;
+    }
+    prove qsize * 18u32 + 6u32 > 4096u32 && qsize * 18u32 + 6u32 <= 8192u32;
+    8192u32
+}
+
+local fn vnet_mmio_setup_queue(base: U64, qidx: U32, desc_va: USize, avail_va: USize, used_va: USize) -> Bool {
+    requires base >= 1u64 && qidx <= 1u32 && desc_va != 0usize && avail_va != 0usize && used_va != 0usize
+    returns(ok => !ok || qidx <= 1u32)
+    arch_mmio_write32(base + VMMIO_QUEUE_SEL, qidx);
+    let max_q = arch_mmio_read32(base + VMMIO_QUEUE_NUM_MAX);
+    if max_q < VNET_MMIO_QSIZE {
+        return false;
+    }
+    arch_mmio_write32(base + VMMIO_QUEUE_NUM, VNET_MMIO_QSIZE);
+    let desc_p = arch_virt_to_phys(u64_from_usize(desc_va));
+    let avail_p = arch_virt_to_phys(u64_from_usize(avail_va));
+    let used_p = arch_virt_to_phys(u64_from_usize(used_va));
+    arch_mmio_write32(base + VMMIO_QUEUE_DESC_LO, u32_from_u64_trunc(desc_p));
+    arch_mmio_write32(base + VMMIO_QUEUE_DESC_HI, u32_from_u64_trunc(desc_p >> 32u64));
+    arch_mmio_write32(base + VMMIO_QUEUE_DRV_LO, u32_from_u64_trunc(avail_p));
+    arch_mmio_write32(base + VMMIO_QUEUE_DRV_HI, u32_from_u64_trunc(avail_p >> 32u64));
+    arch_mmio_write32(base + VMMIO_QUEUE_DEV_LO, u32_from_u64_trunc(used_p));
+    arch_mmio_write32(base + VMMIO_QUEUE_DEV_HI, u32_from_u64_trunc(used_p >> 32u64));
+    arch_mmio_write32(base + VMMIO_QUEUE_READY, 1u32);
+    arch_mmio_fence();
+    true
+}
+
+local fn vnet_mmio_v1_setup_queue(base: U64, qidx: U32, ring_va: USize) -> Bool {
+    requires base >= 1u64 && qidx <= 1u32 && ring_va != 0usize
+    returns(ok => !ok || qidx <= 1u32)
+    arch_mmio_write32(base + VMMIO_QUEUE_SEL, qidx);
+    let max_q = arch_mmio_read32(base + VMMIO_QUEUE_NUM_MAX);
+    if max_q < VNET_MMIO_QSIZE {
+        return false;
+    }
+    let ring_pa = arch_virt_to_phys(u64_from_usize(ring_va));
+    let pfn64 = ring_pa >> 12u64;
+    if pfn64 > 0xFFFF_FFFFu64 {
+        return false;
+    }
+    vnet_zero_bytes(ring_va, VNET_PCI_RING_BYTES);
+    arch_mmio_write32(base + VMMIO_QUEUE_NUM, VNET_MMIO_QSIZE);
+    arch_mmio_write32(base + VMMIO_QUEUE_ALIGN, 4096u32);
+    arch_mmio_write32(base + VMMIO_QUEUE_PFN, u32_from_u64_trunc(pfn64));
+    arch_mmio_fence();
+    true
+}
+
+local fn vnet_probe_mmio_v1_device(base: U64) -> I64 {
+    requires base >= 1u64
+    returns(r => r == 0i64 || r == 0i64 - EIO)
+    arch_mmio_write32(base + VMMIO_STATUS, 0u32);
+    arch_mmio_fence();
+    arch_mmio_write32(base + VMMIO_STATUS, 3u32); // ACKNOWLEDGE | DRIVER
+    arch_mmio_write32(base + VMMIO_DRV_FEAT, 0u32);
+    arch_mmio_write32(base + VMMIO_GUEST_PAGE_SIZE, 4096u32);
+
+    var mi = 0u32;
+    while mi < 6u32 {
+        invariant mi <= 6u32
+        decreases 6u32 - mi
+        let mb = arch_mmio_read8(base + VMMIO_CONFIG_MAC + u64_from_u32(mi));
+        prove mi < 6u32;
+        // SAFETY:
+        // Validity/Bounds: mi < 6 == VNET_MAC.len.
+        // Alignment: 1-byte U8 element in static array.
+        // Aliasing: Exclusive arch_irq_save() inside drv_virtio_net_probe (LOCK_RANK_DRIVER_MMIO).
+        // Context: IRQ-off legacy MMIO v1 device probe.
+        // Proof: mi < 6u32 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(VNET_MAC) + usize_from_u32(mi), mb); }
+        mi = mi + 1u32;
+    }
+
+    let rx_ring_va = addr_of_mut(VNET_PCI_RX_RING);
+    let tx_ring_va = addr_of_mut(VNET_PCI_TX_RING);
+    if rx_ring_va == 0usize || tx_ring_va == 0usize { return 0i64 - EIO; }
+    if !vnet_mmio_v1_setup_queue(base, 0u32, rx_ring_va) { return 0i64 - EIO; }
+    if !vnet_mmio_v1_setup_queue(base, 1u32, tx_ring_va) { return 0i64 - EIO; }
+
+    // Pre-post 1 RX buffer on Queue 0 (desc 0, 10 + 1514 = 1524 bytes; avail at 16 * 16 = 256)
+    let rx_phys = arch_virt_to_phys(u64_from_usize(addr_of(VNET_RX_BUF)));
+    vnet_write_desc(rx_ring_va, 0u32, rx_phys, 10u32 + VIRTIO_ETH_MAX_FRAME, VIRTQ_DESC_F_WRITE, 0u16);
+    prove 260u32 + 2u32 <= VNET_PCI_RING_BYTES;
+    // SAFETY:
+    // Validity/Bounds: rx_ring_va points to 16384-byte VNET_PCI_RX_RING; avail ring[0] at +260 and idx at +258.
+    // Alignment: 4096-byte aligned base; +258 and +260 are 2-byte aligned U16 fields.
+    // Aliasing: Exclusive IRQ-off probe before DRIVER_OK and notify (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off legacy MMIO v1 init.
+    // Proof: 260 + 2 <= 16384 proved above.
+    unsafe { raw_write_volatile::<U16>(rx_ring_va + 260usize, 0u16); }
+    arch_mmio_fence();
+    // SAFETY:
+    // Validity/Bounds: rx_ring_va + 258 is avail.idx inside 16384-byte VNET_PCI_RX_RING.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive IRQ-off probe (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off legacy MMIO v1 init after ring[0] fence.
+    // Proof: 258 + 2 <= 16384 inside VNET_PCI_RX_RING.
+    unsafe { raw_write_volatile::<U16>(rx_ring_va + 258usize, 1u16); }
+    arch_mmio_fence();
+
+    arch_mmio_write32(base + VMMIO_STATUS, 7u32); // ACKNOWLEDGE | DRIVER | DRIVER_OK
+    arch_mmio_fence();
+    arch_mmio_write32(base + VMMIO_QUEUE_NOTIFY, 0u32);
+
+    prove VNET_MMIO_QSIZE <= 256u32;
+    // SAFETY:
+    // Validity/Bounds: Live static driver state fields in .bss; used_off = 4096 <= 16384 - 6.
+    // Alignment: Naturally aligned U32/U64/U16 statics.
+    // Aliasing: Exclusive arch_irq_save() inside drv_virtio_net_probe (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off legacy MMIO v1 probe completion.
+    // Proof: VNET_MMIO_QSIZE == 16 <= 256 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VNET_TRANSPORT), VNET_TRANSPORT_MMIO_V1);
+        raw_write::<U64>(addr_of_mut(VNET_MMIO_BASE), base);
+        raw_write::<U32>(addr_of_mut(VNET_TX_QSIZE), VNET_MMIO_QSIZE);
+        raw_write::<U32>(addr_of_mut(VNET_TX_USED_OFF), 4096u32);
+        raw_write::<U16>(addr_of_mut(VNET_TX_AVAIL_IDX), 0u16);
+        raw_write::<U64>(addr_of_mut(VNET_TX_COUNT), 0u64);
+    }
+    0i64
+}
+
+local fn vnet_probe_mmio_device(base: U64) -> I64 {
+    requires base >= 1u64
+    returns(r => r == 0i64 || r == 0i64 - EIO)
+    // Reset device
+    arch_mmio_write32(base + VMMIO_STATUS, 0u32);
+    arch_mmio_fence();
+    // ACKNOWLEDGE (1) | DRIVER (2) = 3
+    arch_mmio_write32(base + VMMIO_STATUS, 3u32);
+    // Negotiate VIRTIO_F_VERSION_1 (bit 32 = word 1 bit 0); leave word 0 features = 0 for simple 12-byte hdr
+    arch_mmio_write32(base + VMMIO_DEV_FEAT_SEL, 1u32);
+    let feat_hi = arch_mmio_read32(base + VMMIO_DEV_FEAT);
+    if (feat_hi & 1u32) == 0u32 {
+        arch_mmio_write32(base + VMMIO_STATUS, 128u32);
+        return 0i64 - EIO;
+    }
+    arch_mmio_write32(base + VMMIO_DRV_FEAT_SEL, 0u32);
+    arch_mmio_write32(base + VMMIO_DRV_FEAT, 0u32);
+    arch_mmio_write32(base + VMMIO_DRV_FEAT_SEL, 1u32);
+    arch_mmio_write32(base + VMMIO_DRV_FEAT, 1u32);
+    // ACKNOWLEDGE | DRIVER | FEATURES_OK = 11
+    arch_mmio_write32(base + VMMIO_STATUS, 11u32);
+    arch_mmio_fence();
+    if (arch_mmio_read32(base + VMMIO_STATUS) & 8u32) == 0u32 {
+        arch_mmio_write32(base + VMMIO_STATUS, 128u32);
+        return 0i64 - EIO;
+    }
+
+    // Read 6-byte hardware MAC from device config space 0x100..0x105
+    var mi = 0u32;
+    while mi < 6u32 {
+        invariant mi <= 6u32
+        decreases 6u32 - mi
+        let mb = arch_mmio_read8(base + VMMIO_CONFIG_MAC + u64_from_u32(mi));
+        prove mi < 6u32;
+        // SAFETY:
+        // Validity/Bounds: mi < 6 == VNET_MAC.len.
+        // Alignment: 1-byte U8 element in static array.
+        // Aliasing: Exclusive arch_irq_save() inside drv_virtio_net_probe (LOCK_RANK_DRIVER_MMIO).
+        // Context: IRQ-off device probe.
+        // Proof: mi < 6u32 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(VNET_MAC) + usize_from_u32(mi), mb); }
+        mi = mi + 1u32;
+    }
+
+    // Zero all MMIO rings
+    let rx_desc_va = addr_of_mut(VNET_MMIO_RX_DESC);
+    let rx_avail_va = addr_of_mut(VNET_MMIO_RX_AVAIL);
+    let rx_used_va = addr_of_mut(VNET_MMIO_RX_USED);
+    let tx_desc_va = addr_of_mut(VNET_MMIO_TX_DESC);
+    let tx_avail_va = addr_of_mut(VNET_MMIO_TX_AVAIL);
+    let tx_used_va = addr_of_mut(VNET_MMIO_TX_USED);
+    if rx_desc_va == 0usize || rx_avail_va == 0usize || rx_used_va == 0usize { return 0i64 - EIO; }
+    if tx_desc_va == 0usize || tx_avail_va == 0usize || tx_used_va == 0usize { return 0i64 - EIO; }
+    vnet_zero_bytes(rx_desc_va, 256u32);
+    vnet_zero_bytes(rx_avail_va, 64u32);
+    vnet_zero_bytes(rx_used_va, 256u32);
+    vnet_zero_bytes(tx_desc_va, 256u32);
+    vnet_zero_bytes(tx_avail_va, 64u32);
+    vnet_zero_bytes(tx_used_va, 256u32);
+
+    // Configure Queue 0 (RX) and Queue 1 (TX)
+    if !vnet_mmio_setup_queue(base, 0u32, rx_desc_va, rx_avail_va, rx_used_va) {
+        return 0i64 - EIO;
+    }
+    if !vnet_mmio_setup_queue(base, 1u32, tx_desc_va, tx_avail_va, tx_used_va) {
+        return 0i64 - EIO;
+    }
+
+    // Pre-post 1 RX buffer on Queue 0 (desc 0, device-writable, 12 + 1514 = 1526 bytes)
+    let rx_phys = arch_virt_to_phys(u64_from_usize(addr_of(VNET_RX_BUF)));
+    vnet_write_desc(rx_desc_va, 0u32, rx_phys, VIRTIO_NET_HDR_BYTES + VIRTIO_ETH_MAX_FRAME, VIRTQ_DESC_F_WRITE, 0u16);
+    prove 4usize + 2usize <= 64usize;
+    // SAFETY:
+    // Validity/Bounds: rx_avail_va points to 64-byte VNET_MMIO_RX_AVAIL; offsets +2 (idx) and +4 (ring[0]) are in-bounds.
+    // Alignment: 4096-byte aligned base; +2 and +4 are 2-byte aligned for U16 stores.
+    // Aliasing: Exclusive IRQ-off probe before DRIVER_OK and notify (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off device init.
+    // Proof: 4 + 2 <= 64 proved above.
+    unsafe {
+        raw_write_volatile::<U16>(rx_avail_va + 4usize, 0u16);
+    }
+    arch_mmio_fence();
+    // SAFETY:
+    // Validity/Bounds: rx_avail_va + 2 is avail.idx inside 64-byte VNET_MMIO_RX_AVAIL.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive IRQ-off probe (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off device init after descriptor and ring[0] store fence.
+    // Proof: 2 + 2 <= 64 inside VNET_MMIO_RX_AVAIL.
+    unsafe {
+        raw_write_volatile::<U16>(rx_avail_va + 2usize, 1u16);
+    }
+    arch_mmio_fence();
+
+    // Set DRIVER_OK (15 = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK) and notify RX Q0
+    arch_mmio_write32(base + VMMIO_STATUS, 15u32);
+    arch_mmio_fence();
+    arch_mmio_write32(base + VMMIO_QUEUE_NOTIFY, 0u32);
+
+    prove VNET_MMIO_QSIZE <= 256u32;
+    // SAFETY:
+    // Validity/Bounds: Live static driver state fields in .bss.
+    // Alignment: Naturally aligned U32/U64/U16 statics.
+    // Aliasing: Exclusive arch_irq_save() inside drv_virtio_net_probe (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off probe completion.
+    // Proof: MMIO transport state initialized with valid qsize == 16.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VNET_TRANSPORT), VNET_TRANSPORT_MMIO);
+        raw_write::<U64>(addr_of_mut(VNET_MMIO_BASE), base);
+        raw_write::<U32>(addr_of_mut(VNET_TX_QSIZE), VNET_MMIO_QSIZE);
+        raw_write::<U32>(addr_of_mut(VNET_TX_USED_OFF), 0u32);
+        raw_write::<U16>(addr_of_mut(VNET_TX_AVAIL_IDX), 0u16);
+        raw_write::<U64>(addr_of_mut(VNET_TX_COUNT), 0u64);
+    }
+    0i64
+}
+
+local fn vnet_probe_pci_legacy_device(dev: U32) -> I64 {
+    requires dev < 32u32
+    returns(r => r == 0i64 || r == 0i64 - EIO)
+    // Enable PCI Bus Master (bit 2) + I/O Space (bit 0) = 0x05
+    let cmd = arch_pci_cfg_read32(0u32, dev, 0u32, 4u32);
+    arch_pci_cfg_write32(0u32, dev, 0u32, 4u32, cmd | 0x05u32);
+
+    // Read BAR0 I/O port base (bit 0 must be 1 for I/O space)
+    let bar0 = arch_pci_cfg_read32(0u32, dev, 0u32, 0x10u32);
+    if (bar0 & 1u32) == 0u32 {
+        return 0i64 - EIO;
+    }
+    let io_u32 = bar0 & 0xFFFCu32;
+    if io_u32 == 0u32 || io_u32 > 0xFFE0u32 {
+        return 0i64 - EIO;
+    }
+    let io_base = u16_from_u32_trunc(io_u32);
+
+    // Reset, ACKNOWLEDGE | DRIVER (3), write 0 features (10-byte legacy virtio_net_hdr)
+    arch_ioport_out8(io_base + VPCI_STATUS, 0u8);
+    arch_ioport_out8(io_base + VPCI_STATUS, 3u8);
+    arch_ioport_out32(io_base + VPCI_GUEST_FEAT, 0u32);
+
+    // Read 6-byte hardware MAC from io_base + 0x14..0x19
+    var mi = 0u32;
+    while mi < 6u32 {
+        invariant mi <= 6u32
+        decreases 6u32 - mi
+        let port = io_base + VPCI_CONFIG_MAC + u16_from_u32_trunc(mi);
+        let mb = arch_ioport_in8(port);
+        prove mi < 6u32;
+        // SAFETY:
+        // Validity/Bounds: mi < 6 == VNET_MAC.len.
+        // Alignment: 1-byte U8 element.
+        // Aliasing: Exclusive arch_irq_save() inside drv_virtio_net_probe (LOCK_RANK_DRIVER_MMIO).
+        // Context: IRQ-off PCI legacy probe.
+        // Proof: mi < 6u32 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(VNET_MAC) + usize_from_u32(mi), mb); }
+        mi = mi + 1u32;
+    }
+
+    let rx_ring_va = addr_of_mut(VNET_PCI_RX_RING);
+    let tx_ring_va = addr_of_mut(VNET_PCI_TX_RING);
+    if rx_ring_va == 0usize || tx_ring_va == 0usize { return 0i64 - EIO; }
+    vnet_zero_bytes(rx_ring_va, VNET_PCI_RING_BYTES);
+    vnet_zero_bytes(tx_ring_va, VNET_PCI_RING_BYTES);
+
+    // Configure Queue 0 (RX)
+    arch_ioport_out16(io_base + VPCI_QUEUE_SEL, 0u16);
+    let rx_qsize = u32_from_u16(arch_ioport_in16(io_base + VPCI_QUEUE_NUM));
+    if rx_qsize < 8u32 { return 0i64 - EIO; }
+    if rx_qsize > 256u32 { return 0i64 - EIO; }
+    if !cm_virtq_size_valid(rx_qsize) { return 0i64 - EIO; }
+    let rx_ring_phys = arch_virt_to_phys(u64_from_usize(rx_ring_va));
+    if (rx_ring_phys & UABI_PAGE_MASK) != 0u64 || (rx_ring_phys >> 12u64) > 0xFFFF_FFFFu64 {
+        return 0i64 - EIO;
+    }
+    arch_ioport_out32(io_base + VPCI_QUEUE_PFN, u32_from_u64_trunc(rx_ring_phys >> 12u64));
+
+    // Configure Queue 1 (TX)
+    arch_ioport_out16(io_base + VPCI_QUEUE_SEL, 1u16);
+    let tx_qsize = u32_from_u16(arch_ioport_in16(io_base + VPCI_QUEUE_NUM));
+    if tx_qsize < 8u32 { return 0i64 - EIO; }
+    if tx_qsize > 256u32 { return 0i64 - EIO; }
+    if !cm_virtq_size_valid(tx_qsize) { return 0i64 - EIO; }
+    let tx_used_off = vnet_pci_used_offset(tx_qsize);
+    if tx_used_off == 0u32 { return 0i64 - EIO; }
+    let tx_ring_phys = arch_virt_to_phys(u64_from_usize(tx_ring_va));
+    if (tx_ring_phys & UABI_PAGE_MASK) != 0u64 || (tx_ring_phys >> 12u64) > 0xFFFF_FFFFu64 {
+        return 0i64 - EIO;
+    }
+    arch_ioport_out32(io_base + VPCI_QUEUE_PFN, u32_from_u64_trunc(tx_ring_phys >> 12u64));
+
+    // Pre-post 1 RX buffer on Queue 0 (desc 0, 10-byte legacy hdr + 1514-byte Ethernet frame = 1524 bytes)
+    let rx_buf_phys = arch_virt_to_phys(u64_from_usize(addr_of(VNET_RX_BUF)));
+    vnet_write_desc(rx_ring_va, 0u32, rx_buf_phys, 10u32 + VIRTIO_ETH_MAX_FRAME, VIRTQ_DESC_F_WRITE, 0u16);
+    let rx_avail_off = rx_qsize * 16u32;
+    prove rx_avail_off + 6u32 <= VNET_PCI_RING_BYTES;
+    // SAFETY:
+    // Validity/Bounds: rx_qsize <= 256 => rx_avail_off <= 4096 => +2 and +4 are strictly < 16384 == VNET_PCI_RX_RING.len.
+    // Alignment: 4096-byte aligned ring, rx_avail_off is a multiple of 16 => +2 and +4 are 2-byte aligned U16.
+    // Aliasing: Exclusive IRQ-off PCI legacy probe (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off device init.
+    // Proof: rx_avail_off + 6 <= 16384 proved above.
+    unsafe {
+        raw_write_volatile::<U16>(rx_ring_va + usize_from_u32(rx_avail_off + 4u32), 0u16);
+    }
+    arch_mmio_fence();
+    // SAFETY:
+    // Validity/Bounds: rx_avail_off + 2 < 16384 == VNET_PCI_RX_RING.len.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive IRQ-off probe (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off device init after descriptor/ring[0] fence.
+    // Proof: rx_avail_off + 6 <= 16384 proved above.
+    unsafe {
+        raw_write_volatile::<U16>(rx_ring_va + usize_from_u32(rx_avail_off + 2u32), 1u16);
+    }
+    arch_mmio_fence();
+
+    // Set DRIVER_OK (7 = ACKNOWLEDGE | DRIVER | DRIVER_OK) and notify RX Queue 0
+    arch_ioport_out8(io_base + VPCI_STATUS, 7u8);
+    arch_ioport_out16(io_base + VPCI_QUEUE_NOTIFY, 0u16);
+
+    prove tx_used_off + 6u32 <= VNET_PCI_RING_BYTES && tx_qsize >= 8u32 && tx_qsize <= 256u32;
+    // SAFETY:
+    // Validity/Bounds: Live static driver state scalars in .bss.
+    // Alignment: Naturally aligned U32/U16/U64 statics.
+    // Aliasing: Exclusive arch_irq_save() inside drv_virtio_net_probe (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off PCI legacy probe completion.
+    // Proof: tx_qsize in [8, 256] and tx_used_off + 6 <= 16384 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VNET_TRANSPORT), VNET_TRANSPORT_PCI_LEGACY);
+        raw_write::<U16>(addr_of_mut(VNET_PCI_IO_BASE), io_base);
+        raw_write::<U32>(addr_of_mut(VNET_TX_QSIZE), tx_qsize);
+        raw_write::<U32>(addr_of_mut(VNET_TX_USED_OFF), tx_used_off);
+        raw_write::<U16>(addr_of_mut(VNET_TX_AVAIL_IDX), 0u16);
+        raw_write::<U64>(addr_of_mut(VNET_TX_COUNT), 0u64);
+    }
+    0i64
+}
+
+// Probe and initialize live VirtIO-Net hardware over MMIO v2 (riscv64/aarch64) or PCI Legacy BAR0 (x86_64).
+pub fn drv_virtio_net_probe() -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - ENODEV || r == 0i64 - EIO)
+    let irq = arch_irq_save();
+    // Reset driver ready state before probing
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VNET_TRANSPORT is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 static.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off probe reset.
+    // Proof: Resets transport to VNET_TRANSPORT_NONE (0) prior to bus scan.
+    unsafe { raw_write::<U32>(addr_of_mut(VNET_TRANSPORT), VNET_TRANSPORT_NONE); }
+
+    // Transport 1: VirtIO-MMIO v2 bus scan (riscv64 / aarch64 QEMU virt)
+    let mmio_base = arch_virtio_mmio_base();
+    let mmio_stride = arch_virtio_mmio_stride();
+    let raw_slots = arch_virtio_mmio_slots();
+    let mmio_slots = if raw_slots > 64u32 { 64u32 } else { raw_slots };
+    if mmio_base != 0u64 && mmio_stride != 0u64 && mmio_slots > 0u32 {
+        var slot = 0u32;
+        while slot < mmio_slots {
+            invariant slot <= mmio_slots
+            decreases mmio_slots - slot
+            let dev_addr = cm_virtio_mmio_slot_addr(mmio_base, mmio_stride, slot, mmio_slots);
+            if dev_addr >= 1u64 {
+                let magic = arch_mmio_read32(dev_addr + VMMIO_MAGIC);
+                let ver = arch_mmio_read32(dev_addr + VMMIO_VERSION);
+                let did = arch_mmio_read32(dev_addr + VMMIO_DEVICE_ID);
+                if magic == VIRTIO_MMIO_MAGIC && did == VIRTIO_DEV_NET {
+                    if cm_virtio_mmio_hdr_valid(magic, ver, did) {
+                        let rc = vnet_probe_mmio_device(dev_addr);
+                        arch_irq_restore(irq);
+                        if rc == 0i64 { return 0i64; }
+                        return 0i64 - EIO;
+                    }
+                    if ver == 1u32 {
+                        let rc = vnet_probe_mmio_v1_device(dev_addr);
+                        arch_irq_restore(irq);
+                        if rc == 0i64 { return 0i64; }
+                        return 0i64 - EIO;
+                    }
+                }
+            }
+            slot = slot + 1u32;
+        }
+    }
+
+    // Transport 2: VirtIO PCI Legacy bus 0 scan (x86_64 QEMU q35)
+    var dev = 0u32;
+    while dev < 32u32 {
+        invariant dev <= 32u32
+        decreases 32u32 - dev
+        let id_reg = arch_pci_cfg_read32(0u32, dev, 0u32, 0u32);
+        let vendor = id_reg & 0xFFFFu32;
+        let dev_id = (id_reg >> 16u32) & 0xFFFFu32;
+        if vendor == 0x1AF4u32 && dev_id == 0x1000u32 {
+            let rc = vnet_probe_pci_legacy_device(dev);
+            arch_irq_restore(irq);
+            if rc == 0i64 { return 0i64; }
+            return 0i64 - EIO;
+        }
+        dev = dev + 1u32;
+    }
+
+    arch_irq_restore(irq);
+    0i64 - ENODEV
+}
+
+pub fn drv_virtio_net_is_ready() -> Bool {
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VNET_TRANSPORT is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 static.
+    // Aliasing: Atomic-width 32-bit status read.
+    // Context: Any kernel context (IRQ-safe).
+    // Proof: Static address obtained via addr_of on typed U32.
+    let tr = unsafe { raw_read::<U32>(addr_of(VNET_TRANSPORT)) };
+    tr == VNET_TRANSPORT_MMIO || tr == VNET_TRANSPORT_MMIO_V1 || tr == VNET_TRANSPORT_PCI_LEGACY
+}
+
+pub fn drv_virtio_net_mac_byte(idx: U32) -> U8 {
+    returns(b => idx < 6u32 || b == 0u8)
+    if idx >= 6u32 { return 0u8; }
+    prove idx < 6u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 6 == VNET_MAC.len.
+    // Alignment: 1-byte U8 element in static array.
+    // Aliasing: Read-only after probe initialization.
+    // Context: Any kernel context (IRQ-safe).
+    // Proof: idx < 6u32 proved above.
+    unsafe { raw_read::<U8>(addr_of(VNET_MAC) + usize_from_u32(idx)) }
+}
+
+pub fn drv_virtio_net_tx_count() -> U64 {
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: VNET_TX_COUNT is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64 static.
+    // Aliasing: Atomic-width 64-bit counter read.
+    // Context: Any kernel context (IRQ-safe).
+    // Proof: Static address obtained via addr_of on typed U64.
+    unsafe { raw_read::<U64>(addr_of(VNET_TX_COUNT)) }
+}
+
+// Transmit one raw Ethernet frame `[frame_ptr, frame_ptr + frame_len)` over live VirtIO-Net TX Queue 1.
+// Prepends zeroed 12-byte `virtio_net_hdr_v1` (MMIO v2) or 10-byte legacy PCI header, kicks notify,
+// polls `used.idx` up to 1,000,000 spins, increments TX counter, and returns `frame_len`.
+pub fn drv_virtio_net_tx_frame(frame_ptr: USize, frame_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 1514i64)
+    if !cm_virtio_net_frame_len_valid(frame_len) {
+        return 0i64 - EINVAL;
+    }
+    if frame_ptr == 0usize {
+        return 0i64 - EINVAL;
+    }
+    let irq = arch_irq_save();
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VNET_TRANSPORT, VNET_TX_QSIZE, VNET_TX_USED_OFF, VNET_TX_AVAIL_IDX are live statics in .bss.
+    // Alignment: Naturally aligned U32/U16 statics.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off packet transmission.
+    // Proof: Validated below before any ring indexing.
+    let tr = unsafe { raw_read::<U32>(addr_of(VNET_TRANSPORT)) };
+    if tr != VNET_TRANSPORT_MMIO && tr != VNET_TRANSPORT_MMIO_V1 && tr != VNET_TRANSPORT_PCI_LEGACY {
+        arch_irq_restore(irq);
+        return 0i64 - ENODEV;
+    }
+    // SAFETY:
+    // Validity/Bounds: Live static TX ring metadata in .bss.
+    // Alignment: Naturally aligned U32/U16 statics.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off TX path.
+    // Proof: Bounds checked immediately below.
+    let qsize = unsafe { raw_read::<U32>(addr_of(VNET_TX_QSIZE)) };
+    // SAFETY:
+    // Validity/Bounds: VNET_TX_USED_OFF is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off TX path.
+    // Proof: Bounds checked immediately below.
+    let used_off = unsafe { raw_read::<U32>(addr_of(VNET_TX_USED_OFF)) };
+    // SAFETY:
+    // Validity/Bounds: VNET_TX_AVAIL_IDX is a live static U16 in .bss.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off TX path.
+    // Proof: Masked by validated qsize via cm_virtq_ring_slot.
+    let aidx = unsafe { raw_read::<U16>(addr_of(VNET_TX_AVAIL_IDX)) };
+
+    if qsize < 8u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+    if qsize > 256u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+    if !cm_virtq_size_valid(qsize) {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+
+    // Prepend zeroed VirtIO-Net header: 10 bytes for Legacy PCI / MMIO v1, 12 bytes for Modern MMIO v2
+    let hdr_len = if tr == VNET_TRANSPORT_MMIO { VIRTIO_NET_HDR_BYTES } else { 10u32 };
+    let tx_buf_va = addr_of_mut(VNET_TX_BUF);
+    if tx_buf_va == 0usize {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+    vnet_zero_bytes(tx_buf_va, hdr_len);
+
+    // Copy Ethernet frame payload into static DMA buffer right after header
+    var ci = 0u32;
+    while ci < frame_len {
+        invariant ci <= frame_len && frame_len <= VIRTIO_ETH_MAX_FRAME && hdr_len <= 12u32 && qsize >= 8u32 && qsize <= 256u32
+        decreases frame_len - ci
+        let dst_off = hdr_len + ci;
+        prove dst_off < VNET_BUF_BYTES;
+        // SAFETY:
+        // Validity/Bounds: Caller supplies valid kernel frame buffer [frame_ptr, frame_ptr + frame_len); dst_off = hdr_len + ci < 12 + 1514 < 2048 == VNET_TX_BUF.len.
+        // Alignment: 1-byte U8 load/store handles any alignment safely.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO); VNET_TX_BUF is not in-flight until avail.idx advances.
+        // Context: IRQ-off TX buffer preparation.
+        // Proof: dst_off < 2048 proved above.
+        unsafe {
+            let b = raw_read::<U8>(frame_ptr + usize_from_u32(ci));
+            raw_write::<U8>(tx_buf_va + usize_from_u32(dst_off), b);
+        }
+        ci = ci + 1u32;
+    }
+
+    let total_len = hdr_len + frame_len;
+    let tx_phys = arch_virt_to_phys(u64_from_usize(tx_buf_va));
+    let slot = cm_virtq_ring_slot(u32_from_u16(aidx), qsize);
+    if slot >= qsize {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+    if slot >= 256u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+    prove slot < qsize;
+    prove slot < 256u32;
+
+    var desc_va = 0usize;
+    var avail_va = 0usize;
+    var used_idx_va = 0usize;
+    if tr == VNET_TRANSPORT_MMIO {
+        if qsize > VNET_MMIO_QSIZE {
+            arch_irq_restore(irq);
+            return 0i64 - EIO;
+        }
+        desc_va = addr_of_mut(VNET_MMIO_TX_DESC);
+        avail_va = addr_of_mut(VNET_MMIO_TX_AVAIL);
+        used_idx_va = addr_of_mut(VNET_MMIO_TX_USED) + 2usize;
+    } else {
+        if used_off > VNET_PCI_RING_BYTES - 6u32 {
+            arch_irq_restore(irq);
+            return 0i64 - EIO;
+        }
+        let ring_base = addr_of_mut(VNET_PCI_TX_RING);
+        desc_va = ring_base;
+        avail_va = ring_base + usize_from_u32(qsize * 16u32);
+        used_idx_va = ring_base + usize_from_u32(used_off + 2u32);
+    }
+    if desc_va == 0usize || avail_va == 0usize || used_idx_va == 0usize {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+
+    // Read current device used.idx before kicking TX Queue 1
+    prove used_idx_va >= 1usize;
+    // SAFETY:
+    // Validity/Bounds: used_idx_va points to used.idx (+2) inside VNET_MMIO_TX_USED (256B) or VNET_PCI_TX_RING (used_off + 2 < 16384).
+    // Alignment: 2-byte aligned U16 volatile DMA field.
+    // Aliasing: Shared DMA used ring read with volatile semantics under LOCK_RANK_DRIVER_MMIO.
+    // Context: IRQ-off TX submission.
+    // Proof: Bounds checked above for both MMIO and PCI Legacy transports.
+    let prev_used = unsafe { raw_read_volatile::<U16>(used_idx_va) };
+
+    // Populate descriptor 0 and publish into avail ring
+    vnet_write_desc(desc_va, 0u32, tx_phys, total_len, 0u16, 0u16);
+    let ring_entry_off = 4u32 + slot * 2u32;
+    prove ring_entry_off + 2u32 <= 518u32;
+    // SAFETY:
+    // Validity/Bounds: slot < qsize <= 16 (MMIO, 4+32<=64) or <= 256 (PCI, qsize*16 + 4 + 2*qsize <= 4614 < 16384).
+    // Alignment: 2-byte aligned U16 avail ring entry.
+    // Aliasing: Exclusive driver write before avail.idx update (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off TX submission.
+    // Proof: slot < qsize and ring_entry_off + 2 <= 518 proved above.
+    unsafe { raw_write_volatile::<U16>(avail_va + usize_from_u32(ring_entry_off), 0u16); }
+    arch_mmio_fence();
+    let next_aidx = u16_from_u32_trunc(u32_from_u16(aidx) + 1u32);
+    prove avail_va >= 1usize;
+    // SAFETY:
+    // Validity/Bounds: avail_va + 2 is avail.idx inside VNET_MMIO_TX_AVAIL or VNET_PCI_TX_RING.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Driver-owned avail.idx published after memory fence (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off TX submission.
+    // Proof: avail_va validated non-zero and in-bounds above.
+    unsafe { raw_write_volatile::<U16>(avail_va + 2usize, next_aidx); }
+    arch_mmio_fence();
+
+    // Kick TX Queue 1
+    if tr == VNET_TRANSPORT_MMIO || tr == VNET_TRANSPORT_MMIO_V1 {
+        // SAFETY:
+        // Validity/Bounds: VNET_MMIO_BASE is a live static U64 in .bss set during probe.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+        // Context: IRQ-off TX notify.
+        // Proof: Non-zero check before MMIO write.
+        let mmio_b = unsafe { raw_read::<U64>(addr_of(VNET_MMIO_BASE)) };
+        if mmio_b == 0u64 {
+            arch_irq_restore(irq);
+            return 0i64 - EIO;
+        }
+        arch_mmio_write32(mmio_b + VMMIO_QUEUE_NOTIFY, 1u32);
+    } else {
+        // SAFETY:
+        // Validity/Bounds: VNET_PCI_IO_BASE is a live static U16 in .bss set during probe.
+        // Alignment: 2-byte aligned U16.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+        // Context: IRQ-off TX notify.
+        // Proof: Validated <= 0xFFE0 during probe so + 0x10 never wraps U16.
+        let io_b = unsafe { raw_read::<U16>(addr_of(VNET_PCI_IO_BASE)) };
+        arch_ioport_out16(io_b + VPCI_QUEUE_NOTIFY, 1u16);
+    }
+
+    // Poll device used.idx up to 1,000,000 spins for TX completion
+    var spins = 0u32;
+    var done = false;
+    while spins < VNET_POLL_SPINS {
+        invariant spins <= VNET_POLL_SPINS
+        decreases VNET_POLL_SPINS - spins
+        arch_mmio_fence();
+        prove used_idx_va >= 1usize;
+        // SAFETY:
+        // Validity/Bounds: used_idx_va is the validated DMA used.idx address inside static TX used ring.
+        // Alignment: 2-byte aligned U16 volatile read.
+        // Aliasing: Device-updated DMA field read with volatile + fence (LOCK_RANK_DRIVER_MMIO).
+        // Context: Bounded IRQ-off completion poll.
+        // Proof: Loop bounded by VNET_POLL_SPINS (1,000,000).
+        let cur_used = unsafe { raw_read_volatile::<U16>(used_idx_va) };
+        if cur_used != prev_used {
+            done = true;
+            break;
+        }
+        spins = spins + 1u32;
+    }
+
+    // Commit avail_idx advance regardless so ring index stays synchronized with device
+    prove sizeof::<U16>() == 2usize;
+    // SAFETY:
+    // Validity/Bounds: VNET_TX_AVAIL_IDX is a live static U16 in .bss.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off TX epilogue.
+    // Proof: Tracks published avail.idx monotonically mod 65536.
+    unsafe { raw_write::<U16>(addr_of_mut(VNET_TX_AVAIL_IDX), next_aidx); }
+
+    if !done {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+
+    // Increment TX frame counter (overflow-free saturation via cm_add_u64_checked)
+    // SAFETY:
+    // Validity/Bounds: VNET_TX_COUNT is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off TX completion accounting.
+    // Proof: cm_add_u64_checked prevents U64 wraparound.
+    unsafe {
+        let old_cnt = raw_read::<U64>(addr_of(VNET_TX_COUNT));
+        raw_write::<U64>(addr_of_mut(VNET_TX_COUNT), cm_add_u64_checked(old_cnt, 1u64));
+    }
+    arch_irq_restore(irq);
+
+    let ret = i64_from_u64_bits(u64_from_u32(frame_len));
+    if ret < 0i64 || ret > 1514i64 {
+        return 0i64 - EIO;
+    }
+    ret
+}

@@ -10,15 +10,29 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+EXT2_DISK = ROOT / "build" / "test_disk.ext2"
 
 
-def run_arch(arch: str, timeout_s: int) -> int:
+def ensure_ext2_disk() -> pathlib.Path:
+    mk_script = ROOT / "tools" / "mk_ext2_disk.py"
+    subprocess.run(
+        [sys.executable, str(mk_script), "--out", str(EXT2_DISK)],
+        check=True,
+    )
+    return EXT2_DISK
+
+
+def run_arch(arch: str, timeout_s: int, disk: pathlib.Path | None = None) -> int:
     qemu = f"qemu-system-{arch}"
     if shutil.which(qemu) is None:
         print(f"run_qemu ({arch}): SKIP ({qemu} not installed on host PATH)", file=sys.stderr)
         return 2
 
+    if disk is None:
+        disk = ensure_ext2_disk()
+
     if arch == "x86_64":
+        label = "x86_64"
         elf = ROOT / "build" / "dewos-x86_64.elf"
         cmd = [
             qemu,
@@ -30,11 +44,15 @@ def run_arch(arch: str, timeout_s: int) -> int:
             "-serial", "stdio",
             "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-drive", f"if=none,file={disk},format=raw,readonly=on,id=hd0",
+            "-device", "virtio-blk-pci,disable-legacy=off,drive=hd0",
+            "-netdev", "user,id=net0",
+            "-device", "virtio-net-pci,disable-legacy=off,netdev=net0",
             "-kernel", str(elf),
         ]
-        expected = ["DewOS x86_64", "selftest=ok", "init: elf64+cpio+auxv+syscalls=ok"]
         ok_codes = {0, 33}  # isa-debug-exit value 0x10 -> (0x10 << 1) | 1 = 33
     elif arch == "riscv64":
+        label = "RV64"
         elf = ROOT / "build" / "dewos-riscv64.elf"
         cmd = [
             qemu,
@@ -44,11 +62,15 @@ def run_arch(arch: str, timeout_s: int) -> int:
             "-monitor", "none",
             "-serial", "stdio",
             "-bios", "default",
+            "-drive", f"if=none,file={disk},format=raw,readonly=on,id=hd0",
+            "-device", "virtio-blk-device,drive=hd0",
+            "-netdev", "user,id=net0",
+            "-device", "virtio-net-device,netdev=net0",
             "-kernel", str(elf),
         ]
-        expected = ["DewOS RV64", "selftest=ok", "init: elf64+cpio+auxv+syscalls=ok"]
         ok_codes = {0}
     elif arch == "aarch64":
+        label = "ARM64"
         elf = ROOT / "build" / "dewos-aarch64.elf"
         cmd = [
             qemu,
@@ -58,13 +80,25 @@ def run_arch(arch: str, timeout_s: int) -> int:
             "-nographic",
             "-monitor", "none",
             "-serial", "stdio",
+            "-drive", f"if=none,file={disk},format=raw,readonly=on,id=hd0",
+            "-device", "virtio-blk-device,drive=hd0",
+            "-netdev", "user,id=net0",
+            "-device", "virtio-net-device,netdev=net0",
             "-kernel", str(elf),
         ]
-        expected = ["DewOS ARM64", "selftest=ok", "init: elf64+cpio+auxv+syscalls=ok"]
         ok_codes = {0}
     else:
         print(f"run_qemu: unsupported arch {arch}", file=sys.stderr)
         return 1
+
+    expected = [
+        f"DewOS {label}",
+        "selftest=ok",
+        "virtio-blk+ext2=ok",
+        "virtio-net=ok",
+        "init: ext2+fork+sockets+uio=ok",
+        "init: elf64+cpio+auxv+syscalls=ok",
+    ]
 
     if not elf.exists():
         print(f"run_qemu ({arch}): missing kernel image {elf}", file=sys.stderr)
@@ -95,10 +129,11 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=20)
     args = ap.parse_args()
 
+    disk = ensure_ext2_disk()
     arches = ["x86_64", "riscv64", "aarch64"] if args.arch == "all" else [args.arch]
     rc = 0
     for a in arches:
-        r = run_arch(a, args.timeout)
+        r = run_arch(a, args.timeout, disk=disk)
         if r == 1:
             return 1
         if r == 2 and rc == 0:

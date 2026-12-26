@@ -1,0 +1,452 @@
+// Layer 60 — Verified Userspace Driver Interface (`/dev/uio0` UIO / VFIO-lite).
+// Capability-gated, exclusive-open, hardware-isolated userspace MMIO BAR & DMA page mapping
+// built on Layer 00 `net_abi.dew`, Layer 05 `uio_model.dew`, Layer 10 `arch_hw_map_user_*`,
+// and Layer 20 `pmm_buddy.dew`.
+// Guarantees:
+//   - Only root (euid == 0) or CAP_SYS_RAWIO / CAP_SYS_ADMIN may open (`cm_uio_access_allowed`).
+//   - Exclusive open per device slot (`-EBUSY` on duplicate open).
+//   - BAR strictly outside [0, 16 MiB) kernel RAM (`cm_uio_bar_valid`) and strictly NX (`arch_hw_map_user_mmio_page`).
+//   - DMA order-0 isolated frame zeroed before mapping & zeroed + freed on close (zero leaks, strict NX).
+//   - Saturating IRQ counter via `cm_uio_irq_add_sat`.
+// Zone 2: Audited unsafe UIO device table shell (0 assume, --prove-strict verified).
+
+pub const UIO_MAX_DEVS: U32 = 4u32
+local const UIO_SLOT_WORDS: U32 = 10u32
+// Per-slot layout (10 U64s):
+//   0: flags (bit 0 = registered, bit 1 = open, bit 2 = dma_mapped, bit 3 = bar_mapped)
+//   1: vendor_id
+//   2: device_id
+//   3: irq_num
+//   4: bar_phys
+//   5: bar_size
+//   6: dma_phys
+//   7: dma_user_va
+//   8: bar_user_va
+//   9: irq_count
+
+local const UIO_FLAG_REGISTERED: U64 = 1u64
+local const UIO_FLAG_OPEN: U64 = 2u64
+local const UIO_FLAG_DMA: U64 = 4u64
+local const UIO_FLAG_BAR: U64 = 8u64
+
+local const UIO_DEFAULT_VENDOR: U32 = 0x1AF4u32
+local const UIO_DEFAULT_DEVICE: U32 = 0x1041u32
+local const UIO_DEFAULT_BAR_PHYS: U64 = 0xFE00_0000u64
+local const UIO_DEFAULT_BAR_SIZE: U64 = 4096u64
+local const UIO_DEFAULT_IRQ: U32 = 11u32
+
+#align(64)
+static mut UIO_SLOTS: [U64; 40] = zeroed // 4 * 10 U64s
+
+local fn uio_slot_read(dev_id: U32, field: U32) -> U64 {
+    requires dev_id < UIO_MAX_DEVS && field < UIO_SLOT_WORDS
+    let w = dev_id * UIO_SLOT_WORDS + field;
+    prove w < 40u32;
+    // SAFETY:
+    // Validity/Bounds: dev_id < 4 && field < 10 => w < 40 == UIO_SLOTS.len.
+    // Alignment: 8-byte aligned U64 in 64-byte aligned static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off UIO metadata read.
+    // Proof: w < 40u32 proved above.
+    unsafe { raw_read::<U64>(addr_of(UIO_SLOTS) + usize_from_u32(w * 8u32)) }
+}
+
+local fn uio_slot_write(dev_id: U32, field: U32, val: U64) -> Unit {
+    requires dev_id < UIO_MAX_DEVS && field < UIO_SLOT_WORDS
+    let w = dev_id * UIO_SLOT_WORDS + field;
+    prove w < 40u32;
+    // SAFETY:
+    // Validity/Bounds: dev_id < 4 && field < 10 => w < 40 == UIO_SLOTS.len.
+    // Alignment: 8-byte aligned U64 in 64-byte aligned static array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off UIO metadata write.
+    // Proof: w < 40u32 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(UIO_SLOTS) + usize_from_u32(w * 8u32), val); }
+}
+
+// Discover a real 4 KiB-aligned MMIO BAR >= 16 MiB from platform VirtIO-MMIO or PCI config,
+// falling back to verified default MMIO BAR `0xFE00_0000` when none is present.
+local fn uio_discover_default_bar() -> U64 {
+    returns(bar => bar >= UIO_MIN_BAR_PHYS)
+    // Check VirtIO-MMIO slots (riscv64 / aarch64 QEMU virt)
+    let mbase = arch_virtio_mmio_base();
+    let mstride = arch_virtio_mmio_stride();
+    let raw_slots = arch_virtio_mmio_slots();
+    let mslots = if raw_slots > 64u32 { 64u32 } else { raw_slots };
+    if mbase != 0u64 && mstride != 0u64 && mslots > 0u32 {
+        var s = 0u32;
+        while s < mslots {
+            invariant s <= mslots
+            decreases mslots - s
+            let addr = cm_virtio_mmio_slot_addr(mbase, mstride, s, mslots);
+            if addr >= UIO_MIN_BAR_PHYS && cm_uio_bar_valid(addr, UABI_PAGE_SIZE) {
+                let magic = arch_mmio_read32(addr);
+                if magic == VIRTIO_MMIO_MAGIC {
+                    return addr;
+                }
+            }
+            s = s + 1u32;
+        }
+    }
+
+    // Check PCI bus 0 for a 32-bit MMIO BAR >= 16 MiB (x86_64 QEMU q35)
+    var d = 0u32;
+    while d < 32u32 {
+        invariant d <= 32u32
+        decreases 32u32 - d
+        let id_reg = arch_pci_cfg_read32(0u32, d, 0u32, 0u32);
+        let vendor = id_reg & 0xFFFFu32;
+        if vendor != 0xFFFFu32 && vendor != 0u32 {
+            let bar0 = arch_pci_cfg_read32(0u32, d, 0u32, 0x10u32);
+            // Bit 0 == 0 indicates memory-space BAR; bits 2:1 == 0 indicates 32-bit BAR
+            if (bar0 & 0x07u32) == 0u32 {
+                let phys = u64_from_u32(bar0 & 0xFFFF_F000u32);
+                if phys >= UIO_MIN_BAR_PHYS && cm_uio_bar_valid(phys, UABI_PAGE_SIZE) {
+                    return phys;
+                }
+            }
+        }
+        d = d + 1u32;
+    }
+
+    UIO_DEFAULT_BAR_PHYS
+}
+
+// Register a verified hardware device descriptor in the first free UIO slot (0..3).
+pub fn drv_uio_register_device(vendor: U32, device: U32, bar_phys: U64, bar_size: U64, irq_num: U32) -> I64 {
+    returns(r => r >= -4095i64 && r < 4i64)
+    returns(r => r == 0i64 - EINVAL || r == 0i64 - ENOSPC || (r >= 0i64 && r < 4i64))
+    if !cm_uio_bar_valid(bar_phys, bar_size) {
+        return 0i64 - EINVAL;
+    }
+    let irq = arch_irq_save();
+    var i = 0u32;
+    while i < UIO_MAX_DEVS {
+        invariant i <= UIO_MAX_DEVS
+        decreases UIO_MAX_DEVS - i
+        if (uio_slot_read(i, 0u32) & UIO_FLAG_REGISTERED) == 0u64 {
+            uio_slot_write(i, 0u32, UIO_FLAG_REGISTERED);
+            uio_slot_write(i, 1u32, u64_from_u32(vendor));
+            uio_slot_write(i, 2u32, u64_from_u32(device));
+            uio_slot_write(i, 3u32, u64_from_u32(irq_num));
+            uio_slot_write(i, 4u32, bar_phys);
+            uio_slot_write(i, 5u32, bar_size);
+            uio_slot_write(i, 6u32, 0u64);
+            uio_slot_write(i, 7u32, 0u64);
+            uio_slot_write(i, 8u32, 0u64);
+            uio_slot_write(i, 9u32, 0u64);
+            arch_irq_restore(irq);
+            let ret = i64_from_u64_bits(u64_from_u32(i));
+            if ret < 0i64 || ret >= 4i64 { return 0i64 - ENOSPC; }
+            return ret;
+        }
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq);
+    0i64 - ENOSPC
+}
+
+// Reset all UIO slots and register verified default device slot 0 (`/dev/uio0`).
+pub fn drv_uio_init() -> Unit {
+    let irq = arch_irq_save();
+    var s = 0u32;
+    while s < UIO_MAX_DEVS {
+        invariant s <= UIO_MAX_DEVS
+        decreases UIO_MAX_DEVS - s
+        var f = 0u32;
+        while f < UIO_SLOT_WORDS {
+            invariant f <= UIO_SLOT_WORDS
+            decreases UIO_SLOT_WORDS - f
+            uio_slot_write(s, f, 0u64);
+            f = f + 1u32;
+        }
+        s = s + 1u32;
+    }
+    arch_irq_restore(irq);
+
+    let disc_bar = uio_discover_default_bar();
+    let use_bar = if cm_uio_bar_valid(disc_bar, UIO_DEFAULT_BAR_SIZE) { disc_bar } else { UIO_DEFAULT_BAR_PHYS };
+    let _ = drv_uio_register_device(UIO_DEFAULT_VENDOR, UIO_DEFAULT_DEVICE, use_bar, UIO_DEFAULT_BAR_SIZE, UIO_DEFAULT_IRQ);
+}
+
+// Capability-gated, exclusive open of UIO device `dev_id` (0..3).
+pub fn drv_uio_open(dev_id: U32, euid: U32, cap_eff: U64) -> I64 {
+    returns(r => r >= -4095i64 && r < 4i64)
+    returns(r => r == 0i64 - EPERM || r == 0i64 - ENODEV || r == 0i64 - EBUSY || (r >= 0i64 && r < 4i64))
+    if !cm_uio_access_allowed(euid, cap_eff) {
+        return 0i64 - EPERM;
+    }
+    if dev_id >= UIO_MAX_DEVS {
+        return 0i64 - ENODEV;
+    }
+    let irq = arch_irq_save();
+    let flags = uio_slot_read(dev_id, 0u32);
+    if (flags & UIO_FLAG_REGISTERED) == 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - ENODEV;
+    }
+    if (flags & UIO_FLAG_OPEN) != 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EBUSY;
+    }
+    uio_slot_write(dev_id, 0u32, flags | UIO_FLAG_OPEN);
+    arch_irq_restore(irq);
+    let ret = i64_from_u64_bits(u64_from_u32(dev_id));
+    if ret < 0i64 || ret >= 4i64 { return 0i64 - ENODEV; }
+    ret
+}
+
+// Close UIO device `dev_id`: unmaps user BAR & DMA VAs, zeroes and frees any PMM DMA frame (zero leaks!),
+// and releases the exclusive open lock.
+pub fn drv_uio_close(dev_id: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF)
+    if dev_id >= UIO_MAX_DEVS {
+        return 0i64 - EBADF;
+    }
+    let irq = arch_irq_save();
+    let flags = uio_slot_read(dev_id, 0u32);
+    if (flags & UIO_FLAG_OPEN) == 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
+    let dma_phys = uio_slot_read(dev_id, 6u32);
+    let dma_va = uio_slot_read(dev_id, 7u32);
+    let bar_va = uio_slot_read(dev_id, 8u32);
+    // Clear tracked mapping addresses while keeping UIO_FLAG_OPEN held during teardown to prevent races
+    uio_slot_write(dev_id, 6u32, 0u64);
+    uio_slot_write(dev_id, 7u32, 0u64);
+    uio_slot_write(dev_id, 8u32, 0u64);
+    uio_slot_write(dev_id, 0u32, UIO_FLAG_REGISTERED | UIO_FLAG_OPEN);
+    arch_irq_restore(irq);
+
+    // Unmap user BAR and DMA pages and securely zero + free DMA frame without holding DRIVER_MMIO lock
+    if bar_va != 0u64 {
+        let _ = arch_hw_unmap_user_page(bar_va);
+    }
+    if dma_va != 0u64 {
+        let _ = arch_hw_unmap_user_page(dma_va);
+    }
+    if dma_phys != 0u64 {
+        let _ = arch_hw_zero_phys_page(dma_phys);
+        let _ = pmm_free_order(dma_phys, 0u32);
+    }
+
+    let irq2 = arch_irq_save();
+    uio_slot_write(dev_id, 0u32, UIO_FLAG_REGISTERED);
+    arch_irq_restore(irq2);
+    0i64
+}
+
+// Populate a 48-byte `UabiUioInfo` struct at kernel buffer `out_info_kern` (exact ABI offsets, zero padding).
+pub fn drv_uio_get_info(dev_id: U32, out_info_kern: USize) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF || r == 0i64 - EINVAL)
+    if dev_id >= UIO_MAX_DEVS {
+        return 0i64 - EBADF;
+    }
+    if out_info_kern < 8usize {
+        return 0i64 - EINVAL;
+    }
+    if (out_info_kern & 7usize) != 0usize {
+        return 0i64 - EINVAL;
+    }
+    let irq = arch_irq_save();
+    let flags = uio_slot_read(dev_id, 0u32);
+    if (flags & UIO_FLAG_OPEN) == 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
+    let vendor_id = u32_from_u64_trunc(uio_slot_read(dev_id, 1u32));
+    let device_id = u32_from_u64_trunc(uio_slot_read(dev_id, 2u32));
+    let irq_num = u32_from_u64_trunc(uio_slot_read(dev_id, 3u32));
+    let bar_phys = uio_slot_read(dev_id, 4u32);
+    let bar_size = uio_slot_read(dev_id, 5u32);
+    let dma_phys = uio_slot_read(dev_id, 6u32);
+    let dma_size = if dma_phys != 0u64 { UABI_PAGE_SIZE } else { 0u64 };
+    let flags_u32 = u32_from_u64_trunc(flags);
+    arch_irq_restore(irq);
+
+    prove sizeof::<UabiUioInfo>() == 48usize && out_info_kern >= 8usize;
+    // SAFETY:
+    // Validity/Bounds: Caller supplies an 8-byte aligned kernel buffer of at least sizeof(UabiUioInfo) == 48 bytes; exact offsets 0..48 match UabiUioInfo layout verified in net_abi.dew.
+    // Alignment: (out_info_kern & 7) == 0 verified above, satisfying 4-byte (U32) and 8-byte (U64) natural alignments.
+    // Aliasing: Caller-owned kernel scratch buffer; no concurrent writers.
+    // Context: Kernel ioctl thread context.
+    // Proof: sizeof::<UabiUioInfo>() == 48usize and out_info_kern >= 8usize proved above.
+    unsafe {
+        raw_write::<U32>(out_info_kern + 0usize, vendor_id);
+        raw_write::<U32>(out_info_kern + 4usize, device_id);
+        raw_write::<U32>(out_info_kern + 8usize, irq_num);
+        raw_write::<U32>(out_info_kern + 12usize, flags_u32);
+        raw_write::<U64>(out_info_kern + 16usize, bar_phys);
+        raw_write::<U64>(out_info_kern + 24usize, bar_size);
+        raw_write::<U64>(out_info_kern + 32usize, dma_phys);
+        raw_write::<U64>(out_info_kern + 40usize, dma_size);
+    }
+    0i64
+}
+
+// Allocate one order-0 isolated DMA physical frame, zero it, validate via `cm_uio_dma_valid`,
+// map into Ring-3 at `user_va` with `PROT_READ | PROT_WRITE` (STRICT NX!), record for close cleanup,
+// and return the physical address as non-negative `I64`.
+pub fn drv_uio_alloc_dma(dev_id: U32, user_va: U64, size: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    if dev_id >= UIO_MAX_DEVS {
+        return 0i64 - EBADF;
+    }
+    if size != UABI_PAGE_SIZE || !cm_is_page_aligned(user_va) {
+        return 0i64 - EINVAL;
+    }
+    if user_va < arch_user_window_base() || user_va >= arch_user_window_end() {
+        return 0i64 - EINVAL;
+    }
+
+    let irq = arch_irq_save();
+    let flags = uio_slot_read(dev_id, 0u32);
+    if (flags & UIO_FLAG_OPEN) == 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
+    if uio_slot_read(dev_id, 6u32) != 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EBUSY;
+    }
+    arch_irq_restore(irq);
+
+    let phys = pmm_alloc_order(0u32);
+    if phys == PMM_ALLOC_FAIL {
+        return 0i64 - ENOMEM;
+    }
+    let _ = arch_hw_zero_phys_page(phys);
+    if !cm_uio_dma_valid(phys, UABI_PAGE_SIZE) {
+        let _ = pmm_free_order(phys, 0u32);
+        return 0i64 - EINVAL;
+    }
+    let phys_i64 = i64_from_u64_bits(phys);
+    if phys_i64 < 0i64 {
+        let _ = pmm_free_order(phys, 0u32);
+        return 0i64 - EINVAL;
+    }
+
+    let map_rc = arch_hw_map_user_page(user_va, phys, PROT_READ | PROT_WRITE);
+    if map_rc < 0i64 {
+        let _ = pmm_free_order(phys, 0u32);
+        if map_rc >= -4095i64 { return map_rc; }
+        return 0i64 - EINVAL;
+    }
+
+    let irq2 = arch_irq_save();
+    let flags2 = uio_slot_read(dev_id, 0u32);
+    if (flags2 & UIO_FLAG_OPEN) == 0u64 || uio_slot_read(dev_id, 6u32) != 0u64 {
+        arch_irq_restore(irq2);
+        let _ = arch_hw_unmap_user_page(user_va);
+        let _ = arch_hw_zero_phys_page(phys);
+        let _ = pmm_free_order(phys, 0u32);
+        return 0i64 - EBUSY;
+    }
+    uio_slot_write(dev_id, 6u32, phys);
+    uio_slot_write(dev_id, 7u32, user_va);
+    uio_slot_write(dev_id, 0u32, flags2 | UIO_FLAG_DMA);
+    arch_irq_restore(irq2);
+
+    phys_i64
+}
+
+// Map device `dev_id`'s verified MMIO BAR into Ring-3 at `user_va` via `arch_hw_map_user_mmio_page`
+// with `PROT_READ | PROT_WRITE` (STRICT NX, uncacheable, never kernel RAM).
+pub fn drv_uio_map_bar(dev_id: U32, user_va: U64, size: U64) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF || r == 0i64 - EINVAL || r == 0i64 - EACCES)
+    if dev_id >= UIO_MAX_DEVS {
+        return 0i64 - EBADF;
+    }
+    if size != UABI_PAGE_SIZE || !cm_is_page_aligned(user_va) {
+        return 0i64 - EINVAL;
+    }
+
+    let irq = arch_irq_save();
+    let flags = uio_slot_read(dev_id, 0u32);
+    if (flags & UIO_FLAG_OPEN) == 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
+    let bar_phys = uio_slot_read(dev_id, 4u32);
+    let bar_size = uio_slot_read(dev_id, 5u32);
+    let old_bar_va = uio_slot_read(dev_id, 8u32);
+    arch_irq_restore(irq);
+
+    if !cm_uio_bar_valid(bar_phys, bar_size) {
+        return 0i64 - EINVAL;
+    }
+    let rc = arch_hw_map_user_mmio_page(user_va, bar_phys, PROT_READ | PROT_WRITE);
+    if rc < 0i64 {
+        if rc == 0i64 - EACCES { return 0i64 - EACCES; }
+        return 0i64 - EINVAL;
+    }
+
+    if old_bar_va != 0u64 && old_bar_va != user_va {
+        let _ = arch_hw_unmap_user_page(old_bar_va);
+    }
+
+    let irq2 = arch_irq_save();
+    let flags2 = uio_slot_read(dev_id, 0u32);
+    if (flags2 & UIO_FLAG_OPEN) == 0u64 {
+        arch_irq_restore(irq2);
+        let _ = arch_hw_unmap_user_page(user_va);
+        return 0i64 - EBADF;
+    }
+    uio_slot_write(dev_id, 8u32, user_va);
+    uio_slot_write(dev_id, 0u32, flags2 | UIO_FLAG_BAR);
+    arch_irq_restore(irq2);
+    0i64
+}
+
+// Deliver one hardware interrupt notification to UIO device `dev_id` (saturating U32 increment).
+pub fn drv_uio_notify_irq(dev_id: U32) -> Unit {
+    if dev_id >= UIO_MAX_DEVS {
+        return;
+    }
+    prove dev_id < UIO_MAX_DEVS;
+    let irq = arch_irq_save();
+    let flags = uio_slot_read(dev_id, 0u32);
+    if (flags & UIO_FLAG_REGISTERED) != 0u64 {
+        let cur = u32_from_u64_trunc(uio_slot_read(dev_id, 9u32));
+        let next = cm_uio_irq_add_sat(cur, 1u32);
+        uio_slot_write(dev_id, 9u32, u64_from_u32(next));
+    }
+    arch_irq_restore(irq);
+}
+
+// Read accumulated saturating IRQ count for open UIO device `dev_id`.
+pub fn drv_uio_read_irq_count(dev_id: U32) -> I64 {
+    returns(r => r >= -4095i64)
+    if dev_id >= UIO_MAX_DEVS {
+        return 0i64 - EBADF;
+    }
+    let irq = arch_irq_save();
+    let flags = uio_slot_read(dev_id, 0u32);
+    if (flags & UIO_FLAG_OPEN) == 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
+    let cnt = u32_from_u64_trunc(uio_slot_read(dev_id, 9u32));
+    arch_irq_restore(irq);
+    let ret = i64_from_u64_bits(u64_from_u32(cnt));
+    if ret < 0i64 { return 0i64; }
+    ret
+}
+
+// Acknowledge and clear pending IRQ count for open UIO device `dev_id`.
+pub fn drv_uio_ack_irq(dev_id: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF)
+    if dev_id >= UIO_MAX_DEVS {
+        return 0i64 - EBADF;
+    }
+    let irq = arch_irq_save();
+    let flags = uio_slot_read(dev_id, 0u32);
+    if (flags & UIO_FLAG_OPEN) == 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
+    uio_slot_write(dev_id, 9u32, 0u64);
+    arch_irq_restore(irq);
+    0i64
+}

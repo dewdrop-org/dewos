@@ -1,0 +1,751 @@
+// Layer 60 — Live Hardware VirtIO-Blk Driver (MMIO v2/v1 + PCI Legacy BAR0 I/O Ports).
+// Supports QEMU `virt` VirtIO-MMIO (riscv64 @ 0x1000_1000, aarch64 @ 0x0A00_0000) and
+// QEMU `q35` VirtIO-PCI Legacy (`-device virtio-blk-pci,disable-legacy=off` on x86_64).
+// Built on Layer 05 `virtio_model.dew` and Layer 50 `ext2_fs.dew`.
+// Zone 2: Audited unsafe DMA ring & MMIO/IOPort driver shell (0 assume, --prove-strict verified).
+
+local const VBLK_TRANSPORT_NONE: U32 = 0u32
+local const VBLK_TRANSPORT_MMIO_V2: U32 = 1u32
+local const VBLK_TRANSPORT_MMIO_V1: U32 = 2u32
+local const VBLK_TRANSPORT_PCI_LEGACY: U32 = 3u32
+
+local const VMMIO_MAGIC: U64 = 0x00u64
+local const VMMIO_VERSION: U64 = 0x04u64
+local const VMMIO_DEVICE_ID: U64 = 0x08u64
+local const VMMIO_DRV_FEAT: U64 = 0x20u64
+local const VMMIO_DRV_FEAT_SEL: U64 = 0x24u64
+local const VMMIO_GUEST_PAGE_SIZE: U64 = 0x28u64
+local const VMMIO_QUEUE_SEL: U64 = 0x30u64
+local const VMMIO_QUEUE_NUM_MAX: U64 = 0x34u64
+local const VMMIO_QUEUE_NUM: U64 = 0x38u64
+local const VMMIO_QUEUE_ALIGN: U64 = 0x3Cu64
+local const VMMIO_QUEUE_PFN: U64 = 0x40u64
+local const VMMIO_QUEUE_READY: U64 = 0x44u64
+local const VMMIO_QUEUE_NOTIFY: U64 = 0x50u64
+local const VMMIO_STATUS: U64 = 0x70u64
+local const VMMIO_QUEUE_DESC_LO: U64 = 0x80u64
+local const VMMIO_QUEUE_DESC_HI: U64 = 0x84u64
+local const VMMIO_QUEUE_DRV_LO: U64 = 0x90u64
+local const VMMIO_QUEUE_DRV_HI: U64 = 0x94u64
+local const VMMIO_QUEUE_DEV_LO: U64 = 0xA0u64
+local const VMMIO_QUEUE_DEV_HI: U64 = 0xA4u64
+local const VMMIO_CONFIG_CAP_LO: U64 = 0x100u64
+local const VMMIO_CONFIG_CAP_HI: U64 = 0x104u64
+
+local const VPCI_VENDOR_VIRTIO: U32 = 0x1AF4u32
+local const VPCI_DEV_BLK_LEGACY: U32 = 0x1001u32
+local const VPCI_MAX_DEVS: U32 = 32u32
+
+local const VBLK_MMIO_QSIZE: U32 = 16u32
+local const VBLK_PCI_RING_BYTES: U32 = 16384u32
+local const VBLK_POLL_MAX: U32 = 2000000u32
+local const VBLK_CACHE_MAX_SECTORS: U32 = 128u32
+local const VBLK_CACHE_BYTES: U32 = 65536u32
+
+#align(4096)
+static mut VBLK_DESC: [U8; 256] = zeroed
+#align(4096)
+static mut VBLK_AVAIL: [U8; 64] = zeroed
+#align(4096)
+static mut VBLK_USED: [U8; 256] = zeroed
+#align(4096)
+static mut VBLK_PCI_RING: [U8; 16384] = zeroed
+
+#align(64)
+static mut VBLK_REQ_HDR: [U32; 4] = zeroed
+#align(64)
+static mut VBLK_SECTOR_DMA: [U8; 512] = zeroed
+#align(16)
+static mut VBLK_REQ_STATUS: [U8; 16] = zeroed
+#align(64)
+static mut VBLK_DISK_CACHE: [U8; 65536] = zeroed
+
+static mut VBLK_TRANSPORT: U32 = zeroed
+static mut VBLK_MMIO_BASE: U64 = zeroed
+static mut VBLK_PCI_IO_BASE: U16 = zeroed
+static mut VBLK_QSIZE: U32 = zeroed
+static mut VBLK_AVAIL_OFF: U32 = zeroed
+static mut VBLK_USED_OFF: U32 = zeroed
+static mut VBLK_AVAIL_IDX: U16 = zeroed
+static mut VBLK_LAST_USED: U16 = zeroed
+static mut VBLK_CAPACITY: U64 = zeroed
+
+local fn vblk_zero_mmio_rings() -> Unit {
+    var i = 0u32;
+    while i < 256u32 {
+        invariant i <= 256u32
+        decreases 256u32 - i
+        prove i < 256u32;
+        // SAFETY:
+        // Validity/Bounds: i < 256 == VBLK_DESC.len == VBLK_USED.len.
+        // Alignment: 1-byte U8 stores into #align(4096) static DMA ring buffers.
+        // Aliasing: Exclusive arch_irq_save() during device reset before DRIVER_OK.
+        // Context: IRQ-safe driver probe/init path.
+        // Proof: Loop invariant i < 256 proved immediately above.
+        unsafe {
+            raw_write_volatile::<U8>(addr_of_mut(VBLK_DESC) + usize_from_u32(i), 0u8);
+            raw_write_volatile::<U8>(addr_of_mut(VBLK_USED) + usize_from_u32(i), 0u8);
+        }
+        i = i + 1u32;
+    }
+    var j = 0u32;
+    while j < 64u32 {
+        invariant j <= 64u32
+        decreases 64u32 - j
+        prove j < 64u32;
+        // SAFETY:
+        // Validity/Bounds: j < 64 == VBLK_AVAIL.len.
+        // Alignment: 1-byte U8 store into #align(4096) static DMA avail ring.
+        // Aliasing: Exclusive arch_irq_save() during device reset before DRIVER_OK.
+        // Context: IRQ-safe driver probe/init path.
+        // Proof: Loop invariant j < 64 proved immediately above.
+        unsafe { raw_write_volatile::<U8>(addr_of_mut(VBLK_AVAIL) + usize_from_u32(j), 0u8); }
+        j = j + 1u32;
+    }
+}
+
+local fn vblk_zero_legacy_ring() -> Unit {
+    var i = 0u32;
+    while i < VBLK_PCI_RING_BYTES {
+        invariant i <= VBLK_PCI_RING_BYTES
+        decreases VBLK_PCI_RING_BYTES - i
+        prove i < VBLK_PCI_RING_BYTES;
+        // SAFETY:
+        // Validity/Bounds: i < 16384 == VBLK_PCI_RING.len.
+        // Alignment: 1-byte U8 store into #align(4096) static legacy virtqueue ring.
+        // Aliasing: Exclusive arch_irq_save() during device reset before DRIVER_OK.
+        // Context: IRQ-safe driver probe/init path.
+        // Proof: Loop invariant i < VBLK_PCI_RING_BYTES proved immediately above.
+        unsafe { raw_write_volatile::<U8>(addr_of_mut(VBLK_PCI_RING) + usize_from_u32(i), 0u8); }
+        i = i + 1u32;
+    }
+}
+
+local fn vblk_write_desc(transport: U32, idx: U32, dma_addr: U64, len: U32, flags: U16, next: U16) -> Unit {
+    requires idx < 3u32
+    let off = idx * 16u32;
+    if transport == VBLK_TRANSPORT_MMIO_V2 {
+        prove off + 16u32 <= 256u32;
+        // SAFETY:
+        // Validity/Bounds: idx < 3 => off in {0, 16, 32}, off + 16 <= 48 <= 256 == VBLK_DESC.len.
+        // Alignment: VBLK_DESC is #align(4096); off is 16-byte aligned so +0 (U64), +8 (U32), +12/+14 (U16) are naturally aligned.
+        // Aliasing: Exclusive arch_irq_save() before avail.idx publication.
+        // Context: IRQ-safe VirtIO-Blk request submission.
+        // Proof: Precondition idx < 3 proves off + 16 <= 256 above.
+        unsafe {
+            let base = addr_of_mut(VBLK_DESC) + usize_from_u32(off);
+            raw_write_volatile::<U64>(base, dma_addr);
+            raw_write_volatile::<U32>(base + 8usize, len);
+            raw_write_volatile::<U16>(base + 12usize, flags);
+            raw_write_volatile::<U16>(base + 14usize, next);
+        }
+        return;
+    }
+    prove off + 16u32 <= VBLK_PCI_RING_BYTES;
+    // SAFETY:
+    // Validity/Bounds: idx < 3 => off in {0, 16, 32}, off + 16 <= 48 <= 16384 == VBLK_PCI_RING.len.
+    // Alignment: VBLK_PCI_RING is #align(4096); off is 16-byte aligned so +0 (U64), +8 (U32), +12/+14 (U16) are naturally aligned.
+    // Aliasing: Exclusive arch_irq_save() before avail.idx publication.
+    // Context: IRQ-safe VirtIO-Blk request submission.
+    // Proof: Precondition idx < 3 proves off + 16 <= 16384 above.
+    unsafe {
+        let base = addr_of_mut(VBLK_PCI_RING) + usize_from_u32(off);
+        raw_write_volatile::<U64>(base, dma_addr);
+        raw_write_volatile::<U32>(base + 8usize, len);
+        raw_write_volatile::<U16>(base + 12usize, flags);
+        raw_write_volatile::<U16>(base + 14usize, next);
+    }
+}
+
+local fn vblk_publish_avail(transport: U32, avail_off: U32, slot: U32, next_idx: U16) -> Unit {
+    requires avail_off <= 4096u32 && slot < 256u32
+    if transport == VBLK_TRANSPORT_MMIO_V2 {
+        if slot >= VBLK_MMIO_QSIZE { return; }
+        let ring_off = 4u32 + slot * 2u32;
+        prove ring_off + 2u32 <= 64u32;
+        // SAFETY:
+        // Validity/Bounds: slot < 16 => ring_off + 2 <= 36 <= 64 == VBLK_AVAIL.len.
+        // Alignment: VBLK_AVAIL is #align(4096); offsets 2 and 4 + slot * 2 are 2-byte aligned U16.
+        // Aliasing: Exclusive arch_irq_save(); arch_mmio_fence() orders ring write before idx update.
+        // Context: IRQ-safe VirtIO-Blk request publication.
+        // Proof: slot < 16 proves ring_off + 2 <= 64 above.
+        unsafe {
+            raw_write_volatile::<U16>(addr_of_mut(VBLK_AVAIL) + usize_from_u32(ring_off), 0u16);
+        }
+        arch_mmio_fence();
+        prove ring_off + 2u32 <= 64u32;
+        // SAFETY:
+        // Validity/Bounds: avail.idx is at byte offset 2..4 inside 64-byte VBLK_AVAIL.
+        // Alignment: VBLK_AVAIL is #align(4096); offset 2 is 2-byte aligned U16.
+        // Aliasing: Exclusive arch_irq_save(); ordered after ring write by arch_mmio_fence().
+        // Context: IRQ-safe VirtIO-Blk request publication.
+        // Proof: Validated slot < 16 and avail ring layout bounds proved above.
+        unsafe {
+            raw_write_volatile::<U16>(addr_of_mut(VBLK_AVAIL) + 2usize, next_idx);
+        }
+        return;
+    }
+    let ring_off = avail_off + 4u32 + slot * 2u32;
+    let idx_off = avail_off + 2u32;
+    prove ring_off + 2u32 <= VBLK_PCI_RING_BYTES && idx_off + 2u32 <= VBLK_PCI_RING_BYTES;
+    // SAFETY:
+    // Validity/Bounds: avail_off <= 4096 && slot < 256 => ring_off + 2 <= 4612 <= 16384 == VBLK_PCI_RING.len.
+    // Alignment: VBLK_PCI_RING is #align(4096) and avail_off = qsize * 16 is 16-byte aligned; ring_off is 2-byte aligned.
+    // Aliasing: Exclusive arch_irq_save(); arch_mmio_fence() orders ring write before idx update.
+    // Context: IRQ-safe VirtIO-Blk legacy request publication.
+    // Proof: ring_off + 2 <= 16384 proved above.
+    unsafe {
+        raw_write_volatile::<U16>(addr_of_mut(VBLK_PCI_RING) + usize_from_u32(ring_off), 0u16);
+    }
+    arch_mmio_fence();
+    prove idx_off + 2u32 <= VBLK_PCI_RING_BYTES;
+    // SAFETY:
+    // Validity/Bounds: avail_off <= 4096 => idx_off + 2 <= 4100 <= 16384 == VBLK_PCI_RING.len.
+    // Alignment: VBLK_PCI_RING is #align(4096) and avail_off is 16-byte aligned; idx_off = avail_off + 2 is 2-byte aligned.
+    // Aliasing: Exclusive arch_irq_save(); ordered after ring write by arch_mmio_fence().
+    // Context: IRQ-safe VirtIO-Blk legacy request publication.
+    // Proof: idx_off + 2 <= 16384 proved above.
+    unsafe {
+        raw_write_volatile::<U16>(addr_of_mut(VBLK_PCI_RING) + usize_from_u32(idx_off), next_idx);
+    }
+}
+
+local fn vblk_read_used_idx(transport: U32, used_off: U32) -> U16 {
+    requires used_off <= 8192u32
+    if transport == VBLK_TRANSPORT_MMIO_V2 {
+        prove sizeof::<U16>() == 2usize;
+        // SAFETY:
+        // Validity/Bounds: used.idx is at byte offset 2..4 inside 256-byte VBLK_USED.
+        // Alignment: VBLK_USED is #align(4096); offset 2 is 2-byte aligned U16.
+        // Aliasing: Volatile load observing DMA completion written by VirtIO device.
+        // Context: IRQ-safe completion poll under arch_irq_save().
+        // Proof: Byte span [2, 4) strictly inside 256-byte VBLK_USED; sizeof::<U16>() == 2 proved above.
+        return unsafe { raw_read_volatile::<U16>(addr_of(VBLK_USED) + 2usize) };
+    }
+    let idx_off = used_off + 2u32;
+    prove idx_off + 2u32 <= VBLK_PCI_RING_BYTES;
+    // SAFETY:
+    // Validity/Bounds: used_off <= 8192 => idx_off + 2 <= 8196 <= 16384 == VBLK_PCI_RING.len.
+    // Alignment: VBLK_PCI_RING is #align(4096) and used_off is 4096-byte aligned; idx_off = used_off + 2 is 2-byte aligned.
+    // Aliasing: Volatile load observing DMA completion written by VirtIO device.
+    // Context: IRQ-safe completion poll under arch_irq_save().
+    // Proof: Precondition used_off <= 8192 proves idx_off + 2 <= 16384 above.
+    unsafe { raw_read_volatile::<U16>(addr_of(VBLK_PCI_RING) + usize_from_u32(idx_off)) }
+}
+
+local fn vblk_probe_mmio_slot(addr: U64) -> Bool {
+    if addr == 0u64 || addr > U64_MAX_VAL - 0x108u64 { return false; }
+    let magic = arch_mmio_read32(addr + VMMIO_MAGIC);
+    if magic != VIRTIO_MMIO_MAGIC { return false; }
+    let ver = arch_mmio_read32(addr + VMMIO_VERSION);
+    let dev_id = arch_mmio_read32(addr + VMMIO_DEVICE_ID);
+    if dev_id != VIRTIO_DEV_BLK { return false; }
+
+    if ver == VIRTIO_MMIO_VERSION_MODERN {
+        arch_mmio_write32(addr + VMMIO_STATUS, 0u32);
+        arch_mmio_fence();
+        arch_mmio_write32(addr + VMMIO_STATUS, 3u32); // ACKNOWLEDGE | DRIVER
+        // Negotiate VIRTIO_F_VERSION_1 (bit 32 -> word 1 bit 0)
+        arch_mmio_write32(addr + VMMIO_DRV_FEAT_SEL, 1u32);
+        arch_mmio_write32(addr + VMMIO_DRV_FEAT, 1u32);
+        arch_mmio_write32(addr + VMMIO_DRV_FEAT_SEL, 0u32);
+        arch_mmio_write32(addr + VMMIO_DRV_FEAT, 0u32);
+        arch_mmio_write32(addr + VMMIO_STATUS, 11u32); // ACKNOWLEDGE | DRIVER | FEATURES_OK
+        if (arch_mmio_read32(addr + VMMIO_STATUS) & 8u32) == 0u32 {
+            arch_mmio_write32(addr + VMMIO_STATUS, 0u32);
+            return false;
+        }
+        arch_mmio_write32(addr + VMMIO_QUEUE_SEL, 0u32);
+        let qmax = arch_mmio_read32(addr + VMMIO_QUEUE_NUM_MAX);
+        if qmax < VBLK_MMIO_QSIZE {
+            arch_mmio_write32(addr + VMMIO_STATUS, 0u32);
+            return false;
+        }
+        vblk_zero_mmio_rings();
+        arch_mmio_write32(addr + VMMIO_QUEUE_NUM, VBLK_MMIO_QSIZE);
+        let desc_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VBLK_DESC)));
+        let avail_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VBLK_AVAIL)));
+        let used_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VBLK_USED)));
+        arch_mmio_write32(addr + VMMIO_QUEUE_DESC_LO, u32_from_u64_trunc(desc_pa));
+        arch_mmio_write32(addr + VMMIO_QUEUE_DESC_HI, u32_from_u64_trunc(desc_pa >> 32u64));
+        arch_mmio_write32(addr + VMMIO_QUEUE_DRV_LO, u32_from_u64_trunc(avail_pa));
+        arch_mmio_write32(addr + VMMIO_QUEUE_DRV_HI, u32_from_u64_trunc(avail_pa >> 32u64));
+        arch_mmio_write32(addr + VMMIO_QUEUE_DEV_LO, u32_from_u64_trunc(used_pa));
+        arch_mmio_write32(addr + VMMIO_QUEUE_DEV_HI, u32_from_u64_trunc(used_pa >> 32u64));
+        arch_mmio_write32(addr + VMMIO_QUEUE_READY, 1u32);
+        arch_mmio_fence();
+        arch_mmio_write32(addr + VMMIO_STATUS, 15u32); // ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK
+        arch_mmio_fence();
+        let cap_lo = arch_mmio_read32(addr + VMMIO_CONFIG_CAP_LO);
+        let cap_hi = arch_mmio_read32(addr + VMMIO_CONFIG_CAP_HI);
+        let cap = u64_from_u32(cap_lo) | (u64_from_u32(cap_hi) << 32u64);
+        prove qmax >= VBLK_MMIO_QSIZE && addr >= 1u64;
+        // SAFETY:
+        // Validity/Bounds: Live static VirtIO-Blk driver state scalars in .bss.
+        // Alignment: Naturally aligned U32, U64, and U16 statics.
+        // Aliasing: Exclusive arch_irq_save() held by drv_virtio_blk_probe().
+        // Context: IRQ-safe VirtIO-MMIO v2 probe completion.
+        // Proof: Validated VirtIO-MMIO v2 header and VBLK_MMIO_QSIZE proved above.
+        unsafe {
+            raw_write::<U32>(addr_of_mut(VBLK_TRANSPORT), VBLK_TRANSPORT_MMIO_V2);
+            raw_write::<U64>(addr_of_mut(VBLK_MMIO_BASE), addr);
+            raw_write::<U16>(addr_of_mut(VBLK_PCI_IO_BASE), 0u16);
+            raw_write::<U32>(addr_of_mut(VBLK_QSIZE), VBLK_MMIO_QSIZE);
+            raw_write::<U32>(addr_of_mut(VBLK_AVAIL_OFF), 0u32);
+            raw_write::<U32>(addr_of_mut(VBLK_USED_OFF), 0u32);
+            raw_write::<U16>(addr_of_mut(VBLK_AVAIL_IDX), 0u16);
+            raw_write::<U16>(addr_of_mut(VBLK_LAST_USED), 0u16);
+            raw_write::<U64>(addr_of_mut(VBLK_CAPACITY), cap);
+        }
+        return true;
+    }
+
+    if ver == 1u32 {
+        arch_mmio_write32(addr + VMMIO_STATUS, 0u32);
+        arch_mmio_fence();
+        arch_mmio_write32(addr + VMMIO_STATUS, 3u32); // ACKNOWLEDGE | DRIVER
+        arch_mmio_write32(addr + VMMIO_DRV_FEAT, 0u32);
+        arch_mmio_write32(addr + VMMIO_GUEST_PAGE_SIZE, 4096u32);
+        arch_mmio_write32(addr + VMMIO_QUEUE_SEL, 0u32);
+        let qmax = arch_mmio_read32(addr + VMMIO_QUEUE_NUM_MAX);
+        if qmax < VBLK_MMIO_QSIZE {
+            arch_mmio_write32(addr + VMMIO_STATUS, 0u32);
+            return false;
+        }
+        let ring_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VBLK_PCI_RING)));
+        let pfn64 = ring_pa >> 12u64;
+        if pfn64 > 0xFFFF_FFFFu64 {
+            arch_mmio_write32(addr + VMMIO_STATUS, 0u32);
+            return false;
+        }
+        vblk_zero_legacy_ring();
+        arch_mmio_write32(addr + VMMIO_QUEUE_NUM, VBLK_MMIO_QSIZE);
+        arch_mmio_write32(addr + VMMIO_QUEUE_ALIGN, 4096u32);
+        arch_mmio_write32(addr + VMMIO_QUEUE_PFN, u32_from_u64_trunc(pfn64));
+        arch_mmio_fence();
+        arch_mmio_write32(addr + VMMIO_STATUS, 7u32); // ACKNOWLEDGE | DRIVER | DRIVER_OK
+        arch_mmio_fence();
+        let cap_lo = arch_mmio_read32(addr + VMMIO_CONFIG_CAP_LO);
+        let cap_hi = arch_mmio_read32(addr + VMMIO_CONFIG_CAP_HI);
+        let cap = u64_from_u32(cap_lo) | (u64_from_u32(cap_hi) << 32u64);
+        prove qmax >= VBLK_MMIO_QSIZE && addr >= 1u64;
+        // SAFETY:
+        // Validity/Bounds: Live static VirtIO-Blk driver state scalars in .bss; avail_off=256 <= 4096, used_off=4096 <= 8192.
+        // Alignment: Naturally aligned U32, U64, and U16 statics.
+        // Aliasing: Exclusive arch_irq_save() held by drv_virtio_blk_probe().
+        // Context: IRQ-safe VirtIO-MMIO v1 probe completion.
+        // Proof: Validated VirtIO-MMIO v1 header, PFN <= U32_MAX, and VBLK_MMIO_QSIZE proved above.
+        unsafe {
+            raw_write::<U32>(addr_of_mut(VBLK_TRANSPORT), VBLK_TRANSPORT_MMIO_V1);
+            raw_write::<U64>(addr_of_mut(VBLK_MMIO_BASE), addr);
+            raw_write::<U16>(addr_of_mut(VBLK_PCI_IO_BASE), 0u16);
+            raw_write::<U32>(addr_of_mut(VBLK_QSIZE), VBLK_MMIO_QSIZE);
+            raw_write::<U32>(addr_of_mut(VBLK_AVAIL_OFF), 256u32);
+            raw_write::<U32>(addr_of_mut(VBLK_USED_OFF), 4096u32);
+            raw_write::<U16>(addr_of_mut(VBLK_AVAIL_IDX), 0u16);
+            raw_write::<U16>(addr_of_mut(VBLK_LAST_USED), 0u16);
+            raw_write::<U64>(addr_of_mut(VBLK_CAPACITY), cap);
+        }
+        return true;
+    }
+
+    false
+}
+
+local fn vblk_probe_pci_legacy() -> Bool {
+    var dev = 0u32;
+    while dev < VPCI_MAX_DEVS {
+        invariant dev <= VPCI_MAX_DEVS
+        decreases VPCI_MAX_DEVS - dev
+        let vd = arch_pci_cfg_read32(0u32, dev, 0u32, 0u32);
+        let vendor = vd & 0xFFFFu32;
+        let dev_id = vd >> 16u32;
+        if vendor == VPCI_VENDOR_VIRTIO && dev_id == VPCI_DEV_BLK_LEGACY {
+            let bar0 = arch_pci_cfg_read32(0u32, dev, 0u32, 0x10u32);
+            let io_base32 = bar0 & 0xFFFCu32;
+            if (bar0 & 1u32) != 0u32 && io_base32 != 0u32 && io_base32 <= 0xFFE0u32 {
+                let cmd = arch_pci_cfg_read32(0u32, dev, 0u32, 4u32);
+                arch_pci_cfg_write32(0u32, dev, 0u32, 4u32, cmd | 0x05u32);
+                let io_base = u16_from_u32_trunc(io_base32);
+                arch_ioport_out8(io_base + 0x12u16, 0u8); // reset
+                arch_ioport_out8(io_base + 0x12u16, 3u8); // ACKNOWLEDGE | DRIVER
+                let _ = arch_ioport_in32(io_base);
+                arch_ioport_out32(io_base + 0x04u16, 0u32); // guest features = 0
+                arch_ioport_out16(io_base + 0x0Eu16, 0u16); // select queue 0
+                let qsize = u32_from_u16(arch_ioport_in16(io_base + 0x0Cu16));
+                if qsize >= 8u32 && qsize <= 256u32 && cm_virtq_size_valid(qsize) {
+                    let avail_off = qsize * 16u32;
+                    let used_raw = avail_off + 6u32 + qsize * 2u32;
+                    let used_off = (used_raw + 4095u32) & 0xFFFF_F000u32;
+                    let ring_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VBLK_PCI_RING)));
+                    let pfn64 = ring_pa >> 12u64;
+                    if avail_off <= 4096u32 && used_off <= 8192u32 && used_off + 6u32 + qsize * 8u32 <= VBLK_PCI_RING_BYTES && pfn64 <= 0xFFFF_FFFFu64 {
+                        vblk_zero_legacy_ring();
+                        arch_ioport_out32(io_base + 0x08u16, u32_from_u64_trunc(pfn64));
+                        arch_mmio_fence();
+                        arch_ioport_out8(io_base + 0x12u16, 7u8); // ACKNOWLEDGE | DRIVER | DRIVER_OK
+                        arch_mmio_fence();
+                        let cap_lo = arch_ioport_in32(io_base + 0x14u16);
+                        let cap_hi = arch_ioport_in32(io_base + 0x18u16);
+                        let cap = u64_from_u32(cap_lo) | (u64_from_u32(cap_hi) << 32u64);
+                        prove avail_off <= 4096u32 && used_off <= 8192u32 && qsize <= 256u32;
+                        // SAFETY:
+                        // Validity/Bounds: Live static VirtIO-Blk driver state scalars in .bss; legacy ring layout verified < 16384.
+                        // Alignment: Naturally aligned U32, U64, and U16 statics.
+                        // Aliasing: Exclusive arch_irq_save() held by drv_virtio_blk_probe().
+                        // Context: IRQ-safe VirtIO-PCI Legacy probe completion.
+                        // Proof: avail_off <= 4096, used_off <= 8192, qsize <= 256, and total ring <= 16384 proved above.
+                        unsafe {
+                            raw_write::<U32>(addr_of_mut(VBLK_TRANSPORT), VBLK_TRANSPORT_PCI_LEGACY);
+                            raw_write::<U64>(addr_of_mut(VBLK_MMIO_BASE), 0u64);
+                            raw_write::<U16>(addr_of_mut(VBLK_PCI_IO_BASE), io_base);
+                            raw_write::<U32>(addr_of_mut(VBLK_QSIZE), qsize);
+                            raw_write::<U32>(addr_of_mut(VBLK_AVAIL_OFF), avail_off);
+                            raw_write::<U32>(addr_of_mut(VBLK_USED_OFF), used_off);
+                            raw_write::<U16>(addr_of_mut(VBLK_AVAIL_IDX), 0u16);
+                            raw_write::<U16>(addr_of_mut(VBLK_LAST_USED), 0u16);
+                            raw_write::<U64>(addr_of_mut(VBLK_CAPACITY), cap);
+                        }
+                        return true;
+                    }
+                }
+                arch_ioport_out8(io_base + 0x12u16, 0u8);
+            }
+        }
+        dev = dev + 1u32;
+    }
+    false
+}
+
+// Probe for a live hardware VirtIO-Blk device (MMIO v2/v1 on riscv64/aarch64, PCI Legacy on x86_64).
+// Returns 0 on success, or -ENODEV if no VirtIO-Blk device is attached.
+pub fn drv_virtio_blk_probe() -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - ENODEV)
+    let irq_flags = arch_irq_save();
+    let slots = arch_virtio_mmio_slots();
+    if slots > 0u32 {
+        let base = arch_virtio_mmio_base();
+        let stride = arch_virtio_mmio_stride();
+        var slot = 0u32;
+        while slot < slots {
+            invariant slot <= slots
+            decreases slots - slot
+            let addr = cm_virtio_mmio_slot_addr(base, stride, slot, slots);
+            if addr != 0u64 && vblk_probe_mmio_slot(addr) {
+                arch_irq_restore(irq_flags);
+                return 0i64;
+            }
+            slot = slot + 1u32;
+        }
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENODEV;
+    }
+    if vblk_probe_pci_legacy() {
+        arch_irq_restore(irq_flags);
+        return 0i64;
+    }
+    arch_irq_restore(irq_flags);
+    0i64 - ENODEV
+}
+
+pub fn drv_virtio_blk_is_ready() -> Bool {
+    let irq_flags = arch_irq_save();
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VBLK_TRANSPORT is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-safe VirtIO-Blk readiness query.
+    // Proof: Static scalar address is live; sizeof::<U32>() == 4 proved above.
+    let tr = unsafe { raw_read::<U32>(addr_of(VBLK_TRANSPORT)) };
+    arch_irq_restore(irq_flags);
+    tr != VBLK_TRANSPORT_NONE
+}
+
+pub fn drv_virtio_blk_capacity_sectors() -> U64 {
+    let irq_flags = arch_irq_save();
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: VBLK_TRANSPORT and VBLK_CAPACITY are live static scalars in .bss.
+    // Alignment: Naturally aligned U32 and U64.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-safe VirtIO-Blk capacity query.
+    // Proof: Static scalar addresses are live; sizeof::<U64>() == 8 proved above.
+    let tr = unsafe { raw_read::<U32>(addr_of(VBLK_TRANSPORT)) };
+    // SAFETY:
+    // Validity/Bounds: VBLK_CAPACITY is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-safe VirtIO-Blk capacity query.
+    // Proof: Static scalar address is live; sizeof::<U64>() == 8 proved above.
+    let cap = unsafe { raw_read::<U64>(addr_of(VBLK_CAPACITY)) };
+    arch_irq_restore(irq_flags);
+    if tr == VBLK_TRANSPORT_NONE { return 0u64; }
+    cap
+}
+
+// Read one 512-byte sector via 3-descriptor VirtIO-Blk DMA chain into `[dst_buf, dst_buf + 512)`.
+// Returns 512 on success, or negative Linux errno (-EINVAL / -ENODEV / -EIO / -ETIMEDOUT).
+pub fn drv_virtio_blk_read_sector(sector: U64, dst_buf: USize) -> I64 {
+    returns(r => r >= -4095i64 && r <= 512i64)
+    returns(r => r == 512i64 || r == 0i64 - EINVAL || r == 0i64 - ENODEV || r == 0i64 - EIO || r == 0i64 - ETIMEDOUT)
+    let dst_u64 = u64_from_usize(dst_buf);
+    if dst_buf == 0usize || u64_from_u32(VIRTIO_BLK_SECTOR_BYTES) > U64_MAX_VAL - dst_u64 {
+        return 0i64 - EINVAL;
+    }
+    let irq_flags = arch_irq_save();
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: Live static VirtIO-Blk driver state scalars in .bss.
+    // Alignment: Naturally aligned U32, U64, and U16 statics.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-safe synchronous sector read.
+    // Proof: Static driver state scalars are live; sizeof::<U64>() == 8 proved above.
+    let transport = unsafe { raw_read::<U32>(addr_of(VBLK_TRANSPORT)) };
+    if transport == VBLK_TRANSPORT_NONE {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENODEV;
+    }
+    // SAFETY:
+    // Validity/Bounds: Live static VirtIO-Blk driver state scalars in .bss.
+    // Alignment: Naturally aligned U32, U64, and U16 statics.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-safe synchronous sector read.
+    // Proof: transport != VBLK_TRANSPORT_NONE checked above; all state fields initialized by probe.
+    let cap = unsafe { raw_read::<U64>(addr_of(VBLK_CAPACITY)) };
+    // SAFETY:
+    // Validity/Bounds: Live static VBLK_QSIZE in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-safe synchronous sector read.
+    // Proof: Validated in range [8, 256] below.
+    let qsize = unsafe { raw_read::<U32>(addr_of(VBLK_QSIZE)) };
+    // SAFETY:
+    // Validity/Bounds: Live static VBLK_AVAIL_OFF and VBLK_USED_OFF in .bss.
+    // Alignment: 4-byte aligned U32s.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-safe synchronous sector read.
+    // Proof: Validated <= 4096 and <= 8192 below.
+    let avail_off = unsafe { raw_read::<U32>(addr_of(VBLK_AVAIL_OFF)) };
+    // SAFETY:
+    // Validity/Bounds: Live static VBLK_USED_OFF in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-safe synchronous sector read.
+    // Proof: Validated <= 8192 below.
+    let used_off = unsafe { raw_read::<U32>(addr_of(VBLK_USED_OFF)) };
+    // SAFETY:
+    // Validity/Bounds: Live static VBLK_MMIO_BASE in .bss.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-safe synchronous sector read.
+    // Proof: Used only for MMIO transports after probe validation.
+    let mmio_base = unsafe { raw_read::<U64>(addr_of(VBLK_MMIO_BASE)) };
+    // SAFETY:
+    // Validity/Bounds: Live static VBLK_PCI_IO_BASE in .bss.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-safe synchronous sector read.
+    // Proof: Validated <= 0xFFE0 during PCI probe.
+    let io_base = unsafe { raw_read::<U16>(addr_of(VBLK_PCI_IO_BASE)) };
+    // SAFETY:
+    // Validity/Bounds: Live static VBLK_AVAIL_IDX in .bss.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-safe synchronous sector read.
+    // Proof: Live static scalar in .bss.
+    let aidx = unsafe { raw_read::<U16>(addr_of(VBLK_AVAIL_IDX)) };
+    // SAFETY:
+    // Validity/Bounds: Live static VBLK_LAST_USED in .bss.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-safe synchronous sector read.
+    // Proof: Live static scalar in .bss.
+    let last_used = unsafe { raw_read::<U16>(addr_of(VBLK_LAST_USED)) };
+
+    if !cm_virtio_blk_sector_range_ok(sector, 1u64, cap) {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EINVAL;
+    }
+    if qsize < 8u32 || qsize > 256u32 {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EIO;
+    }
+    if !cm_virtq_size_valid(qsize) {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EIO;
+    }
+    if avail_off > 4096u32 {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EIO;
+    }
+    if used_off > 8192u32 {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EIO;
+    }
+
+    // Prepare VirtIO-Blk request header [type=IN, reserved=0, sector_lo, sector_hi] and sentinel status 0xFF
+    let sec_lo = u32_from_u64_trunc(sector);
+    let sec_hi = u32_from_u64_trunc(sector >> 32u64);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VBLK_REQ_HDR has 4 U32 words (16 bytes); VBLK_REQ_STATUS has 16 U8 bytes.
+    // Alignment: VBLK_REQ_HDR is #align(64) (4-byte aligned U32s); VBLK_REQ_STATUS is #align(16) (1-byte U8).
+    // Aliasing: Exclusive arch_irq_save() before DMA submission.
+    // Context: IRQ-safe VirtIO-Blk request setup.
+    // Proof: Offsets 0, 4, 8, 12 strictly < 16 bytes; status offset 0 < 16 bytes.
+    unsafe {
+        let hdr_base = addr_of_mut(VBLK_REQ_HDR);
+        raw_write_volatile::<U32>(hdr_base, VIRTIO_BLK_T_IN);
+        raw_write_volatile::<U32>(hdr_base + 4usize, 0u32);
+        raw_write_volatile::<U32>(hdr_base + 8usize, sec_lo);
+        raw_write_volatile::<U32>(hdr_base + 12usize, sec_hi);
+        raw_write_volatile::<U8>(addr_of_mut(VBLK_REQ_STATUS), 0xFFu8);
+    }
+
+    let hdr_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VBLK_REQ_HDR)));
+    let data_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VBLK_SECTOR_DMA)));
+    let stat_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VBLK_REQ_STATUS)));
+
+    vblk_write_desc(transport, 0u32, hdr_pa, 16u32, VIRTQ_DESC_F_NEXT, 1u16);
+    vblk_write_desc(transport, 1u32, data_pa, VIRTIO_BLK_SECTOR_BYTES, VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, 2u16);
+    vblk_write_desc(transport, 2u32, stat_pa, 1u32, VIRTQ_DESC_F_WRITE, 0u16);
+
+    let aidx32 = u32_from_u16(aidx);
+    let slot = cm_virtq_ring_slot(aidx32, qsize);
+    if slot >= qsize || slot >= 256u32 {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EIO;
+    }
+    let next_aidx = u16_from_u32_trunc(aidx32 + 1u32);
+    prove slot < qsize && slot < 256u32 && avail_off <= 4096u32;
+    vblk_publish_avail(transport, avail_off, slot, next_aidx);
+    // SAFETY:
+    // Validity/Bounds: VBLK_AVAIL_IDX is a live static U16 in .bss.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-safe VirtIO-Blk request publication.
+    // Proof: Modular U16 increment via u16_from_u32_trunc.
+    unsafe { raw_write::<U16>(addr_of_mut(VBLK_AVAIL_IDX), next_aidx); }
+    arch_mmio_fence();
+
+    if transport == VBLK_TRANSPORT_PCI_LEGACY {
+        arch_ioport_out16(io_base + 0x10u16, 0u16);
+    } else {
+        if mmio_base == 0u64 || mmio_base > U64_MAX_VAL - VMMIO_QUEUE_NOTIFY {
+            arch_irq_restore(irq_flags);
+            return 0i64 - EIO;
+        }
+        arch_mmio_write32(mmio_base + VMMIO_QUEUE_NOTIFY, 0u32);
+    }
+
+    var spins = 0u32;
+    var done = false;
+    var seen_used = last_used;
+    while spins < VBLK_POLL_MAX {
+        invariant spins <= VBLK_POLL_MAX
+        decreases VBLK_POLL_MAX - spins
+        let cur_used = vblk_read_used_idx(transport, used_off);
+        if cur_used != last_used {
+            seen_used = cur_used;
+            done = true;
+            break;
+        }
+        spins = spins + 1u32;
+    }
+    if !done {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ETIMEDOUT;
+    }
+    arch_mmio_fence();
+    prove done;
+    // SAFETY:
+    // Validity/Bounds: VBLK_LAST_USED is a live static U16 in .bss.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-safe completion bookkeeping.
+    // Proof: Device updated used.idx != last_used (done == true proved above).
+    unsafe { raw_write::<U16>(addr_of_mut(VBLK_LAST_USED), seen_used); }
+
+    prove sizeof::<U8>() == 1usize;
+    // SAFETY:
+    // Validity/Bounds: Byte 0 of 16-byte static VBLK_REQ_STATUS buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Volatile load after device DMA completion + arch_mmio_fence().
+    // Context: IRQ-safe VirtIO-Blk status check.
+    // Proof: Device completion observed and fenced before reading DMA status byte.
+    let status = unsafe { raw_read_volatile::<U8>(addr_of(VBLK_REQ_STATUS)) };
+    if status != VIRTIO_BLK_S_OK {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EIO;
+    }
+
+    var i = 0u32;
+    while i < VIRTIO_BLK_SECTOR_BYTES {
+        invariant i <= VIRTIO_BLK_SECTOR_BYTES
+        decreases VIRTIO_BLK_SECTOR_BYTES - i
+        prove i < 512u32;
+        // SAFETY:
+        // Validity/Bounds: i < 512 == VBLK_SECTOR_DMA.len.
+        // Alignment: 1-byte U8 load from #align(64) static DMA sector buffer.
+        // Aliasing: Volatile load after device DMA completion + arch_mmio_fence().
+        // Context: IRQ-safe sector copy out.
+        // Proof: Loop invariant i < 512 proved immediately above.
+        let b = unsafe { raw_read_volatile::<U8>(addr_of(VBLK_SECTOR_DMA) + usize_from_u32(i)) };
+        prove i < 512u32;
+        // SAFETY:
+        // Validity/Bounds: Caller supplied valid writable [dst_buf, dst_buf + 512), non-null and non-wrapping, and i < 512.
+        // Alignment: 1-byte U8 store handles any caller destination alignment.
+        // Aliasing: Exclusive arch_irq_save() copy into caller buffer.
+        // Context: IRQ-safe sector copy out.
+        // Proof: Loop invariant i < 512 proved immediately above.
+        unsafe { raw_write::<U8>(dst_buf + usize_from_u32(i), b); }
+        i = i + 1u32;
+    }
+
+    arch_irq_restore(irq_flags);
+    512i64
+}
+
+// Probe VirtIO-Blk hardware, read up to 128 sectors (64 KiB) into VBLK_DISK_CACHE,
+// and mount it as the kernel's read-only ext2 root disk image.
+// Returns block size (1024/2048/4096) on success, -ENODEV if no disk attached, or -EINVAL/-EIO/-ETIMEDOUT.
+pub fn drv_virtio_blk_init_and_mount_ext2() -> I64 {
+    returns(r => r >= -4095i64 && r <= 4096i64)
+    let pr = drv_virtio_blk_probe();
+    if pr < 0i64 {
+        return 0i64 - ENODEV;
+    }
+    let cap = drv_virtio_blk_capacity_sectors();
+    if cap < 4u64 {
+        return 0i64 - EINVAL;
+    }
+    let raw_n = if cap < u64_from_u32(VBLK_CACHE_MAX_SECTORS) {
+        u32_from_u64_trunc(cap)
+    } else {
+        VBLK_CACHE_MAX_SECTORS
+    };
+    let n_sec = if raw_n > VBLK_CACHE_MAX_SECTORS { VBLK_CACHE_MAX_SECTORS } else { raw_n };
+    if n_sec < 4u32 {
+        return 0i64 - EINVAL;
+    }
+
+    var s = 0u32;
+    while s < n_sec {
+        invariant s <= n_sec && n_sec <= VBLK_CACHE_MAX_SECTORS
+        decreases n_sec - s
+        let off = s * VIRTIO_BLK_SECTOR_BYTES;
+        prove off + VIRTIO_BLK_SECTOR_BYTES <= VBLK_CACHE_BYTES;
+        let dst = addr_of_mut(VBLK_DISK_CACHE) + usize_from_u32(off);
+        let r = drv_virtio_blk_read_sector(u64_from_u32(s), dst);
+        if r != 512i64 {
+            if r < 0i64 { return r; }
+            return 0i64 - EIO;
+        }
+        s = s + 1u32;
+    }
+
+    let total_bytes = n_sec * VIRTIO_BLK_SECTOR_BYTES;
+    prove total_bytes >= 2048u32 && total_bytes <= VBLK_CACHE_BYTES;
+    vfs_ext2_mount_image(addr_of(VBLK_DISK_CACHE), total_bytes)
+}

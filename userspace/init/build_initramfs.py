@@ -23,7 +23,7 @@ ARCH_CFG = {
         "data_base": 0x80404000,
     },
     "aarch64": {
-        "clang": ["--target=aarch64-none-elf", "-mgeneral-regs-only"],
+        "clang": ["--target=aarch64-none-elf", "-mgeneral-regs-only", "-mstrict-align"],
         "text_base": 0x40401000,
         "data_base": 0x40404000,
     },

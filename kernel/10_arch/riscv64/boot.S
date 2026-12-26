@@ -126,6 +126,7 @@ _rv64_trap_entry:
     csrr a2, stval
     ld a3, 152(sp)                  /* saved sstatus (for SPP S-mode origin check) */
     call k_rv64_trap_handler
+    beqz a0, .Lrv_trap_ret          /* 0 => keep original sepc (e.g., timer IRQ) */
     sd a0, 144(sp)                  /* store fixup sepc back into frame */
 
 .Lrv_trap_ret:

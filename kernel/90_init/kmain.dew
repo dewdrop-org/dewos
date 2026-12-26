@@ -1,6 +1,11 @@
 // Layer 90 — DewOS Kernel Entry Point (`kmain`) and Built-In Self-Tests.
 // Compiles identically for x86_64 higher-half, riscv64 OpenSBI, and aarch64 EL1 targets.
-// Zone 2: 0 unsafe, 0 assume, --prove-strict verified.
+// Zone 2: Audited unsafe hardware probe frame buffer, 0 assume, --prove-strict verified.
+
+#align(64)
+static mut KMAIN_EXT2_PROBE_BUF: [U8; 64] = zeroed
+#align(64)
+static mut KMAIN_ETH_PROBE_FRAME: [U8; 64] = zeroed
 
 local fn k_print_banner() -> Unit {
     let arch = arch_id_tag();
@@ -407,9 +412,12 @@ local fn k_scrub_after_selftests(arg0: U64, arg1: U64) -> Unit {
     net_init();
     net_loopback_init();
     sched_rq_init();
+    let _ = sched_rq_enqueue(0u32, 0i32, 0u64);
     arch_pt_init();
     drv_virtq_init();
     drv_tty_init();
+    drv_uio_init();
+    drv_uio_notify_irq(0u32);
     sec_creds_init();
     seccomp_init();
     sec_cgroup_init();
@@ -531,6 +539,105 @@ local fn k_boot_initramfs_elf() -> Unit {
     arch_enter_userspace(entry, sp);
 }
 
+local fn k_build_probe_eth_frame() -> Unit {
+    var d = 0u32;
+    while d < 6u32 {
+        invariant d <= 6u32
+        decreases 6u32 - d
+        prove d < 64u32;
+        // SAFETY:
+        // Validity/Bounds: d < 6 < 64 == KMAIN_ETH_PROBE_FRAME.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Boot-time single-CPU probe frame setup before VirtIO-Net TX.
+        // Context: Thread context during boot initialization.
+        // Proof: d < 64u32 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(KMAIN_ETH_PROBE_FRAME) + usize_from_u32(d), 0xFFu8); }
+        d = d + 1u32;
+    }
+    var s = 0u32;
+    while s < 6u32 {
+        invariant s <= 6u32
+        decreases 6u32 - s
+        let mb = drv_virtio_net_mac_byte(s);
+        let off = 6u32 + s;
+        prove off < 64u32;
+        // SAFETY:
+        // Validity/Bounds: 6 <= off < 12 < 64 == KMAIN_ETH_PROBE_FRAME.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Boot-time single-CPU probe frame setup before VirtIO-Net TX.
+        // Context: Thread context during boot initialization.
+        // Proof: off < 64u32 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(KMAIN_ETH_PROBE_FRAME) + usize_from_u32(off), mb); }
+        s = s + 1u32;
+    }
+    prove 13u32 < 64u32;
+    // SAFETY:
+    // Validity/Bounds: Offsets 12 and 13 are strictly < 64 == KMAIN_ETH_PROBE_FRAME.len.
+    // Alignment: 1-byte U8 stores.
+    // Aliasing: Boot-time single-CPU probe frame setup before VirtIO-Net TX.
+    // Context: Thread context during boot initialization.
+    // Proof: 13 < 64 proved above.
+    unsafe {
+        raw_write::<U8>(addr_of_mut(KMAIN_ETH_PROBE_FRAME) + 12usize, 0x08u8);
+        raw_write::<U8>(addr_of_mut(KMAIN_ETH_PROBE_FRAME) + 13usize, 0x00u8);
+    }
+    var p = 14u32;
+    while p < 60u32 {
+        invariant p >= 14u32 && p <= 60u32
+        decreases 60u32 - p
+        prove p < 64u32;
+        // SAFETY:
+        // Validity/Bounds: 14 <= p < 60 < 64 == KMAIN_ETH_PROBE_FRAME.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Boot-time single-CPU probe frame setup before VirtIO-Net TX.
+        // Context: Thread context during boot initialization.
+        // Proof: p < 64u32 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(KMAIN_ETH_PROBE_FRAME) + usize_from_u32(p), 0u8); }
+        p = p + 1u32;
+    }
+}
+
+// Initialize live hardware timer IRQ, UIO device, VirtIO-Blk + ext2 mount, and VirtIO-Net NIC
+// after `k_scrub_after_selftests` so mounted disk cache and hardware state stay live for PID 1.
+local fn k_init_hw_devices() -> Unit {
+    // 1. Hardware timer IRQ initialization & live tick exercise
+    arch_timer_irq_init();
+    arch_irq_enable_now();
+    var spins = 0u32;
+    while spins < 200000u32 {
+        invariant spins <= 200000u32
+        decreases 200000u32 - spins
+        if arch_timer_ticks() > 0u64 { break; }
+        spins = spins + 1u32;
+    }
+    arch_irq_disable_now();
+    let _ = arch_timer_poll_tick();
+    let _ = sched_timer_tick(1000000u64);
+
+    // 2. UIO userspace driver device (/dev/uio0) with 1 initial test IRQ delivered
+    drv_uio_init();
+    drv_uio_notify_irq(0u32);
+
+    // 3. VirtIO-Blk live hardware probe + read-only ext2 disk image mount & smoke read
+    let ext2_rc = drv_virtio_blk_init_and_mount_ext2();
+    if ext2_rc >= 1024i64 {
+        let rd = vfs_ext2_read_mounted_name(bytes_ptr(b"hello.txt"), 9u32, addr_of_mut(KMAIN_EXT2_PROBE_BUF), 64u32);
+        if rd > 0i64 {
+            klog_puts(bytes_ptr(b"virtio-blk+ext2=ok\n"), 19u32);
+        }
+    }
+
+    // 4. VirtIO-Net live hardware probe + 60-byte test Ethernet frame transmission
+    let vnet_rc = drv_virtio_net_probe();
+    if vnet_rc == 0i64 {
+        k_build_probe_eth_frame();
+        let tx_rc = drv_virtio_net_tx_frame(addr_of(KMAIN_ETH_PROBE_FRAME), 60u32);
+        if tx_rc >= 14i64 {
+            klog_puts(bytes_ptr(b"virtio-net=ok\n"), 14u32);
+        }
+    }
+}
+
 export fn kmain(arg0: U64, arg1: U64) -> Unit {
     klog_init();
     k_print_banner();
@@ -548,6 +655,7 @@ export fn kmain(arg0: U64, arg1: U64) -> Unit {
     k_scrub_after_selftests(arg0, arg1);
     if ok {
         klog_puts(bytes_ptr(b"selftest=ok\n"), 12u32);
+        k_init_hw_devices();
         k_boot_initramfs_elf();
         arch_shutdown(0u64);
     } else {

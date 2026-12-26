@@ -96,6 +96,7 @@ ISR_NOERR 28
 ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
+ISR_NOERR 32
 ISR_NOERR 255
 
 /* Common interrupt/exception frame trampoline -> calls k_x86_trap_handler(vec, err, rip, cs).
@@ -377,7 +378,7 @@ arch_x86_cpu_init:
     call .Lset_idt_gate
     addq $16, %rdi
     incl %ecx
-    cmpl $32, %ecx
+    cmpl $33, %ecx
     jl .Lidt_fill_exc
 
     leaq idt64(%rip), %rax
@@ -449,6 +450,7 @@ isr_stub_table:
     .quad isr_stub_20, isr_stub_21, isr_stub_22, isr_stub_23
     .quad isr_stub_24, isr_stub_25, isr_stub_26, isr_stub_27
     .quad isr_stub_28, isr_stub_29, isr_stub_30, isr_stub_31
+    .quad isr_stub_32
 
 .section .dew_extable, "a"
 .balign 8

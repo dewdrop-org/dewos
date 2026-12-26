@@ -26,8 +26,10 @@ C_PROBE = r"""
 #include <fcntl.h>
 #include <elf.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <netinet/in.h>
 #include <asm/unistd_64.h>
 #include <linux/auxvec.h>
 
@@ -140,7 +142,15 @@ int main(void) {
     P("SYS_X86_RT_SIGRETURN", __NR_rt_sigreturn);
     P("SYS_X86_IOCTL", __NR_ioctl);
     P("SYS_X86_PIPE", __NR_pipe);
+    P("SYS_X86_SCHED_YIELD", __NR_sched_yield);
     P("SYS_X86_GETPID", __NR_getpid);
+    P("SYS_X86_SOCKET", __NR_socket);
+    P("SYS_X86_CONNECT", __NR_connect);
+    P("SYS_X86_ACCEPT", __NR_accept);
+    P("SYS_X86_SENDTO", __NR_sendto);
+    P("SYS_X86_RECVFROM", __NR_recvfrom);
+    P("SYS_X86_BIND", __NR_bind);
+    P("SYS_X86_LISTEN", __NR_listen);
     P("SYS_X86_CLONE", __NR_clone);
     P("SYS_X86_FORK", __NR_fork);
     P("SYS_X86_EXECVE", __NR_execve);
@@ -149,6 +159,7 @@ int main(void) {
     P("SYS_X86_KILL", __NR_kill);
     P("SYS_X86_UNAME", __NR_uname);
     P("SYS_X86_FCNTL", __NR_fcntl);
+    P("SYS_X86_GETPPID", __NR_getppid);
     P("SYS_X86_ARCH_PRCTL", __NR_arch_prctl);
     P("SYS_X86_FUTEX", __NR_futex);
     P("SYS_X86_CLOCK_GETTIME", __NR_clock_gettime);
@@ -180,6 +191,13 @@ int main(void) {
     P("SIGCONT", SIGCONT);
     P("SIGSTOP", SIGSTOP);
     P("SIGTSTP", SIGTSTP);
+
+    /* Socket / net UABI constants & struct sizes */
+    P("UABI_AF_INET", AF_INET);
+    P("UABI_SOCK_STREAM", SOCK_STREAM);
+    P("UABI_SOCK_DGRAM", SOCK_DGRAM);
+    P("UABI_MSG_DONTWAIT", MSG_DONTWAIT);
+    P("UABI_SOCKADDR_IN_SIZE", sizeof(struct sockaddr_in));
 
     /* UABI struct sizes */
     P("TIMESPEC_SIZE", sizeof(struct timespec));

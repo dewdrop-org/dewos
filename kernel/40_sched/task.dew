@@ -7,6 +7,7 @@
 
 pub const TASK_MAX_SLOTS: U32 = 64u32
 local const TASK_WORDS: U32 = 8u32
+local const TASK_EXTRA_WORDS: U32 = 2u32
 // Per-task 8-word (64-byte) record in TASK_TABLE:
 //   0: pid (U64, 0 = unused slot)
 //   1: state (TASK_STATE_*)
@@ -16,9 +17,14 @@ local const TASK_WORDS: U32 = 8u32
 //   5: sig_blocked (U64 — invariant: (sig_blocked & SIG_UNMASKABLE_MASK) == 0)
 //   6: fd_bitmap (U64 — 64 FDs per task)
 //   7: reserved (0; authoritative credentials live in Layer 80 `SEC_CREDS`)
+// Per-task 2-word (16-byte) lifecycle record in TASK_EXTRA:
+//   0: ppid (U64, parent PID; 0 for PID 1 init)
+//   1: wstatus (U64, Linux wait4 status word: (exit_code & 0xFF) << 8)
 
 #align(64)
 static mut TASK_TABLE: [U64; 512] = zeroed // 64 * 8 U64s = 4096 bytes
+#align(64)
+static mut TASK_EXTRA: [U64; 128] = zeroed // 64 * 2 U64s = 1024 bytes
 static mut TASK_CURRENT_SLOT: U32 = zeroed
 static mut TASK_NEXT_PID: U32 = zeroed
 
@@ -46,6 +52,44 @@ local fn task_write_word(slot: U32, field: U32, val: U64) -> Unit {
     // Context: Non-sleeping task operation.
     // Proof: slot < 64 && field < 8 => idx < 512.
     unsafe { raw_write::<U64>(addr_of_mut(TASK_TABLE) + usize_from_u32(idx * 8u32), val); }
+}
+
+local fn task_extra_read(slot: U32, field: U32) -> U64 {
+    requires slot < TASK_MAX_SLOTS && field < TASK_EXTRA_WORDS
+    let idx = slot * TASK_EXTRA_WORDS + field;
+    prove idx < 128u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 128 == TASK_EXTRA.len; byte offset < 1024.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Non-sleeping task lifecycle operation.
+    // Proof: slot < 64 && field < 2 => idx < 128.
+    unsafe { raw_read::<U64>(addr_of(TASK_EXTRA) + usize_from_u32(idx * 8u32)) }
+}
+
+local fn task_extra_write(slot: U32, field: U32, val: U64) -> Unit {
+    requires slot < TASK_MAX_SLOTS && field < TASK_EXTRA_WORDS
+    let idx = slot * TASK_EXTRA_WORDS + field;
+    prove idx < 128u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 128 == TASK_EXTRA.len; byte offset < 1024.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Non-sleeping task lifecycle operation.
+    // Proof: slot < 64 && field < 2 => idx < 128.
+    unsafe { raw_write::<U64>(addr_of_mut(TASK_EXTRA) + usize_from_u32(idx * 8u32), val); }
+}
+
+local fn task_set_next_pid_locked(next_pid: U32) -> Unit {
+    requires next_pid >= 2u32 && next_pid < SCHED_PID_MAX
+    prove next_pid >= 2u32 && next_pid < SCHED_PID_MAX;
+    // SAFETY:
+    // Validity/Bounds: TASK_NEXT_PID is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Thread context with IRQs disabled.
+    // Proof: Precondition next_pid in [2, SCHED_PID_MAX - 1].
+    unsafe { raw_write::<U32>(addr_of_mut(TASK_NEXT_PID), next_pid); }
 }
 
 local fn task_pid_in_use(pid: U32) -> Bool {
@@ -76,6 +120,14 @@ pub fn task_init() -> Unit {
         // Proof: Loop invariant i < 512.
         unsafe { raw_write::<U64>(addr_of_mut(TASK_TABLE) + usize_from_u32(i * 8u32), 0u64); }
         i = i + 1u32;
+    }
+    var s = 0u32;
+    while s < TASK_MAX_SLOTS {
+        invariant s <= TASK_MAX_SLOTS
+        decreases TASK_MAX_SLOTS - s
+        task_extra_write(s, 0u32, 0u64);
+        task_extra_write(s, 1u32, 0u64);
+        s = s + 1u32;
     }
     task_write_word(0u32, 0u32, 1u64); // PID 1
     task_write_word(0u32, 1u32, u64_from_u32(TASK_STATE_RUNNING));
@@ -119,6 +171,52 @@ pub fn task_current_pid() -> U64 {
     arch_irq_restore(irq);
     if pid >= u64_from_u32(SCHED_PID_MAX) { return 0u64; }
     pid
+}
+
+pub fn task_current_ppid() -> U64 {
+    returns(p => p < 32768u64)
+    let irq = arch_irq_save();
+    let slot = task_current_slot();
+    let ppid = task_extra_read(slot, 0u32);
+    arch_irq_restore(irq);
+    if ppid >= u64_from_u32(SCHED_PID_MAX) { return 0u64; }
+    ppid
+}
+
+// Validated current-slot switch helper for preemptive/cooperative scheduler switching.
+// Transitions the outgoing RUNNING slot to RUNNABLE and the incoming RUNNABLE slot to RUNNING.
+pub fn task_set_current_slot(slot: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if slot >= TASK_MAX_SLOTS { return 0i64 - EINVAL; }
+    let irq = arch_irq_save();
+    let pid = task_read_word(slot, 0u32);
+    let st = u32_from_u64_trunc(task_read_word(slot, 1u32));
+    if pid == 0u64 || (st != TASK_STATE_RUNNABLE && st != TASK_STATE_RUNNING) {
+        arch_irq_restore(irq);
+        return 0i64 - EINVAL;
+    }
+    let prev = task_current_slot();
+    if prev != slot {
+        let prev_pid = task_read_word(prev, 0u32);
+        let prev_st = u32_from_u64_trunc(task_read_word(prev, 1u32));
+        if prev_pid != 0u64 && prev_st == TASK_STATE_RUNNING && cm_task_transition_valid(prev_st, TASK_STATE_RUNNABLE) {
+            task_write_word(prev, 1u32, u64_from_u32(TASK_STATE_RUNNABLE));
+        }
+    }
+    if st == TASK_STATE_RUNNABLE && cm_task_transition_valid(st, TASK_STATE_RUNNING) {
+        task_write_word(slot, 1u32, u64_from_u32(TASK_STATE_RUNNING));
+    }
+    prove slot < TASK_MAX_SLOTS;
+    // SAFETY:
+    // Validity/Bounds: TASK_CURRENT_SLOT is a live static U32 in .bss; slot < TASK_MAX_SLOTS.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Non-sleeping scheduler context switch with IRQs disabled.
+    // Proof: slot < TASK_MAX_SLOTS proven above and slot verified active & runnable/running.
+    unsafe { raw_write::<U32>(addr_of_mut(TASK_CURRENT_SLOT), slot); }
+    arch_irq_restore(irq);
+    0i64
 }
 
 pub fn task_pid(slot: U32) -> U64 {
@@ -236,6 +334,8 @@ pub fn task_reap(slot: U32) -> I64 {
             task_write_word(slot, f, 0u64);
             f = f + 1u32;
         }
+        task_extra_write(slot, 0u32, 0u64);
+        task_extra_write(slot, 1u32, 0u64);
     }
     arch_irq_restore(irq2);
     0i64
@@ -283,6 +383,8 @@ pub fn task_spawn(nice: I32) -> I64 {
     returns(r => r == 0i64 - EAGAIN || (r >= 2i64 && r < 32768i64))
     let irq = arch_irq_save();
     let parent = task_current_slot();
+    let raw_ppid = task_read_word(parent, 0u32);
+    let eff_ppid = if raw_ppid < u64_from_u32(SCHED_PID_MAX) { raw_ppid } else { 0u64 };
     let p_blocked = cm_sig_sanitize_mask(task_read_word(parent, 5u32));
 
     var slot = 0u32;
@@ -296,13 +398,7 @@ pub fn task_spawn(nice: I32) -> I64 {
                 return 0i64 - EAGAIN;
             }
             let next_pid = if pid + 1u32 >= SCHED_PID_MAX { 2u32 } else { pid + 1u32 };
-            // SAFETY:
-            // Validity/Bounds: TASK_NEXT_PID is a live static U32 in .bss.
-            // Alignment: 4-byte aligned U32.
-            // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
-            // Context: Thread context with IRQs disabled.
-            // Proof: next_pid in [2, SCHED_PID_MAX - 1].
-            unsafe { raw_write::<U32>(addr_of_mut(TASK_NEXT_PID), next_pid); }
+            task_set_next_pid_locked(next_pid);
             task_write_word(slot, 0u32, u64_from_u32(pid));
             task_write_word(slot, 1u32, u64_from_u32(TASK_STATE_RUNNABLE));
             task_write_word(slot, 2u32, u64_from_u32(u32_from_i32_bits(nice)));
@@ -311,6 +407,8 @@ pub fn task_spawn(nice: I32) -> I64 {
             task_write_word(slot, 5u32, p_blocked);
             task_write_word(slot, 6u32, 7u64);
             task_write_word(slot, 7u32, 0u64);
+            task_extra_write(slot, 0u32, eff_ppid);
+            task_extra_write(slot, 1u32, 0u64);
             arch_irq_restore(irq);
             let r = i64_from_u64_bits(u64_from_u32(pid));
             // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
@@ -322,6 +420,169 @@ pub fn task_spawn(nice: I32) -> I64 {
     }
     arch_irq_restore(irq);
     0i64 - EAGAIN
+}
+
+// Fork/clone a child task from the current task slot: records `child.ppid = current_pid`,
+// copies parent's `fd_bitmap`, `sig_blocked` (sanitized), and `nice`, sets state to
+// `TASK_STATE_RUNNABLE`, and returns the new child PID (`2..32767`) or `-EAGAIN` if full.
+pub fn task_fork_child(flags: U64) -> I64 {
+    returns(r => r >= -4095i64 && r < 32768i64)
+    returns(r => r == 0i64 - EAGAIN || (r >= 2i64 && r < 32768i64))
+    let _ = flags;
+    let irq = arch_irq_save();
+    let parent = task_current_slot();
+    let raw_ppid = task_read_word(parent, 0u32);
+    let eff_ppid = if raw_ppid < u64_from_u32(SCHED_PID_MAX) { raw_ppid } else { 0u64 };
+    let p_nice = task_read_word(parent, 2u32);
+    let p_blocked = cm_sig_sanitize_mask(task_read_word(parent, 5u32));
+    let p_fd_bm = task_read_word(parent, 6u32);
+
+    var slot = 0u32;
+    while slot < TASK_MAX_SLOTS {
+        invariant slot <= TASK_MAX_SLOTS
+        decreases TASK_MAX_SLOTS - slot
+        if task_read_word(slot, 0u32) == 0u64 {
+            let pid = task_alloc_pid_locked();
+            if pid < 2u32 || pid >= SCHED_PID_MAX {
+                arch_irq_restore(irq);
+                return 0i64 - EAGAIN;
+            }
+            let next_pid = if pid + 1u32 >= SCHED_PID_MAX { 2u32 } else { pid + 1u32 };
+            task_set_next_pid_locked(next_pid);
+            task_write_word(slot, 0u32, u64_from_u32(pid));
+            task_write_word(slot, 1u32, u64_from_u32(TASK_STATE_RUNNABLE));
+            task_write_word(slot, 2u32, p_nice);
+            task_write_word(slot, 3u32, 0u64);
+            task_write_word(slot, 4u32, 0u64);
+            task_write_word(slot, 5u32, p_blocked);
+            task_write_word(slot, 6u32, p_fd_bm);
+            task_write_word(slot, 7u32, 0u64);
+            task_extra_write(slot, 0u32, eff_ppid);
+            task_extra_write(slot, 1u32, 0u64);
+            arch_irq_restore(irq);
+            let r = i64_from_u64_bits(u64_from_u32(pid));
+            // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
+            if r < 2i64 { return 2i64; }
+            if r >= 32768i64 { return 32767i64; }
+            return r;
+        }
+        slot = slot + 1u32;
+    }
+    arch_irq_restore(irq);
+    0i64 - EAGAIN
+}
+
+// Transition active child `slot` (`1 <= slot < TASK_MAX_SLOTS`) to `TASK_STATE_ZOMBIE` via
+// verified `cm_task_transition_valid`, recording Linux wait status `(exit_code & 0xFF) << 8`.
+// Releases TASK_LOCK before dequeuing from runqueue and cancelling futex waiters.
+pub fn task_slot_mark_zombie(slot: U32, exit_code: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if slot == 0u32 || slot >= TASK_MAX_SLOTS { return 0i64 - EINVAL; }
+    let irq = arch_irq_save();
+    if task_read_word(slot, 0u32) == 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EINVAL;
+    }
+    let cur = u32_from_u64_trunc(task_read_word(slot, 1u32));
+    if !cm_task_transition_valid(cur, TASK_STATE_ZOMBIE) {
+        arch_irq_restore(irq);
+        return 0i64 - EINVAL;
+    }
+    let wstatus = (exit_code & 0xFFu32) << 8u32;
+    task_write_word(slot, 1u32, u64_from_u32(TASK_STATE_ZOMBIE));
+    task_extra_write(slot, 1u32, u64_from_u32(wstatus));
+    arch_irq_restore(irq);
+    sched_rq_dequeue(slot);
+    futex_cancel_task(slot);
+    0i64
+}
+
+// Reap a matching zombie child of the current task (`wait4(target_pid, &wstatus, options, NULL)`).
+// `out_wstatus_kern` is an optional 4-byte aligned kernel pointer to a `U32` output word
+// (syscall dispatch copies it to userspace via `uaccess_copy_to_user` outside locks).
+// Returns reaped child PID (`2..32767`), `0` if a matching live child exists (e.g. `UABI_WNOHANG`
+// or cooperative non-blocking return), `-EINVAL` on misaligned output pointer, or `-ECHILD`.
+pub fn task_wait4_reap(target_pid: I64, out_wstatus_kern: USize, options: U32) -> I64 {
+    returns(r => r >= -4095i64 && r < 32768i64)
+    if out_wstatus_kern != 0usize && (out_wstatus_kern & 3usize) != 0usize {
+        return 0i64 - EINVAL;
+    }
+    if target_pid < -1i64 || target_pid >= 32768i64 {
+        return 0i64 - ECHILD;
+    }
+    let cur_slot = task_current_slot();
+    let my_pid = task_current_pid();
+    if my_pid == 0u64 {
+        return 0i64 - ECHILD;
+    }
+    let irq = arch_irq_save();
+    var zombie_slot = TASK_MAX_SLOTS;
+    var zombie_pid = 0u64;
+    var zombie_wstatus = 0u32;
+    var has_live_child = false;
+    var slot = 1u32;
+    while slot < TASK_MAX_SLOTS {
+        invariant slot >= 1u32 && slot <= TASK_MAX_SLOTS && zombie_slot <= TASK_MAX_SLOTS
+        decreases TASK_MAX_SLOTS - slot
+        if slot != cur_slot {
+            let cpid = task_read_word(slot, 0u32);
+            let cppid = task_extra_read(slot, 0u32);
+            if cpid >= 2u64 && cpid < 32768u64 && cppid == my_pid {
+                let matches = if target_pid == -1i64 || target_pid == 0i64 {
+                    true
+                } else {
+                    cpid == u64_from_i64_bits(target_pid)
+                };
+                if matches {
+                    let st = u32_from_u64_trunc(task_read_word(slot, 1u32));
+                    if st == TASK_STATE_ZOMBIE {
+                        if zombie_slot == TASK_MAX_SLOTS {
+                            zombie_slot = slot;
+                            zombie_pid = cpid;
+                            zombie_wstatus = u32_from_u64_trunc(task_extra_read(slot, 1u32));
+                        }
+                    } else if st != TASK_STATE_DEAD {
+                        has_live_child = true;
+                    }
+                }
+            }
+        }
+        slot = slot + 1u32;
+    }
+    arch_irq_restore(irq);
+
+    if zombie_slot < TASK_MAX_SLOTS {
+        let rc = task_reap(zombie_slot);
+        if rc < 0i64 {
+            return rc;
+        }
+        if out_wstatus_kern != 0usize {
+            let align_rem = out_wstatus_kern & 3usize;
+            if align_rem == 0usize {
+                prove out_wstatus_kern != 0usize && align_rem == 0usize;
+                // SAFETY:
+                // Validity/Bounds: Caller provides a live, non-null kernel U32 scratch address.
+                // Alignment: Guard `align_rem == 0usize` proves 4-byte U32 alignment (`out_wstatus_kern & 3 == 0`).
+                // Aliasing: Exclusive caller-owned kernel scratch U32 output slot.
+                // Context: Thread context outside LOCK_RANK_TASK_LOCK / IRQ-off sections.
+                // Proof: Non-null and 4-byte alignment proven immediately above before raw_write.
+                unsafe { raw_write::<U32>(out_wstatus_kern, zombie_wstatus); }
+            }
+        }
+        let r = i64_from_u64_bits(zombie_pid);
+        // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
+        if r < 2i64 { return 2i64; }
+        if r >= 32768i64 { return 32767i64; }
+        return r;
+    }
+    if has_live_child {
+        if (options & UABI_WNOHANG) != 0u32 {
+            return 0i64;
+        }
+        return 0i64;
+    }
+    0i64 - ECHILD
 }
 
 // Transition task state using verified `cm_task_transition_valid`.
