@@ -141,27 +141,27 @@ pub fn vmm_unmap_free_pages(start: U64, len: U64) -> Unit {
 pub fn vmm_handle_page_fault(fault_va: U64, err: U64) -> I64 {
     returns(r => r == 0i64 || r == 0i64 - EFAULT || r == 0i64 - ENOMEM)
     if !arch_uses_pmm_backing() { return 0i64 - EFAULT; }
-    if !cm_x86_pf_is_write(err) { return 0i64 - EFAULT; }
+    if !arch_pf_is_write(err) { return 0i64 - EFAULT; }
     let wbase = arch_user_window_base();
     let wend = arch_user_window_end();
     let va = cm_page_align_down(fault_va);
     if va < wbase || va >= wend { return 0i64 - EFAULT; }
     let idx = u32_from_u64_trunc((va - wbase) >> UABI_PAGE_SHIFT);
     let pte = arch_hw_read_user_pte(idx);
-    if !cm_x86_pte_is_cow(pte) { return 0i64 - EFAULT; }
-    let old_phys = cm_x86_pte_phys(pte);
+    if !arch_pte_is_cow(pte) { return 0i64 - EFAULT; }
+    let old_phys = arch_pte_phys(pte);
     let pbase = pmm_pool_base();
     let pend = pmm_pool_end();
-    if old_phys < pbase || old_phys >= pend { return 0i64 - EFAULT; }
+    if old_phys < pbase || old_phys >= pend || old_phys > ARM64_PTE_ADDR_MASK { return 0i64 - EFAULT; }
 
     let rc = pmm_frame_ref_get(old_phys);
     if rc == 0u16 { return 0i64 - EFAULT; }
     if rc == 1u16 {
-        let new_pte = cm_x86_pte_resolve_cow(pte, old_phys);
+        let new_pte = arch_pte_resolve_cow(pte, old_phys);
         arch_hw_write_user_pte(idx, new_pte);
     } else {
         let new_phys = pmm_alloc_order(0u32);
-        if new_phys == PMM_ALLOC_FAIL || new_phys > X86_PTE_ADDR_MASK {
+        if new_phys == PMM_ALLOC_FAIL || new_phys > ARM64_PTE_ADDR_MASK {
             return 0i64 - ENOMEM;
         }
         let cprc = arch_hw_copy_phys_page(new_phys, old_phys);
@@ -169,7 +169,7 @@ pub fn vmm_handle_page_fault(fault_va: U64, err: U64) -> I64 {
             let _ = pmm_frame_ref_dec_and_free(new_phys);
             return 0i64 - ENOMEM;
         }
-        let new_pte = cm_x86_pte_resolve_cow(pte, new_phys);
+        let new_pte = arch_pte_resolve_cow(pte, new_phys);
         arch_hw_write_user_pte(idx, new_pte);
         let _ = pmm_frame_ref_dec_and_free(old_phys);
     }
@@ -185,6 +185,25 @@ pub fn vmm_handle_page_fault(fault_va: U64, err: U64) -> I64 {
         raw_write::<U64>(addr_of_mut(VMM_COW_FAULTS_RESOLVED), cm_time_add_sat_u64(prev, 1u64));
     }
     0i64
+}
+
+// Resolve a Copy-on-Write user page before a kernel `uaccess_copy_to_user` write (Linux `do_wp_page`
+// semantics when a syscall writes to a post-fork CoW stack/heap buffer under CR0.WP=1).
+// Returns 0 ONLY if `va` was genuinely CoW-marked and upgraded; never bypasses PROT_READ/PROT_NONE.
+pub fn vmm_cow_break_page(va: U64) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EFAULT || r == 0i64 - ENOMEM)
+    let arch = arch_id_tag();
+    let werr = if arch == EM_X86_64 {
+        3u64
+    } else if arch == EM_RISCV {
+        15u64
+    } else {
+        0x40u64
+    };
+    let rc = vmm_handle_page_fault(va, werr);
+    if rc == 0i64 { return 0i64; }
+    if rc == 0i64 - ENOMEM { return 0i64 - ENOMEM; }
+    0i64 - EFAULT
 }
 
 pub fn vmm_cow_faults_resolved() -> U64 {
@@ -218,8 +237,8 @@ pub fn vmm_protect_range(va: U64, len: U64, prot: U32) -> I64 {
             let pva = va + (k << UABI_PAGE_SHIFT);
             let idx = u32_from_u64_trunc((pva - wbase) >> UABI_PAGE_SHIFT);
             let pte = arch_hw_read_user_pte(idx);
-            if cm_x86_pte_is_cow(pte) {
-                let cow_rc = vmm_handle_page_fault(pva, 7u64);
+            if arch_pte_is_cow(pte) {
+                let cow_rc = vmm_handle_page_fault(pva, arch_pf_synth_write_err());
                 if cow_rc < 0i64 { return 0i64 - ENOMEM; }
             }
             k = k + 1u64;
@@ -246,8 +265,8 @@ pub fn vmm_clear_active_user_pages() -> Unit {
                     decreases 512u32 - e
                     let idx = chunk * 512u32 + e;
                     let pte = arch_aspace_read_pte(active, idx);
-                    if (pte & (X86_PTE_PRESENT | VMM_X86_PTE_SW_PROT_NONE)) != 0u64 {
-                        let phys = cm_x86_pte_phys(pte);
+                    if arch_pte_is_present_or_none(pte) {
+                        let phys = arch_pte_phys(pte);
                         if phys >= pbase && phys < pend {
                             let _ = pmm_frame_ref_dec_and_free(phys);
                         }
@@ -755,8 +774,8 @@ pub fn vmm_proc_free(slot: U32) -> Unit {
                     decreases 512u32 - e
                     let idx = chunk * 512u32 + e;
                     let pte = arch_aspace_read_pte(slot, idx);
-                    if (pte & (X86_PTE_PRESENT | VMM_X86_PTE_SW_PROT_NONE)) != 0u64 {
-                        let phys = cm_x86_pte_phys(pte);
+                    if arch_pte_is_present_or_none(pte) {
+                        let phys = arch_pte_phys(pte);
                         if phys >= pbase && phys < pend {
                             let _ = pmm_frame_ref_dec_and_free(phys);
                         }
@@ -794,8 +813,8 @@ local fn vmm_chunk_has_ram_pte(slot: U32, chunk: U32, pbase: U64, pend: U64) -> 
         invariant e <= 512u32
         decreases 512u32 - e
         let pte = arch_aspace_read_pte(slot, chunk * 512u32 + e);
-        if (pte & (X86_PTE_PRESENT | VMM_X86_PTE_SW_PROT_NONE)) != 0u64 {
-            let phys = cm_x86_pte_phys(pte);
+        if arch_pte_is_present_or_none(pte) {
+            let phys = arch_pte_phys(pte);
             if phys >= pbase && phys < pend {
                 return true;
             }
@@ -897,16 +916,16 @@ pub fn vmm_proc_fork_clone(parent_slot: U32, child_slot: U32) -> I64 {
                     decreases 512u32 - e
                     let idx = chunk * 512u32 + e;
                     let pte = arch_aspace_read_pte(parent_slot, idx);
-                    if (pte & (X86_PTE_PRESENT | VMM_X86_PTE_SW_PROT_NONE)) != 0u64 {
-                        let phys = cm_x86_pte_phys(pte);
+                    if arch_pte_is_present_or_none(pte) {
+                        let phys = arch_pte_phys(pte);
                         if phys >= pbase && phys < pend {
                             if !pmm_frame_ref_inc(phys) {
                                 vmm_proc_free(child_slot);
                                 arch_irq_restore(irq_flags);
                                 return 0i64 - ENOMEM;
                             }
-                            let cow_pte = cm_x86_pte_mark_cow(pte);
-                            if cm_x86_pte_is_wx_violation(cow_pte) {
+                            let cow_pte = arch_pte_mark_cow(pte);
+                            if arch_pte_is_wx_violation(cow_pte) {
                                 let _ = pmm_frame_ref_dec_and_free(phys);
                                 vmm_proc_free(child_slot);
                                 arch_irq_restore(irq_flags);

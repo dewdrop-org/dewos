@@ -225,9 +225,21 @@ play-doom: build-x86_64
 test-real-doom: build-x86_64
     {{PYTHON}} tools/build_real_doom.py --test-smoke
 
-# Boot unmodified upstream static musl BusyBox 1.35.0 + static-PIE ET_DYN binary live on DewOS x86_64!
+# Boot unmodified upstream static musl BusyBox 1.35.0 + static-PIE + PT_INTERP dynamic ELF + threads/futex/signals/PTY/ext2 on DewOS x86_64!
 test-busybox: build-x86_64
     {{PYTHON}} tools/test_busybox.py
+
+# Launch an interactive BusyBox ash shell inside DewOS x86_64 over serial console + writable /mnt/ext2!
+play-shell: build-x86_64
+    {{PYTHON}} tools/test_busybox.py --interactive
+
+# Milestone M12: Self-hosted Dew + full DewOS Zone-1 pure core build (`--prove-strict`, SHA-256 byte-identical) inside DewOS x86_64!
+test-self-host-smoke: build-x86_64
+    {{PYTHON}} tools/test_self_host_smoke.py
+
+# Milestone M12: Boot unmodified Alpine Linux 3.21 dynamic ld-musl-x86_64.so.1 + dynamic /bin/busybox + DT_NEEDED .so + vDSO/clone3/pidfd/AF_UNIX SCM_RIGHTS/accept4/unshare!
+test-alpine-dyn: build-x86_64
+    {{PYTHON}} tools/test_alpine_dyn.py
 
 # Tier 2 SMP: Boot multi-core QEMU across x86_64 (-smp 4), riscv64 (-smp 2), and aarch64 (-smp 2).
 test-smp: build-all

@@ -12,6 +12,11 @@ local const TTY_LFLAG_VALID_MASK: U32 = TTY_LFLAG_ISIG | TTY_LFLAG_ICANON | TTY_
 pub const TTY_INPUT_OK: I64 = 0i64
 pub const TTY_INPUT_SIGINT: I64 = 2i64 // matches SIGINT
 pub const TTY_INPUT_EOF: I64 = 4i64
+pub const TTY_INPUT_SIGTSTP: I64 = 20i64 // matches SIGTSTP
+
+pub const PTY_MAX_PAIRS: U32 = 4u32
+local const PTY_RING_CAP: U32 = 256u32
+local const PTY_META_WORDS: U32 = 8u32 // [active, locked, m2s_h, m2s_t, s2m_h, s2m_t, lflags, pending_sig_fgpgid]
 
 #align(64)
 static mut TTY_CANON_BUF: [U8; 256] = zeroed
@@ -20,6 +25,86 @@ static mut TTY_OUT_RING: [U8; 256] = zeroed
 static mut TTY_OUT_HEAD: U32 = zeroed
 static mut TTY_OUT_TAIL: U32 = zeroed
 static mut TTY_LFLAGS: U32 = zeroed
+
+#align(64)
+static mut PTY_M2S_RING: [U8; 1024] = zeroed // 4 * 256
+#align(64)
+static mut PTY_S2M_RING: [U8; 1024] = zeroed // 4 * 256
+#align(64)
+static mut PTY_META: [U32; 32] = zeroed // 4 * 8
+#align(64)
+static mut PTY_FG_PGID: [U32; 4] = zeroed
+
+local fn pty_meta_read(id: U32, f: U32) -> U32 {
+    requires id < PTY_MAX_PAIRS && f < PTY_META_WORDS
+    let w = id * PTY_META_WORDS + f;
+    prove w < 32u32;
+    // SAFETY:
+    // Validity/Bounds: id < 4 && f < 8 => w < 32 == PTY_META.len.
+    // Alignment: 4-byte aligned U32 in #align(64) static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_TTY).
+    // Context: IRQ-safe PTY operation.
+    // Proof: w < 32 proved above.
+    unsafe { raw_read::<U32>(addr_of(PTY_META) + usize_from_u32(w * 4u32)) }
+}
+
+local fn pty_meta_write(id: U32, f: U32, v: U32) -> Unit {
+    requires id < PTY_MAX_PAIRS && f < PTY_META_WORDS
+    let w = id * PTY_META_WORDS + f;
+    prove w < 32u32;
+    // SAFETY:
+    // Validity/Bounds: id < 4 && f < 8 => w < 32 == PTY_META.len.
+    // Alignment: 4-byte aligned U32 in #align(64) static array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TTY).
+    // Context: IRQ-safe PTY operation.
+    // Proof: w < 32 proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(PTY_META) + usize_from_u32(w * 4u32), v); }
+}
+
+local fn pty_ring_push_locked(id: U32, is_s2m: Bool, ch: U8) -> Bool {
+    requires id < PTY_MAX_PAIRS
+    let hf = if is_s2m { 4u32 } else { 2u32 };
+    let tf = if is_s2m { 5u32 } else { 3u32 };
+    let head = pty_meta_read(id, hf);
+    let tail = pty_meta_read(id, tf);
+    if (head - tail) >= PTY_RING_CAP { return false; }
+    let slot = head & (PTY_RING_CAP - 1u32);
+    let off = id * PTY_RING_CAP + slot;
+    prove off < 1024u32;
+    let base = if is_s2m { addr_of_mut(PTY_S2M_RING) } else { addr_of_mut(PTY_M2S_RING) };
+    // SAFETY:
+    // Validity/Bounds: id < 4 && slot < 256 => off < 1024 == PTY_*_RING.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_TTY).
+    // Context: IRQ-safe PTY ring push.
+    // Proof: off < 1024 proved above.
+    unsafe { raw_write::<U8>(base + usize_from_u32(off), ch); }
+    pty_meta_write(id, hf, head + 1u32);
+    true
+}
+
+local fn pty_ring_pop_locked(id: U32, is_s2m: Bool) -> I64 {
+    requires id < PTY_MAX_PAIRS
+    returns(r => r == -1i64 || (r >= 0i64 && r <= 255i64))
+    let hf = if is_s2m { 4u32 } else { 2u32 };
+    let tf = if is_s2m { 5u32 } else { 3u32 };
+    let head = pty_meta_read(id, hf);
+    let tail = pty_meta_read(id, tf);
+    if head == tail { return -1i64; }
+    let slot = tail & (PTY_RING_CAP - 1u32);
+    let off = id * PTY_RING_CAP + slot;
+    prove off < 1024u32;
+    let base = if is_s2m { addr_of(PTY_S2M_RING) } else { addr_of(PTY_M2S_RING) };
+    // SAFETY:
+    // Validity/Bounds: id < 4 && slot < 256 => off < 1024 == PTY_*_RING.len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_TTY).
+    // Context: IRQ-safe PTY ring pop.
+    // Proof: off < 1024 proved above.
+    let ch = unsafe { raw_read::<U8>(base + usize_from_u32(off)) };
+    pty_meta_write(id, tf, tail + 1u32);
+    i64_from_u64_bits(u64_from_u8(ch))
+}
 
 pub fn drv_tty_init() -> Unit {
     prove cm_ring_cap_valid(TTY_BUF_CAP);
@@ -297,4 +382,276 @@ pub fn drv_tty_poll_console_rx() -> U32 {
         count = count + 1u32;
     }
     count
+}
+
+// ============================================================================
+// Pseudoterminals (/dev/ptmx + /dev/pts/0..3)
+// ============================================================================
+
+pub fn drv_pty_alloc() -> I64 {
+    returns(r => r >= -4095i64 && r < 4i64)
+    let irq = arch_irq_save();
+    var id = 0u32;
+    while id < PTY_MAX_PAIRS {
+        invariant id <= PTY_MAX_PAIRS
+        decreases PTY_MAX_PAIRS - id
+        if pty_meta_read(id, 0u32) == 0u32 {
+            pty_meta_write(id, 0u32, 1u32); // active
+            pty_meta_write(id, 1u32, 1u32); // locked until TIOCSPTLCK(0)
+            pty_meta_write(id, 2u32, 0u32);
+            pty_meta_write(id, 3u32, 0u32);
+            pty_meta_write(id, 4u32, 0u32);
+            pty_meta_write(id, 5u32, 0u32);
+            pty_meta_write(id, 6u32, TTY_LFLAG_ISIG | TTY_LFLAG_ICANON | TTY_LFLAG_ECHO);
+            pty_meta_write(id, 7u32, 0u32); // pending_sig
+            prove id < PTY_MAX_PAIRS;
+            // SAFETY:
+            // Validity/Bounds: id < 4 == PTY_FG_PGID.len.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TTY).
+            // Context: PTY allocation.
+            // Proof: id < 4 proved above.
+            unsafe { raw_write::<U32>(addr_of_mut(PTY_FG_PGID) + usize_from_u32(id * 4u32), 0u32); }
+            arch_irq_restore(irq);
+            let res = i64_from_u64_bits(u64_from_u32(id));
+            if res < 0i64 || res >= 4i64 { return 0i64 - EIO; }
+            return res;
+        }
+        id = id + 1u32;
+    }
+    arch_irq_restore(irq);
+    0i64 - ENOSPC
+}
+
+pub fn drv_pty_release(id: U32) -> Unit {
+    if id >= PTY_MAX_PAIRS { return; }
+    let irq = arch_irq_save();
+    var f = 0u32;
+    while f < PTY_META_WORDS {
+        invariant f <= PTY_META_WORDS && id < PTY_MAX_PAIRS
+        decreases PTY_META_WORDS - f
+        pty_meta_write(id, f, 0u32);
+        f = f + 1u32;
+    }
+    prove id < PTY_MAX_PAIRS;
+    // SAFETY:
+    // Validity/Bounds: id < 4 == PTY_FG_PGID.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TTY).
+    // Context: PTY release.
+    // Proof: id < 4 proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(PTY_FG_PGID) + usize_from_u32(id * 4u32), 0u32); }
+    arch_irq_restore(irq);
+}
+
+pub fn drv_pty_set_lock(id: U32, locked: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    if id >= PTY_MAX_PAIRS { return 0i64 - EBADF; }
+    let irq = arch_irq_save();
+    if pty_meta_read(id, 0u32) == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
+    pty_meta_write(id, 1u32, if locked != 0u32 { 1u32 } else { 0u32 });
+    arch_irq_restore(irq);
+    0i64
+}
+
+pub fn drv_pty_is_unlocked(id: U32) -> Bool {
+    returns(ok => !ok || id < PTY_MAX_PAIRS)
+    if id >= PTY_MAX_PAIRS { return false; }
+    let irq = arch_irq_save();
+    let act = pty_meta_read(id, 0u32);
+    let lck = pty_meta_read(id, 1u32);
+    arch_irq_restore(irq);
+    act != 0u32 && lck == 0u32
+}
+
+pub fn drv_pty_get_fg_pgid(id: U32) -> U32 {
+    if id >= PTY_MAX_PAIRS { return 0u32; }
+    let irq = arch_irq_save();
+    prove id < PTY_MAX_PAIRS;
+    // SAFETY:
+    // Validity/Bounds: id < 4 == PTY_FG_PGID.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_TTY).
+    // Context: PTY fg_pgid query.
+    // Proof: id < 4 proved above.
+    let pg = unsafe { raw_read::<U32>(addr_of(PTY_FG_PGID) + usize_from_u32(id * 4u32)) };
+    arch_irq_restore(irq);
+    pg
+}
+
+pub fn drv_pty_set_fg_pgid(id: U32, pgid: U32) -> Unit {
+    if id >= PTY_MAX_PAIRS { return; }
+    let irq = arch_irq_save();
+    prove id < PTY_MAX_PAIRS;
+    // SAFETY:
+    // Validity/Bounds: id < 4 == PTY_FG_PGID.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TTY).
+    // Context: PTY fg_pgid update.
+    // Proof: id < 4 proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(PTY_FG_PGID) + usize_from_u32(id * 4u32), pgid); }
+    arch_irq_restore(irq);
+}
+
+pub fn drv_pty_set_lflags(id: U32, flags: U32) -> Unit {
+    if id >= PTY_MAX_PAIRS { return; }
+    let clean = flags & TTY_LFLAG_VALID_MASK;
+    prove id < PTY_MAX_PAIRS;
+    let irq = arch_irq_save();
+    if pty_meta_read(id, 0u32) != 0u32 {
+        pty_meta_write(id, 6u32, clean);
+    }
+    arch_irq_restore(irq);
+}
+
+pub fn drv_pty_take_pending_sig(id: U32) -> U32 {
+    returns(s => s == 0u32 || s == SIGINT || s == SIGTSTP)
+    if id >= PTY_MAX_PAIRS { return 0u32; }
+    let irq = arch_irq_save();
+    let s = pty_meta_read(id, 7u32);
+    pty_meta_write(id, 7u32, 0u32);
+    arch_irq_restore(irq);
+    if s == SIGINT { return SIGINT; }
+    if s == SIGTSTP { return SIGTSTP; }
+    0u32
+}
+
+pub fn drv_pty_master_write(id: U32, buf_ptr: USize, len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 256i64)
+    if id >= PTY_MAX_PAIRS || buf_ptr == 0usize { return 0i64 - EBADF; }
+    let lim = if len > 256u32 { 256u32 } else { len };
+    if lim == 0u32 { return 0i64; }
+    let irq = arch_irq_save();
+    if pty_meta_read(id, 0u32) == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+    let lflags = pty_meta_read(id, 6u32);
+    var written = 0u32;
+    while written < lim {
+        invariant written <= lim && lim <= 256u32 && id < PTY_MAX_PAIRS
+        decreases lim - written
+        prove written < lim;
+        // SAFETY:
+        // Validity/Bounds: Caller supplied readable kernel scratch [buf_ptr, buf_ptr + lim) and written < lim.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_TTY).
+        // Context: PTY master write.
+        // Proof: written < lim proved above.
+        let raw_ch = unsafe { raw_read::<U8>(buf_ptr + usize_from_u32(written)) };
+        if (lflags & TTY_LFLAG_ISIG) != 0u32 && raw_ch == 3u8 {
+            pty_meta_write(id, 7u32, SIGINT);
+            if (lflags & TTY_LFLAG_ECHO) != 0u32 {
+                let _ = pty_ring_push_locked(id, true, 94u8); // '^'
+                let _ = pty_ring_push_locked(id, true, 67u8); // 'C'
+            }
+        } else if (lflags & TTY_LFLAG_ISIG) != 0u32 && raw_ch == 26u8 {
+            pty_meta_write(id, 7u32, SIGTSTP);
+            if (lflags & TTY_LFLAG_ECHO) != 0u32 {
+                let _ = pty_ring_push_locked(id, true, 94u8); // '^'
+                let _ = pty_ring_push_locked(id, true, 90u8); // 'Z'
+            }
+        } else {
+            let ch = if (lflags & TTY_LFLAG_ICANON) != 0u32 && raw_ch == 13u8 { 10u8 } else { raw_ch };
+            if !pty_ring_push_locked(id, false, ch) {
+                break;
+            }
+            if (lflags & TTY_LFLAG_ECHO) != 0u32 {
+                let _ = pty_ring_push_locked(id, true, ch);
+            }
+        }
+        written = written + 1u32;
+    }
+    arch_irq_restore(irq);
+    if written == 0u32 { return 0i64 - EAGAIN; }
+    let r = i64_from_u64_bits(u64_from_u32(written));
+    if r < 0i64 || r > 256i64 { return 0i64 - EIO; }
+    r
+}
+
+pub fn drv_pty_slave_write(id: U32, buf_ptr: USize, len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 256i64)
+    if id >= PTY_MAX_PAIRS || buf_ptr == 0usize { return 0i64 - EBADF; }
+    let lim = if len > 256u32 { 256u32 } else { len };
+    if lim == 0u32 { return 0i64; }
+    let irq = arch_irq_save();
+    if pty_meta_read(id, 0u32) == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+    var written = 0u32;
+    while written < lim {
+        invariant written <= lim && lim <= 256u32 && id < PTY_MAX_PAIRS
+        decreases lim - written
+        prove written < lim;
+        // SAFETY:
+        // Validity/Bounds: Caller supplied readable kernel scratch [buf_ptr, buf_ptr + lim) and written < lim.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_TTY).
+        // Context: PTY slave write.
+        // Proof: written < lim proved above.
+        let ch = unsafe { raw_read::<U8>(buf_ptr + usize_from_u32(written)) };
+        if !pty_ring_push_locked(id, true, ch) { break; }
+        written = written + 1u32;
+    }
+    arch_irq_restore(irq);
+    if written == 0u32 { return 0i64 - EAGAIN; }
+    let r = i64_from_u64_bits(u64_from_u32(written));
+    if r < 0i64 || r > 256i64 { return 0i64 - EIO; }
+    r
+}
+
+pub fn drv_pty_read_ring(id: U32, is_master: Bool, dst_ptr: USize, max_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 256i64)
+    if id >= PTY_MAX_PAIRS || dst_ptr == 0usize { return 0i64 - EBADF; }
+    let lim = if max_len > 256u32 { 256u32 } else { max_len };
+    if lim == 0u32 { return 0i64; }
+    let irq = arch_irq_save();
+    if pty_meta_read(id, 0u32) == 0u32 {
+        arch_irq_restore(irq);
+        return 0i64 - EIO;
+    }
+    var got = 0u32;
+    while got < lim {
+        invariant got <= lim && lim <= 256u32 && id < PTY_MAX_PAIRS
+        decreases lim - got
+        let c = pty_ring_pop_locked(id, is_master);
+        if c < 0i64 { break; }
+        prove got < lim;
+        // SAFETY:
+        // Validity/Bounds: Caller supplied writable kernel scratch [dst_ptr, dst_ptr + lim) and got < lim.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_TTY).
+        // Context: PTY read.
+        // Proof: got < lim proved above.
+        unsafe { raw_write::<U8>(dst_ptr + usize_from_u32(got), u8_from_u32_trunc(u32_from_u64_trunc(u64_from_i64_bits(c)))); }
+        got = got + 1u32;
+    }
+    arch_irq_restore(irq);
+    if got == 0u32 { return 0i64 - EAGAIN; }
+    let r = i64_from_u64_bits(u64_from_u32(got));
+    if r < 0i64 || r > 256i64 { return 0i64 - EIO; }
+    r
+}
+
+pub fn drv_pty_poll_events(id: U32, is_master: Bool) -> U32 {
+    returns(ev => ev <= 0xFFu32)
+    if id >= PTY_MAX_PAIRS { return 0u32; }
+    let irq = arch_irq_save();
+    if pty_meta_read(id, 0u32) == 0u32 {
+        arch_irq_restore(irq);
+        return 16u32; // EPOLLHUP
+    }
+    let r_head = pty_meta_read(id, if is_master { 4u32 } else { 2u32 });
+    let r_tail = pty_meta_read(id, if is_master { 5u32 } else { 3u32 });
+    let w_head = pty_meta_read(id, if is_master { 2u32 } else { 4u32 });
+    let w_tail = pty_meta_read(id, if is_master { 3u32 } else { 5u32 });
+    arch_irq_restore(irq);
+    var ev = 0u32;
+    if (r_head - r_tail) > 0u32 { ev = ev | 1u32; } // EPOLLIN
+    if (w_head - w_tail) < PTY_RING_CAP { ev = ev | 4u32; } // EPOLLOUT
+    ev
 }

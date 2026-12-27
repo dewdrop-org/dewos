@@ -31,6 +31,13 @@ static mut NET_SOCKS: [U64; 256] = zeroed // 32 * 8 U64s
 #align(64)
 static mut NET_SOCK_RX_BUF: [U8; 8192] = zeroed // 32 sockets * 256 bytes
 
+// SCM_RIGHTS sideband passed-FD queue: up to 4 packed FD metadata words per socket (32 * 4 = 128).
+local const NET_SOCK_SCM_CAP: U32 = 4u32
+#align(64)
+static mut NET_SOCK_SCM_META: [U32; 128] = zeroed
+#align(64)
+static mut NET_SOCK_SCM_CNT: [U32; 32] = zeroed
+
 local fn sock_read(sid: U32, field: U32) -> U64 {
     requires sid < NET_MAX_SOCKS && field < SOCK_WORDS
     let w = sid * SOCK_WORDS + field;
@@ -93,6 +100,21 @@ local fn sock_clear_slot(sid: U32) -> Unit {
         sock_write(sid, f, val);
         f = f + 1u32;
     }
+    prove sid < 32u32;
+    // SAFETY:
+    // Validity/Bounds: sid < 32 == NET_SOCK_SCM_CNT.len; sid * 4 + 3 < 128 == NET_SOCK_SCM_META.len.
+    // Alignment: 4-byte aligned U32s in #align(64) static arrays.
+    // Aliasing: Protected by caller's arch_irq_save() (LOCK_RANK_NET_SOCK).
+    // Context: IRQ-off socket slot reset.
+    // Proof: sid < 32 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_CNT) + usize_from_u32(sid * 4u32), 0u32);
+        let sbase = sid * 4u32;
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_META) + usize_from_u32((sbase + 0u32) * 4u32), 0u32);
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_META) + usize_from_u32((sbase + 1u32) * 4u32), 0u32);
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_META) + usize_from_u32((sbase + 2u32) * 4u32), 0u32);
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_META) + usize_from_u32((sbase + 3u32) * 4u32), 0u32);
+    }
 }
 
 local fn sock_pack_addr(ipv4_be: U32, port_be: U16) -> U64 {
@@ -126,7 +148,7 @@ pub fn net_init() -> Unit {
 pub fn net_socket_create(domain: U32, stype: U32) -> I64 {
     returns(r => r >= -4095i64 && r < 32i64)
     returns(r => r == 0i64 - EOPNOTSUPP || r == 0i64 - EINVAL || r == 0i64 - ENOBUFS || (r >= 0i64 && r < 32i64))
-    if domain != AF_INET { return 0i64 - EOPNOTSUPP; }
+    if domain != AF_INET && domain != UABI_AF_UNIX { return 0i64 - EOPNOTSUPP; }
     if stype != SOCK_STREAM && stype != SOCK_DGRAM { return 0i64 - EINVAL; }
     let irq = arch_irq_save();
     var i = 0u32;
@@ -621,4 +643,157 @@ pub fn net_socket_recvfrom(sid: U32, buf_ptr: USize, len: U32) -> I64 {
     let ret = i64_from_u64_bits(u64_from_u32(n));
     if ret < 0i64 || ret > 256i64 { return 0i64 - EIO; }
     ret
+}
+
+// Allocate a connected pair of AF_UNIX (or AF_INET) sockets, returning packed `(s1 << 16) | s0`.
+pub fn net_socket_pair(domain: U32, stype: U32) -> I64 {
+    returns(r => r >= -4095i64)
+    if domain != UABI_AF_UNIX { return 0i64 - EOPNOTSUPP; }
+    if stype != SOCK_STREAM && stype != SOCK_DGRAM { return 0i64 - EINVAL; }
+    let irq = arch_irq_save();
+    var s0 = NET_MAX_SOCKS;
+    var s1 = NET_MAX_SOCKS;
+    var i = 0u32;
+    while i < NET_MAX_SOCKS {
+        invariant i <= NET_MAX_SOCKS && s0 <= NET_MAX_SOCKS && s1 <= NET_MAX_SOCKS
+        decreases NET_MAX_SOCKS - i
+        if sock_read(i, 0u32) == 0u64 {
+            if s0 == NET_MAX_SOCKS {
+                s0 = i;
+            } else {
+                s1 = i;
+                break;
+            }
+        }
+        i = i + 1u32;
+    }
+    if s0 >= NET_MAX_SOCKS || s1 >= NET_MAX_SOCKS {
+        arch_irq_restore(irq);
+        return 0i64 - ENOBUFS;
+    }
+    let meta = SOCK_FLAG_ACTIVE | SOCK_FLAG_BOUND | (u64_from_u32(stype) << 32u64);
+    sock_clear_slot(s0);
+    sock_clear_slot(s1);
+    sock_write(s0, 0u32, meta);
+    sock_write(s0, 1u32, u64_from_u32(TCP_ESTABLISHED));
+    sock_write(s0, 4u32, u64_from_u32(s1));
+    sock_write(s1, 0u32, meta);
+    sock_write(s1, 1u32, u64_from_u32(TCP_ESTABLISHED));
+    sock_write(s1, 4u32, u64_from_u32(s0));
+    arch_irq_restore(irq);
+    let packed = (u64_from_u32(s1) << 16u64) | u64_from_u32(s0);
+    let r = i64_from_u64_bits(packed);
+    if r < 0i64 { return 0i64 - EIO; }
+    r
+}
+
+pub fn net_socket_peer(sid: U32) -> I64 {
+    returns(r => r >= -4095i64 && r < 32i64)
+    if sid >= NET_MAX_SOCKS { return 0i64 - EBADF; }
+    let irq = arch_irq_save();
+    if (sock_read(sid, 0u32) & SOCK_FLAG_ACTIVE) == 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
+    let p = sock_read(sid, 4u32);
+    arch_irq_restore(irq);
+    if p >= u64_from_u32(NET_MAX_SOCKS) { return 0i64 - ENOTCONN; }
+    let r = i64_from_u64_bits(p);
+    if r < 0i64 || r >= 32i64 { return 0i64 - ENOTCONN; }
+    r
+}
+
+pub fn net_socket_rx_avail(sid: U32) -> U32 {
+    returns(a => a <= NET_SOCK_RX_CAP)
+    if sid >= NET_MAX_SOCKS { return 0u32; }
+    let irq = arch_irq_save();
+    if (sock_read(sid, 0u32) & SOCK_FLAG_ACTIVE) == 0u64 {
+        arch_irq_restore(irq);
+        return 0u32;
+    }
+    let head = u32_from_u64_trunc(sock_read(sid, 6u32));
+    let tail = u32_from_u64_trunc(sock_read(sid, 7u32));
+    arch_irq_restore(irq);
+    let avail = head - tail;
+    if avail > NET_SOCK_RX_CAP { return NET_SOCK_RX_CAP; }
+    avail
+}
+
+pub fn net_socket_scm_push(dst_sid: U32, packed: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF || r == 0i64 - EAGAIN)
+    if dst_sid >= NET_MAX_SOCKS || packed == 0u32 { return 0i64 - EBADF; }
+    let irq = arch_irq_save();
+    if (sock_read(dst_sid, 0u32) & SOCK_FLAG_ACTIVE) == 0u64 {
+        arch_irq_restore(irq);
+        return 0i64 - EBADF;
+    }
+    prove dst_sid < 32u32;
+    // SAFETY:
+    // Validity/Bounds: dst_sid < 32 == NET_SOCK_SCM_CNT.len.
+    // Alignment: 4-byte aligned U32 in #align(64) array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_NET_SOCK).
+    // Context: IRQ-off SCM_RIGHTS enqueue.
+    // Proof: dst_sid < 32 proved above.
+    let cnt = unsafe { raw_read::<U32>(addr_of(NET_SOCK_SCM_CNT) + usize_from_u32(dst_sid * 4u32)) };
+    if cnt >= NET_SOCK_SCM_CAP {
+        arch_irq_restore(irq);
+        return 0i64 - EAGAIN;
+    }
+    let slot = dst_sid * NET_SOCK_SCM_CAP + cnt;
+    prove slot < 128u32;
+    // SAFETY:
+    // Validity/Bounds: dst_sid < 32 && cnt < 4 => slot < 128 == NET_SOCK_SCM_META.len.
+    // Alignment: 4-byte aligned U32s.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_NET_SOCK).
+    // Context: IRQ-off SCM_RIGHTS enqueue.
+    // Proof: slot < 128 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_META) + usize_from_u32(slot * 4u32), packed);
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_CNT) + usize_from_u32(dst_sid * 4u32), cnt + 1u32);
+    }
+    arch_irq_restore(irq);
+    0i64
+}
+
+pub fn net_socket_scm_pop(sid: U32) -> U32 {
+    if sid >= NET_MAX_SOCKS { return 0u32; }
+    let irq = arch_irq_save();
+    if (sock_read(sid, 0u32) & SOCK_FLAG_ACTIVE) == 0u64 {
+        arch_irq_restore(irq);
+        return 0u32;
+    }
+    prove sid < 32u32;
+    // SAFETY:
+    // Validity/Bounds: sid < 32 == NET_SOCK_SCM_CNT.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_NET_SOCK).
+    // Context: IRQ-off SCM_RIGHTS dequeue.
+    // Proof: sid < 32 proved above.
+    let cnt = unsafe { raw_read::<U32>(addr_of(NET_SOCK_SCM_CNT) + usize_from_u32(sid * 4u32)) };
+    if cnt == 0u32 || cnt > NET_SOCK_SCM_CAP {
+        arch_irq_restore(irq);
+        return 0u32;
+    }
+    let sbase = sid * NET_SOCK_SCM_CAP;
+    prove sbase + 3u32 < 128u32;
+    // SAFETY:
+    // Validity/Bounds: sid < 32 => sbase + 3 < 128 == NET_SOCK_SCM_META.len.
+    // Alignment: 4-byte aligned U32s in #align(64) array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_NET_SOCK).
+    // Context: IRQ-off SCM_RIGHTS FIFO pop + shift.
+    // Proof: sbase + 3 < 128 proved above.
+    let out = unsafe {
+        let v0 = raw_read::<U32>(addr_of(NET_SOCK_SCM_META) + usize_from_u32((sbase + 0u32) * 4u32));
+        let v1 = raw_read::<U32>(addr_of(NET_SOCK_SCM_META) + usize_from_u32((sbase + 1u32) * 4u32));
+        let v2 = raw_read::<U32>(addr_of(NET_SOCK_SCM_META) + usize_from_u32((sbase + 2u32) * 4u32));
+        let v3 = raw_read::<U32>(addr_of(NET_SOCK_SCM_META) + usize_from_u32((sbase + 3u32) * 4u32));
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_META) + usize_from_u32((sbase + 0u32) * 4u32), v1);
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_META) + usize_from_u32((sbase + 1u32) * 4u32), v2);
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_META) + usize_from_u32((sbase + 2u32) * 4u32), v3);
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_META) + usize_from_u32((sbase + 3u32) * 4u32), 0u32);
+        raw_write::<U32>(addr_of_mut(NET_SOCK_SCM_CNT) + usize_from_u32(sid * 4u32), cnt - 1u32);
+        v0
+    };
+    arch_irq_restore(irq);
+    out
 }

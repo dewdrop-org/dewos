@@ -266,6 +266,20 @@ arch_rv64_rdtime:
     rdtime a0
     ret
 
+.globl arch_rv64_write_satp
+.type arch_rv64_write_satp, @function
+arch_rv64_write_satp:
+    sfence.vma zero, zero
+    csrw satp, a0
+    sfence.vma zero, zero
+    ret
+
+.globl arch_rv64_read_satp
+.type arch_rv64_read_satp, @function
+arch_rv64_read_satp:
+    csrr a0, satp
+    ret
+
 /* I64 sbi_ecall(arg0: U64, arg1: U64, arg2: U64, fid: U64, eid: U64) */
 .globl sbi_ecall
 .type sbi_ecall, @function

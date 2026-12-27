@@ -113,17 +113,17 @@ _start:
     jl 2b
 
     /* Low-half boot_pd_user: temporarily identity-map [0, 4 MiB) for the 32->64-bit trampoline,
-     * and map PD[2..33] ([0x0040_0000, 0x0440_0000)) via 32 contiguous 4 KiB PTs at boot_pt_user.
-     * [0, 4 MiB) is unmapped immediately upon entering _start64_high. */
+     * and map PD[2..32] ([0x0040_0000, 0x0420_0000)) via boot_pt_user[1..31];
+     * upon entering _start64_high, PD[0] is unmapped and PD[1] switches to boot_pt_user[0] ([0x0020_0000, 0x0040_0000)). */
     movl $0x00000083, boot_pd_user
     movl $0x00200083, boot_pd_user + 1 * 8
-    xorl %ecx, %ecx
+    movl $1, %ecx
 .Lmap_upt:
     movl %ecx, %eax
     shll $12, %eax
     addl $boot_pt_user, %eax
     orl $0x07, %eax
-    movl %eax, boot_pd_user + 16(,%ecx,8)
+    movl %eax, boot_pd_user + 8(,%ecx,8)
     incl %ecx
     cmpl $32, %ecx
     jl .Lmap_upt
@@ -244,11 +244,13 @@ _start64_high:
     orq $0x03, %rdx
     movq %rdx, 8(%rax)
 
-    /* Immediately unmap low-half identity entries [0, 4 MiB) in boot_pd_user,
-     * keeping boot_pd_user[2..33] (boot_pt_user for [0x0040_0000, 0x0440_0000)), and flush TLB. */
+    /* Unmap low-half identity PD[0] ([0, 2 MiB)) and bind PD[1] ([0x0020_0000, 0x0040_0000))
+     * to boot_pt_user[0] so the 64 MiB hardware user window spans [0x0020_0000, 0x0420_0000). */
     movabs $(KERNEL_VMA + boot_pd_user), %rax
     movq $0, 0(%rax)
-    movq $0, 8(%rax)
+    movabs $boot_pt_user, %rdx
+    orq $0x07, %rdx
+    movq %rdx, 8(%rax)
     movq %cr3, %rax
     movq %rax, %cr3
 
@@ -273,6 +275,14 @@ _start64_high:
     movq %cr4, %rax
     orq $((1 << 9) | (1 << 10)), %rax /* CR4.OSFXSR | CR4.OSXMMEXCPT */
     movq %rax, %cr4
+
+    /* Enable AVX/OSXSAVE (CR4.18 + XCR0=7) for Ring-3 x86-64-v3 binaries (e.g. dewdrop) */
+    movl $1, %eax; cpuid
+    testl $(1 << 26), %ecx; jz .Lno_avx
+    testl $(1 << 28), %ecx; jz .Lno_avx
+    movq %cr4, %rax; orq $(1 << 18), %rax; movq %rax, %cr4
+    xorl %ecx, %ecx; xgetbv; orl $7, %eax; xsetbv
+.Lno_avx:
 
     /* Detect & enable hardware SMEP (CR4.20) and SMAP (CR4.21) via CPUID leaf 7 */
     xorl %eax, %eax

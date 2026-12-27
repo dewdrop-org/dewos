@@ -32,6 +32,7 @@ C_PROBE = r"""
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <linux/sched.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -136,6 +137,7 @@ int main(void) {
     P("AT_EGID", AT_EGID);
     P("AT_RANDOM", AT_RANDOM);
     P("AT_SECURE", AT_SECURE);
+    P("AT_SYSINFO_EHDR", AT_SYSINFO_EHDR);
 
     /* Key x86_64 syscall numbers */
     P("SYS_X86_READ", __NR_read);
@@ -187,11 +189,19 @@ int main(void) {
     P("SYS_X86_ACCEPT", __NR_accept);
     P("SYS_X86_SENDTO", __NR_sendto);
     P("SYS_X86_RECVFROM", __NR_recvfrom);
+    P("SYS_X86_SENDMSG", __NR_sendmsg);
+    P("SYS_X86_RECVMSG", __NR_recvmsg);
     P("SYS_X86_SHUTDOWN", __NR_shutdown);
     P("SYS_X86_BIND", __NR_bind);
     P("SYS_X86_LISTEN", __NR_listen);
     P("SYS_X86_GETSOCKNAME", __NR_getsockname);
     P("SYS_X86_GETPEERNAME", __NR_getpeername);
+    P("SYS_X86_SOCKETPAIR", __NR_socketpair);
+    P("SYS_X86_UNSHARE", __NR_unshare);
+    P("SYS_X86_ACCEPT4", __NR_accept4);
+    P("SYS_X86_SETNS", __NR_setns);
+    P("SYS_X86_PIDFD_SEND_SIGNAL", __NR_pidfd_send_signal);
+    P("SYS_X86_PIDFD_OPEN", __NR_pidfd_open);
     P("SYS_X86_SETSOCKOPT", __NR_setsockopt);
     P("SYS_X86_GETSOCKOPT", __NR_getsockopt);
     P("SYS_X86_CLONE", __NR_clone);
@@ -226,6 +236,22 @@ int main(void) {
     P("SYS_X86_PIPE2", __NR_pipe2);
     P("SYS_X86_GETRANDOM", __NR_getrandom);
     P("SYS_X86_CLONE3", __NR_clone3);
+    P("SYS_X86_PREAD64", __NR_pread64);
+    P("SYS_X86_PWRITE64", __NR_pwrite64);
+    P("SYS_X86_RENAME", __NR_rename);
+    P("SYS_X86_EPOLL_WAIT", __NR_epoll_wait);
+    P("SYS_X86_EPOLL_CTL", __NR_epoll_ctl);
+    P("SYS_X86_MKDIRAT", __NR_mkdirat);
+    P("SYS_X86_UNLINKAT", __NR_unlinkat);
+    P("SYS_X86_RENAMEAT", __NR_renameat);
+    P("SYS_X86_RENAMEAT2", __NR_renameat2);
+    P("SYS_X86_FACCESSAT", __NR_faccessat);
+    P("SYS_X86_EPOLL_PWAIT", __NR_epoll_pwait);
+    P("SYS_X86_MADVISE", __NR_madvise);
+    P("SYS_X86_FSYNC", __NR_fsync);
+    P("SYS_X86_FDATASYNC", __NR_fdatasync);
+    P("SYS_X86_FTRUNCATE", __NR_ftruncate);
+    P("SYS_X86_FCHMOD", __NR_fchmod);
     P("SYS_X86_OPENAT2", __NR_openat2);
 
     /* Signals */
@@ -261,6 +287,9 @@ int main(void) {
     P("UABI_TCGETS", TCGETS);
     P("UABI_TCSETS", TCSETS);
     P("UABI_TIOCGWINSZ", TIOCGWINSZ);
+    P("UABI_TIOCGPTN", TIOCGPTN);
+    P("UABI_TIOCSPTLCK", TIOCSPTLCK);
+    P("UABI_O_TRUNC", O_TRUNC);
     P("UABI_WINSIZE_SIZE", sizeof(struct winsize));
     P("UABI_POLLIN", POLLIN);
     P("UABI_POLLOUT", POLLOUT);
@@ -280,11 +309,17 @@ int main(void) {
     P("UABI_ARCH_GET_FS", ARCH_GET_FS);
 
     /* Socket / net UABI constants & struct sizes */
+    P("UABI_AF_UNIX", AF_UNIX);
     P("UABI_AF_INET", AF_INET);
     P("UABI_SOCK_STREAM", SOCK_STREAM);
     P("UABI_SOCK_DGRAM", SOCK_DGRAM);
+    P("UABI_SOCK_NONBLOCK", SOCK_NONBLOCK);
+    P("UABI_SOCK_CLOEXEC", SOCK_CLOEXEC);
+    P("UABI_SCM_RIGHTS", SCM_RIGHTS);
     P("UABI_MSG_DONTWAIT", MSG_DONTWAIT);
     P("UABI_SOCKADDR_IN_SIZE", sizeof(struct sockaddr_in));
+    P("UABI_MSGHDR_SIZE", sizeof(struct msghdr));
+    P("UABI_CMSGHDR_SIZE", sizeof(struct cmsghdr));
     P("UABI_SOL_SOCKET", SOL_SOCKET);
     P("UABI_SO_REUSEADDR", SO_REUSEADDR);
     P("UABI_SO_ERROR", SO_ERROR);
@@ -295,6 +330,20 @@ int main(void) {
     P("UABI_SHUT_RD", SHUT_RD);
     P("UABI_SHUT_WR", SHUT_WR);
     P("UABI_SHUT_RDWR", SHUT_RDWR);
+
+    /* Linux clone(2) thread/process flags */
+    P("CLONE_VM", CLONE_VM);
+    P("CLONE_FS", CLONE_FS);
+    P("CLONE_FILES", CLONE_FILES);
+    P("CLONE_SIGHAND", CLONE_SIGHAND);
+    P("CLONE_PIDFD", CLONE_PIDFD);
+    P("CLONE_THREAD", CLONE_THREAD);
+    P("CLONE_SETTLS", CLONE_SETTLS);
+    P("CLONE_PARENT_SETTID", CLONE_PARENT_SETTID);
+    P("CLONE_CHILD_CLEARTID", CLONE_CHILD_CLEARTID);
+    P("CLONE_CHILD_SETTID", CLONE_CHILD_SETTID);
+    P("UABI_PIDFD_NONBLOCK", O_NONBLOCK);
+    P("UABI_CLONE_ARGS_SIZE_VER0", CLONE_ARGS_SIZE_VER0);
 
     /* UABI struct sizes */
     P("TIMESPEC_SIZE", sizeof(struct timespec));
@@ -326,7 +375,20 @@ int main(void) {
     P("SYS_GEN_GETPEERNAME", __NR_getpeername);
     P("SYS_GEN_SETSOCKOPT", __NR_setsockopt);
     P("SYS_GEN_GETSOCKOPT", __NR_getsockopt);
+    P("SYS_GEN_EPOLL_CTL", __NR_epoll_ctl);
+    P("SYS_GEN_EPOLL_PWAIT", __NR_epoll_pwait);
+    P("SYS_GEN_RENAMEAT2", __NR_renameat2);
+    P("SYS_GEN_PREAD64", __NR_pread64);
+    P("SYS_GEN_PWRITE64", __NR_pwrite64);
     P("SYS_GEN_SHUTDOWN", __NR_shutdown);
+    P("SYS_GEN_UNSHARE", __NR_unshare);
+    P("SYS_GEN_SOCKETPAIR", __NR_socketpair);
+    P("SYS_GEN_SENDMSG", __NR_sendmsg);
+    P("SYS_GEN_RECVMSG", __NR_recvmsg);
+    P("SYS_GEN_ACCEPT4", __NR_accept4);
+    P("SYS_GEN_SETNS", __NR_setns);
+    P("SYS_GEN_PIDFD_SEND_SIGNAL", __NR_pidfd_send_signal);
+    P("SYS_GEN_PIDFD_OPEN", __NR_pidfd_open);
     return 0;
 }
 """

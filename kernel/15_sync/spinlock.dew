@@ -29,6 +29,19 @@ static mut SYNC_SMP_AP_DONE_MASK: U32 = zeroed
 static mut SYNC_SMP_STRESS_VAL: U64 = zeroed
 #align(64)
 static mut SYNC_SMP_PERCPU_TICKS: [U64; 16] = zeroed
+// Multi-core lock-free work-dispatch ring (BSP submits N work packets; live APs steal & execute)
+#align(64)
+static mut SYNC_SMP_WORK_TOTAL: U32 = zeroed
+#align(64)
+static mut SYNC_SMP_WORK_CLAIM: U32 = zeroed
+#align(64)
+static mut SYNC_SMP_WORK_DONE: U32 = zeroed
+#align(64)
+static mut SYNC_SMP_WORK_STOP: U32 = zeroed
+#align(64)
+static mut SYNC_SMP_WORK_ACCUM: U64 = zeroed
+#align(64)
+static mut SYNC_SMP_PERCPU_JOBS: [U32; 16] = zeroed
 
 pub fn sync_spin_init_all() -> Unit {
     var s = 0u32;
@@ -62,6 +75,11 @@ pub fn sync_spin_init_all() -> Unit {
         atomic_store::<U32>(addr_of_mut(SYNC_SMP_ONLINE_MASK), 1u32, 4u32);
         atomic_store::<U32>(addr_of_mut(SYNC_SMP_AP_DONE_MASK), 0u32, 4u32);
         raw_write::<U64>(addr_of_mut(SYNC_SMP_STRESS_VAL), 0u64);
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_WORK_TOTAL), 0u32, 4u32);
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_WORK_CLAIM), 0u32, 4u32);
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_WORK_DONE), 0u32, 4u32);
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_WORK_STOP), 0u32, 4u32);
+        raw_write::<U64>(addr_of_mut(SYNC_SMP_WORK_ACCUM), 0u64);
         memory_fence(4u32);
     }
 }
@@ -206,6 +224,72 @@ pub fn sync_smp_secondary_entry(cpu_id: U32) -> Unit {
         raw_write::<U32>(addr_of_mut(SYNC_SMP_AP_DONE_MASK), dm | bit);
     }
     sync_spin_unlock_irqrestore(SYNC_SPIN_SMP_STRESS, f1);
+
+    // Phase 2: Real multi-core SMP work-stealing loop — secondary CPU stays active claiming and
+    // executing work packets dispatched by BSP until SYNC_SMP_WORK_STOP != 0.
+    var wpolls = 0u32;
+    while wpolls < 4000000u32 {
+        invariant wpolls <= 4000000u32
+        decreases 4000000u32 - wpolls
+        prove cpu_id < SMP_MAX_CPUS;
+        // SAFETY:
+        // Validity/Bounds: SYNC_SMP_WORK_* are live 64B-aligned atomic U32s in .bss.
+        // Alignment: 4-byte aligned U32 atomics.
+        // Aliasing: Lock-free acquire loads from shared SMP work-dispatch state.
+        // Context: Secondary CPU SMP worker loop.
+        // Proof: cpu_id < SMP_MAX_CPUS proved above.
+        let stop = unsafe { atomic_load::<U32>(addr_of(SYNC_SMP_WORK_STOP), 1u32) };
+        if stop != 0u32 {
+            break;
+        }
+        // SAFETY:
+        // Validity/Bounds: SYNC_SMP_WORK_TOTAL is a live static U32 atomic.
+        // Alignment: 4-byte aligned U32 atomic.
+        // Aliasing: Lock-free acquire load.
+        // Context: Secondary CPU SMP worker loop.
+        // Proof: Typed live static address.
+        let total = unsafe { atomic_load::<U32>(addr_of(SYNC_SMP_WORK_TOTAL), 1u32) };
+        if total > 0u32 && total <= 64u32 {
+            // SAFETY:
+            // Validity/Bounds: SYNC_SMP_WORK_CLAIM is a live static U32 atomic.
+            // Alignment: 4-byte aligned U32 atomic.
+            // Aliasing: Hardware-atomic fetch-and-add work stealing across live cores.
+            // Context: Secondary CPU SMP worker loop.
+            // Proof: Claimed index checked strictly < total <= 64 before execution.
+            let job_idx = unsafe { atomic_fetch_add::<U32>(addr_of_mut(SYNC_SMP_WORK_CLAIM), 1u32, 4u32) };
+            if job_idx < total {
+                let contrib = u64_from_u32(job_idx + 1u32);
+                let fw = sync_spin_lock_irqsave(SYNC_SPIN_SCHED);
+                prove cpu_id < SMP_MAX_CPUS;
+                // SAFETY:
+                // Validity/Bounds: SYNC_SMP_WORK_ACCUM, SYNC_SMP_PERCPU_JOBS[cpu_id], SYNC_SMP_PERCPU_TICKS[cpu_id] (cpu_id < 16) are live statics.
+                // Alignment: Naturally aligned U64/U32 arrays (#align(64)).
+                // Aliasing: Protected exclusively by SYNC_SPIN_SCHED ticket spinlock.
+                // Context: IRQ-off spinlock critical section on secondary CPU.
+                // Proof: cpu_id < SMP_MAX_CPUS (16) proved above.
+                unsafe {
+                    let prev_sum = raw_read::<U64>(addr_of(SYNC_SMP_WORK_ACCUM));
+                    raw_write::<U64>(addr_of_mut(SYNC_SMP_WORK_ACCUM), cm_time_add_sat_u64(prev_sum, contrib));
+                    let joff = usize_from_u32(cpu_id * 4u32);
+                    let prev_j = raw_read::<U32>(addr_of(SYNC_SMP_PERCPU_JOBS) + joff);
+                    raw_write::<U32>(addr_of_mut(SYNC_SMP_PERCPU_JOBS) + joff, prev_j + 1u32);
+                    let toff = usize_from_u32(cpu_id * 8u32);
+                    let prev_t = raw_read::<U64>(addr_of(SYNC_SMP_PERCPU_TICKS) + toff);
+                    raw_write::<U64>(addr_of_mut(SYNC_SMP_PERCPU_TICKS) + toff, cm_time_add_sat_u64(prev_t, 1u64));
+                    let _ = atomic_fetch_add::<U32>(addr_of_mut(SYNC_SMP_WORK_DONE), 1u32, 4u32);
+                }
+                sync_spin_unlock_irqrestore(SYNC_SPIN_SCHED, fw);
+            }
+        }
+        // SAFETY:
+        // Validity/Bounds: Register-only CPU pause hint.
+        // Alignment: N/A.
+        // Aliasing: None.
+        // Context: Secondary CPU SMP worker backoff.
+        // Proof: Bounded loop invariant wpolls < 4000000.
+        unsafe { cpu_pause(); }
+        wpolls = wpolls + 1u32;
+    }
 }
 
 // Run BSP (CPU 0) side of the concurrent multi-core ticket-spinlock stress test.
@@ -280,4 +364,81 @@ pub fn sync_smp_stress_val() -> U64 {
         memory_fence(1u32);
         raw_read::<U64>(addr_of(SYNC_SMP_STRESS_VAL))
     }
+}
+
+// Dispatch `count` (1..64) lock-free SMP work packets to live secondary CPUs/harts and wait for
+// completion, returning the accumulated work checksum (expected: count * (count + 1) / 2).
+pub fn sync_smp_dispatch_batch(count: U32) -> U64 {
+    if count == 0u32 || count > 64u32 { return 0u64; }
+    prove count >= 1u32 && count <= 64u32;
+    // SAFETY:
+    // Validity/Bounds: SYNC_SMP_WORK_* are live 64B-aligned statics in .bss.
+    // Alignment: Naturally aligned U32/U64 atomics.
+    // Aliasing: BSP publishes count with release fence so AP worker loops observe initialized state.
+    // Context: Boot-time SMP verification on BSP.
+    // Proof: count in [1..64] proved above.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(SYNC_SMP_WORK_ACCUM), 0u64);
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_WORK_CLAIM), 0u32, 4u32);
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_WORK_DONE), 0u32, 4u32);
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_WORK_STOP), 0u32, 4u32);
+        memory_fence(2u32);
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_WORK_TOTAL), count, 4u32);
+    }
+    var waits = 0u32;
+    while waits < 4000000u32 {
+        invariant waits <= 4000000u32
+        decreases 4000000u32 - waits
+        // SAFETY:
+        // Validity/Bounds: SYNC_SMP_WORK_DONE is a live static U32 atomic.
+        // Alignment: 4-byte aligned U32 atomic.
+        // Aliasing: Acquire load polling AP completion count.
+        // Context: BSP wait loop.
+        // Proof: Bounded loop invariant waits < 4000000.
+        let done = unsafe { atomic_load::<U32>(addr_of(SYNC_SMP_WORK_DONE), 1u32) };
+        if done >= count {
+            break;
+        }
+        // SAFETY:
+        // Validity/Bounds: Register-only CPU pause hint.
+        // Alignment: N/A.
+        // Aliasing: None.
+        // Context: BSP wait backoff.
+        // Proof: Bounded loop.
+        unsafe { cpu_pause(); }
+        waits = waits + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: SYNC_SMP_WORK_STOP and SYNC_SMP_WORK_ACCUM are live statics.
+    // Alignment: Naturally aligned U32/U64.
+    // Aliasing: Signal APs to park cleanly and read final accumulated checksum after acquire fence.
+    // Context: BSP post-batch synchronization.
+    // Proof: Typed static addresses via addr_of / addr_of_mut.
+    unsafe {
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_WORK_STOP), 1u32, 4u32);
+        memory_fence(4u32);
+        raw_read::<U64>(addr_of(SYNC_SMP_WORK_ACCUM))
+    }
+}
+
+pub fn sync_smp_ap_jobs_total() -> U32 {
+    var total = 0u32;
+    var cpu = 1u32;
+    while cpu < SMP_MAX_CPUS {
+        invariant cpu >= 1u32 && cpu <= SMP_MAX_CPUS
+        decreases SMP_MAX_CPUS - cpu
+        prove cpu < SMP_MAX_CPUS;
+        // SAFETY:
+        // Validity/Bounds: cpu < 16 == SYNC_SMP_PERCPU_JOBS.len.
+        // Alignment: 4-byte aligned U32 in #align(64) array.
+        // Aliasing: Read after SMP batch completion fence.
+        // Context: BSP summary check.
+        // Proof: cpu < SMP_MAX_CPUS proved above.
+        let j = unsafe { raw_read::<U32>(addr_of(SYNC_SMP_PERCPU_JOBS) + usize_from_u32(cpu * 4u32)) };
+        if total <= 0xFFFF_FFFFu32 - j {
+            total = total + j;
+        }
+        cpu = cpu + 1u32;
+    }
+    total
 }

@@ -1,6 +1,28 @@
 // Layer 85 — Filesystem, VFS, FD, Pipe, Epoll, Stat, Dirent & IOCTL Syscalls.
 // Zone 2: Audited unsafe syscall boundary shell (0 assume, --prove-strict verified).
 
+local fn sys_write_pty(cur: U32, kind: U32, oid: U32, n32: U32) -> I64 {
+    requires n32 <= 4096u32
+    returns(r => r >= -4095i64)
+    returns(r => r <= 16384i64)
+    let wr = if kind == FD_KIND_PTMX {
+        drv_pty_master_write(oid, addr_of(SYS_IO_SCRATCH), n32)
+    } else {
+        drv_pty_slave_write(oid, addr_of(SYS_IO_SCRATCH), n32)
+    };
+    sys_wipe_io_scratch(n32);
+    if kind == FD_KIND_PTMX {
+        let psig = drv_pty_take_pending_sig(oid);
+        if psig != 0u32 {
+            let _ = task_send_signal(cur, psig);
+            let _ = sys_deliver_user_signal(cur, psig, if wr > 0i64 { wr } else { 0i64 });
+        }
+    }
+    if wr < -4095i64 { return 0i64 - EIO; }
+    if wr > 16384i64 { return 16384i64; }
+    wr
+}
+
 pub fn sys_handle_write(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     returns(r => r >= -4095i64)
     returns(r => r <= 16384i64)
@@ -10,15 +32,18 @@ pub fn sys_handle_write(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     let flags = fd_obj_flags(cur, fd);
     // Reject non-writable FDs (including FD_KIND_PIPE_R, FD_KIND_EPOLL, FD_KIND_DIR, O_RDONLY) BEFORE a2==0 or uaccess!
     if (flags & FD_FLAG_WRITE) == 0u32 { return 0i64 - EBADF; }
-    if kind != FD_KIND_CONSOLE && kind != FD_KIND_PIPE_W && kind != FD_KIND_TMPFS && kind != FD_KIND_SOCKET && kind != FD_KIND_EXT2 && kind != FD_KIND_FB {
+    if kind != FD_KIND_CONSOLE && kind != FD_KIND_PIPE_W && kind != FD_KIND_TMPFS && kind != FD_KIND_SOCKET && kind != FD_KIND_EXT2 && kind != FD_KIND_FB && kind != FD_KIND_PTMX && kind != FD_KIND_PTS {
         return 0i64 - EBADF;
     }
     if a2 == 0u64 {
         return 0i64;
     }
+    let oid = fd_obj_id(cur, fd);
     let kind_cap = if kind == FD_KIND_CONSOLE {
         1024u64
-    } else if kind == FD_KIND_EXT2 {
+    } else if kind == FD_KIND_PTMX || kind == FD_KIND_PTS {
+        256u64
+    } else if kind == FD_KIND_EXT2 && oid < SYS_EXT2_STREAM_BASE {
         1024u64
     } else {
         SYS_IO_CHUNK_MAX
@@ -40,7 +65,9 @@ pub fn sys_handle_write(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         if n_i64 > 4096i64 { return 4096i64; }
         return n_i64;
     }
-    let oid = fd_obj_id(cur, fd);
+    if kind == FD_KIND_PTMX || kind == FD_KIND_PTS {
+        return sys_write_pty(cur, kind, oid, n32);
+    }
     if kind == FD_KIND_PIPE_W {
         let wr = pipe_write_buf(oid, addr_of(SYS_IO_SCRATCH), n32);
         sys_wipe_io_scratch(n32);
@@ -62,6 +89,20 @@ pub fn sys_handle_write(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         return wr;
     }
     if kind == FD_KIND_EXT2 {
+        if oid >= SYS_EXT2_STREAM_BASE && oid < SYS_EXT2_STREAM_END {
+            let off = fd_obj_off(cur, fd);
+            let wr = drv_virtio_blk_ext2_stream_write(oid - SYS_EXT2_STREAM_BASE, u64_from_u32(off), addr_of(SYS_IO_SCRATCH), n32);
+            sys_wipe_io_scratch(n32);
+            if wr < -4095i64 { return 0i64 - EIO; }
+            if wr > 16384i64 { return 16384i64; }
+            if wr > 0i64 {
+                let wr_u32 = u32_from_u64_trunc(u64_from_i64_bits(wr));
+                if off <= 0xFFFF_FFFFu32 - wr_u32 {
+                    fd_obj_set_off(cur, fd, off + wr_u32);
+                }
+            }
+            return wr;
+        }
         if oid >= SYS_EXT2_STREAM_BASE {
             sys_wipe_io_scratch(n32);
             return 0i64 - EROFS;
@@ -72,7 +113,7 @@ pub fn sys_handle_write(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
             return 0i64 - EBADF;
         }
         let slot = oid - 1u32;
-        let name_ptr = addr_of(SYS_EXT2_NAMES) + usize_from_u32(slot * 32u32);
+        let name_ptr = addr_of(SYS_EXT2_NAMES) + usize_from_u32(slot * 128u32);
         let wr = drv_virtio_blk_ext2_create_and_flush(name_ptr, nlen, addr_of(SYS_IO_SCRATCH), n32);
         sys_wipe_io_scratch(n32);
         if wr < -4095i64 { return 0i64 - EIO; }
@@ -140,7 +181,7 @@ local fn sys_read_ext2(cur: U32, fd: U32, oid: U32, a1: U64, n32: U32) -> I64 {
     if nlen == 0u32 || nlen > SYS_EXT2_MAX_NAME_LEN {
         return 0i64 - EBADF;
     }
-    let name_ptr = addr_of(SYS_EXT2_NAMES) + usize_from_u32(slot * 32u32);
+    let name_ptr = addr_of(SYS_EXT2_NAMES) + usize_from_u32(slot * 128u32);
     let total_i64 = vfs_ext2_read_mounted_name(name_ptr, nlen, addr_of_mut(SYS_IO_SCRATCH), 256u32);
     if total_i64 < 0i64 {
         sys_wipe_io_scratch(256u32);
@@ -285,7 +326,7 @@ pub fn sys_handle_read(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     let kind = fd_obj_kind(cur, fd);
     let flags = fd_obj_flags(cur, fd);
     if (flags & FD_FLAG_READ) == 0u32 { return 0i64 - EBADF; }
-    if kind != FD_KIND_CONSOLE && kind != FD_KIND_PIPE_R && kind != FD_KIND_TMPFS && kind != FD_KIND_EXT2 && kind != FD_KIND_SOCKET && kind != FD_KIND_UIO {
+    if kind != FD_KIND_CONSOLE && kind != FD_KIND_PIPE_R && kind != FD_KIND_TMPFS && kind != FD_KIND_EXT2 && kind != FD_KIND_SOCKET && kind != FD_KIND_UIO && kind != FD_KIND_PTMX && kind != FD_KIND_PTS {
         return 0i64 - EBADF;
     }
     if a2 == 0u64 {
@@ -306,6 +347,26 @@ pub fn sys_handle_read(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         return r;
     }
     let oid = fd_obj_id(cur, fd);
+    if kind == FD_KIND_PTMX || kind == FD_KIND_PTS {
+        let p_n = if n32 > 256u32 { 256u32 } else { n32 };
+        let got = drv_pty_read_ring(oid, kind == FD_KIND_PTMX, addr_of_mut(SYS_IO_SCRATCH), p_n);
+        if got < 0i64 {
+            sys_wipe_io_scratch(p_n);
+            if got == 0i64 - EAGAIN && (flags & FD_FLAG_NONBLOCK) == 0u32 {
+                return sys_yield_for_blocking_io(cur);
+            }
+            if got < -4095i64 { return 0i64 - EIO; }
+            return got;
+        }
+        if got > 256i64 {
+            sys_wipe_io_scratch(p_n);
+            return 0i64 - EIO;
+        }
+        let cp = uaccess_copy_to_user(a1, addr_of(SYS_IO_SCRATCH), u64_from_i64_bits(got));
+        sys_wipe_io_scratch(p_n);
+        if cp < 0i64 { return cp; }
+        return got;
+    }
     if kind == FD_KIND_EXT2 {
         let r = sys_read_ext2(cur, fd, oid, a1, n32);
         if r < -4095i64 { return 0i64 - EIO; }
@@ -422,6 +483,38 @@ pub fn sys_handle_openat(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         return fd_obj_alloc_flags(cur, FD_KIND_DIR, dir_id, fd_flags);
     }
 
+    // Pseudoterminal master (/dev/ptmx) and slaves (/dev/pts/0..3)
+    if path_len == 9u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/ptmx"), 9u32) {
+        let _ = sys_wipe_path_scratch();
+        let pid_i64 = drv_pty_alloc();
+        if pid_i64 < 0i64 || pid_i64 >= 4i64 {
+            if pid_i64 < -4095i64 { return 0i64 - EIO; }
+            if pid_i64 < 0i64 { return pid_i64; }
+            return 0i64 - ENOSPC;
+        }
+        let pty_id = u32_from_u64_trunc(u64_from_i64_bits(pid_i64));
+        let pflags = FD_FLAG_READ | FD_FLAG_WRITE | (fd_flags & (FD_FLAG_CLOEXEC | FD_FLAG_NONBLOCK));
+        let fd = fd_obj_alloc_flags(cur, FD_KIND_PTMX, pty_id, pflags);
+        if fd < 0i64 { drv_pty_release(pty_id); }
+        return fd;
+    }
+    if path_len == 10u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/pts/"), 9u32) {
+        prove 9u32 < 32u32;
+        // SAFETY:
+        // Validity/Bounds: Offset 9 < 32 == SYS_PATH_SCRATCH.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-CPU syscall path scratch buffer.
+        // Context: Syscall thread context (openat /dev/pts/N).
+        // Proof: 9 < 32 proved above.
+        let digit = unsafe { raw_read::<U8>(addr_of(SYS_PATH_SCRATCH) + 9usize) };
+        let _ = sys_wipe_path_scratch();
+        if digit < 48u8 || digit > 51u8 { return 0i64 - ENOENT; }
+        let pty_id = u32_from_u8(digit - 48u8);
+        if !drv_pty_is_unlocked(pty_id) { return 0i64 - EIO; }
+        let pflags = FD_FLAG_READ | FD_FLAG_WRITE | (fd_flags & (FD_FLAG_CLOEXEC | FD_FLAG_NONBLOCK));
+        return fd_obj_alloc_flags(cur, FD_KIND_PTS, pty_id, pflags);
+    }
+
     // Wave 8: /dev/fb0 linear framebuffer device
     if path_len == 8u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/fb0"), 8u32) {
         let _ = sys_wipe_path_scratch();
@@ -479,7 +572,7 @@ pub fn sys_handle_openat(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
                     if sslot_i64 < -4095i64 { return 0i64 - EIO; }
                     return sslot_i64;
                 }
-                if sslot_i64 >= 8i64 { return 0i64 - EIO; }
+                if sslot_i64 >= 64i64 { return 0i64 - EIO; }
                 let sslot = u32_from_u64_trunc(u64_from_i64_bits(sslot_i64));
                 let oid = SYS_EXT2_STREAM_BASE + sslot;
                 let fd = fd_obj_alloc_flags(cur, FD_KIND_EXT2, oid, fd_flags);
@@ -494,22 +587,74 @@ pub fn sys_handle_openat(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
             let _ = sys_wipe_path_scratch();
             return 0i64 - ENOENT;
         } else {
-            if !has_legacy {
-                let _ = sys_wipe_path_scratch();
-                return 0i64 - EROFS;
-            }
             let has_creat = (a2 & SYS_O_CREAT) != 0u64;
-            if !has_creat {
-                let stat_rc = vfs_ext2_stat_mounted_name(addr_of(SYS_PATH_SCRATCH) + 10usize, name_len);
-                if stat_rc < 0i64 {
-                    let _ = sys_wipe_path_scratch();
-                    if stat_rc < -4095i64 { return 0i64 - EIO; }
-                    return stat_rc;
+            let has_trunc = (a2 & u64_from_u32(UABI_O_TRUNC)) != 0u64;
+            if has_legacy {
+                if !has_creat {
+                    let stat_rc = vfs_ext2_stat_mounted_name(addr_of(SYS_PATH_SCRATCH) + 10usize, name_len);
+                    if stat_rc < 0i64 {
+                        let _ = sys_wipe_path_scratch();
+                        if stat_rc < -4095i64 { return 0i64 - EIO; }
+                        return stat_rc;
+                    }
                 }
+                let obj_id = sys_ext2_intern_name(name_len);
+                let _ = sys_wipe_path_scratch();
+                return fd_obj_alloc_flags(cur, FD_KIND_EXT2, obj_id, fd_flags);
             }
-            let obj_id = sys_ext2_intern_name(name_len);
+            if has_stream {
+                let sslot_i64 = if has_creat {
+                    drv_virtio_blk_ext2_stream_create(addr_of(SYS_PATH_SCRATCH) + 10usize, name_len, has_trunc)
+                } else {
+                    let opened = drv_virtio_blk_ext2_stream_open(addr_of(SYS_PATH_SCRATCH) + 10usize, name_len);
+                    if opened >= 0i64 && opened < 64i64 && has_trunc {
+                        drv_virtio_blk_ext2_stream_create(addr_of(SYS_PATH_SCRATCH) + 10usize, name_len, true)
+                    } else {
+                        opened
+                    }
+                };
+                let _ = sys_wipe_path_scratch();
+                if sslot_i64 < 0i64 {
+                    if sslot_i64 < -4095i64 { return 0i64 - EIO; }
+                    return sslot_i64;
+                }
+                if sslot_i64 >= 64i64 { return 0i64 - EIO; }
+                let sslot = u32_from_u64_trunc(u64_from_i64_bits(sslot_i64));
+                let oid = SYS_EXT2_STREAM_BASE + sslot;
+                let fd = fd_obj_alloc_flags(cur, FD_KIND_EXT2, oid, fd_flags);
+                if fd < 0i64 {
+                    if !fd_obj_has_any_ref(FD_KIND_EXT2, oid) {
+                        drv_virtio_blk_ext2_stream_close(sslot);
+                    }
+                    return fd;
+                }
+                return fd;
+            }
             let _ = sys_wipe_path_scratch();
-            return fd_obj_alloc_flags(cur, FD_KIND_EXT2, obj_id, fd_flags);
+            return 0i64 - EROFS;
+        }
+    }
+
+    // Dynamic linker library search fallback: read-only open of /lib/<name> or /usr/lib/<name>
+    // directly resolves against the mounted ext2 rootfs so unmodified ld-musl finds shared libraries.
+    let is_lib_path = (path_len > 5u32 && sys_path_starts_with(path_len, bytes_ptr(b"/lib/"), 5u32)) || (path_len > 9u32 && sys_path_starts_with(path_len, bytes_ptr(b"/usr/lib/"), 9u32));
+    if accmode == 0u64 && is_lib_path && drv_virtio_blk_ext2_stream_is_ready() {
+        let rel_len = path_len - 1u32;
+        if rel_len > 0u32 && rel_len <= SYS_EXT2_MAX_NAME_LEN {
+            let sslot_i64 = drv_virtio_blk_ext2_stream_open(addr_of(SYS_PATH_SCRATCH) + 1usize, rel_len);
+            if sslot_i64 >= 0i64 && sslot_i64 < 64i64 {
+                let _ = sys_wipe_path_scratch();
+                let sslot = u32_from_u64_trunc(u64_from_i64_bits(sslot_i64));
+                let oid = SYS_EXT2_STREAM_BASE + sslot;
+                let fd = fd_obj_alloc_flags(cur, FD_KIND_EXT2, oid, fd_flags);
+                if fd < 0i64 {
+                    if !fd_obj_has_any_ref(FD_KIND_EXT2, oid) {
+                        drv_virtio_blk_ext2_stream_close(sslot);
+                    }
+                    return fd;
+                }
+                return fd;
+            }
         }
     }
 
@@ -570,6 +715,8 @@ pub fn sys_handle_close(cur: U32, a0: U64) -> I64 {
             let _ = drv_uio_close(oid);
         } else if kind == FD_KIND_EXT2 && oid >= SYS_EXT2_STREAM_BASE && oid < SYS_EXT2_STREAM_END && !fd_obj_has_any_ref(FD_KIND_EXT2, oid) {
             drv_virtio_blk_ext2_stream_close(oid - SYS_EXT2_STREAM_BASE);
+        } else if kind == FD_KIND_PTMX && !fd_obj_has_any_ref(FD_KIND_PTMX, oid) {
+            drv_pty_release(oid);
         }
     }
     rc
@@ -641,7 +788,7 @@ pub fn sys_handle_epoll_create1(cur: U32, a0: U64) -> I64 {
 
 pub fn sys_handle_getcwd(a0: U64, a1: U64) -> I64 {
     returns(r => r >= -4095i64)
-    returns(r => r <= 32i64)
+    returns(r => r <= 128i64)
     if a0 == 0u64 { return 0i64 - EFAULT; }
     let cwd_len = sys_cwd_ensure_init();
     let need = cwd_len + 1u32;
@@ -650,26 +797,26 @@ pub fn sys_handle_getcwd(a0: U64, a1: U64) -> I64 {
     while i < cwd_len {
         invariant i <= cwd_len && cwd_len < TMPFS_MAX_NAME_BYTES
         decreases cwd_len - i
-        prove i < 32u32;
+        prove i < 128u32;
         // SAFETY:
-        // Validity/Bounds: i < cwd_len < 32 == SYS_TASK_CWD.len.
+        // Validity/Bounds: i < cwd_len < 128 == SYS_TASK_CWD.len.
         // Alignment: 1-byte U8 load.
         // Aliasing: Single-CPU syscall CWD read.
         // Context: Syscall thread context (getcwd).
-        // Proof: Loop invariant i < cwd_len < 32 proved above.
+        // Proof: Loop invariant i < cwd_len < 128 proved above.
         let ch = unsafe { raw_read::<U8>(addr_of(SYS_TASK_CWD) + usize_from_u32(i)) };
         // SAFETY:
-        // Validity/Bounds: i < cwd_len < 32 < 256 == SYS_IO_SCRATCH.len.
+        // Validity/Bounds: i < cwd_len < 128 < 256 == SYS_IO_SCRATCH.len.
         // Alignment: 1-byte U8 store.
         // Aliasing: Single-CPU syscall scratch buffer copy.
         // Context: Syscall thread context (getcwd).
-        // Proof: Loop invariant i < 32 proved above.
+        // Proof: Loop invariant i < 128 proved above.
         unsafe { raw_write::<U8>(addr_of_mut(SYS_IO_SCRATCH) + usize_from_u32(i), ch); }
         i = i + 1u32;
     }
     prove cwd_len < 256u32;
     // SAFETY:
-    // Validity/Bounds: cwd_len < 32 < 256 == SYS_IO_SCRATCH.len; writes NUL terminator.
+    // Validity/Bounds: cwd_len < 128 < 256 == SYS_IO_SCRATCH.len; writes NUL terminator.
     // Alignment: 1-byte U8 store.
     // Aliasing: Single-CPU syscall scratch buffer.
     // Context: Syscall thread context (getcwd).
@@ -683,7 +830,7 @@ pub fn sys_handle_getcwd(a0: U64, a1: U64) -> I64 {
     }
     let r = i64_from_u64_bits(u64_from_u32(need));
     // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
-    if r < 2i64 || r > 32i64 { return 0i64 - EIO; }
+    if r < 2i64 || r > 128i64 { return 0i64 - EIO; }
     r
 }
 
@@ -805,7 +952,7 @@ pub fn sys_handle_fstat(cur: U32, a0: U64, a1: U64) -> I64 {
             return 0i64 - EBADF;
         }
         let slot = oid - 1u32;
-        let name_ptr = addr_of(SYS_EXT2_NAMES) + usize_from_u32(slot * 32u32);
+        let name_ptr = addr_of(SYS_EXT2_NAMES) + usize_from_u32(slot * 128u32);
         let sz = vfs_ext2_stat_mounted_name(name_ptr, nlen);
         if sz < 0i64 {
             if sz < -4095i64 { return 0i64 - EIO; }
@@ -816,7 +963,7 @@ pub fn sys_handle_fstat(cur: U32, a0: U64, a1: U64) -> I64 {
     if kind == FD_KIND_DIR {
         return sys_write_stat_buf(a1, 1u64 + u64_from_u32(oid), 0x41EDu32, 4096i64);
     }
-    if kind == FD_KIND_CONSOLE || kind == FD_KIND_UIO || kind == FD_KIND_FB {
+    if kind == FD_KIND_CONSOLE || kind == FD_KIND_UIO || kind == FD_KIND_FB || kind == FD_KIND_PTMX || kind == FD_KIND_PTS {
         return sys_write_stat_buf(a1, 10u64 + u64_from_u32(oid), 0x21B6u32, 0i64);
     }
     if kind == FD_KIND_PIPE_R || kind == FD_KIND_PIPE_W {
@@ -884,7 +1031,7 @@ local fn sys_handle_stat_path(pathname_u64: U64, statbuf_u64: U64) -> I64 {
                 if sslot_i64 < -4095i64 { return 0i64 - EIO; }
                 return sslot_i64;
             }
-            if sslot_i64 >= 8i64 { return 0i64 - EIO; }
+            if sslot_i64 >= 64i64 { return 0i64 - EIO; }
             let sslot = u32_from_u64_trunc(u64_from_i64_bits(sslot_i64));
             let sz64 = drv_virtio_blk_ext2_stream_size(sslot);
             let oid = SYS_EXT2_STREAM_BASE + sslot;
@@ -949,7 +1096,7 @@ pub fn sys_handle_lseek(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
             return 0i64 - EBADF;
         }
         let slot = oid - 1u32;
-        let name_ptr = addr_of(SYS_EXT2_NAMES) + usize_from_u32(slot * 32u32);
+        let name_ptr = addr_of(SYS_EXT2_NAMES) + usize_from_u32(slot * 128u32);
         let sz_i64 = vfs_ext2_stat_mounted_name(name_ptr, nlen);
         if sz_i64 < 0i64 {
             if sz_i64 < -4095i64 { return 0i64 - EIO; }
@@ -1067,27 +1214,27 @@ local fn sys_pack_dirent64(buf_pos: U32, cap: U32, d_ino: U64, d_off: I64, d_typ
 
 local fn sys_dirent_shift_prefix4(nlen: U32) -> U32 {
     requires nlen > 4u32 && nlen < TMPFS_MAX_NAME_BYTES
-    returns(out => out >= 1u32 && out <= 27u32)
+    returns(out => out >= 1u32 && out <= 123u32)
     let rem = nlen - 4u32;
     var i = 0u32;
     while i < rem {
-        invariant i <= rem && rem <= 27u32
+        invariant i <= rem && rem <= 123u32
         decreases rem - i
         let src_i = 4u32 + i;
-        prove i < 32u32 && src_i < 32u32;
+        prove i < 128u32 && src_i < 128u32;
         // SAFETY:
-        // Validity/Bounds: src_i = 4 + i < nlen < 32 == SYS_PATH_SCRATCH.len.
+        // Validity/Bounds: src_i = 4 + i < nlen < 128 == SYS_PATH_SCRATCH.len.
         // Alignment: 1-byte U8 load.
         // Aliasing: Single-CPU syscall path scratch shift.
         // Context: Syscall thread context (getdents64).
-        // Proof: src_i < 32 proved above.
+        // Proof: src_i < 128 proved above.
         let ch = unsafe { raw_read::<U8>(addr_of(SYS_PATH_SCRATCH) + usize_from_u32(src_i)) };
         // SAFETY:
-        // Validity/Bounds: i < rem <= 27 < 32 == SYS_PATH_SCRATCH.len.
+        // Validity/Bounds: i < rem <= 123 < 128 == SYS_PATH_SCRATCH.len.
         // Alignment: 1-byte U8 store.
         // Aliasing: Single-CPU syscall path scratch shift.
         // Context: Syscall thread context (getdents64).
-        // Proof: i < 32 proved above.
+        // Proof: i < 128 proved above.
         unsafe { raw_write::<U8>(addr_of_mut(SYS_PATH_SCRATCH) + usize_from_u32(i), ch); }
         i = i + 1u32;
     }
@@ -1116,12 +1263,20 @@ pub fn sys_handle_getdents64(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     var out_pos = 0u32;
 
     if oid == 1u32 {
-        // "/mnt/ext2": enumerate live mounted ext2 root directory entries.
+        // "/mnt/ext2": enumerate live mounted ext2 root directory entries (legacy or streaming).
+        let use_legacy = vfs_ext2_is_mounted();
+        let use_stream = !use_legacy && drv_virtio_blk_ext2_stream_is_ready();
         var steps = 0u32;
         while steps < 32u32 {
             invariant steps <= 32u32 && cap <= 256u32
             decreases 32u32 - steps
-            let n_i64 = vfs_ext2_list_root_dirent(cursor, addr_of_mut(SYS_PATH_SCRATCH), 31u32);
+            let n_i64 = if use_legacy {
+                vfs_ext2_list_root_dirent(cursor, addr_of_mut(SYS_PATH_SCRATCH), 31u32)
+            } else if use_stream {
+                drv_virtio_blk_ext2_stream_list_dirent(cursor, addr_of_mut(SYS_PATH_SCRATCH), 31u32)
+            } else {
+                0i64
+            };
             if n_i64 <= 0i64 { break; }
             let nlen = u32_from_u64_trunc(u64_from_i64_bits(n_i64));
             if nlen == 0u32 || nlen > 31u32 { break; }
@@ -1220,7 +1375,49 @@ pub fn sys_handle_ioctl(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     let kind = fd_obj_kind(cur, fd);
     if kind == FD_KIND_NONE { return 0i64 - EBADF; }
     let cmd = u32_from_u64_trunc(a1);
-    if kind == FD_KIND_CONSOLE {
+    if kind == FD_KIND_CONSOLE || kind == FD_KIND_PTMX || kind == FD_KIND_PTS {
+        let pty_id = fd_obj_id(cur, fd);
+        if (kind == FD_KIND_PTMX || kind == FD_KIND_PTS) && cmd == UABI_TIOCGPTN {
+            if a2 == 0u64 { return 0i64 - EFAULT; }
+            prove sizeof::<U32>() == 4usize;
+            // SAFETY:
+            // Validity/Bounds: SYS_PAIR_SCRATCH has 2 U32 slots; offset 0 is valid.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Single-CPU syscall scratch buffer.
+            // Context: Syscall thread context (ioctl TIOCGPTN).
+            // Proof: sizeof::<U32>() == 4usize proved above.
+            unsafe { raw_write::<U32>(addr_of_mut(SYS_PAIR_SCRATCH), pty_id); }
+            let cp = uaccess_copy_to_user(a2, addr_of(SYS_PAIR_SCRATCH), 4u64);
+            // SAFETY:
+            // Validity/Bounds: Wipe SYS_PAIR_SCRATCH offset 0.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Single-CPU scratch wipe.
+            // Context: Syscall thread context.
+            // Proof: Constant offset 0 inside [U32; 2].
+            unsafe { raw_write::<U32>(addr_of_mut(SYS_PAIR_SCRATCH), 0u32); }
+            return cp;
+        }
+        if kind == FD_KIND_PTMX && cmd == UABI_TIOCSPTLCK {
+            if a2 == 0u64 { return 0i64 - EFAULT; }
+            let cpin = uaccess_copy_from_user(addr_of_mut(SYS_PAIR_SCRATCH), a2, 4u64);
+            if cpin < 0i64 { return cpin; }
+            prove sizeof::<U32>() == 4usize;
+            // SAFETY:
+            // Validity/Bounds: SYS_PAIR_SCRATCH offset 0 populated by uaccess_copy_from_user.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Single-CPU syscall scratch buffer.
+            // Context: Syscall thread context (ioctl TIOCSPTLCK).
+            // Proof: sizeof::<U32>() == 4usize proved above.
+            let lck = unsafe { raw_read::<U32>(addr_of(SYS_PAIR_SCRATCH)) };
+            // SAFETY:
+            // Validity/Bounds: Wipe SYS_PAIR_SCRATCH offset 0.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Single-CPU scratch wipe.
+            // Context: Syscall thread context.
+            // Proof: Constant offset 0 inside [U32; 2].
+            unsafe { raw_write::<U32>(addr_of_mut(SYS_PAIR_SCRATCH), 0u32); }
+            return drv_pty_set_lock(pty_id, lck);
+        }
         if cmd == UABI_TCGETS {
             if a2 == 0u64 { return 0i64 - EFAULT; }
             sys_wipe_io_scratch(36u32);
@@ -1229,11 +1426,27 @@ pub fn sys_handle_ioctl(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         }
         if cmd == UABI_TCSETS || cmd == 0x5403u32 || cmd == 0x5404u32 {
             if a2 == 0u64 { return 0i64 - EFAULT; }
+            if kind == FD_KIND_PTMX || kind == FD_KIND_PTS {
+                let cpin = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a2, 16u64);
+                if cpin == 0i64 {
+                    prove 12u32 + 4u32 <= 256u32;
+                    // SAFETY:
+                    // Validity/Bounds: Offset 12..16 (termios.c_lflag) inside 16-byte copy in SYS_IO_SCRATCH.
+                    // Alignment: 4-byte aligned U32 in #align(64) array.
+                    // Aliasing: Single-CPU scratch buffer.
+                    // Context: Syscall thread context (TCSETS).
+                    // Proof: 12 + 4 <= 256 proved above.
+                    let lf = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 12usize) };
+                    drv_pty_set_lflags(pty_id, lf);
+                }
+                sys_wipe_io_scratch(16u32);
+            }
             return 0i64;
         }
         if cmd == 0x540Fu32 { // TIOCGPGRP
             if a2 == 0u64 { return 0i64 - EFAULT; }
-            let pid32 = u32_from_u64_trunc(task_current_pid());
+            let fpg = if kind == FD_KIND_PTMX || kind == FD_KIND_PTS { drv_pty_get_fg_pgid(pty_id) } else { 0u32 };
+            let pid32 = if fpg != 0u32 { fpg } else { u32_from_u64_trunc(task_current_pid()) };
             prove sizeof::<U32>() == 4usize;
             // SAFETY:
             // Validity/Bounds: SYS_PAIR_SCRATCH has 2 U32 slots; offset 0 is valid.
@@ -1254,6 +1467,26 @@ pub fn sys_handle_ioctl(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         }
         if cmd == 0x5410u32 { // TIOCSPGRP
             if a2 == 0u64 { return 0i64 - EFAULT; }
+            if kind == FD_KIND_PTMX || kind == FD_KIND_PTS {
+                let cpin = uaccess_copy_from_user(addr_of_mut(SYS_PAIR_SCRATCH), a2, 4u64);
+                if cpin < 0i64 { return cpin; }
+                prove sizeof::<U32>() == 4usize;
+                // SAFETY:
+                // Validity/Bounds: SYS_PAIR_SCRATCH offset 0 populated by uaccess_copy_from_user.
+                // Alignment: 4-byte aligned U32.
+                // Aliasing: Single-CPU scratch buffer.
+                // Context: Syscall thread context (TIOCSPGRP).
+                // Proof: sizeof::<U32>() == 4usize proved above.
+                let pg = unsafe { raw_read::<U32>(addr_of(SYS_PAIR_SCRATCH)) };
+                // SAFETY:
+                // Validity/Bounds: Wipe SYS_PAIR_SCRATCH offset 0.
+                // Alignment: 4-byte aligned U32.
+                // Aliasing: Single-CPU scratch wipe.
+                // Context: Syscall thread context.
+                // Proof: Constant offset 0 inside [U32; 2].
+                unsafe { raw_write::<U32>(addr_of_mut(SYS_PAIR_SCRATCH), 0u32); }
+                drv_pty_set_fg_pgid(pty_id, pg);
+            }
             return 0i64;
         }
         if cmd == UABI_TIOCGWINSZ {
@@ -1529,10 +1762,12 @@ pub fn sys_handle_poll(cur: U32, a0: U64, a1: U64) -> I64 {
             let kind = fd_obj_kind(cur, pfd_raw);
             if kind == FD_KIND_NONE {
                 rev = UABI_POLLNVAL;
-            } else if kind == FD_KIND_PIPE_W {
-                rev = ev_u16 & UABI_POLLOUT;
-            } else if kind == FD_KIND_PIPE_R {
-                rev = ev_u16 & UABI_POLLIN;
+            } else if kind == FD_KIND_PIPE_W || kind == FD_KIND_PIPE_R {
+                let pev = pipe_poll_events(fd_obj_id(cur, pfd_raw), kind == FD_KIND_PIPE_W);
+                rev = (ev_u16 & u16_from_u32_trunc(pev)) | u16_from_u32_trunc(pev & 24u32);
+            } else if kind == FD_KIND_PTMX || kind == FD_KIND_PTS {
+                let pev = drv_pty_poll_events(fd_obj_id(cur, pfd_raw), kind == FD_KIND_PTMX);
+                rev = (ev_u16 & u16_from_u32_trunc(pev)) | u16_from_u32_trunc(pev & 24u32);
             } else if kind == FD_KIND_SOCKET {
                 let oid = fd_obj_id(cur, pfd_raw);
                 let wid = sys_sock_wire_get(oid);
@@ -1541,10 +1776,21 @@ pub fn sys_handle_poll(cur: U32, a0: U64, a1: U64) -> I64 {
                     if net_wire_tcp_rx_avail(wid - 1u32) > 0u32 {
                         mask = mask | UABI_POLLIN;
                     }
-                } else {
+                } else if net_socket_rx_avail(oid) > 0u32 {
                     mask = mask | UABI_POLLIN;
                 }
                 rev = ev_u16 & mask;
+            } else if kind == FD_KIND_PIDFD {
+                let target_pid = fd_obj_id(cur, pfd_raw);
+                let tslot = task_find_by_pid(target_pid);
+                if tslot < 0i64 {
+                    rev = ev_u16 & UABI_POLLIN;
+                } else {
+                    let st = task_state(u32_from_u64_trunc(u64_from_i64_bits(tslot)));
+                    if st == TASK_STATE_ZOMBIE {
+                        rev = ev_u16 & UABI_POLLIN;
+                    }
+                }
             } else {
                 rev = ev_u16 & (UABI_POLLIN | UABI_POLLOUT);
             }
@@ -1678,7 +1924,7 @@ pub fn sys_handle_access(pathname_u64: U64, mode_u64: U64) -> I64 {
         if drv_virtio_blk_ext2_stream_is_ready() {
             let sslot_i64 = drv_virtio_blk_ext2_stream_open(addr_of(SYS_PATH_SCRATCH) + 10usize, name_len);
             let _ = sys_wipe_path_scratch();
-            if sslot_i64 >= 0i64 && sslot_i64 < 8i64 {
+            if sslot_i64 >= 0i64 && sslot_i64 < 64i64 {
                 let sslot = u32_from_u64_trunc(u64_from_i64_bits(sslot_i64));
                 if !fd_obj_has_any_ref(FD_KIND_EXT2, SYS_EXT2_STREAM_BASE + sslot) {
                     drv_virtio_blk_ext2_stream_close(sslot);
@@ -1731,8 +1977,19 @@ pub fn sys_handle_mkdir(pathname_u64: U64, mode_u64: U64) -> I64 {
         return 0i64 - ENAMETOOLONG;
     }
     let is_dir = sys_path_dir_id(path_len) <= 3u32;
+    if is_dir {
+        let _ = sys_wipe_path_scratch();
+        return 0i64 - EEXIST;
+    }
+    if path_len > SYS_EXT2_PREFIX_LEN && sys_path_starts_with(path_len, bytes_ptr(b"/mnt/ext2/"), SYS_EXT2_PREFIX_LEN) {
+        let name_len = path_len - SYS_EXT2_PREFIX_LEN;
+        if name_len >= 1u32 && name_len <= SYS_EXT2_MAX_NAME_LEN && drv_virtio_blk_ext2_stream_is_ready() {
+            let r = drv_virtio_blk_ext2_stream_mkdir(addr_of(SYS_PATH_SCRATCH) + 10usize, name_len);
+            let _ = sys_wipe_path_scratch();
+            return r;
+        }
+    }
     let _ = sys_wipe_path_scratch();
-    if is_dir { return 0i64 - EEXIST; }
     0i64 - EROFS
 }
 
@@ -1773,6 +2030,12 @@ pub fn sys_handle_unlink(cur: U32, pathname_u64: U64) -> I64 {
         return 0i64 - EISDIR;
     }
     if path_len > SYS_EXT2_PREFIX_LEN && sys_path_starts_with(path_len, bytes_ptr(b"/mnt/ext2/"), SYS_EXT2_PREFIX_LEN) {
+        let name_len = path_len - SYS_EXT2_PREFIX_LEN;
+        if name_len >= 1u32 && name_len <= SYS_EXT2_MAX_NAME_LEN && drv_virtio_blk_ext2_stream_is_ready() {
+            let r = drv_virtio_blk_ext2_stream_unlink(addr_of(SYS_PATH_SCRATCH) + 10usize, name_len);
+            let _ = sys_wipe_path_scratch();
+            return r;
+        }
         let _ = sys_wipe_path_scratch();
         return 0i64 - EROFS;
     }
@@ -1882,7 +2145,7 @@ pub fn sys_handle_readv(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
 
 pub fn sys_handle_readlink(pathname_u64: U64, buf_u64: U64, bufsiz: U64) -> I64 {
     returns(r => r >= -4095i64)
-    returns(r => r <= 32i64)
+    returns(r => r <= 128i64)
     if pathname_u64 == 0u64 || buf_u64 == 0u64 { return 0i64 - EFAULT; }
     if bufsiz == 0u64 { return 0i64 - EINVAL; }
     let raw_len_i64 = sys_copy_user_path(pathname_u64);
@@ -1925,16 +2188,313 @@ pub fn sys_handle_readlink(pathname_u64: U64, buf_u64: U64, bufsiz: U64) -> I64 
     let cp = uaccess_copy_to_user(buf_u64, src_ptr, copy_len);
     if cp < 0i64 { return cp; }
     let r = i64_from_u64_bits(copy_len);
-    if r < 0i64 || r > 32i64 { return 0i64 - EIO; }
+    if r < 0i64 || r > 128i64 { return 0i64 - EIO; }
     r
 }
 
 pub fn sys_handle_readlinkat(dirfd: U64, pathname: U64, buf: U64, bufsiz: U64) -> I64 {
     returns(r => r >= -4095i64)
-    returns(r => r <= 32i64)
+    returns(r => r <= 128i64)
     if dirfd != SYS_AT_FDCWD_U64 && dirfd != SYS_AT_FDCWD_U32 { return 0i64 - EBADF; }
     let r = sys_handle_readlink(pathname, buf, bufsiz);
     if r < -4095i64 { return 0i64 - EIO; }
-    if r > 32i64 { return 32i64; }
+    if r > 128i64 { return 128i64; }
     r
+}
+
+pub fn sys_handle_pread64(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 4096i64)
+    if a0 > SYS_U32_MAX || a3 > 0x7FFF_FFFFu64 { return 0i64 - EINVAL; }
+    let fd = u32_from_u64_trunc(a0);
+    let kind = fd_obj_kind(cur, fd);
+    let flags = fd_obj_flags(cur, fd);
+    if (flags & FD_FLAG_READ) == 0u32 { return 0i64 - EBADF; }
+    if kind != FD_KIND_EXT2 && kind != FD_KIND_TMPFS { return 0i64 - ESPIPE; }
+    if a2 == 0u64 { return 0i64; }
+    let n = if a2 > SYS_IO_CHUNK_MAX { SYS_IO_CHUNK_MAX } else { a2 };
+    if !cm_access_ok_strict_u64(a1, n, arch_user_va_max()) { return 0i64 - EFAULT; }
+    let n32 = u32_from_u64_trunc(n);
+    if n32 == 0u32 || n32 > 4096u32 { return 0i64 - EIO; }
+    let oid = fd_obj_id(cur, fd);
+    if kind == FD_KIND_EXT2 && oid >= SYS_EXT2_STREAM_BASE && oid < SYS_EXT2_STREAM_END {
+        let got = drv_virtio_blk_ext2_stream_read(oid - SYS_EXT2_STREAM_BASE, a3, addr_of_mut(SYS_IO_SCRATCH), n32);
+        if got <= 0i64 {
+            sys_wipe_io_scratch(n32);
+            if got < -4095i64 { return 0i64 - EIO; }
+            return got;
+        }
+        if got > 4096i64 { sys_wipe_io_scratch(n32); return 0i64 - EIO; }
+        let cp = uaccess_copy_to_user(a1, addr_of(SYS_IO_SCRATCH), u64_from_i64_bits(got));
+        sys_wipe_io_scratch(n32);
+        if cp < 0i64 { return cp; }
+        return got;
+    }
+    let old_off = fd_obj_off(cur, fd);
+    fd_obj_set_off(cur, fd, u32_from_u64_trunc(a3));
+    let r = sys_handle_read(cur, a0, a1, n);
+    fd_obj_set_off(cur, fd, old_off);
+    if r < -4095i64 || r > 4096i64 { return 0i64 - EIO; }
+    r
+}
+
+pub fn sys_handle_pwrite64(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 16384i64)
+    if a0 > SYS_U32_MAX || a3 > 0x7FFF_FFFFu64 { return 0i64 - EINVAL; }
+    let fd = u32_from_u64_trunc(a0);
+    let kind = fd_obj_kind(cur, fd);
+    let flags = fd_obj_flags(cur, fd);
+    if (flags & FD_FLAG_WRITE) == 0u32 { return 0i64 - EBADF; }
+    if kind != FD_KIND_EXT2 && kind != FD_KIND_TMPFS { return 0i64 - ESPIPE; }
+    let old_off = fd_obj_off(cur, fd);
+    fd_obj_set_off(cur, fd, u32_from_u64_trunc(a3));
+    let r = sys_handle_write(cur, a0, a1, a2);
+    fd_obj_set_off(cur, fd, old_off);
+    if r < -4095i64 || r > 16384i64 { return 0i64 - EIO; }
+    r
+}
+
+pub fn sys_handle_rename(old_u64: U64, new_u64: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
+    if old_u64 == 0u64 || new_u64 == 0u64 { return 0i64 - EFAULT; }
+    let r1 = sys_copy_user_path(old_u64);
+    if r1 <= 0i64 {
+        let _ = sys_wipe_path_scratch();
+        if r1 < -4095i64 { return 0i64 - EIO; }
+        if r1 < 0i64 { return r1; }
+        return 0i64 - ENOENT;
+    }
+    let p1 = sys_resolve_path_in_scratch(u32_from_u64_trunc(u64_from_i64_bits(r1)));
+    if p1 <= 0i64 {
+        let _ = sys_wipe_path_scratch();
+        if p1 < -4095i64 { return 0i64 - EIO; }
+        if p1 < 0i64 { return p1; }
+        return 0i64 - ENOENT;
+    }
+    let len1 = u32_from_u64_trunc(u64_from_i64_bits(p1));
+    if len1 <= SYS_EXT2_PREFIX_LEN || len1 >= TMPFS_MAX_NAME_BYTES || !sys_path_starts_with(len1, bytes_ptr(b"/mnt/ext2/"), SYS_EXT2_PREFIX_LEN) {
+        let _ = sys_wipe_path_scratch();
+        return 0i64 - EROFS;
+    }
+    let nlen1 = len1 - SYS_EXT2_PREFIX_LEN;
+    if nlen1 == 0u32 || nlen1 > SYS_EXT2_MAX_NAME_LEN {
+        let _ = sys_wipe_path_scratch();
+        return 0i64 - ENAMETOOLONG;
+    }
+    // Stash old basename in SYS_IO_SCRATCH[0..nlen1)
+    var k = 0u32;
+    while k < nlen1 {
+        invariant k <= nlen1 && nlen1 <= SYS_EXT2_MAX_NAME_LEN
+        decreases nlen1 - k
+        let src_i = 10u32 + k;
+        if src_i >= 32u32 || k >= 32u32 { break; }
+        prove src_i < 32u32;
+        prove k < 32u32;
+        // SAFETY:
+        // Validity/Bounds: src_i < 32 == SYS_PATH_SCRATCH.len; k < 32 < 4096 == SYS_IO_SCRATCH.len.
+        // Alignment: 1-byte U8 copy.
+        // Aliasing: Single-CPU syscall scratch buffers.
+        // Context: Syscall thread context (rename).
+        // Proof: src_i < 32 and k < 32 proved above.
+        unsafe {
+            let b = raw_read::<U8>(addr_of(SYS_PATH_SCRATCH) + usize_from_u32(src_i));
+            raw_write::<U8>(addr_of_mut(SYS_IO_SCRATCH) + usize_from_u32(k), b);
+        }
+        k = k + 1u32;
+    }
+    let r2 = sys_copy_user_path(new_u64);
+    if r2 <= 0i64 {
+        let _ = sys_wipe_path_scratch();
+        sys_wipe_io_scratch(nlen1);
+        if r2 < -4095i64 { return 0i64 - EIO; }
+        if r2 < 0i64 { return r2; }
+        return 0i64 - ENOENT;
+    }
+    let p2 = sys_resolve_path_in_scratch(u32_from_u64_trunc(u64_from_i64_bits(r2)));
+    if p2 <= 0i64 {
+        let _ = sys_wipe_path_scratch();
+        sys_wipe_io_scratch(nlen1);
+        if p2 < -4095i64 { return 0i64 - EIO; }
+        if p2 < 0i64 { return p2; }
+        return 0i64 - ENOENT;
+    }
+    let len2 = u32_from_u64_trunc(u64_from_i64_bits(p2));
+    if len2 <= SYS_EXT2_PREFIX_LEN || len2 >= TMPFS_MAX_NAME_BYTES || !sys_path_starts_with(len2, bytes_ptr(b"/mnt/ext2/"), SYS_EXT2_PREFIX_LEN) {
+        let _ = sys_wipe_path_scratch();
+        sys_wipe_io_scratch(nlen1);
+        return 0i64 - EROFS;
+    }
+    let nlen2 = len2 - SYS_EXT2_PREFIX_LEN;
+    if nlen2 == 0u32 || nlen2 > SYS_EXT2_MAX_NAME_LEN || !drv_virtio_blk_ext2_stream_is_ready() {
+        let _ = sys_wipe_path_scratch();
+        sys_wipe_io_scratch(nlen1);
+        return 0i64 - EROFS;
+    }
+    let rc = drv_virtio_blk_ext2_stream_rename(addr_of(SYS_IO_SCRATCH), nlen1, addr_of(SYS_PATH_SCRATCH) + 10usize, nlen2);
+    let _ = sys_wipe_path_scratch();
+    sys_wipe_io_scratch(nlen1);
+    if rc < -4095i64 || rc > 0i64 { return 0i64 - EIO; }
+    rc
+}
+
+pub fn sys_handle_renameat(olddir: U64, oldp: U64, newdir: U64, newp: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
+    if (olddir != SYS_AT_FDCWD_U64 && olddir != SYS_AT_FDCWD_U32) || (newdir != SYS_AT_FDCWD_U64 && newdir != SYS_AT_FDCWD_U32) {
+        return 0i64 - EBADF;
+    }
+    sys_handle_rename(oldp, newp)
+}
+
+pub fn sys_handle_epoll_ctl(cur: U32, epfd_u64: U64, op_u64: U64, fd_u64: U64, ev_ptr: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
+    if epfd_u64 > SYS_U32_MAX || op_u64 > SYS_U32_MAX || fd_u64 > SYS_U32_MAX { return 0i64 - EINVAL; }
+    let epfd = u32_from_u64_trunc(epfd_u64);
+    if fd_obj_kind(cur, epfd) != FD_KIND_EPOLL { return 0i64 - EBADF; }
+    let ep = fd_obj_id(cur, epfd);
+    let op = u32_from_u64_trunc(op_u64);
+    let tfd = u32_from_u64_trunc(fd_u64);
+    if fd_obj_kind(cur, tfd) == FD_KIND_NONE { return 0i64 - EBADF; }
+    var events = 0u32;
+    var udata = 0u64;
+    if op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD {
+        if ev_ptr == 0u64 { return 0i64 - EFAULT; }
+        let is_x86 = arch_id_tag() == EM_X86_64;
+        let esz = if is_x86 { 12u64 } else { 16u64 };
+        let cpin = uaccess_copy_from_user(addr_of_mut(SYS_SOCKADDR_SCRATCH), ev_ptr, esz);
+        if cpin < 0i64 {
+            sys_wipe_sockaddr_scratch();
+            return cpin;
+        }
+        prove sizeof::<U64>() == 8usize;
+        // SAFETY:
+        // Validity/Bounds: SYS_SOCKADDR_SCRATCH is 16 bytes populated with struct epoll_event (12B packed on x86_64, 16B on generic).
+        // Alignment: Offset 0 is 4-byte aligned U32; 1-byte U8 reconstruction reads udata safely at offset 4 (x86_64) or 8 (generic).
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: Syscall thread context (epoll_ctl).
+        // Proof: sizeof::<U64>() == 8usize proved above.
+        events = unsafe { raw_read::<U32>(addr_of(SYS_SOCKADDR_SCRATCH)) };
+        let doff: U32 = if is_x86 { 4u32 } else { 8u32 };
+        var b = 0u32;
+        while b < 8u32 {
+            invariant b <= 8u32
+            decreases 8u32 - b
+            let off = doff + b;
+            if off >= 16u32 { break; }
+            prove off < 16u32;
+            // SAFETY:
+            // Validity/Bounds: doff <= 8 && b < 8 => off < 16 == SYS_SOCKADDR_SCRATCH.len.
+            // Alignment: 1-byte U8 load handles packed offset 4 on x86_64.
+            // Aliasing: Single-CPU syscall scratch buffer.
+            // Context: Syscall thread context (epoll_ctl).
+            // Proof: off < 16 proved above.
+            let byte_v = unsafe { raw_read::<U8>(addr_of(SYS_SOCKADDR_SCRATCH) + usize_from_u32(off)) };
+            udata = udata | (u64_from_u8(byte_v) << u64_from_u32(b * 8u32));
+            b = b + 1u32;
+        }
+        sys_wipe_sockaddr_scratch();
+    }
+    epoll_ctl_data(ep, op, tfd, events, udata, 0u32)
+}
+
+local fn sys_fd_raw_epoll_events(cur: U32, fd: U32) -> U32 {
+    returns(ev => ev <= 0xFFu32)
+    let kind = fd_obj_kind(cur, fd);
+    if kind == FD_KIND_NONE { return 0u32; }
+    let oid = fd_obj_id(cur, fd);
+    if kind == FD_KIND_PIPE_R || kind == FD_KIND_PIPE_W {
+        return pipe_poll_events(oid, kind == FD_KIND_PIPE_W);
+    }
+    if kind == FD_KIND_PTMX || kind == FD_KIND_PTS {
+        return drv_pty_poll_events(oid, kind == FD_KIND_PTMX);
+    }
+    if kind == FD_KIND_SOCKET {
+        let wid = sys_sock_wire_get(oid);
+        var m = 4u32; // EPOLLOUT
+        if wid >= 1u32 {
+            if net_wire_tcp_rx_avail(wid - 1u32) > 0u32 { m = m | 1u32; }
+        } else {
+            m = m | 1u32;
+        }
+        return m;
+    }
+    5u32 // EPOLLIN | EPOLLOUT
+}
+
+pub fn sys_handle_epoll_pwait(cur: U32, epfd_u64: U64, events_ptr: U64, maxev_u64: U64, timeout_u64: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 16i64)
+    let _ = timeout_u64;
+    if epfd_u64 > SYS_U32_MAX || maxev_u64 == 0u64 || maxev_u64 > 65536u64 { return 0i64 - EINVAL; }
+    if events_ptr == 0u64 { return 0i64 - EFAULT; }
+    let epfd = u32_from_u64_trunc(epfd_u64);
+    if fd_obj_kind(cur, epfd) != FD_KIND_EPOLL { return 0i64 - EBADF; }
+    let ep = fd_obj_id(cur, epfd);
+    let raw_max = if maxev_u64 > 16u64 { 16u32 } else { u32_from_u64_trunc(maxev_u64) };
+    let maxev = if raw_max > 16u32 { 16u32 } else { raw_max };
+    let is_x86 = arch_id_tag() == EM_X86_64;
+    let stride: U64 = if is_x86 { 12u64 } else { 16u64 };
+    let doff: U32 = if is_x86 { 4u32 } else { 8u32 };
+    var out_cnt = 0u32;
+    var s = 0u32;
+    while s < EPOLL_MAX_WATCHES && out_cnt < maxev {
+        invariant s <= EPOLL_MAX_WATCHES && out_cnt <= maxev && maxev <= 16u32
+        decreases EPOLL_MAX_WATCHES - s
+        let tfd_i64 = epoll_watch_get_fd(ep, s);
+        if tfd_i64 >= 0i64 && tfd_i64 < 64i64 {
+            let tfd = u32_from_u64_trunc(u64_from_i64_bits(tfd_i64));
+            let mask = epoll_watch_get_events(ep, s);
+            let raw = sys_fd_raw_epoll_events(cur, tfd);
+            let ready = cm_epoll_ready_events(raw, mask);
+            if ready != 0u32 {
+                let udata = epoll_watch_get_data(ep, s);
+                sys_wipe_sockaddr_scratch();
+                prove sizeof::<U32>() == 4usize;
+                // SAFETY:
+                // Validity/Bounds: SYS_SOCKADDR_SCRATCH is 16 bytes >= stride (12 or 16).
+                // Alignment: Offset 0 is 4-byte aligned U32.
+                // Aliasing: Single-CPU syscall scratch buffer.
+                // Context: Syscall thread context (epoll_pwait).
+                // Proof: sizeof::<U32>() == 4usize proved above.
+                unsafe { raw_write::<U32>(addr_of_mut(SYS_SOCKADDR_SCRATCH), ready); }
+                var b = 0u32;
+                while b < 8u32 {
+                    invariant b <= 8u32
+                    decreases 8u32 - b
+                    let off = doff + b;
+                    if off >= 16u32 { break; }
+                    prove off < 16u32;
+                    // SAFETY:
+                    // Validity/Bounds: doff <= 8 && b < 8 => off < 16 == SYS_SOCKADDR_SCRATCH.len.
+                    // Alignment: 1-byte U8 store handles packed offset 4 on x86_64.
+                    // Aliasing: Single-CPU syscall scratch buffer.
+                    // Context: Syscall thread context (epoll_pwait).
+                    // Proof: off < 16 proved above.
+                    unsafe { raw_write::<U8>(addr_of_mut(SYS_SOCKADDR_SCRATCH) + usize_from_u32(off), u8_from_u32_trunc(u32_from_u64_trunc((udata >> u64_from_u32(b * 8u32)) & 0xFFu64))); }
+                    b = b + 1u32;
+                }
+                let dst = events_ptr + u64_from_u32(out_cnt) * stride;
+                let cp = uaccess_copy_to_user(dst, addr_of(SYS_SOCKADDR_SCRATCH), stride);
+                sys_wipe_sockaddr_scratch();
+                if cp < 0i64 { return cp; }
+                out_cnt = out_cnt + 1u32;
+            }
+        }
+        s = s + 1u32;
+    }
+    let res = i64_from_u64_bits(u64_from_u32(out_cnt));
+    if res < 0i64 || res > 16i64 { return 0i64 - EIO; }
+    res
+}
+
+// Synchronous/advisory FD metadata ops (fsync, fdatasync, fchmod, ftruncate): validate live FD.
+pub fn sys_handle_fd_sync_or_meta(cur: U32, fd_u64: U64) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF)
+    if fd_u64 > 63u64 { return 0i64 - EBADF; }
+    let fd = u32_from_u64_trunc(fd_u64);
+    if fd_obj_kind(cur, fd) == FD_KIND_NONE { return 0i64 - EBADF; }
+    0i64
 }

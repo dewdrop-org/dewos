@@ -38,13 +38,13 @@ local const VPCI_MAX_DEVS: U32 = 32u32
 
 local const VBLK_MMIO_QSIZE: U32 = 16u32
 local const VBLK_PCI_RING_BYTES: U32 = 16384u32
-local const VBLK_POLL_MAX: U32 = 2000000u32
+local const VBLK_POLL_MAX: U32 = 50000000u32
 local const VBLK_CACHE_MAX_SECTORS: U32 = 128u32
 local const VBLK_CACHE_BYTES: U32 = 65536u32
 local const VBLK_STREAM_MAX_BYTES: U32 = 4096u32
-local const VBLK_EXT2_OPEN_MAX: U32 = 8u32
-local const VBLK_S_OPEN_STRIDE: U32 = 18u32
-local const VBLK_S_OPEN_WORDS: U32 = 144u32
+local const VBLK_EXT2_OPEN_MAX: U32 = 64u32
+local const VBLK_S_OPEN_STRIDE: U32 = 19u32
+local const VBLK_S_OPEN_WORDS: U32 = 1216u32
 local const VBLK_S_MAX_NAME: U32 = 60u32
 local const VBLK_S_MAX_DIRENT_STEPS: U32 = 256u32
 
@@ -100,7 +100,11 @@ static mut VBLK_S_INODES_PER_GRP: U32 = zeroed
 static mut VBLK_S_INODE_SIZE: U32 = zeroed
 static mut VBLK_S_FIRST_DATA_BLK: U32 = zeroed
 #align(8)
-static mut VBLK_S_OPEN_META: [U32; 144] = zeroed
+static mut VBLK_S_OPEN_META: [U32; 1216] = zeroed
+#align(64)
+static mut VBLK_WR_SEC_BUF: [U8; 512] = zeroed
+#align(64)
+static mut VBLK_WR_BLK_BUF: [U8; 4096] = zeroed
 
 local fn vblk_zero_mmio_rings() -> Unit {
     var i = 0u32;
@@ -680,7 +684,7 @@ pub fn drv_virtio_blk_read_sector(sector: U64, dst_buf: USize) -> I64 {
         invariant spins <= VBLK_POLL_MAX
         decreases VBLK_POLL_MAX - spins
         let cur_used = vblk_read_used_idx(transport, used_off);
-        if cur_used != last_used {
+        if cur_used == next_aidx {
             seen_used = cur_used;
             done = true;
             break;
@@ -979,7 +983,7 @@ pub fn drv_virtio_blk_write_sector(sector: U64, src_buf: USize) -> I64 {
         invariant spins <= VBLK_POLL_MAX
         decreases VBLK_POLL_MAX - spins
         let cur_used = vblk_read_used_idx(transport, used_off);
-        if cur_used != last_used {
+        if cur_used == next_aidx {
             seen_used = cur_used;
             done = true;
             break;
@@ -1638,15 +1642,145 @@ local fn vblk_s_scan_dir_block(dir_blk: U32, bs: U32, name_ptr: USize, name_len:
     0u32
 }
 
-// Look up `name` (1..60 bytes) in the streaming ext2 root directory (inode #2) across all 12
-// direct blocks, load its inode metadata (`i_size`, `i_block[0..14]`) into a free (or matching)
-// slot in `VBLK_S_OPEN_META`, and return `slot` (0..7) or negative Linux errno.
+// Scan one ext2 directory inode `dir_ino` (all 12 direct blocks) for a single component
+// `[comp_ptr, comp_ptr + comp_len)`. Returns matching non-zero inode on hit, or 0 on miss.
+local fn vblk_s_lookup_in_dir(dir_ino: U32, bs: U32, blocks_count: U32, comp_ptr: USize, comp_len: U32) -> U32 {
+    requires dir_ino >= 1u32 && bs >= 1024u32 && bs <= 4096u32 && comp_len >= 1u32 && comp_len <= VBLK_S_MAX_NAME
+    if comp_ptr == 0usize { return 0u32; }
+    let r_dir = vblk_s_load_inode_into_scratch(dir_ino);
+    if r_dir < 0i64 { return 0u32; }
+    let mode = u32_from_u16(vblk_scratch_le16(0u32));
+    if (mode & 0xF000u32) != 0x4000u32 { return 0u32; }
+    var bi = 0u32;
+    while bi < 12u32 {
+        invariant bi <= 12u32
+        decreases 12u32 - bi
+        let bnum = vblk_scratch_le32(40u32 + bi * 4u32);
+        prove bi < 12u32;
+        // SAFETY:
+        // Validity/Bounds: bi < 12 == VBLK_S_ROOT_BLKS.len.
+        // Alignment: VBLK_S_ROOT_BLKS is #align(8) [U32; 12]; bi * 4 is 4-byte aligned.
+        // Aliasing: Single-threaded kernel ext2 streaming open path.
+        // Context: Thread context saving directory i_block[0..11].
+        // Proof: Loop invariant bi < 12 proved immediately above.
+        unsafe { raw_write::<U32>(addr_of_mut(VBLK_S_ROOT_BLKS) + usize_from_u32(bi * 4u32), bnum); }
+        bi = bi + 1u32;
+    }
+    var found_ino = 0u32;
+    var db = 0u32;
+    while db < 12u32 && found_ino == 0u32 {
+        invariant db <= 12u32
+        decreases 12u32 - db
+        prove db < 12u32;
+        // SAFETY:
+        // Validity/Bounds: db < 12 == VBLK_S_ROOT_BLKS.len.
+        // Alignment: VBLK_S_ROOT_BLKS is #align(8) [U32; 12]; db * 4 is 4-byte aligned.
+        // Aliasing: Single-threaded kernel ext2 streaming open path.
+        // Context: Thread context reading directory block pointer.
+        // Proof: Loop invariant db < 12 proved immediately above.
+        let dir_blk = unsafe { raw_read::<U32>(addr_of(VBLK_S_ROOT_BLKS) + usize_from_u32(db * 4u32)) };
+        if dir_blk >= 1u32 && dir_blk < blocks_count {
+            let hit = vblk_s_scan_dir_block(dir_blk, bs, comp_ptr, comp_len);
+            if hit != 0u32 {
+                found_ino = hit;
+            }
+        }
+        db = db + 1u32;
+    }
+    found_ino
+}
+
+local fn vblk_s_skip_slashes(name_ptr: USize, name_len: U32, start: U32) -> U32 {
+    requires name_len <= 118u32 && start <= name_len
+    returns(p => p <= 118u32)
+    if name_ptr == 0usize { return name_len; }
+    var pos = start;
+    while pos < name_len && pos < 118u32 {
+        invariant pos <= name_len && pos <= 118u32 && name_len <= 118u32
+        decreases 118u32 - pos
+        prove pos < name_len;
+        // SAFETY:
+        // Validity/Bounds: Caller verified [name_ptr, name_ptr + name_len) is valid, name_ptr != 0, and pos < name_len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Immutable path input slice.
+        // Context: Thread context parsing ext2 path separator.
+        // Proof: Loop invariant pos < name_len proved above.
+        let ch = unsafe { raw_read::<U8>(name_ptr + usize_from_u32(pos)) };
+        if ch != 47u8 { break; }
+        pos = pos + 1u32;
+    }
+    if pos > 118u32 { return 118u32; }
+    pos
+}
+
+local fn vblk_s_scan_comp_end(name_ptr: USize, name_len: U32, start: U32) -> U32 {
+    requires name_len <= 118u32 && start <= name_len
+    returns(p => p <= 118u32)
+    if name_ptr == 0usize { return start; }
+    var pos = start;
+    while pos < name_len && pos < 118u32 {
+        invariant pos <= name_len && pos <= 118u32 && name_len <= 118u32
+        decreases 118u32 - pos
+        prove pos < name_len;
+        // SAFETY:
+        // Validity/Bounds: Caller verified [name_ptr, name_ptr + name_len) is valid, name_ptr != 0, and pos < name_len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Immutable path input slice.
+        // Context: Thread context scanning ext2 path component.
+        // Proof: Loop invariant pos < name_len proved above.
+        let ch = unsafe { raw_read::<U8>(name_ptr + usize_from_u32(pos)) };
+        if ch == 47u8 { break; }
+        pos = pos + 1u32;
+    }
+    if pos > 118u32 { return 118u32; }
+    pos
+}
+
+local fn vblk_s_walk_path(name_ptr: USize, name_len: U32, bs: U32, blocks_count: U32, inodes_count: U32) -> U32 {
+    requires name_len >= 1u32 && name_len <= 118u32 && bs >= 1024u32 && bs <= 4096u32
+    if name_ptr == 0usize || inodes_count < 2u32 { return 0u32; }
+    var cur_ino = 2u32;
+    var pos = 0u32;
+    var depth = 0u32;
+    var walked = false;
+    while pos < name_len && depth < 8u32 {
+        invariant pos <= name_len && name_len <= 118u32 && depth <= 8u32 && cur_ino >= 1u32 && cur_ino <= inodes_count && bs >= 1024u32 && bs <= 4096u32
+        decreases 8u32 - depth
+        let sp = vblk_s_skip_slashes(name_ptr, name_len, pos);
+        if sp >= name_len {
+            pos = name_len;
+            break;
+        }
+        let comp_start = sp;
+        let next_pos = vblk_s_scan_comp_end(name_ptr, name_len, comp_start);
+        if next_pos <= comp_start || next_pos > name_len { return 0u32; }
+        pos = next_pos;
+        let comp_len = pos - comp_start;
+        if comp_len < 1u32 || comp_len > VBLK_S_MAX_NAME || cur_ino < 1u32 || bs < 1024u32 || bs > 4096u32 {
+            return 0u32;
+        }
+        let next_ino = vblk_s_lookup_in_dir(cur_ino, bs, blocks_count, name_ptr + usize_from_u32(comp_start), comp_len);
+        if next_ino == 0u32 || next_ino > inodes_count {
+            return 0u32;
+        }
+        cur_ino = next_ino;
+        walked = true;
+        depth = depth + 1u32;
+    }
+    if !walked || pos < name_len { return 0u32; }
+    cur_ino
+}
+
+// Look up `name` (1..118 bytes, supporting up to 8 `/`-separated directory components)
+// starting from the streaming ext2 root directory (inode #2), load its inode metadata
+// (`i_size`, `i_block[0..14]`) into a free (or matching) slot in `VBLK_S_OPEN_META`,
+// and return `slot` (0..7) or negative Linux errno.
 pub fn drv_virtio_blk_ext2_stream_open(name_ptr: USize, name_len: U32) -> I64 {
-    returns(r => r >= -4095i64 && r < 8i64)
+    returns(r => r >= -4095i64 && r < 64i64)
     if !drv_virtio_blk_ext2_stream_is_ready() {
         return 0i64 - ENODEV;
     }
-    if name_ptr == 0usize || name_len == 0u32 || name_len > VBLK_S_MAX_NAME {
+    if name_ptr == 0usize || name_len == 0u32 || name_len > 118u32 {
         return 0i64 - EINVAL;
     }
     if u64_from_u32(name_len) > U64_MAX_VAL - u64_from_usize(name_ptr) {
@@ -1685,50 +1819,7 @@ pub fn drv_virtio_blk_ext2_stream_open(name_ptr: USize, name_len: U32) -> I64 {
         return 0i64 - EINVAL;
     }
 
-    // Load root directory inode #2 into VBLK_S_SCRATCH and save its 12 direct block pointers.
-    let r_root = vblk_s_load_inode_into_scratch(2u32);
-    if r_root < 0i64 {
-        if r_root < -4095i64 { return 0i64 - EIO; }
-        return r_root;
-    }
-    var bi = 0u32;
-    while bi < 12u32 {
-        invariant bi <= 12u32
-        decreases 12u32 - bi
-        let bnum = vblk_scratch_le32(40u32 + bi * 4u32);
-        prove bi < 12u32;
-        // SAFETY:
-        // Validity/Bounds: bi < 12 == VBLK_S_ROOT_BLKS.len.
-        // Alignment: VBLK_S_ROOT_BLKS is #align(8) [U32; 12]; bi * 4 is 4-byte aligned.
-        // Aliasing: Single-threaded kernel ext2 streaming open path.
-        // Context: Thread context saving root directory i_block[0..11].
-        // Proof: Loop invariant bi < 12 proved immediately above.
-        unsafe { raw_write::<U32>(addr_of_mut(VBLK_S_ROOT_BLKS) + usize_from_u32(bi * 4u32), bnum); }
-        bi = bi + 1u32;
-    }
-
-    var found_ino = 0u32;
-    var db = 0u32;
-    while db < 12u32 && found_ino == 0u32 {
-        invariant db <= 12u32
-        decreases 12u32 - db
-        prove db < 12u32;
-        // SAFETY:
-        // Validity/Bounds: db < 12 == VBLK_S_ROOT_BLKS.len.
-        // Alignment: VBLK_S_ROOT_BLKS is #align(8) [U32; 12]; db * 4 is 4-byte aligned.
-        // Aliasing: Single-threaded kernel ext2 streaming open path.
-        // Context: Thread context reading root directory block pointer.
-        // Proof: Loop invariant db < 12 proved immediately above.
-        let dir_blk = unsafe { raw_read::<U32>(addr_of(VBLK_S_ROOT_BLKS) + usize_from_u32(db * 4u32)) };
-        if dir_blk >= 1u32 && dir_blk < blocks_count {
-            let hit = vblk_s_scan_dir_block(dir_blk, bs, name_ptr, name_len);
-            if hit != 0u32 {
-                found_ino = hit;
-            }
-        }
-        db = db + 1u32;
-    }
-
+    let found_ino = vblk_s_walk_path(name_ptr, name_len, bs, blocks_count, inodes_count);
     if found_ino == 0u32 || found_ino > inodes_count {
         return 0i64 - ENOENT;
     }
@@ -1771,6 +1862,7 @@ pub fn drv_virtio_blk_ext2_stream_open(name_ptr: USize, name_len: U32) -> I64 {
     vblk_meta_write(chosen, 0u32, 1u32);
     vblk_meta_write(chosen, 1u32, found_ino);
     vblk_meta_write(chosen, 2u32, file_size);
+    vblk_meta_write(chosen, 18u32, vblk_scratch_le32(28u32));
     var pb = 0u32;
     while pb < 15u32 {
         invariant pb <= 15u32 && chosen < VBLK_EXT2_OPEN_MAX
@@ -1782,7 +1874,7 @@ pub fn drv_virtio_blk_ext2_stream_open(name_ptr: USize, name_len: U32) -> I64 {
 
     let res = i64_from_u64_bits(u64_from_u32(chosen));
     // Retained for K_CORE bounds export across bitcast.
-    if res < 0i64 || res >= 8i64 { return 0i64 - EIO; }
+    if res < 0i64 || res >= 64i64 { return 0i64 - EIO; }
     res
 }
 
@@ -2113,4 +2205,1156 @@ pub fn drv_virtio_blk_ext2_stream_close(slot: U32) -> Unit {
         vblk_meta_write(slot, f, 0u32);
         f = f + 1u32;
     }
+}
+
+// ============================================================================
+// Writable Multi-Block Streaming ext2 (Create / Write / List / Unlink / Rename / Mkdir)
+// ============================================================================
+
+local fn vblk_wr_blk_u8(off: U32) -> U8 {
+    returns(v => off < 4096u32 || v == 0u8)
+    if off >= 4096u32 { return 0u8; }
+    prove off < 4096u32;
+    // SAFETY:
+    // Validity/Bounds: off < 4096 == VBLK_WR_BLK_BUF.len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded ext2 write/dir block buffer.
+    // Context: Thread context.
+    // Proof: off < 4096 proved above.
+    unsafe { raw_read::<U8>(addr_of(VBLK_WR_BLK_BUF) + usize_from_u32(off)) }
+}
+
+local fn vblk_buf_put_le16(base: USize, off: U32, cap: U32, val: U16) -> Unit {
+    if base == 0usize || cap < 2u32 { return; }
+    let lim = cap - 2u32;
+    if off > lim { return; }
+    let v = u32_from_u16(val);
+    prove off <= lim && cap >= 2u32;
+    // SAFETY:
+    // Validity/Bounds: Caller passes static buffer of length `cap` and off + 2 <= cap.
+    // Alignment: 1-byte U8 stores reconstruct little-endian U16 with zero alignment assumptions.
+    // Aliasing: Single-threaded kernel ext2 write buffer mutation.
+    // Context: Thread context during ext2 metadata serialization.
+    // Proof: off <= cap - 2 proved above.
+    unsafe {
+        raw_write::<U8>(base + usize_from_u32(off), u8_from_u32_trunc(v & 0xFFu32));
+        raw_write::<U8>(base + usize_from_u32(off + 1u32), u8_from_u32_trunc((v >> 8u32) & 0xFFu32));
+    }
+}
+
+local fn vblk_buf_put_le32(base: USize, off: U32, cap: U32, val: U32) -> Unit {
+    if base == 0usize || cap < 4u32 { return; }
+    let lim = cap - 4u32;
+    if off > lim { return; }
+    prove off <= lim && cap >= 4u32;
+    // SAFETY:
+    // Validity/Bounds: Caller passes static buffer of length `cap` and off + 4 <= cap.
+    // Alignment: 1-byte U8 stores reconstruct little-endian U32 with zero alignment assumptions.
+    // Aliasing: Single-threaded kernel ext2 metadata serialization.
+    // Context: Thread context.
+    // Proof: off <= cap - 4 proved above.
+    unsafe {
+        raw_write::<U8>(base + usize_from_u32(off), u8_from_u32_trunc(val & 0xFFu32));
+        raw_write::<U8>(base + usize_from_u32(off + 1u32), u8_from_u32_trunc((val >> 8u32) & 0xFFu32));
+        raw_write::<U8>(base + usize_from_u32(off + 2u32), u8_from_u32_trunc((val >> 16u32) & 0xFFu32));
+        raw_write::<U8>(base + usize_from_u32(off + 3u32), u8_from_u32_trunc((val >> 24u32) & 0xFFu32));
+    }
+}
+
+local fn vblk_buf_get_le16(base: USize, off: U32, cap: U32) -> U16 {
+    if base == 0usize || cap < 2u32 { return 0u16; }
+    let lim = cap - 2u32;
+    if off > lim { return 0u16; }
+    prove off <= lim && cap >= 2u32;
+    // SAFETY:
+    // Validity/Bounds: Caller passes static buffer of length `cap` and off + 2 <= cap.
+    // Alignment: 1-byte U8 loads reconstruct little-endian U16.
+    // Aliasing: Single-threaded kernel ext2 metadata parse.
+    // Context: Thread context.
+    // Proof: off <= cap - 2 proved above.
+    let b0 = unsafe { raw_read::<U8>(base + usize_from_u32(off)) };
+    prove off <= lim && cap >= 2u32;
+    // SAFETY:
+    // Validity/Bounds: off + 1 < cap.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded kernel ext2 metadata parse.
+    // Context: Thread context.
+    // Proof: off <= cap - 2 proved above.
+    let b1 = unsafe { raw_read::<U8>(base + usize_from_u32(off + 1u32)) };
+    u16_from_u32_trunc(u32_from_u8(b0) | (u32_from_u8(b1) << 8u32))
+}
+
+local fn vblk_buf_get_le32(base: USize, off: U32, cap: U32) -> U32 {
+    if base == 0usize || cap < 4u32 { return 0u32; }
+    let lim = cap - 4u32;
+    if off > lim { return 0u32; }
+    prove off <= lim && cap >= 4u32;
+    // SAFETY:
+    // Validity/Bounds: Caller passes static buffer of length `cap` and off + 4 <= cap.
+    // Alignment: 1-byte U8 loads reconstruct little-endian U32 with zero alignment assumptions.
+    // Aliasing: Single-threaded kernel ext2 metadata parse.
+    // Context: Thread context.
+    // Proof: off <= cap - 4 proved above.
+    let b0 = unsafe { raw_read::<U8>(base + usize_from_u32(off)) };
+    prove off <= lim && cap >= 4u32;
+    // SAFETY:
+    // Validity/Bounds: off + 1 < cap.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded kernel ext2 metadata parse.
+    // Context: Thread context.
+    // Proof: off <= cap - 4 proved above.
+    let b1 = unsafe { raw_read::<U8>(base + usize_from_u32(off + 1u32)) };
+    prove off <= lim && cap >= 4u32;
+    // SAFETY:
+    // Validity/Bounds: off + 2 < cap.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded kernel ext2 metadata parse.
+    // Context: Thread context.
+    // Proof: off <= cap - 4 proved above.
+    let b2 = unsafe { raw_read::<U8>(base + usize_from_u32(off + 2u32)) };
+    prove off <= lim && cap >= 4u32;
+    // SAFETY:
+    // Validity/Bounds: off + 3 < cap.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded kernel ext2 metadata parse.
+    // Context: Thread context.
+    // Proof: off <= cap - 4 proved above.
+    let b3 = unsafe { raw_read::<U8>(base + usize_from_u32(off + 3u32)) };
+    u32_from_u8(b0) | (u32_from_u8(b1) << 8u32) | (u32_from_u8(b2) << 16u32) | (u32_from_u8(b3) << 24u32)
+}
+
+// Write `len` (<= 4096) bytes to `disk_byte_off` on the live VirtIO-Blk disk via 512 B sector RMW.
+pub fn drv_virtio_blk_write_bytes(disk_byte_off: U64, src_ptr: USize, len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 4096i64)
+    if !drv_virtio_blk_is_ready() { return 0i64 - ENODEV; }
+    if src_ptr == 0usize || len > VBLK_STREAM_MAX_BYTES { return 0i64 - EINVAL; }
+    if u64_from_u32(len) > U64_MAX_VAL - u64_from_usize(src_ptr) { return 0i64 - EINVAL; }
+    let cap = drv_virtio_blk_capacity_sectors();
+    if cap == 0u64 { return 0i64 - EINVAL; }
+    let max_secs = U64_MAX_VAL >> 9u64;
+    let eff_cap = if cap > max_secs { max_secs } else { cap };
+    let cap_bytes = eff_cap << 9u64;
+    if disk_byte_off > cap_bytes || u64_from_u32(len) > cap_bytes - disk_byte_off {
+        return 0i64 - EINVAL;
+    }
+    if len == 0u32 { return 0i64; }
+    var written = 0u32;
+    while written < len {
+        invariant written <= len && len <= VBLK_STREAM_MAX_BYTES
+        decreases len - written
+        let cur_off = disk_byte_off + u64_from_u32(written);
+        let sec = cur_off >> 9u64;
+        let off_in_sec = u32_from_u64_trunc(cur_off & 511u64);
+        if sec >= cap || off_in_sec >= 512u32 { return 0i64 - EIO; }
+        let rem_req = len - written;
+        let rem_sec = 512u32 - off_in_sec;
+        let chunk = if rem_req < rem_sec { rem_req } else { rem_sec };
+        if chunk == 0u32 || chunk > rem_req || chunk > rem_sec { return 0i64 - EIO; }
+        let wr_end = written + chunk;
+        let sec_end = off_in_sec + chunk;
+        if wr_end > len || sec_end > 512u32 { return 0i64 - EIO; }
+        if off_in_sec != 0u32 || chunk != 512u32 {
+            let rr = drv_virtio_blk_read_sector(sec, addr_of_mut(VBLK_WR_SEC_BUF));
+            if rr != 512i64 {
+                if rr < 0i64 { return rr; }
+                return 0i64 - EIO;
+            }
+        }
+        var k = 0u32;
+        while k < chunk {
+            invariant k <= chunk && wr_end <= len && sec_end <= 512u32
+            decreases chunk - k
+            let s_off = written + k;
+            let d_off = off_in_sec + k;
+            if s_off >= len || d_off >= 512u32 { return 0i64 - EIO; }
+            prove s_off < len && d_off < 512u32;
+            // SAFETY:
+            // Validity/Bounds: Caller supplied readable [src_ptr, src_ptr + len) and s_off < len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Single-threaded kernel block write path.
+            // Context: Thread context.
+            // Proof: s_off < len proved above.
+            let b = unsafe { raw_read::<U8>(src_ptr + usize_from_u32(s_off)) };
+            // SAFETY:
+            // Validity/Bounds: d_off < 512 == VBLK_WR_SEC_BUF.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Single-threaded kernel block write path.
+            // Context: Thread context.
+            // Proof: d_off < 512 proved above.
+            unsafe { raw_write::<U8>(addr_of_mut(VBLK_WR_SEC_BUF) + usize_from_u32(d_off), b); }
+            k = k + 1u32;
+        }
+        let wr = drv_virtio_blk_write_sector(sec, addr_of(VBLK_WR_SEC_BUF));
+        if wr != 512i64 {
+            if wr < 0i64 { return wr; }
+            return 0i64 - EIO;
+        }
+        written = written + chunk;
+    }
+    let res = i64_from_u64_bits(u64_from_u32(written));
+    if res < 0i64 || res > 4096i64 { return 0i64 - EIO; }
+    res
+}
+
+local fn vblk_s_zero_wr_blk(bs: U32) -> Unit {
+    requires bs <= 4096u32
+    var i = 0u32;
+    while i < bs {
+        invariant i <= bs && bs <= 4096u32
+        decreases bs - i
+        prove i < 4096u32;
+        // SAFETY:
+        // Validity/Bounds: i < bs <= 4096 == VBLK_WR_BLK_BUF.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded ext2 block scratch buffer.
+        // Context: Thread context.
+        // Proof: i < 4096 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(VBLK_WR_BLK_BUF) + usize_from_u32(i), 0u8); }
+        i = i + 1u32;
+    }
+}
+
+local fn vblk_s_snap_u32(ptr: USize) -> U32 {
+    let irq = arch_irq_save();
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes address of live static U32 geometry scalar in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-safe geometry scalar snapshot.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let v = unsafe { raw_read::<U32>(ptr) };
+    arch_irq_restore(irq);
+    v
+}
+
+local fn vblk_s_inode_disk_off(ino: U32) -> I64 {
+    returns(r => r >= -4095i64)
+    let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+    let inodes_count = vblk_s_snap_u32(addr_of(VBLK_S_INODES_COUNT));
+    let blocks_count = vblk_s_snap_u32(addr_of(VBLK_S_BLOCKS_COUNT));
+    let inodes_per_grp = vblk_s_snap_u32(addr_of(VBLK_S_INODES_PER_GRP));
+    let inode_size = vblk_s_snap_u32(addr_of(VBLK_S_INODE_SIZE));
+    let first_data = vblk_s_snap_u32(addr_of(VBLK_S_FIRST_DATA_BLK));
+    if (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) || ino == 0u32 || ino > inodes_count || inodes_per_grp == 0u32 || inode_size < 128u32 || inode_size > bs || first_data > 1u32 {
+        return 0i64 - EINVAL;
+    }
+    let grp = cm_ext2_inode_group(ino, inodes_count, inodes_per_grp);
+    let local_idx = cm_ext2_inode_local_index(ino, inodes_count, inodes_per_grp);
+    let bgdt_off = u64_from_u32(first_data + 1u32) * u64_from_u32(bs);
+    let bgd_off = bgdt_off + u64_from_u32(grp) * 32u64;
+    if drv_virtio_blk_read_bytes(bgd_off, addr_of_mut(VBLK_S_SCRATCH), 32u32) != 32i64 {
+        return 0i64 - EIO;
+    }
+    let inode_table_blk = vblk_scratch_le32(8u32);
+    if inode_table_blk == 0u32 || inode_table_blk >= blocks_count {
+        return 0i64 - EIO;
+    }
+    let off = u64_from_u32(inode_table_blk) * u64_from_u32(bs) + u64_from_u32(local_idx) * u64_from_u32(inode_size);
+    let r = i64_from_u64_bits(off);
+    if r <= 0i64 { return 0i64 - EIO; }
+    r
+}
+
+local fn vblk_s_scan_blk_bitmap_grp(grp: U32, bs: U32, blocks_count: U32, blocks_per_grp: U32, first_data: U32) -> U32 {
+    requires bs >= 1024u32 && bs <= 4096u32 && blocks_per_grp > 0u32 && first_data <= 1u32
+    let grp_start = u64_from_u32(first_data) + u64_from_u32(grp) * u64_from_u32(blocks_per_grp);
+    if grp_start >= u64_from_u32(blocks_count) { return 0u32; }
+    let bgdt_off = u64_from_u32(first_data + 1u32) * u64_from_u32(bs);
+    let bgd_off = bgdt_off + u64_from_u32(grp) * 32u64;
+    if drv_virtio_blk_read_bytes(bgd_off, addr_of_mut(VBLK_S_SCRATCH), 32u32) != 32i64 { return 0u32; }
+    let bmap_blk = vblk_scratch_le32(0u32);
+    let free_cnt = u32_from_u16(vblk_scratch_le16(12u32));
+    if free_cnt == 0u32 || bmap_blk == 0u32 || bmap_blk >= blocks_count { return 0u32; }
+    let bmap_off = u64_from_u32(bmap_blk) * u64_from_u32(bs);
+    if drv_virtio_blk_read_bytes(bmap_off, addr_of_mut(VBLK_WR_BLK_BUF), bs) != i64_from_u64_bits(u64_from_u32(bs)) {
+        return 0u32;
+    }
+    let max_bits_grp = blocks_count - u32_from_u64_trunc(grp_start);
+    let lim_bits = if max_bits_grp < blocks_per_grp { max_bits_grp } else { blocks_per_grp };
+    let max_bytes = (lim_bits + 7u32) >> 3u32;
+    let scan_bytes = if max_bytes > bs { bs } else { max_bytes };
+    var bi = 0u32;
+    while bi < scan_bytes {
+        invariant bi <= scan_bytes && scan_bytes <= bs && bs <= 4096u32
+        decreases scan_bytes - bi
+        prove bi < 4096u32;
+        // SAFETY:
+        // Validity/Bounds: bi < bs <= 4096 == VBLK_WR_BLK_BUF.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded ext2 block allocator.
+        // Context: Thread context.
+        // Proof: bi < 4096 proved above.
+        let byte_val = unsafe { raw_read::<U8>(addr_of(VBLK_WR_BLK_BUF) + usize_from_u32(bi)) };
+        if byte_val != 0xFFu8 {
+            var bit = 0u32;
+            while bit < 8u32 {
+                invariant bit <= 8u32 && bi < 4096u32
+                decreases 8u32 - bit
+                let mask = u8_from_u32_trunc(1u32 << bit);
+                let rel_blk = bi * 8u32 + bit;
+                if (byte_val & mask) == 0u8 && rel_blk < lim_bits {
+                    let new_blk = u32_from_u64_trunc(grp_start) + rel_blk;
+                    if new_blk >= 1u32 && new_blk < blocks_count {
+                        let upd = byte_val | mask;
+                        prove bi < 4096u32;
+                        // SAFETY:
+                        // Validity/Bounds: bi < 4096 == VBLK_WR_BLK_BUF.len.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Single-threaded ext2 block allocator.
+                        // Context: Thread context.
+                        // Proof: bi < 4096 proved above.
+                        unsafe { raw_write::<U8>(addr_of_mut(VBLK_WR_BLK_BUF) + usize_from_u32(bi), upd); }
+                        if drv_virtio_blk_write_bytes(bmap_off + u64_from_u32(bi), addr_of(VBLK_WR_BLK_BUF) + usize_from_u32(bi), 1u32) != 1i64 {
+                            return 0u32;
+                        }
+                        vblk_buf_put_le16(addr_of_mut(VBLK_S_SCRATCH), 12u32, 256u32, u16_from_u32_trunc(free_cnt - 1u32));
+                        let _ = drv_virtio_blk_write_bytes(bgd_off, addr_of(VBLK_S_SCRATCH), 32u32);
+                        if drv_virtio_blk_read_bytes(1024u64, addr_of_mut(VBLK_S_SCRATCH), 64u32) == 64i64 {
+                            let sb_fb = vblk_scratch_le32(12u32);
+                            if sb_fb > 0u32 {
+                                vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 12u32, 256u32, sb_fb - 1u32);
+                                let _ = drv_virtio_blk_write_bytes(1024u64, addr_of(VBLK_S_SCRATCH), 64u32);
+                            }
+                        }
+                        vblk_s_zero_wr_blk(bs);
+                        let _ = drv_virtio_blk_write_bytes(u64_from_u32(new_blk) * u64_from_u32(bs), addr_of(VBLK_WR_BLK_BUF), bs);
+                        return new_blk;
+                    }
+                }
+                bit = bit + 1u32;
+            }
+        }
+        bi = bi + 1u32;
+    }
+    0u32
+}
+
+local fn vblk_s_alloc_block() -> U32 {
+    let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+    let blocks_count = vblk_s_snap_u32(addr_of(VBLK_S_BLOCKS_COUNT));
+    let blocks_per_grp = vblk_s_snap_u32(addr_of(VBLK_S_BLOCKS_PER_GRP));
+    let first_data = vblk_s_snap_u32(addr_of(VBLK_S_FIRST_DATA_BLK));
+    if (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) || bs < 1024u32 || bs > 4096u32 || blocks_per_grp == 0u32 || first_data > 1u32 {
+        return 0u32;
+    }
+    var grp = 0u32;
+    while grp < 16u32 {
+        invariant grp <= 16u32 && bs >= 1024u32 && bs <= 4096u32
+        decreases 16u32 - grp
+        let b = vblk_s_scan_blk_bitmap_grp(grp, bs, blocks_count, blocks_per_grp, first_data);
+        if b != 0u32 { return b; }
+        grp = grp + 1u32;
+    }
+    0u32
+}
+
+local fn vblk_s_free_block(pblk: U32) -> Unit {
+    let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+    let blocks_count = vblk_s_snap_u32(addr_of(VBLK_S_BLOCKS_COUNT));
+    let blocks_per_grp = vblk_s_snap_u32(addr_of(VBLK_S_BLOCKS_PER_GRP));
+    let first_data = vblk_s_snap_u32(addr_of(VBLK_S_FIRST_DATA_BLK));
+    if (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) || pblk < first_data || pblk >= blocks_count || blocks_per_grp == 0u32 || first_data > 1u32 {
+        return;
+    }
+    let rel = pblk - first_data;
+    var grp = 0u32;
+    var rem = rel;
+    while grp < 16u32 && rem >= blocks_per_grp {
+        invariant grp <= 16u32
+        decreases 16u32 - grp
+        rem = rem - blocks_per_grp;
+        grp = grp + 1u32;
+    }
+    if rem >= blocks_per_grp { return; }
+    let bgdt_off = u64_from_u32(first_data + 1u32) * u64_from_u32(bs);
+    let bgd_off = bgdt_off + u64_from_u32(grp) * 32u64;
+    if drv_virtio_blk_read_bytes(bgd_off, addr_of_mut(VBLK_S_SCRATCH), 32u32) != 32i64 { return; }
+    let bmap_blk = vblk_scratch_le32(0u32);
+    let free_cnt = u32_from_u16(vblk_scratch_le16(12u32));
+    if bmap_blk == 0u32 || bmap_blk >= blocks_count { return; }
+    let byte_i = rem >> 3u32;
+    let bit_i = rem & 7u32;
+    if byte_i >= bs { return; }
+    let bmap_byte_off = u64_from_u32(bmap_blk) * u64_from_u32(bs) + u64_from_u32(byte_i);
+    if drv_virtio_blk_read_bytes(bmap_byte_off, addr_of_mut(VBLK_WR_BLK_BUF), 1u32) != 1i64 { return; }
+    prove 0u32 < 4096u32;
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 4096 == VBLK_WR_BLK_BUF.len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded ext2 block free.
+    // Context: Thread context.
+    // Proof: 0 < 4096 proved above.
+    let cur_b = unsafe { raw_read::<U8>(addr_of(VBLK_WR_BLK_BUF)) };
+    let mask = u8_from_u32_trunc(1u32 << bit_i);
+    if (cur_b & mask) == 0u8 { return; }
+    let upd = cur_b & (0xFFu8 ^ mask);
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 4096 == VBLK_WR_BLK_BUF.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded ext2 block free.
+    // Context: Thread context.
+    // Proof: 0 < 4096 proved above.
+    unsafe { raw_write::<U8>(addr_of_mut(VBLK_WR_BLK_BUF), upd); }
+    let _ = drv_virtio_blk_write_bytes(bmap_byte_off, addr_of(VBLK_WR_BLK_BUF), 1u32);
+    vblk_buf_put_le16(addr_of_mut(VBLK_S_SCRATCH), 12u32, 256u32, u16_from_u32_trunc(free_cnt + 1u32));
+    let _ = drv_virtio_blk_write_bytes(bgd_off, addr_of(VBLK_S_SCRATCH), 32u32);
+    if drv_virtio_blk_read_bytes(1024u64, addr_of_mut(VBLK_S_SCRATCH), 64u32) == 64i64 {
+        let sb_fb = vblk_scratch_le32(12u32);
+        vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 12u32, 256u32, sb_fb + 1u32);
+        let _ = drv_virtio_blk_write_bytes(1024u64, addr_of(VBLK_S_SCRATCH), 64u32);
+    }
+}
+
+local fn vblk_s_scan_ino_bitmap_grp(grp: U32, bs: U32, inodes_count: U32, blocks_count: U32, inodes_per_grp: U32, first_data: U32) -> U32 {
+    requires bs >= 1024u32 && bs <= 4096u32 && inodes_per_grp > 0u32 && first_data <= 1u32
+    let grp_ino_base = u64_from_u32(grp) * u64_from_u32(inodes_per_grp);
+    if grp_ino_base >= u64_from_u32(inodes_count) { return 0u32; }
+    let bgdt_off = u64_from_u32(first_data + 1u32) * u64_from_u32(bs);
+    let bgd_off = bgdt_off + u64_from_u32(grp) * 32u64;
+    if drv_virtio_blk_read_bytes(bgd_off, addr_of_mut(VBLK_S_SCRATCH), 32u32) != 32i64 { return 0u32; }
+    let imap_blk = vblk_scratch_le32(4u32);
+    let free_cnt = u32_from_u16(vblk_scratch_le16(14u32));
+    if free_cnt == 0u32 || imap_blk == 0u32 || imap_blk >= blocks_count { return 0u32; }
+    let imap_off = u64_from_u32(imap_blk) * u64_from_u32(bs);
+    if drv_virtio_blk_read_bytes(imap_off, addr_of_mut(VBLK_WR_BLK_BUF), bs) != i64_from_u64_bits(u64_from_u32(bs)) {
+        return 0u32;
+    }
+    let max_bytes = (inodes_per_grp + 7u32) >> 3u32;
+    let scan_bytes = if max_bytes > bs { bs } else { max_bytes };
+    var bi = 0u32;
+    while bi < scan_bytes {
+        invariant bi <= scan_bytes && scan_bytes <= bs && bs <= 4096u32
+        decreases scan_bytes - bi
+        prove bi < 4096u32;
+        // SAFETY:
+        // Validity/Bounds: bi < bs <= 4096 == VBLK_WR_BLK_BUF.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded ext2 inode allocator.
+        // Context: Thread context.
+        // Proof: bi < 4096 proved above.
+        let byte_val = unsafe { raw_read::<U8>(addr_of(VBLK_WR_BLK_BUF) + usize_from_u32(bi)) };
+        if byte_val != 0xFFu8 {
+            var bit = 0u32;
+            while bit < 8u32 {
+                invariant bit <= 8u32 && bi < 4096u32
+                decreases 8u32 - bit
+                let mask = u8_from_u32_trunc(1u32 << bit);
+                let rel = bi * 8u32 + bit;
+                let cand_ino = u32_from_u64_trunc(grp_ino_base) + rel + 1u32;
+                if (byte_val & mask) == 0u8 && rel < inodes_per_grp && cand_ino >= 11u32 && cand_ino <= inodes_count {
+                    let upd = byte_val | mask;
+                    prove bi < 4096u32;
+                    // SAFETY:
+                    // Validity/Bounds: bi < 4096 == VBLK_WR_BLK_BUF.len.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Single-threaded ext2 inode allocator.
+                    // Context: Thread context.
+                    // Proof: bi < 4096 proved above.
+                    unsafe { raw_write::<U8>(addr_of_mut(VBLK_WR_BLK_BUF) + usize_from_u32(bi), upd); }
+                    if drv_virtio_blk_write_bytes(imap_off + u64_from_u32(bi), addr_of(VBLK_WR_BLK_BUF) + usize_from_u32(bi), 1u32) != 1i64 {
+                        return 0u32;
+                    }
+                    vblk_buf_put_le16(addr_of_mut(VBLK_S_SCRATCH), 14u32, 256u32, u16_from_u32_trunc(free_cnt - 1u32));
+                    let _ = drv_virtio_blk_write_bytes(bgd_off, addr_of(VBLK_S_SCRATCH), 32u32);
+                    if drv_virtio_blk_read_bytes(1024u64, addr_of_mut(VBLK_S_SCRATCH), 64u32) == 64i64 {
+                        let sb_fi = vblk_scratch_le32(16u32);
+                        if sb_fi > 0u32 {
+                            vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 16u32, 256u32, sb_fi - 1u32);
+                            let _ = drv_virtio_blk_write_bytes(1024u64, addr_of(VBLK_S_SCRATCH), 64u32);
+                        }
+                    }
+                    return cand_ino;
+                }
+                bit = bit + 1u32;
+            }
+        }
+        bi = bi + 1u32;
+    }
+    0u32
+}
+
+local fn vblk_s_alloc_inode() -> U32 {
+    let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+    let inodes_count = vblk_s_snap_u32(addr_of(VBLK_S_INODES_COUNT));
+    let blocks_count = vblk_s_snap_u32(addr_of(VBLK_S_BLOCKS_COUNT));
+    let inodes_per_grp = vblk_s_snap_u32(addr_of(VBLK_S_INODES_PER_GRP));
+    let first_data = vblk_s_snap_u32(addr_of(VBLK_S_FIRST_DATA_BLK));
+    if (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) || bs < 1024u32 || bs > 4096u32 || inodes_per_grp == 0u32 || first_data > 1u32 {
+        return 0u32;
+    }
+    var grp = 0u32;
+    while grp < 16u32 {
+        invariant grp <= 16u32 && bs >= 1024u32 && bs <= 4096u32
+        decreases 16u32 - grp
+        let ino = vblk_s_scan_ino_bitmap_grp(grp, bs, inodes_count, blocks_count, inodes_per_grp, first_data);
+        if ino != 0u32 { return ino; }
+        grp = grp + 1u32;
+    }
+    0u32
+}
+
+local fn vblk_s_free_inode(ino: U32) -> Unit {
+    let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+    let inodes_count = vblk_s_snap_u32(addr_of(VBLK_S_INODES_COUNT));
+    let blocks_count = vblk_s_snap_u32(addr_of(VBLK_S_BLOCKS_COUNT));
+    let inodes_per_grp = vblk_s_snap_u32(addr_of(VBLK_S_INODES_PER_GRP));
+    let first_data = vblk_s_snap_u32(addr_of(VBLK_S_FIRST_DATA_BLK));
+    if (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) || ino < 11u32 || ino > inodes_count || inodes_per_grp == 0u32 || first_data > 1u32 {
+        return;
+    }
+    let grp = cm_ext2_inode_group(ino, inodes_count, inodes_per_grp);
+    let local_idx = cm_ext2_inode_local_index(ino, inodes_count, inodes_per_grp);
+    let bgdt_off = u64_from_u32(first_data + 1u32) * u64_from_u32(bs);
+    let bgd_off = bgdt_off + u64_from_u32(grp) * 32u64;
+    if drv_virtio_blk_read_bytes(bgd_off, addr_of_mut(VBLK_S_SCRATCH), 32u32) != 32i64 { return; }
+    let imap_blk = vblk_scratch_le32(4u32);
+    let free_cnt = u32_from_u16(vblk_scratch_le16(14u32));
+    if imap_blk == 0u32 || imap_blk >= blocks_count { return; }
+    let byte_i = local_idx >> 3u32;
+    let bit_i = local_idx & 7u32;
+    if byte_i >= bs { return; }
+    let imap_byte_off = u64_from_u32(imap_blk) * u64_from_u32(bs) + u64_from_u32(byte_i);
+    if drv_virtio_blk_read_bytes(imap_byte_off, addr_of_mut(VBLK_WR_BLK_BUF), 1u32) != 1i64 { return; }
+    prove 0u32 < 4096u32;
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 4096 == VBLK_WR_BLK_BUF.len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded ext2 inode free.
+    // Context: Thread context.
+    // Proof: 0 < 4096 proved above.
+    let cur_b = unsafe { raw_read::<U8>(addr_of(VBLK_WR_BLK_BUF)) };
+    let mask = u8_from_u32_trunc(1u32 << bit_i);
+    if (cur_b & mask) == 0u8 { return; }
+    let upd = cur_b & (0xFFu8 ^ mask);
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 4096 == VBLK_WR_BLK_BUF.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded ext2 inode free.
+    // Context: Thread context.
+    // Proof: 0 < 4096 proved above.
+    unsafe { raw_write::<U8>(addr_of_mut(VBLK_WR_BLK_BUF), upd); }
+    let _ = drv_virtio_blk_write_bytes(imap_byte_off, addr_of(VBLK_WR_BLK_BUF), 1u32);
+    vblk_buf_put_le16(addr_of_mut(VBLK_S_SCRATCH), 14u32, 256u32, u16_from_u32_trunc(free_cnt + 1u32));
+    let _ = drv_virtio_blk_write_bytes(bgd_off, addr_of(VBLK_S_SCRATCH), 32u32);
+    if drv_virtio_blk_read_bytes(1024u64, addr_of_mut(VBLK_S_SCRATCH), 64u32) == 64i64 {
+        let sb_fi = vblk_scratch_le32(16u32);
+        vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 16u32, 256u32, sb_fi + 1u32);
+        let _ = drv_virtio_blk_write_bytes(1024u64, addr_of(VBLK_S_SCRATCH), 64u32);
+    }
+}
+
+local fn vblk_s_sync_slot_inode(slot: U32) -> I64 {
+    requires slot < VBLK_EXT2_OPEN_MAX
+    returns(r => r >= -4095i64 && r <= 0i64)
+    let ino = vblk_meta_read(slot, 1u32);
+    let ioff_i64 = vblk_s_inode_disk_off(ino);
+    if ioff_i64 < 0i64 { return ioff_i64; }
+    let ioff = u64_from_i64_bits(ioff_i64);
+    if drv_virtio_blk_read_bytes(ioff, addr_of_mut(VBLK_S_SCRATCH), 128u32) != 128i64 {
+        return 0i64 - EIO;
+    }
+    vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 4u32, 256u32, vblk_meta_read(slot, 2u32));
+    vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 28u32, 256u32, vblk_meta_read(slot, 18u32));
+    var pb = 0u32;
+    while pb < 15u32 {
+        invariant pb <= 15u32 && slot < VBLK_EXT2_OPEN_MAX
+        decreases 15u32 - pb
+        vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 40u32 + pb * 4u32, 256u32, vblk_meta_read(slot, 3u32 + pb));
+        pb = pb + 1u32;
+    }
+    if drv_virtio_blk_write_bytes(ioff, addr_of(VBLK_S_SCRATCH), 128u32) != 128i64 {
+        return 0i64 - EIO;
+    }
+    0i64
+}
+
+local fn vblk_s_root_dir_blk0() -> U32 {
+    if vblk_s_load_inode_into_scratch(2u32) < 0i64 { return 0u32; }
+    let b0 = vblk_scratch_le32(40u32);
+    let blocks_count = vblk_s_snap_u32(addr_of(VBLK_S_BLOCKS_COUNT));
+    if b0 >= 1u32 && b0 < blocks_count {
+        prove b0 >= 1u32 && b0 < blocks_count;
+        return b0;
+    }
+    0u32
+}
+
+local fn vblk_s_insert_root_dirent(ino: U32, ftype: U8, name_ptr: USize, name_len: U32) -> I64 {
+    requires name_len >= 1u32 && name_len <= VBLK_S_MAX_NAME
+    returns(r => r >= -4095i64 && r <= 0i64)
+    let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+    if (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) || bs < 1024u32 || bs > 4096u32 { return 0i64 - EINVAL; }
+    let dir_blk = vblk_s_root_dir_blk0();
+    if dir_blk == 0u32 { return 0i64 - EIO; }
+    let dir_off = u64_from_u32(dir_blk) * u64_from_u32(bs);
+    if drv_virtio_blk_read_bytes(dir_off, addr_of_mut(VBLK_WR_BLK_BUF), bs) != i64_from_u64_bits(u64_from_u32(bs)) {
+        return 0i64 - EIO;
+    }
+    let need = ((8u32 + name_len + 3u32) >> 2u32) << 2u32;
+    var pos = 0u32;
+    var steps = 0u32;
+    var inserted = false;
+    while steps < VBLK_S_MAX_DIRENT_STEPS && pos < bs {
+        invariant steps <= VBLK_S_MAX_DIRENT_STEPS && pos <= bs && bs <= 4096u32
+        decreases VBLK_S_MAX_DIRENT_STEPS - steps
+        let rem = bs - pos;
+        if rem < 8u32 { break; }
+        let d_ino = vblk_buf_get_le32(addr_of(VBLK_WR_BLK_BUF), pos, 4096u32);
+        let rec_len = u32_from_u16(vblk_buf_get_le16(addr_of(VBLK_WR_BLK_BUF), pos + 4u32, 4096u32));
+        if rec_len < 8u32 || rec_len > rem { break; }
+        let d_nlen = u32_from_u8(vblk_wr_blk_u8(pos + 6u32));
+        let used = if d_ino == 0u32 { 0u32 } else { ((8u32 + d_nlen + 3u32) >> 2u32) << 2u32 };
+        if rec_len >= used && (rec_len - used) >= need {
+            let new_pos = pos + used;
+            let new_rec = rec_len - used;
+            if d_ino != 0u32 {
+                vblk_buf_put_le16(addr_of_mut(VBLK_WR_BLK_BUF), pos + 4u32, 4096u32, u16_from_u32_trunc(used));
+            }
+            if new_pos <= 4096u32 - 8u32 - name_len && new_pos + 8u32 + name_len <= bs {
+                vblk_buf_put_le32(addr_of_mut(VBLK_WR_BLK_BUF), new_pos, 4096u32, ino);
+                vblk_buf_put_le16(addr_of_mut(VBLK_WR_BLK_BUF), new_pos + 4u32, 4096u32, u16_from_u32_trunc(new_rec));
+                prove new_pos + 7u32 < 4096u32;
+                // SAFETY:
+                // Validity/Bounds: new_pos + 6 and new_pos + 7 < 4096 == VBLK_WR_BLK_BUF.len.
+                // Alignment: 1-byte U8 stores.
+                // Aliasing: Single-threaded ext2 dirent insert.
+                // Context: Thread context.
+                // Proof: new_pos + 7 < 4096 proved above.
+                unsafe {
+                    raw_write::<U8>(addr_of_mut(VBLK_WR_BLK_BUF) + usize_from_u32(new_pos + 6u32), u8_from_u32_trunc(name_len));
+                    raw_write::<U8>(addr_of_mut(VBLK_WR_BLK_BUF) + usize_from_u32(new_pos + 7u32), ftype);
+                }
+                var k = 0u32;
+                while k < name_len {
+                    invariant k <= name_len && name_len <= VBLK_S_MAX_NAME
+                    decreases name_len - k
+                    let d_off = new_pos + 8u32 + k;
+                    if d_off >= 4096u32 { break; }
+                    prove k < name_len && d_off < 4096u32;
+                    // SAFETY:
+                    // Validity/Bounds: k < name_len in caller slice; d_off < 4096 == VBLK_WR_BLK_BUF.len.
+                    // Alignment: 1-byte U8 copy.
+                    // Aliasing: Single-threaded ext2 dirent insert.
+                    // Context: Thread context.
+                    // Proof: k < name_len and d_off < 4096 proved above.
+                    unsafe {
+                        let ch = raw_read::<U8>(name_ptr + usize_from_u32(k));
+                        raw_write::<U8>(addr_of_mut(VBLK_WR_BLK_BUF) + usize_from_u32(d_off), ch);
+                    }
+                    k = k + 1u32;
+                }
+                inserted = true;
+                break;
+            }
+        }
+        pos = pos + rec_len;
+        steps = steps + 1u32;
+    }
+    if !inserted { return 0i64 - ENOSPC; }
+    if drv_virtio_blk_write_bytes(dir_off, addr_of(VBLK_WR_BLK_BUF), bs) != i64_from_u64_bits(u64_from_u32(bs)) {
+        return 0i64 - EIO;
+    }
+    0i64
+}
+
+local fn vblk_s_remove_root_dirent(name_ptr: USize, name_len: U32) -> I64 {
+    requires name_len >= 1u32 && name_len <= VBLK_S_MAX_NAME
+    returns(r => r >= -4095i64)
+    let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+    if (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) || bs < 1024u32 || bs > 4096u32 { return 0i64 - EINVAL; }
+    let dir_blk = vblk_s_root_dir_blk0();
+    if dir_blk == 0u32 { return 0i64 - EIO; }
+    let dir_off = u64_from_u32(dir_blk) * u64_from_u32(bs);
+    if drv_virtio_blk_read_bytes(dir_off, addr_of_mut(VBLK_WR_BLK_BUF), bs) != i64_from_u64_bits(u64_from_u32(bs)) {
+        return 0i64 - EIO;
+    }
+    var pos = 0u32;
+    var prev_pos = 0xFFFF_FFFFu32;
+    var prev_rec = 0u32;
+    var steps = 0u32;
+    var found_ino = 0u32;
+    while steps < VBLK_S_MAX_DIRENT_STEPS && pos < bs {
+        invariant steps <= VBLK_S_MAX_DIRENT_STEPS && pos <= bs && bs <= 4096u32
+        decreases VBLK_S_MAX_DIRENT_STEPS - steps
+        let rem = bs - pos;
+        if rem < 8u32 { break; }
+        let d_ino = vblk_buf_get_le32(addr_of(VBLK_WR_BLK_BUF), pos, 4096u32);
+        let rec_len = u32_from_u16(vblk_buf_get_le16(addr_of(VBLK_WR_BLK_BUF), pos + 4u32, 4096u32));
+        if rec_len < 8u32 || rec_len > rem { break; }
+        let d_nlen = u32_from_u8(vblk_wr_blk_u8(pos + 6u32));
+        if d_ino != 0u32 && d_nlen == name_len && pos + 8u32 + name_len <= bs {
+            var eq = true;
+            var k = 0u32;
+            while k < name_len {
+                invariant k <= name_len && name_len <= VBLK_S_MAX_NAME
+                decreases name_len - k
+                let s_off = pos + 8u32 + k;
+                if s_off >= 4096u32 { eq = false; break; }
+                prove k < name_len && s_off < 4096u32;
+                // SAFETY:
+                // Validity/Bounds: s_off < 4096 == VBLK_WR_BLK_BUF.len and k < name_len in caller slice.
+                // Alignment: 1-byte U8 loads.
+                // Aliasing: Single-threaded ext2 dirent removal.
+                // Context: Thread context.
+                // Proof: k < name_len and s_off < 4096 proved above.
+                let b1 = unsafe { raw_read::<U8>(addr_of(VBLK_WR_BLK_BUF) + usize_from_u32(s_off)) };
+                // SAFETY:
+                // Validity/Bounds: k < name_len in caller slice.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Single-threaded ext2 dirent removal.
+                // Context: Thread context.
+                // Proof: k < name_len proved above.
+                let b2 = unsafe { raw_read::<U8>(name_ptr + usize_from_u32(k)) };
+                if b1 != b2 { eq = false; break; }
+                k = k + 1u32;
+            }
+            if eq {
+                found_ino = d_ino;
+                if prev_pos != 0xFFFF_FFFFu32 && prev_pos < bs && prev_rec + rec_len <= bs {
+                    vblk_buf_put_le16(addr_of_mut(VBLK_WR_BLK_BUF), prev_pos + 4u32, 4096u32, u16_from_u32_trunc(prev_rec + rec_len));
+                } else {
+                    vblk_buf_put_le32(addr_of_mut(VBLK_WR_BLK_BUF), pos, 4096u32, 0u32);
+                }
+                break;
+            }
+        }
+        prev_pos = pos;
+        prev_rec = rec_len;
+        pos = pos + rec_len;
+        steps = steps + 1u32;
+    }
+    if found_ino == 0u32 { return 0i64 - ENOENT; }
+    if drv_virtio_blk_write_bytes(dir_off, addr_of(VBLK_WR_BLK_BUF), bs) != i64_from_u64_bits(u64_from_u32(bs)) {
+        return 0i64 - EIO;
+    }
+    let r = i64_from_u64_bits(u64_from_u32(found_ino));
+    if r <= 0i64 { return 0i64 - EIO; }
+    r
+}
+
+pub fn drv_virtio_blk_ext2_stream_create(name_ptr: USize, name_len: U32, truncate: Bool) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r < 64i64)
+    if !drv_virtio_blk_ext2_stream_is_ready() { return 0i64 - ENODEV; }
+    if name_ptr == 0usize || name_len == 0u32 || name_len > VBLK_S_MAX_NAME { return 0i64 - EINVAL; }
+    let existing = drv_virtio_blk_ext2_stream_open(name_ptr, name_len);
+    if existing >= 0i64 && existing < 64i64 {
+        let slot = u32_from_u64_trunc(u64_from_i64_bits(existing));
+        if truncate && slot < VBLK_EXT2_OPEN_MAX {
+            vblk_meta_write(slot, 2u32, 0u32);
+            let _ = vblk_s_sync_slot_inode(slot);
+        }
+        return existing;
+    }
+    let ino = vblk_s_alloc_inode();
+    if ino == 0u32 { return 0i64 - ENOSPC; }
+    let ioff_i64 = vblk_s_inode_disk_off(ino);
+    if ioff_i64 < 0i64 {
+        vblk_s_free_inode(ino);
+        if ioff_i64 < -4095i64 { return 0i64 - EIO; }
+        return ioff_i64;
+    }
+    var zi = 0u32;
+    while zi < 128u32 {
+        invariant zi <= 128u32
+        decreases 128u32 - zi
+        prove zi < 256u32;
+        // SAFETY:
+        // Validity/Bounds: zi < 128 < 256 == VBLK_S_SCRATCH.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded ext2 inode init.
+        // Context: Thread context.
+        // Proof: zi < 256 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(VBLK_S_SCRATCH) + usize_from_u32(zi), 0u8); }
+        zi = zi + 1u32;
+    }
+    vblk_buf_put_le16(addr_of_mut(VBLK_S_SCRATCH), 0u32, 256u32, 0x81A4u16); // S_IFREG | 0644
+    vblk_buf_put_le16(addr_of_mut(VBLK_S_SCRATCH), 26u32, 256u32, 1u16); // i_links_count = 1
+    if drv_virtio_blk_write_bytes(u64_from_i64_bits(ioff_i64), addr_of(VBLK_S_SCRATCH), 128u32) != 128i64 {
+        vblk_s_free_inode(ino);
+        return 0i64 - EIO;
+    }
+    let drc = vblk_s_insert_root_dirent(ino, 1u8, name_ptr, name_len);
+    if drc < 0i64 {
+        vblk_s_free_inode(ino);
+        if drc < -4095i64 { return 0i64 - EIO; }
+        return drc;
+    }
+    let res = drv_virtio_blk_ext2_stream_open(name_ptr, name_len);
+    if res < -4095i64 || res >= 8i64 { return 0i64 - EIO; }
+    res
+}
+
+local fn vblk_s_ensure_block(slot: U32, lbn: U64, bs: U32, blocks_count: U32) -> I64 {
+    requires slot < VBLK_EXT2_OPEN_MAX && bs >= 1024u32 && bs <= 4096u32
+    returns(r => r >= -4095i64 && r <= 0xFFFF_FFFFi64)
+    let secs_per_blk = bs >> 9u32;
+    if lbn < 12u64 {
+        let idx = u32_from_u64_trunc(lbn);
+        if idx >= 12u32 { return 0i64 - EIO; }
+        var pblk = vblk_meta_read(slot, 3u32 + idx);
+        if pblk == 0u32 {
+            pblk = vblk_s_alloc_block();
+            if pblk == 0u32 || pblk >= blocks_count { return 0i64 - ENOSPC; }
+            vblk_meta_write(slot, 3u32 + idx, pblk);
+            vblk_meta_write(slot, 18u32, vblk_meta_read(slot, 18u32) + secs_per_blk);
+        }
+        let r = i64_from_u64_bits(u64_from_u32(pblk));
+        if r <= 0i64 || r > 0xFFFF_FFFFi64 { return 0i64 - EIO; }
+        return r;
+    }
+    let ptrs = vblk_ptrs_per_blk(bs);
+    let single_limit = 12u64 + u64_from_u32(ptrs);
+    if lbn < single_limit {
+        var ind_blk = vblk_meta_read(slot, 15u32);
+        if ind_blk == 0u32 {
+            ind_blk = vblk_s_alloc_block();
+            if ind_blk == 0u32 || ind_blk >= blocks_count { return 0i64 - ENOSPC; }
+            vblk_meta_write(slot, 15u32, ind_blk);
+            vblk_meta_write(slot, 18u32, vblk_meta_read(slot, 18u32) + secs_per_blk);
+        }
+        let idx = u32_from_u64_trunc(lbn - 12u64);
+        if idx >= ptrs || idx >= 1024u32 { return 0i64 - EIO; }
+        let ind_ent_off = u64_from_u32(ind_blk) * u64_from_u32(bs) + u64_from_u32(idx * 4u32);
+        if drv_virtio_blk_read_bytes(ind_ent_off, addr_of_mut(VBLK_S_SCRATCH), 4u32) != 4i64 {
+            return 0i64 - EIO;
+        }
+        var pblk = vblk_scratch_le32(0u32);
+        if pblk == 0u32 {
+            pblk = vblk_s_alloc_block();
+            if pblk == 0u32 || pblk >= blocks_count { return 0i64 - ENOSPC; }
+            vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 0u32, 256u32, pblk);
+            if drv_virtio_blk_write_bytes(ind_ent_off, addr_of(VBLK_S_SCRATCH), 4u32) != 4i64 {
+                return 0i64 - EIO;
+            }
+            vblk_meta_write(slot, 18u32, vblk_meta_read(slot, 18u32) + secs_per_blk);
+        }
+        let r = i64_from_u64_bits(u64_from_u32(pblk));
+        if r <= 0i64 || r > 0xFFFF_FFFFi64 { return 0i64 - EIO; }
+        return r;
+    }
+    0i64 - EFBIG
+}
+
+pub fn drv_virtio_blk_ext2_stream_write(slot: U32, file_off: U64, src_ptr: USize, len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 4096i64)
+    if !drv_virtio_blk_ext2_stream_is_ready() { return 0i64 - ENODEV; }
+    if slot >= VBLK_EXT2_OPEN_MAX || vblk_meta_read(slot, 0u32) == 0u32 { return 0i64 - EBADF; }
+    if src_ptr == 0usize { return 0i64 - EINVAL; }
+    let to_write = if len > VBLK_STREAM_MAX_BYTES { VBLK_STREAM_MAX_BYTES } else { len };
+    if to_write == 0u32 { return 0i64; }
+    if file_off > 0x0040_0000u64 { return 0i64 - EFBIG; }
+    let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+    let blocks_count = vblk_s_snap_u32(addr_of(VBLK_S_BLOCKS_COUNT));
+    if (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) || bs < 1024u32 || bs > 4096u32 { return 0i64 - EINVAL; }
+    let shift = vblk_bs_shift(bs);
+    let bs_mask = u64_from_u32(bs - 1u32);
+    var written = 0u32;
+    while written < to_write {
+        invariant written <= to_write && to_write <= VBLK_STREAM_MAX_BYTES && slot < VBLK_EXT2_OPEN_MAX
+        decreases to_write - written
+        let cur_off = file_off + u64_from_u32(written);
+        let lbn = cur_off >> shift;
+        let blk_off = u32_from_u64_trunc(cur_off & bs_mask);
+        if blk_off >= bs { return 0i64 - EIO; }
+        let rem_blk = bs - blk_off;
+        let rem_req = to_write - written;
+        let chunk = if rem_req < rem_blk { rem_req } else { rem_blk };
+        if chunk == 0u32 || chunk > rem_req || chunk > rem_blk { return 0i64 - EIO; }
+        let pblk_rc = vblk_s_ensure_block(slot, lbn, bs, blocks_count);
+        if pblk_rc <= 0i64 {
+            if pblk_rc < -4095i64 { return 0i64 - EIO; }
+            if pblk_rc == 0i64 { return 0i64 - ENOSPC; }
+            return pblk_rc;
+        }
+        let pblk = u32_from_u64_trunc(u64_from_i64_bits(pblk_rc));
+        let disk_off = u64_from_u32(pblk) * u64_from_u32(bs) + u64_from_u32(blk_off);
+        let wr = drv_virtio_blk_write_bytes(disk_off, src_ptr + usize_from_u32(written), chunk);
+        if wr != i64_from_u64_bits(u64_from_u32(chunk)) {
+            if wr < 0i64 && wr >= -4095i64 { return wr; }
+            return 0i64 - EIO;
+        }
+        written = written + chunk;
+    }
+    let end_off = file_off + u64_from_u32(written);
+    let cur_sz = u64_from_u32(vblk_meta_read(slot, 2u32));
+    if end_off > cur_sz && end_off <= 0xFFFF_FFFFu64 {
+        vblk_meta_write(slot, 2u32, u32_from_u64_trunc(end_off));
+    }
+    let s_rc = vblk_s_sync_slot_inode(slot);
+    if s_rc < 0i64 { return s_rc; }
+    let res = i64_from_u64_bits(u64_from_u32(written));
+    if res < 0i64 || res > 4096i64 { return 0i64 - EIO; }
+    res
+}
+
+pub fn drv_virtio_blk_ext2_stream_list_dirent(index: U32, out_ptr: USize, max_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 60i64)
+    if !drv_virtio_blk_ext2_stream_is_ready() { return 0i64 - ENODEV; }
+    if out_ptr == 0usize || max_len == 0u32 { return 0i64 - EINVAL; }
+    let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+    if (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) || bs < 1024u32 || bs > 4096u32 { return 0i64 - EINVAL; }
+    let dir_blk = vblk_s_root_dir_blk0();
+    if dir_blk == 0u32 { return 0i64; }
+    let dir_off = u64_from_u32(dir_blk) * u64_from_u32(bs);
+    if drv_virtio_blk_read_bytes(dir_off, addr_of_mut(VBLK_WR_BLK_BUF), bs) != i64_from_u64_bits(u64_from_u32(bs)) {
+        return 0i64 - EIO;
+    }
+    var pos = 0u32;
+    var steps = 0u32;
+    var seen = 0u32;
+    while steps < VBLK_S_MAX_DIRENT_STEPS && pos < bs {
+        invariant steps <= VBLK_S_MAX_DIRENT_STEPS && pos <= bs && bs <= 4096u32
+        decreases VBLK_S_MAX_DIRENT_STEPS - steps
+        let rem = bs - pos;
+        if rem < 8u32 { break; }
+        let d_ino = vblk_buf_get_le32(addr_of(VBLK_WR_BLK_BUF), pos, 4096u32);
+        let rec_len = u32_from_u16(vblk_buf_get_le16(addr_of(VBLK_WR_BLK_BUF), pos + 4u32, 4096u32));
+        if rec_len < 8u32 || rec_len > rem { break; }
+        let d_nlen = u32_from_u8(vblk_wr_blk_u8(pos + 6u32));
+        if d_ino != 0u32 && d_nlen >= 1u32 && d_nlen <= VBLK_S_MAX_NAME && pos + 8u32 + d_nlen <= bs {
+            // Skip "." and ".."
+            let b0 = vblk_wr_blk_u8(pos + 8u32);
+            let b1 = if d_nlen >= 2u32 { vblk_wr_blk_u8(pos + 9u32) } else { 0u8 };
+            let is_dot = (d_nlen == 1u32 && b0 == 46u8) || (d_nlen == 2u32 && b0 == 46u8 && b1 == 46u8);
+            if !is_dot {
+                if seen == index {
+                    let cp_len = if d_nlen < max_len { d_nlen } else { max_len };
+                    let cap_len = if cp_len > 60u32 { 60u32 } else { cp_len };
+                    var k = 0u32;
+                    while k < cap_len {
+                        invariant k <= cap_len && cap_len <= 60u32
+                        decreases cap_len - k
+                        let s_off = pos + 8u32 + k;
+                        if s_off >= 4096u32 { break; }
+                        prove s_off < 4096u32 && k < cap_len;
+                        // SAFETY:
+                        // Validity/Bounds: s_off < 4096 == VBLK_WR_BLK_BUF.len; k < cap_len <= max_len in caller out_ptr.
+                        // Alignment: 1-byte U8 copy.
+                        // Aliasing: Single-threaded ext2 dirent enumeration.
+                        // Context: Thread context.
+                        // Proof: s_off < 4096 and k < cap_len proved above.
+                        unsafe {
+                            let ch = raw_read::<U8>(addr_of(VBLK_WR_BLK_BUF) + usize_from_u32(s_off));
+                            raw_write::<U8>(out_ptr + usize_from_u32(k), ch);
+                        }
+                        k = k + 1u32;
+                    }
+                    let res = i64_from_u64_bits(u64_from_u32(cap_len));
+                    if res < 0i64 || res > 60i64 { return 0i64 - EIO; }
+                    return res;
+                }
+                seen = seen + 1u32;
+            }
+        }
+        pos = pos + rec_len;
+        steps = steps + 1u32;
+    }
+    0i64
+}
+
+pub fn drv_virtio_blk_ext2_stream_unlink(name_ptr: USize, name_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    if !drv_virtio_blk_ext2_stream_is_ready() { return 0i64 - ENODEV; }
+    if name_ptr == 0usize || name_len == 0u32 || name_len > VBLK_S_MAX_NAME { return 0i64 - EINVAL; }
+    let ino_i64 = vblk_s_remove_root_dirent(name_ptr, name_len);
+    if ino_i64 < 0i64 { return ino_i64; }
+    let ino = u32_from_u64_trunc(u64_from_i64_bits(ino_i64));
+    // Free direct blocks + single-indirect block if regular file
+    if vblk_s_load_inode_into_scratch(ino) == 0i64 {
+        let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+        let blocks_count = vblk_s_snap_u32(addr_of(VBLK_S_BLOCKS_COUNT));
+        var d = 0u32;
+        while d < 12u32 {
+            invariant d <= 12u32
+            decreases 12u32 - d
+            let b = vblk_scratch_le32(40u32 + d * 4u32);
+            if b >= 1u32 && b < blocks_count {
+                // Save in VBLK_S_ROOT_BLKS transiently since vblk_s_free_block uses VBLK_S_SCRATCH
+                prove d < 12u32;
+                // SAFETY:
+                // Validity/Bounds: d < 12 == VBLK_S_ROOT_BLKS.len.
+                // Alignment: 4-byte aligned U32.
+                // Aliasing: Single-threaded ext2 unlink.
+                // Context: Thread context.
+                // Proof: d < 12 proved above.
+                unsafe { raw_write::<U32>(addr_of_mut(VBLK_S_ROOT_BLKS) + usize_from_u32(d * 4u32), b); }
+            } else {
+                prove d < 12u32;
+                // SAFETY:
+                // Validity/Bounds: d < 12 == VBLK_S_ROOT_BLKS.len.
+                // Alignment: 4-byte aligned U32.
+                // Aliasing: Single-threaded ext2 unlink.
+                // Context: Thread context.
+                // Proof: d < 12 proved above.
+                unsafe { raw_write::<U32>(addr_of_mut(VBLK_S_ROOT_BLKS) + usize_from_u32(d * 4u32), 0u32); }
+            }
+            d = d + 1u32;
+        }
+        let ind_blk = vblk_scratch_le32(40u32 + 12u32 * 4u32);
+        var f = 0u32;
+        while f < 12u32 {
+            invariant f <= 12u32
+            decreases 12u32 - f
+            prove f < 12u32;
+            // SAFETY:
+            // Validity/Bounds: f < 12 == VBLK_S_ROOT_BLKS.len.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Single-threaded ext2 unlink.
+            // Context: Thread context.
+            // Proof: f < 12 proved above.
+            let b = unsafe { raw_read::<U32>(addr_of(VBLK_S_ROOT_BLKS) + usize_from_u32(f * 4u32)) };
+            if b != 0u32 { vblk_s_free_block(b); }
+            f = f + 1u32;
+        }
+        if ind_blk >= 1u32 && ind_blk < blocks_count && bs >= 1024u32 && bs <= 4096u32 && (bs == 1024u32 || bs == 2048u32 || bs == 4096u32) {
+            if vblk_s_load_ind_block(ind_blk, bs) == 0i64 {
+                let ptrs = vblk_ptrs_per_blk(bs);
+                var ip = 0u32;
+                while ip < ptrs && ip < 1024u32 {
+                    invariant ip <= 1024u32
+                    decreases 1024u32 - ip
+                    let pb = vblk_buf4k_le32(addr_of(VBLK_IND_BUF), ip);
+                    if pb >= 1u32 && pb < blocks_count { vblk_s_free_block(pb); }
+                    ip = ip + 1u32;
+                }
+            }
+            vblk_s_free_block(ind_blk);
+        }
+        // Zero inode on disk (links=0, size=0, blocks=0) and free inode bitmap bit
+        let ioff_i64 = vblk_s_inode_disk_off(ino);
+        if ioff_i64 > 0i64 {
+            var zi = 0u32;
+            while zi < 128u32 {
+                invariant zi <= 128u32
+                decreases 128u32 - zi
+                prove zi < 256u32;
+                // SAFETY:
+                // Validity/Bounds: zi < 128 < 256 == VBLK_S_SCRATCH.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Single-threaded ext2 unlink inode zeroing.
+                // Context: Thread context.
+                // Proof: zi < 256 proved above.
+                unsafe { raw_write::<U8>(addr_of_mut(VBLK_S_SCRATCH) + usize_from_u32(zi), 0u8); }
+                zi = zi + 1u32;
+            }
+            let _ = drv_virtio_blk_write_bytes(u64_from_i64_bits(ioff_i64), addr_of(VBLK_S_SCRATCH), 128u32);
+        }
+        vblk_s_free_inode(ino);
+    }
+    // Close any open stream slot pointing to this unlinked inode
+    var s = 0u32;
+    while s < VBLK_EXT2_OPEN_MAX {
+        invariant s <= VBLK_EXT2_OPEN_MAX
+        decreases VBLK_EXT2_OPEN_MAX - s
+        if vblk_meta_read(s, 0u32) != 0u32 && vblk_meta_read(s, 1u32) == ino {
+            drv_virtio_blk_ext2_stream_close(s);
+        }
+        s = s + 1u32;
+    }
+    0i64
+}
+
+pub fn drv_virtio_blk_ext2_stream_rename(old_ptr: USize, old_len: U32, new_ptr: USize, new_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    if !drv_virtio_blk_ext2_stream_is_ready() { return 0i64 - ENODEV; }
+    if old_ptr == 0usize || new_ptr == 0usize || old_len == 0u32 || new_len == 0u32 || old_len > VBLK_S_MAX_NAME || new_len > VBLK_S_MAX_NAME {
+        return 0i64 - EINVAL;
+    }
+    let slot_i64 = drv_virtio_blk_ext2_stream_open(old_ptr, old_len);
+    if slot_i64 < 0i64 || slot_i64 >= 8i64 { return 0i64 - ENOENT; }
+    let slot = u32_from_u64_trunc(u64_from_i64_bits(slot_i64));
+    let ino = vblk_meta_read(slot, 1u32);
+    // Remove destination if it already exists
+    let _ = drv_virtio_blk_ext2_stream_unlink(new_ptr, new_len);
+    let ins = vblk_s_insert_root_dirent(ino, 1u8, new_ptr, new_len);
+    if ins < 0i64 { return ins; }
+    let rem = vblk_s_remove_root_dirent(old_ptr, old_len);
+    if rem < 0i64 { return rem; }
+    0i64
+}
+
+pub fn drv_virtio_blk_ext2_stream_mkdir(name_ptr: USize, name_len: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    if !drv_virtio_blk_ext2_stream_is_ready() { return 0i64 - ENODEV; }
+    if name_ptr == 0usize || name_len == 0u32 || name_len > VBLK_S_MAX_NAME { return 0i64 - EINVAL; }
+    if drv_virtio_blk_ext2_stream_open(name_ptr, name_len) >= 0i64 { return 0i64 - EEXIST; }
+    let bs = vblk_s_snap_u32(addr_of(VBLK_S_BS));
+    let first_data = vblk_s_snap_u32(addr_of(VBLK_S_FIRST_DATA_BLK));
+    let inodes_count = vblk_s_snap_u32(addr_of(VBLK_S_INODES_COUNT));
+    let inodes_per_grp = vblk_s_snap_u32(addr_of(VBLK_S_INODES_PER_GRP));
+    if (bs != 1024u32 && bs != 2048u32 && bs != 4096u32) || bs < 1024u32 || bs > 4096u32 || first_data > 1u32 || inodes_per_grp == 0u32 {
+        return 0i64 - EINVAL;
+    }
+    let ino = vblk_s_alloc_inode();
+    if ino == 0u32 || ino > inodes_count { return 0i64 - ENOSPC; }
+    let dblk = vblk_s_alloc_block();
+    if dblk == 0u32 {
+        vblk_s_free_inode(ino);
+        return 0i64 - ENOSPC;
+    }
+    // Populate new directory block with "." (rec_len=12) and ".." (rec_len=bs-12)
+    vblk_s_zero_wr_blk(bs);
+    vblk_buf_put_le32(addr_of_mut(VBLK_WR_BLK_BUF), 0u32, 4096u32, ino);
+    vblk_buf_put_le16(addr_of_mut(VBLK_WR_BLK_BUF), 4u32, 4096u32, 12u16);
+    vblk_buf_put_le32(addr_of_mut(VBLK_WR_BLK_BUF), 12u32, 4096u32, 2u32);
+    vblk_buf_put_le16(addr_of_mut(VBLK_WR_BLK_BUF), 16u32, 4096u32, u16_from_u32_trunc(bs - 12u32));
+    prove 21u32 < 4096u32;
+    // SAFETY:
+    // Validity/Bounds: Offsets 6..8 and 18..21 < 4096 == VBLK_WR_BLK_BUF.len.
+    // Alignment: 1-byte U8 stores.
+    // Aliasing: Single-threaded ext2 mkdir initialization.
+    // Context: Thread context.
+    // Proof: 21 < 4096 proved above.
+    unsafe {
+        let b = addr_of_mut(VBLK_WR_BLK_BUF);
+        raw_write::<U8>(b + 6usize, 1u8);  // name_len = 1
+        raw_write::<U8>(b + 7usize, 2u8);  // EXT2_FT_DIR
+        raw_write::<U8>(b + 8usize, 46u8); // '.'
+        raw_write::<U8>(b + 18usize, 2u8); // name_len = 2
+        raw_write::<U8>(b + 19usize, 2u8); // EXT2_FT_DIR
+        raw_write::<U8>(b + 20usize, 46u8); // '.'
+        raw_write::<U8>(b + 21usize, 46u8); // '.'
+    }
+    let _ = drv_virtio_blk_write_bytes(u64_from_u32(dblk) * u64_from_u32(bs), addr_of(VBLK_WR_BLK_BUF), bs);
+    // Write directory inode
+    let ioff_i64 = vblk_s_inode_disk_off(ino);
+    if ioff_i64 < 0i64 { return ioff_i64; }
+    var zi = 0u32;
+    while zi < 128u32 {
+        invariant zi <= 128u32
+        decreases 128u32 - zi
+        prove zi < 256u32;
+        // SAFETY:
+        // Validity/Bounds: zi < 128 < 256 == VBLK_S_SCRATCH.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded ext2 mkdir inode init.
+        // Context: Thread context.
+        // Proof: zi < 256 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(VBLK_S_SCRATCH) + usize_from_u32(zi), 0u8); }
+        zi = zi + 1u32;
+    }
+    vblk_buf_put_le16(addr_of_mut(VBLK_S_SCRATCH), 0u32, 256u32, 0x41EDu16); // S_IFDIR | 0755
+    vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 4u32, 256u32, bs);
+    vblk_buf_put_le16(addr_of_mut(VBLK_S_SCRATCH), 26u32, 256u32, 2u16); // i_links_count = 2
+    vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 28u32, 256u32, bs >> 9u32);
+    vblk_buf_put_le32(addr_of_mut(VBLK_S_SCRATCH), 40u32, 256u32, dblk);
+    let _ = drv_virtio_blk_write_bytes(u64_from_i64_bits(ioff_i64), addr_of(VBLK_S_SCRATCH), 128u32);
+    // Increment root inode #2 i_links_count
+    let roff_i64 = vblk_s_inode_disk_off(2u32);
+    if roff_i64 > 0i64 && drv_virtio_blk_read_bytes(u64_from_i64_bits(roff_i64), addr_of_mut(VBLK_S_SCRATCH), 128u32) == 128i64 {
+        let rlinks = u32_from_u16(vblk_scratch_le16(26u32));
+        vblk_buf_put_le16(addr_of_mut(VBLK_S_SCRATCH), 26u32, 256u32, u16_from_u32_trunc(rlinks + 1u32));
+        let _ = drv_virtio_blk_write_bytes(u64_from_i64_bits(roff_i64), addr_of(VBLK_S_SCRATCH), 128u32);
+    }
+    // Increment BGDT bg_used_dirs_count for ino's group
+    let grp = cm_ext2_inode_group(ino, inodes_count, inodes_per_grp);
+    let bgd_off = u64_from_u32(first_data + 1u32) * u64_from_u32(bs) + u64_from_u32(grp) * 32u64;
+    if drv_virtio_blk_read_bytes(bgd_off, addr_of_mut(VBLK_S_SCRATCH), 32u32) == 32i64 {
+        let udirs = u32_from_u16(vblk_scratch_le16(16u32));
+        vblk_buf_put_le16(addr_of_mut(VBLK_S_SCRATCH), 16u32, 256u32, u16_from_u32_trunc(udirs + 1u32));
+        let _ = drv_virtio_blk_write_bytes(bgd_off, addr_of(VBLK_S_SCRATCH), 32u32);
+    }
+    vblk_s_insert_root_dirent(ino, 2u8, name_ptr, name_len)
 }

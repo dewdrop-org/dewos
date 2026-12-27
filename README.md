@@ -2,7 +2,7 @@
 
 **A formally verified (`--prove-strict`, 0 `assume`), Linux-UABI-compatible operating system kernel written from scratch in [Dew](https://dewdrop.sh).**
 
-> **0 `assume` · 80 kernel `.dew` files · 1,105 / 1,134 / 1,097 verified functions (`x86_64` / `riscv64` / `aarch64`) · 3,954 proof obligations · 1,062 formal `returns` contracts · 51 universal P4 theorems · 255/255 Linux UABI parity checks · True per-process hardware CR3 + `#PF` CoW · Multi-core SMP (`-smp 4`/`-smp 2`) + FIFO ticket spinlocks · Unmodified static `musl` BusyBox 1.35.0 & upstream `ozkl/doomgeneric` + Freedoom · 20B Zone-1 fuzzer checks + 1B live Ring-3 KVM syscalls (0 crashes, 0 leaks) · #1 of 15 Linux-ABI kernels (`1.00x`, 10.0 MiB Guest RAM RSS)**
+> **0 `assume` · 80 kernel `.dew` files · 1,237 / 1,271 / 1,234 verified functions (`x86_64` / `riscv64` / `aarch64`) · 4,333 proof obligations · 1,187 formal `returns` contracts · 51 universal P4 theorems · 314/314 Linux UABI parity checks · Tri-arch hardware per-process page tables & CoW (`CR3`/`satp`/`TTBR0_EL1`) + multi-core SMP work-dispatch · Ring-3 ELF64 vDSO (`AT_SYSINFO_EHDR`) + `clone3`/`pidfd` + `AF_UNIX`/`SCM_RIGHTS` + `accept4` + `unshare`/`setns` & cgroup v2 · Unmodified Alpine Linux 3.21 dynamic `ld-musl-x86_64.so.1` + dynamic `/bin/busybox` + `DT_NEEDED` `.so`s · Self-hosted byte-identical Zone-1 pure core compilation (`--prove-strict`, all 32 files) natively inside DewOS · #1 of 15 Linux-ABI kernels (`1.00x`, 10.0 MiB Guest RAM RSS)**
 
 ---
 
@@ -60,8 +60,8 @@ Read the full story in [**`docs/PHILOSOPHY.md`**](docs/PHILOSOPHY.md) and [**`do
 | Architecture | Virtual Layout & Boot | Hardware Security Features | Userspace Boot |
 |---|---|---|---|
 | **`x86_64`** (Primary) | Higher-half `0xFFFFFFFF80000000`, PVH / Multiboot2, 4-level PML4 | 4 KiB hardware W^X on kernel image, low-half unmapped, TSS IST1–4, paranoid `swapgs`, CVE-2012-0217 `sysret` guard, `.dew_extable` usercopy, GPR scrubbing | Ring-3 `syscall`/`sysretq` (`QEMU` + `KVM`) |
-| **`riscv64`** (Co-Primary) | OpenSBI S-mode payload `0x80200000`, Sv39 paging, `--per-hart=tp` | Sv39 W^X + reserved-bit checks, `sscratch` hygiene, `.dew_extable` usercopy, GPR scrubbing, flat `.bin` TFTP image | U-mode `ecall`/`sret` (`QEMU`) |
-| **`aarch64`** (Tier-2) | EL1 `0x40080000`, QEMU `virt` PL011 + PSCI, 4-level TTBR0 | ARMv8 W^X (`PXN`/`UXN`/`AP_RO`), `SP_EL1` reset, `CPACR_EL1.FPEN` trap, `.dew_extable` usercopy, GPR scrubbing | EL0 `svc`/`eret` (`QEMU`) |
+| **`riscv64`** (Co-Primary) | OpenSBI S-mode payload `0x80200000`, live hardware Sv39 `satp` + CoW, `--per-hart=tp` | Sv39 W^X + reserved-bit checks, per-process `satp` + Store-PF CoW, `sscratch` hygiene, `.dew_extable` usercopy, GPR scrubbing, flat `.bin` TFTP image | U-mode `ecall`/`sret` (`QEMU`) |
+| **`aarch64`** (Tier-2) | EL1 `0x40080000`, QEMU `virt` PL011 + PSCI, live hardware 39-bit `TTBR0_EL1` + CoW | ARMv8 W^X (`PXN`/`UXN`/`AP_RO`), per-process `TTBR0_EL1` + Data-Abort CoW, `SP_EL1` reset, `CPACR_EL1.FPEN` trap, `.dew_extable` usercopy, GPR scrubbing | EL0 `svc`/`eret` (`QEMU`) |
 
 ---
 
@@ -108,8 +108,14 @@ just check-full
 # Boot multi-core SMP QEMU across x86_64 (-smp 4), riscv64 (-smp 2), and aarch64 (-smp 2):
 just test-smp
 
-# Boot unmodified upstream static musl BusyBox 1.35.0 + static-PIE ET_DYN binary on DewOS:
+# Boot unmodified upstream static musl BusyBox 1.35.0 + static-PIE/PT_INTERP/threads/futex/signals/PTY/ext2 suite:
 just test-busybox
+
+# Launch an interactive BusyBox ash shell inside DewOS x86_64 over serial + writable /mnt/ext2:
+just play-shell
+
+# Milestone M12 Preview: Compile (--prove-strict), link, and execute Dew natively inside DewOS using unmodified dewdrop + dewlink:
+just test-self-host-smoke
 
 # Build & smoke-test upstream ozkl/doomgeneric + Freedoom Phase 1 WAD on DewOS x86_64:
 just test-real-doom

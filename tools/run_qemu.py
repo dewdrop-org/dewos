@@ -270,6 +270,7 @@ def run_arch(
         expected.append("dtb-uart+plic=ok")
     if smp > 1:
         expected.append("smp-online=ok")
+        expected.append("smp-dispatch=ok")
     if upstream:
         expected.append("upstream_conformance: PASS (12/12)")
     else:

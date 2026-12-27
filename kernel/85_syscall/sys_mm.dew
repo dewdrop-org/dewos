@@ -120,7 +120,8 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
         if alen == U64_MAX_VAL || alen < 256000u64 || alen > 262144u64 {
             return 0i64 - EINVAL;
         }
-        let target_va = if a0 != 0u64 { a0 } else { arch_user_window_base() + 0x0008_0000u64 };
+        let wbase_fb = arch_user_window_base();
+        let target_va = if a0 != 0u64 { a0 } else if wbase_fb == 0x0020_0000u64 { 0x0048_0000u64 } else { wbase_fb + 0x0008_0000u64 };
         if target_va > arch_user_va_max() {
             return 0i64 - EINVAL;
         }
@@ -137,8 +138,18 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
         return ret;
     }
 
-    if (flags & MAP_ANONYMOUS) == 0u32 { return 0i64 - EINVAL; }
-    if arch_syscall_arg5() != 0u64 { return 0i64 - EINVAL; }
+    let is_anon = (flags & MAP_ANONYMOUS) != 0u32;
+    let file_off = arch_syscall_arg5();
+    if is_anon && file_off != 0u64 { return 0i64 - EINVAL; }
+    if !is_anon {
+        if a4 > 63u64 || (file_off & UABI_PAGE_MASK) != 0u64 { return 0i64 - EINVAL; }
+        let fkind = fd_obj_kind(cur, u32_from_u64_trunc(a4));
+        if fkind != FD_KIND_TMPFS && fkind != FD_KIND_EXT2 { return 0i64 - EINVAL; }
+        if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || !uabi_mmap_sharing_valid(flags) {
+            return 0i64 - EINVAL;
+        }
+        if a1 == 0u64 { return 0i64 - EINVAL; }
+    }
     // Read active brk range [brk_base, cm_page_align_up(brk_cur))
     let irq = arch_irq_save();
     // SAFETY:
@@ -158,22 +169,34 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
     arch_irq_restore(irq);
     let brk_end = cm_page_align_up(brk_cur);
 
-    // Case 2: Anonymous mmap(addr == 0, ...) auto-placement
-    // Small allocations scan [ubase + 0x20000, ubase + 0x80000); on 64 MiB x86_64 windows,
-    // larger allocations (up to 16 MiB) also scan [ubase + 0x0200_0000, ubase + 0x03A0_0000).
+    // Case 2: Auto-placement (when addr == 0, or non-MAP_FIXED hint overlaps / is out-of-window)
+    // and MAP_FIXED overlay (unmaps any existing VMA in [addr, addr + alen), e.g. ld-musl PROT_NONE reserve).
+    let alen_all = cm_page_align_up(a1);
+    if a1 == 0u64 || alen_all == U64_MAX_VAL || alen_all == 0u64 {
+        return 0i64 - EINVAL;
+    }
     var map_addr = a0;
-    var map_len = a1;
-    if a0 == 0u64 && (flags & MAP_FIXED) == 0u32 {
+    var map_len = alen_all;
+    let wbase = arch_user_window_base();
+    let wend = arch_user_window_end();
+    let is_fixed = (flags & MAP_FIXED) != 0u32;
+    let hint_needs_auto = if is_fixed {
+        false
+    } else if a0 == 0u64 {
+        true
+    } else if !cm_is_page_aligned(a0) || cm_add_would_overflow_u64(a0, alen_all) || a0 < wbase || a0 + alen_all > wend {
+        true
+    } else {
+        vmm_overlaps_any(a0, a0 + alen_all)
+    };
+    if hint_needs_auto {
         if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || !uabi_mmap_sharing_valid(flags) {
             return 0i64 - EINVAL;
         }
-        if a1 == 0u64 { return 0i64 - EINVAL; }
-        let alen = cm_page_align_up(a1);
-        let wbase = arch_user_window_base();
-        let wend = arch_user_window_end();
+        let alen = alen_all;
         let has_wide_win = wend >= wbase + 0x03C0_0000u64;
         let max_auto = if has_wide_win { SYS_EXEC_STREAM_MAX_SEG } else { 0x0006_0000u64 };
-        if alen == U64_MAX_VAL || alen == 0u64 || alen > max_auto {
+        if alen > max_auto {
             return 0i64 - ENOMEM;
         }
         var found = 0u64;
@@ -197,14 +220,14 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
             }
         }
         if found == 0u64 && has_wide_win {
-            let hi_start = wbase + 0x0200_0000u64;
+            let hi_start = wbase + 0x0100_0000u64;
             let hi_limit = wbase + 0x03A0_0000u64;
             if alen <= hi_limit - hi_start {
                 let hi_max = hi_limit - alen;
                 var hstep = 0u32;
-                while hstep < 416u32 {
-                    invariant hstep <= 416u32
-                    decreases 416u32 - hstep
+                while hstep < 672u32 {
+                    invariant hstep <= 672u32
+                    decreases 672u32 - hstep
                     let cand = hi_start + (u64_from_u32(hstep) << 16u64);
                     if cand > hi_max { break; }
                     let cand_end = cand + alen;
@@ -231,14 +254,98 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
             return 0i64 - EEXIST;
         }
     }
+    // MAP_FIXED atomically replaces existing user mappings in [map_addr, map_addr + map_len)
+    // (required by ld-musl when overlaying PT_LOAD segments onto its PROT_NONE library reservation).
+    if is_fixed && map_addr >= wbase && !cm_add_would_overflow_u64(map_addr, map_len) && map_addr + map_len <= wend && cm_is_page_aligned(map_addr) {
+        if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || !uabi_mmap_sharing_valid(flags) {
+            return 0i64 - EINVAL;
+        }
+        if vmm_overlaps_any(map_addr, map_addr + map_len) {
+            let _ = vmm_unmap_region(map_addr, map_len);
+        }
+    }
+    // Enforce live cgroup v2 memory.max quota for tasks attached to a non-root cgroup.
+    let cg = sec_task_cgroup_get(cur);
+    if cg >= 1u32 {
+        let chg = sec_cgroup_charge_mem(cg, map_len);
+        if chg < 0i64 { return chg; }
+    }
     // vmm_map_region -> vmm_alloc_map_pages pre-zeroes newly allocated physical frames BEFORE mapping
     // (safe for PROT_READ, PROT_EXEC, and PROT_NONE under CR0.WP=1 without calling uaccess_zero_user!).
-    vmm_map_region(map_addr, map_len, prot, flags)
+    let mres = vmm_map_region(map_addr, map_len, prot, flags | MAP_ANONYMOUS);
+    if mres < 0i64 {
+        if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
+        return mres;
+    }
+    if is_anon || prot == PROT_NONE {
+        return mres;
+    }
+    // File-backed mmap: populate mapped pages from [file_off, file_off + map_len) and re-apply W^X prot.
+    let va_base = u64_from_i64_bits(mres);
+    let fd_u32 = u32_from_u64_trunc(a4);
+    let fkind = fd_obj_kind(cur, fd_u32);
+    let foid = fd_obj_id(cur, fd_u32);
+    let needs_rw_tmp = (prot & PROT_WRITE) == 0u32;
+    if needs_rw_tmp {
+        if arch_hw_protect_user_range(va_base, map_len, PROT_READ | PROT_WRITE) < 0i64 {
+            let _ = vmm_unmap_region(va_base, map_len);
+            return 0i64 - EIO;
+        }
+    }
+    var copied = 0u64;
+    var chunks = 0u32;
+    while copied < map_len && chunks < 4096u32 {
+        invariant copied <= map_len && chunks <= 4096u32
+        decreases 4096u32 - chunks
+        let rem = map_len - copied;
+        let chunk_u64 = if rem > 4096u64 { 4096u64 } else { rem };
+        let chunk32 = u32_from_u64_trunc(chunk_u64);
+        if chunk32 == 0u32 || chunk32 > 4096u32 { break; }
+        let cur_off = file_off + copied;
+        let rd = if fkind == FD_KIND_EXT2 && foid >= SYS_EXT2_STREAM_BASE && foid < SYS_EXT2_STREAM_END {
+            drv_virtio_blk_ext2_stream_read(foid - SYS_EXT2_STREAM_BASE, cur_off, addr_of_mut(SYS_IO_SCRATCH), chunk32)
+        } else if fkind == FD_KIND_TMPFS && cur_off <= SYS_U32_MAX {
+            let ug = u64_from_u32(sec_get_euid(cur)) | (u64_from_u32(sec_get_egid(cur)) << 32u64);
+            tmpfs_read_buf(foid, u32_from_u64_trunc(cur_off), addr_of_mut(SYS_IO_SCRATCH), chunk32, ug, sec_get_cap_eff(cur))
+        } else {
+            0i64
+        };
+        if rd <= 0i64 {
+            sys_wipe_io_scratch(chunk32);
+            break;
+        }
+        let got_u64 = if rd > 4096i64 { 4096u64 } else { u64_from_i64_bits(rd) };
+        let cp = uaccess_copy_to_user(va_base + copied, addr_of(SYS_IO_SCRATCH), got_u64);
+        sys_wipe_io_scratch(chunk32);
+        if cp < 0i64 {
+            let _ = vmm_unmap_region(va_base, map_len);
+            return cp;
+        }
+        if got_u64 < chunk_u64 { break; }
+        copied = copied + chunk_u64;
+        chunks = chunks + 1u32;
+    }
+    if needs_rw_tmp {
+        if arch_hw_protect_user_range(va_base, map_len, prot) < 0i64 {
+            let _ = vmm_unmap_region(va_base, map_len);
+            return 0i64 - EIO;
+        }
+    }
+    mres
 }
 
 pub fn sys_handle_munmap(a0: U64, a1: U64) -> I64 {
     returns(r => r >= -4095i64 && r <= 0i64)
     let r = vmm_unmap_region(a0, a1);
+    if r == 0i64 {
+        let cg = sec_task_cgroup_get(task_current_slot());
+        if cg >= 1u32 {
+            let alen = cm_page_align_up(a1);
+            if alen != U64_MAX_VAL && alen > 0u64 {
+                let _ = sec_cgroup_uncharge_mem(cg, alen);
+            }
+        }
+    }
     // Retained for K_CORE export: vmm_unmap_region's returns(...) is a 3-way disjunction.
     if r < -4095i64 { return 0i64 - EIO; }
     if r > 0i64 { return 0i64; }

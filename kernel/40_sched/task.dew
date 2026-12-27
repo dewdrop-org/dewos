@@ -44,6 +44,16 @@ static mut TASK_WAIT_PID: [I64; 16] = zeroed // 0 = not waiting, -1 = any child,
 static mut TASK_WAIT_STATUS_UPTR: [U64; 16] = zeroed
 #align(16)
 static mut TASK_BRK_SAVED: [U64; 48] = zeroed // 16 * 3 U64s: [base, cur, limit]
+#align(16)
+static mut TASK_VM_GROUP: [U32; 16] = zeroed // owner address-space slot (== slot for processes; shared for CLONE_VM threads)
+#align(16)
+static mut TASK_IS_THREAD: [U32; 16] = zeroed // 1 if created with CLONE_THREAD/CLONE_VM
+#align(16)
+static mut TASK_TLS_BASE: [U64; 16] = zeroed // per-thread FS/TPIDR user TLS base
+#align(16)
+static mut TASK_CLEAR_TID: [U64; 16] = zeroed // user pointer cleared + futex-woken on exit (CLONE_CHILD_CLEARTID)
+#align(16)
+static mut TASK_FUTEX_WAIT_VA: [U64; 16] = zeroed // user futex VA if TASK_STATE_BLOCKED in FUTEX_WAIT
 
 local fn task_read_word(slot: U32, field: U32) -> U64 {
     requires slot < TASK_MAX_SLOTS && field < TASK_WORDS
@@ -816,6 +826,11 @@ pub fn task_ctx_reset_all() -> Unit {
             raw_write::<I64>(addr_of_mut(TASK_SAVED_RET) + usize_from_u32(s * 8u32), 0i64);
             raw_write::<I64>(addr_of_mut(TASK_WAIT_PID) + usize_from_u32(s * 8u32), 0i64);
             raw_write::<U64>(addr_of_mut(TASK_WAIT_STATUS_UPTR) + usize_from_u32(s * 8u32), 0u64);
+            raw_write::<U32>(addr_of_mut(TASK_VM_GROUP) + usize_from_u32(s * 4u32), s);
+            raw_write::<U32>(addr_of_mut(TASK_IS_THREAD) + usize_from_u32(s * 4u32), 0u32);
+            raw_write::<U64>(addr_of_mut(TASK_TLS_BASE) + usize_from_u32(s * 8u32), 0u64);
+            raw_write::<U64>(addr_of_mut(TASK_CLEAR_TID) + usize_from_u32(s * 8u32), 0u64);
+            raw_write::<U64>(addr_of_mut(TASK_FUTEX_WAIT_VA) + usize_from_u32(s * 8u32), 0u64);
         }
         s = s + 1u32;
     }
@@ -1175,4 +1190,251 @@ pub fn task_parent_slot(slot: U32) -> I64 {
     if r < 0i64 { return -1i64; }
     if r >= 16i64 { return -1i64; }
     r
+}
+
+// ============================================================================
+// Thread / Shared-VM / TLS / Clear-TID / Blocking-Futex Per-Slot Metadata
+// ============================================================================
+
+pub fn task_ctx_set_thread_meta(slot: U32, vm_group: U32, tls_base: U64, clear_tid: U64, is_thread: U32) -> Unit {
+    if slot >= TASK_PROC_CTX_SLOTS || vm_group >= TASK_PROC_CTX_SLOTS { return; }
+    let irq = arch_irq_save();
+    prove slot < 16u32 && vm_group < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_{VM_GROUP,IS_THREAD,TLS_BASE,CLEAR_TID,FUTEX_WAIT_VA}.len.
+    // Alignment: Naturally aligned U32/U64 elements in #align(16) arrays.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Thread creation / reset with IRQs disabled.
+    // Proof: slot < 16 && vm_group < 16 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(TASK_VM_GROUP) + usize_from_u32(slot * 4u32), vm_group);
+        raw_write::<U32>(addr_of_mut(TASK_IS_THREAD) + usize_from_u32(slot * 4u32), if is_thread != 0u32 { 1u32 } else { 0u32 });
+        raw_write::<U64>(addr_of_mut(TASK_TLS_BASE) + usize_from_u32(slot * 8u32), tls_base);
+        raw_write::<U64>(addr_of_mut(TASK_CLEAR_TID) + usize_from_u32(slot * 8u32), clear_tid);
+        raw_write::<U64>(addr_of_mut(TASK_FUTEX_WAIT_VA) + usize_from_u32(slot * 8u32), 0u64);
+    }
+    arch_irq_restore(irq);
+}
+
+pub fn task_ctx_vm_group(slot: U32) -> U32 {
+    returns(g => g < TASK_PROC_CTX_SLOTS)
+    if slot >= TASK_PROC_CTX_SLOTS { return 0u32; }
+    let irq = arch_irq_save();
+    prove slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_VM_GROUP.len == TASK_IS_THREAD.len.
+    // Alignment: 4-byte aligned U32s.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: IRQ-off read.
+    // Proof: slot < 16 proved above; result clamped < 16 below.
+    let v = unsafe { raw_read::<U32>(addr_of(TASK_VM_GROUP) + usize_from_u32(slot * 4u32)) };
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_IS_THREAD.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off read.
+    // Proof: slot < 16 proved above.
+    let is_t = unsafe { raw_read::<U32>(addr_of(TASK_IS_THREAD) + usize_from_u32(slot * 4u32)) };
+    arch_irq_restore(irq);
+    if is_t == 0u32 { return slot; }
+    if v >= TASK_PROC_CTX_SLOTS { return slot; }
+    v
+}
+
+pub fn task_ctx_is_thread(slot: U32) -> U32 {
+    returns(t => t <= 1u32)
+    if slot >= TASK_PROC_CTX_SLOTS { return 0u32; }
+    let irq = arch_irq_save();
+    prove slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_IS_THREAD.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off read.
+    // Proof: slot < 16 proved above; normalized to 0/1 below.
+    let v = unsafe { raw_read::<U32>(addr_of(TASK_IS_THREAD) + usize_from_u32(slot * 4u32)) };
+    arch_irq_restore(irq);
+    if v != 0u32 { return 1u32; }
+    0u32
+}
+
+pub fn task_ctx_tls_get(slot: U32) -> U64 {
+    if slot >= TASK_PROC_CTX_SLOTS { return 0u64; }
+    let irq = arch_irq_save();
+    prove slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_TLS_BASE.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off read.
+    // Proof: slot < 16 proved above.
+    let v = unsafe { raw_read::<U64>(addr_of(TASK_TLS_BASE) + usize_from_u32(slot * 8u32)) };
+    arch_irq_restore(irq);
+    v
+}
+
+pub fn task_ctx_tls_set(slot: U32, base: U64) -> Unit {
+    if slot >= TASK_PROC_CTX_SLOTS { return; }
+    let irq = arch_irq_save();
+    prove slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_TLS_BASE.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-off update.
+    // Proof: slot < 16 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(TASK_TLS_BASE) + usize_from_u32(slot * 8u32), base); }
+    arch_irq_restore(irq);
+}
+
+pub fn task_ctx_clear_tid_get(slot: U32) -> U64 {
+    if slot >= TASK_PROC_CTX_SLOTS { return 0u64; }
+    let irq = arch_irq_save();
+    prove slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_CLEAR_TID.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: IRQ-off read.
+    // Proof: slot < 16 proved above.
+    let v = unsafe { raw_read::<U64>(addr_of(TASK_CLEAR_TID) + usize_from_u32(slot * 8u32)) };
+    arch_irq_restore(irq);
+    v
+}
+
+pub fn task_ctx_clear_tid_set(slot: U32, uptr: U64) -> Unit {
+    if slot >= TASK_PROC_CTX_SLOTS { return; }
+    let irq = arch_irq_save();
+    prove slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_CLEAR_TID.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Exclusive arch_irq_save().
+    // Context: IRQ-off update.
+    // Proof: slot < 16 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(TASK_CLEAR_TID) + usize_from_u32(slot * 8u32), uptr); }
+    arch_irq_restore(irq);
+}
+
+// Patch a newly cloned thread's saved user stack pointer inside TASK_USER_FRAMES[slot].
+pub fn task_ctx_set_user_sp(slot: U32, new_sp: U64) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if slot >= TASK_PROC_CTX_SLOTS || new_sp < USER_VA_MIN || new_sp > arch_user_va_max() {
+        return 0i64 - EINVAL;
+    }
+    let arch = arch_id_tag();
+    let sp_word = if arch == EM_X86_64 {
+        15u32
+    } else if arch == EM_RISCV {
+        16u32
+    } else {
+        32u32
+    };
+    let idx = slot * TASK_FRAME_MAX_WORDS + sp_word;
+    let irq = arch_irq_save();
+    prove idx < 640u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 && sp_word <= 32 => idx < 640 == TASK_USER_FRAMES.len.
+    // Alignment: 8-byte aligned U64 in #align(64) array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Thread clone setup before thread first runs.
+    // Proof: idx < 640 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(TASK_USER_FRAMES) + usize_from_u32(idx * 8u32), new_sp); }
+    arch_irq_restore(irq);
+    0i64
+}
+
+pub fn task_ctx_set_futex_wait(slot: U32, uaddr: U64) -> Unit {
+    if slot >= TASK_PROC_CTX_SLOTS { return; }
+    let irq = arch_irq_save();
+    prove slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_FUTEX_WAIT_VA.len.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: Blocking futex wait/clear.
+    // Proof: slot < 16 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(TASK_FUTEX_WAIT_VA) + usize_from_u32(slot * 8u32), uaddr); }
+    arch_irq_restore(irq);
+}
+
+// Wake up to `max_wake` tasks blocked in FUTEX_WAIT on `uaddr`, returning count woken in [0, 16].
+pub fn task_ctx_wake_futex(uaddr: U64, max_wake: U32) -> U32 {
+    returns(w => w <= TASK_PROC_CTX_SLOTS)
+    if uaddr == 0u64 || max_wake == 0u32 { return 0u32; }
+    let cap = if max_wake > TASK_PROC_CTX_SLOTS { TASK_PROC_CTX_SLOTS } else { max_wake };
+    let irq = arch_irq_save();
+    var woken = 0u32;
+    var s = 0u32;
+    while s < TASK_PROC_CTX_SLOTS {
+        invariant s <= TASK_PROC_CTX_SLOTS
+        invariant woken <= TASK_PROC_CTX_SLOTS
+        decreases TASK_PROC_CTX_SLOTS - s
+        if woken < cap && woken < TASK_PROC_CTX_SLOTS {
+            prove s < 16u32;
+            // SAFETY:
+            // Validity/Bounds: s < 16 == TASK_FUTEX_WAIT_VA.len.
+            // Alignment: 8-byte aligned U64.
+            // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+            // Context: Futex wake critical section.
+            // Proof: Loop invariant s < 16 proved above.
+            let wva = unsafe { raw_read::<U64>(addr_of(TASK_FUTEX_WAIT_VA) + usize_from_u32(s * 8u32)) };
+            let st = u32_from_u64_trunc(task_read_word(s, 1u32));
+            if wva == uaddr && st == TASK_STATE_BLOCKED {
+                // SAFETY:
+                // Validity/Bounds: s < 16 == TASK_FUTEX_WAIT_VA.len.
+                // Alignment: 8-byte aligned U64.
+                // Aliasing: Exclusive arch_irq_save().
+                // Context: Futex wake critical section.
+                // Proof: Loop invariant s < 16.
+                unsafe { raw_write::<U64>(addr_of_mut(TASK_FUTEX_WAIT_VA) + usize_from_u32(s * 8u32), 0u64); }
+                task_write_word(s, 1u32, u64_from_u32(TASK_STATE_RUNNABLE));
+                woken = woken + 1u32;
+            }
+        }
+        s = s + 1u32;
+    }
+    arch_irq_restore(irq);
+    if woken > TASK_PROC_CTX_SLOTS { return TASK_PROC_CTX_SLOTS; }
+    woken
+}
+
+// Return true iff any other live (non-ZOMBIE, non-DEAD) task shares `vm_group`.
+pub fn task_vm_group_has_other_live(vm_group: U32, exclude_slot: U32) -> Bool {
+    if vm_group >= TASK_PROC_CTX_SLOTS { return false; }
+    let irq = arch_irq_save();
+    var s = 0u32;
+    while s < TASK_PROC_CTX_SLOTS {
+        invariant s <= TASK_PROC_CTX_SLOTS
+        decreases TASK_PROC_CTX_SLOTS - s
+        if s != exclude_slot {
+            let pid = task_read_word(s, 0u32);
+            let st = u32_from_u64_trunc(task_read_word(s, 1u32));
+            if pid >= 1u64 && st != TASK_STATE_DEAD && st != TASK_STATE_ZOMBIE {
+                prove s < 16u32;
+                // SAFETY:
+                // Validity/Bounds: s < 16 == TASK_IS_THREAD.len.
+                // Alignment: 4-byte aligned U32.
+                // Aliasing: Protected by arch_irq_save().
+                // Context: IRQ-off scan during exit/free.
+                // Proof: Loop invariant s < 16 proved above.
+                let is_t = unsafe { raw_read::<U32>(addr_of(TASK_IS_THREAD) + usize_from_u32(s * 4u32)) };
+                // SAFETY:
+                // Validity/Bounds: s < 16 == TASK_VM_GROUP.len.
+                // Alignment: 4-byte aligned U32.
+                // Aliasing: Protected by arch_irq_save().
+                // Context: IRQ-off scan.
+                // Proof: Loop invariant s < 16.
+                let vg = unsafe { raw_read::<U32>(addr_of(TASK_VM_GROUP) + usize_from_u32(s * 4u32)) };
+                let eff = if is_t == 0u32 { s } else { vg };
+                if eff == vm_group {
+                    arch_irq_restore(irq);
+                    return true;
+                }
+            }
+        }
+        s = s + 1u32;
+    }
+    arch_irq_restore(irq);
+    false
 }

@@ -58,6 +58,40 @@ arch_arm64_tlbi_va:
     isb
     ret
 
+.global arch_arm64_enable_mmu
+.type arch_arm64_enable_mmu, @function
+arch_arm64_enable_mmu:
+    mov  x1, #0xff00
+    msr  mair_el1, x1
+    movz x1, #0x3519
+    movk x1, #0x0080, lsl #16
+    movk x1, #0x0002, lsl #32
+    msr  tcr_el1, x1
+    msr  ttbr0_el1, x0
+    isb
+    tlbi vmalle1is
+    dsb  ish
+    isb
+    mrs  x1, sctlr_el1
+    movz x2, #0x1005
+    orr  x1, x1, x2
+    bic  x1, x1, #0x2
+    bic  x1, x1, #(1 << 19)
+    msr  sctlr_el1, x1
+    isb
+    ret
+
+.global arch_arm64_write_ttbr0
+.type arch_arm64_write_ttbr0, @function
+arch_arm64_write_ttbr0:
+    dsb  ishst
+    msr  ttbr0_el1, x0
+    isb
+    tlbi vmalle1is
+    dsb  ish
+    isb
+    ret
+
 .global arch_arm64_psci_off
 .type arch_arm64_psci_off, @function
 arch_arm64_psci_off:
@@ -174,12 +208,21 @@ _arm64_el0_sync:
     mrs x9,  sp_el0
     str x9,       [sp, #272]
 
-    /* Verify ESR_EL1.EC == 0x15 (SVC from AArch64 EL0) */
+    /* Dispatch EL0 SVC (EC == 0x15) or EL0 Data Abort (EC == 0x24 -> CoW handler) */
     mrs x9, esr_el1
     lsr x9, x9, #26
     cmp x9, #0x15
+    b.eq .Larm64_el0_svc
+    cmp x9, #0x24
     b.ne _arm64_trap_unhandled
+    mrs x0, esr_el1
+    mrs x1, far_el1
+    mrs x2, elr_el1
+    bl  k_arm64_trap_handler
+    str x0, [sp, #160]
+    b   .Larm64_el0_ret
 
+.Larm64_el0_svc:
     /* Save user x5 (a5) and live syscall frame ptr, then marshal (x8=nr, x0..x4=a0..a4) -> k_syscall_entry */
     adrp x9, saved_arm64_a5
     add  x9, x9, :lo12:saved_arm64_a5
@@ -197,6 +240,7 @@ _arm64_el0_sync:
     bl  k_syscall_entry
     str x0, [sp, #0]
 
+.Larm64_el0_ret:
     ldr x9,       [sp, #272]
     msr sp_el0,   x9
     ldp x27, x28, [sp, #256]
