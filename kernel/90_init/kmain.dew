@@ -395,6 +395,48 @@ local fn k_run_wave5_selftests() -> Bool {
     if net_loopback_recv_byte() != 0i64 - EAGAIN { return false; }
     if vfs_ext2_validate_image(0usize, 4096u32) != 0i64 - EINVAL { return false; }
 
+    // 23. Live hardware per-process CR3 + Copy-on-Write #PF verification (on PMM-backed x86_64)
+    if arch_uses_pmm_backing() {
+        vmm_reset();
+        vmm_proc_init();
+        arch_hw_reset_user_pt();
+        let cow_va = arch_user_window_base() + 0x0004_0000u64;
+        let free_start = pmm_free_pages();
+        if vmm_map_region(cow_va, UABI_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS) < 0i64 {
+            return false;
+        }
+        let p_phys = arch_hw_get_user_phys(cow_va);
+        if p_phys == 0u64 || pmm_frame_ref_get(p_phys) != 1u16 { return false; }
+        if uaccess_copy_to_user(cow_va, bytes_ptr(b"ABCD"), 4u64) != 0i64 { return false; }
+        // Fork slot 0 -> slot 1: must share physical frame with refcount == 2 (zero-copy CoW)
+        if vmm_proc_fork_clone(0u32, 1u32) != 0i64 { return false; }
+        if pmm_frame_ref_get(p_phys) != 2u16 { return false; }
+        // Switch hardware CR3 to child slot 1, trigger real #PF CoW write via uaccess_copy_to_user
+        if vmm_proc_switch(0u32, 1u32) != 0i64 { return false; }
+        let cow_before = vmm_cow_faults_resolved();
+        if uaccess_copy_to_user(cow_va, bytes_ptr(b"WXYZ"), 4u64) != 0i64 { return false; }
+        if vmm_cow_faults_resolved() <= cow_before { return false; }
+        let c_phys = arch_hw_get_user_phys(cow_va);
+        if c_phys == 0u64 || c_phys == p_phys { return false; }
+        if pmm_frame_ref_get(p_phys) != 1u16 || pmm_frame_ref_get(c_phys) != 1u16 { return false; }
+        // Switch back to parent CR3 (slot 0) and verify parent data is untouched ("ABCD")
+        if vmm_proc_switch(1u32, 0u32) != 0i64 { return false; }
+        if uaccess_copy_from_user(addr_of_mut(KMAIN_EXT2_PROBE_BUF), cow_va, 4u64) != 0i64 { return false; }
+        prove 3usize < 64usize;
+        // SAFETY:
+        // Validity/Bounds: Offset 0 < 64 == KMAIN_EXT2_PROBE_BUF.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-CPU boot selftest readback after uaccess_copy_from_user.
+        // Context: Thread context during boot selftest.
+        // Proof: 3usize < 64usize proved above.
+        let p_b0 = unsafe { raw_read::<U8>(addr_of(KMAIN_EXT2_PROBE_BUF)) };
+        if p_b0 != 65u8 { return false; }
+        // Clean up child & parent: every PMM frame (RAM + PML4/PDPT/PD/PT) must be reclaimed with 0 leaks!
+        vmm_proc_free(1u32);
+        let _ = vmm_unmap_region(cow_va, UABI_PAGE_SIZE);
+        if pmm_free_pages() != free_start { return false; }
+    }
+
     true
 }
 
@@ -663,11 +705,57 @@ local fn k_init_hw_devices() -> Unit {
     let _ = sched_timer_tick(1000000u64);
 
     // 2. Live Firmware Device Tree (DTB/FDT) structure walk on riscv64/aarch64
+    //    + DTB-driven DW-APB 8250 / NS16550A UART & SiFive/JH7110 PLIC initialization on riscv64
     let dtb_addr = arch_get_boot_dtb();
     if dtb_addr != 0u64 {
         let fdt_nodes = drv_fdt_walk_summary(usize_from_u64(dtb_addr), 0x0010_0000u32);
         if fdt_nodes >= 1i64 && drv_fdt_node_count() >= 1u32 {
             klog_puts(bytes_ptr(b"dtb-walk=ok\n"), 12u32);
+            if arch_id_tag() == EM_RISCV {
+                let u_base = drv_fdt_uart_base();
+                let u_shift = drv_fdt_uart_shift();
+                let u_width = drv_fdt_uart_width();
+                let p_base = drv_fdt_plic_base();
+                let p_ndev = drv_fdt_plic_ndev();
+                let u_rc = if u_base != 0u64 { drv_uart8250_init(u_base, u_shift, u_width) } else { -1i64 };
+                let p_rc = if p_base != 0u64 && p_ndev > 0u32 { drv_plic_init(p_base, p_ndev, 1u32) } else { -1i64 };
+                if u_rc == 0i64 && p_rc == 0i64 {
+                    klog_puts(bytes_ptr(b"dtb-uart+plic=ok\n"), 17u32);
+                }
+            }
+        }
+    }
+
+    // 2b. SMP Secondary CPU/Hart Bring-Up & Concurrent Hardware-Atomic Ticket-Spinlock Verification
+    arch_smp_register_ap_entry(sync_smp_secondary_entry);
+    var launched_mask = 0u32;
+    var launched_cnt = 0u32;
+    var cpu_i = 1u32;
+    while cpu_i < 4u32 {
+        invariant cpu_i >= 1u32 && cpu_i <= 4u32 && launched_cnt < cpu_i
+        decreases 4u32 - cpu_i
+        if arch_smp_start_secondary(cpu_i) == 0i64 {
+            launched_mask = launched_mask | (1u32 << cpu_i);
+            launched_cnt = launched_cnt + 1u32;
+        }
+        cpu_i = cpu_i + 1u32;
+    }
+    if launched_cnt >= 1u32 {
+        // Run BSP ticket-spinlock stress CONCURRENTLY with live secondary CPUs/harts!
+        sync_smp_bsp_stress_step();
+        var smp_w = 0u32;
+        while smp_w < 5000000u32 {
+            invariant smp_w <= 5000000u32
+            decreases 5000000u32 - smp_w
+            if (sync_smp_ap_done_mask() & launched_mask) == launched_mask {
+                break;
+            }
+            smp_w = smp_w + 1u32;
+        }
+        let exp_cpus = 1u32 + launched_cnt;
+        let exp_val = u64_from_u32(exp_cpus * SYNC_SMP_STRESS_ITERS);
+        if sync_smp_online_count() == exp_cpus && sync_smp_stress_val() == exp_val {
+            klog_puts(bytes_ptr(b"smp-online=ok\n"), 14u32);
         }
     }
 

@@ -1,0 +1,364 @@
+// Layer 85 — Memory Management (`brk`, `mmap`, `munmap`, `mprotect`, `arch_prctl`) Syscalls.
+// Zone 2: Audited unsafe syscall boundary shell (0 assume, --prove-strict verified).
+
+pub fn sys_handle_brk(a0: U64) -> I64 {
+    returns(r => r >= 0i64 && r <= 0x0000_FFFF_FFFF_F000i64)
+    let irq1 = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[0] (offset 0 < 24) is live static U64.
+    // Alignment: 8-byte aligned #align(8) static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for snapshot read.
+    // Proof: Constant offset 0 < 24.
+    let base = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 0usize) };
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[1] (offset 8 < 24) is live static U64.
+    // Alignment: 8-byte aligned #align(8) static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for snapshot read.
+    // Proof: Constant offset 8 < 24.
+    let cur = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 8usize) };
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[2] (offset 16 < 24) is live static U64.
+    // Alignment: 8-byte aligned #align(8) static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for snapshot read.
+    // Proof: Constant offset 16 < 24.
+    let lim = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 16usize) };
+    arch_irq_restore(irq1);
+    let umax = arch_user_va_max();
+    var out = 0u64;
+    // Fail closed (0) if SYS_BRK_STATE were ever corrupted out of canonical user bounds
+    if cur <= umax && lim <= umax && base <= cur && cur <= lim {
+        out = cur;
+        if base > 0u64 && a0 >= base && a0 <= lim {
+            var ok = true;
+            if a0 > cur {
+                let old_end = cm_page_align_up(cur);
+                let new_end = cm_page_align_up(a0);
+                if old_end == U64_MAX_VAL || new_end == U64_MAX_VAL || new_end > lim {
+                    ok = false;
+                } else {
+                    var mapped_new = false;
+                    if new_end > old_end {
+                        // Never allow brk to overlap any existing ELF, mmap, or stack/guard VMA!
+                        if vmm_overlaps_any(old_end, new_end) {
+                            ok = false;
+                        } else if vmm_alloc_map_pages(old_end, new_end - old_end, PROT_READ | PROT_WRITE) < 0i64 {
+                            ok = false;
+                        } else {
+                            mapped_new = true;
+                        }
+                    }
+                    if ok {
+                        // Newly allocated PMM frames in [old_end, new_end) are pre-zeroed by vmm_alloc_map_pages;
+                        // zero any sub-page tail [cur, min(a0, old_end)) (or full [cur, a0) on non-PMM ISAs)
+                        // with IRQs enabled, and roll back newly mapped pages on any fault!
+                        let zero_end = if arch_uses_pmm_backing() {
+                            if a0 < old_end { a0 } else { old_end }
+                        } else {
+                            a0
+                        };
+                        if zero_end > cur {
+                            let zrc = uaccess_zero_user(cur, zero_end - cur);
+                            if zrc < 0i64 {
+                                if mapped_new {
+                                    vmm_unmap_free_pages(old_end, new_end - old_end);
+                                }
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+            } else if a0 < cur {
+                let old_end = cm_page_align_up(cur);
+                let new_end = cm_page_align_up(a0);
+                if old_end != U64_MAX_VAL && new_end < old_end {
+                    vmm_unmap_free_pages(new_end, old_end - new_end);
+                }
+            }
+            if ok {
+                let irq2 = arch_irq_save();
+                // SAFETY:
+                // Validity/Bounds: Offset 8 is slot 1 of SYS_BRK_STATE ([U64; 3]).
+                // Alignment: 8-byte aligned.
+                // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+                // Context: Thread context with IRQs masked for brk commit.
+                // Proof: base <= a0 <= lim <= umax verified above.
+                unsafe { raw_write::<U64>(addr_of_mut(SYS_BRK_STATE) + 8usize, a0); }
+                arch_irq_restore(irq2);
+                out = a0;
+            }
+        }
+    }
+    let res = i64_from_u64_bits(out);
+    // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast (out <= lim <= umax <= 0x0000_FFFF_FFFF_F000).
+    if res < 0i64 { return 0i64; }
+    if res > 0x0000_FFFF_FFFF_F000i64 { return 0i64; }
+    res
+}
+
+pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    if a2 > SYS_U32_MAX || a3 > SYS_U32_MAX { return 0i64 - EINVAL; }
+    let prot = u32_from_u64_trunc(a2);
+    let flags = u32_from_u64_trunc(a3);
+
+    // Case 1: /dev/fb0 file-backed framebuffer mmap (W^X NX RW, 256000..262144 bytes)
+    if a4 <= 63u64 && fd_obj_kind(cur, u32_from_u64_trunc(a4)) == FD_KIND_FB {
+        if arch_syscall_arg5() != 0u64 { return 0i64 - EINVAL; }
+        if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || (prot & PROT_EXEC) != 0u32 {
+            return 0i64 - EINVAL;
+        }
+        if !uabi_mmap_sharing_valid(flags) {
+            return 0i64 - EINVAL;
+        }
+        if a1 < 256000u64 || a1 > 262144u64 {
+            return 0i64 - EINVAL;
+        }
+        let alen = cm_page_align_up(a1);
+        if alen == U64_MAX_VAL || alen < 256000u64 || alen > 262144u64 {
+            return 0i64 - EINVAL;
+        }
+        let target_va = if a0 != 0u64 { a0 } else { arch_user_window_base() + 0x0008_0000u64 };
+        if target_va > arch_user_va_max() {
+            return 0i64 - EINVAL;
+        }
+        if vmm_ensure_active_pt_chunk(target_va) < 0i64 { return 0i64 - ENOMEM; }
+        if vmm_ensure_active_pt_chunk(target_va + alen - UABI_PAGE_SIZE) < 0i64 { return 0i64 - ENOMEM; }
+        let mrc = drv_fb_map_user(target_va, alen);
+        if mrc < 0i64 {
+            if mrc < -4095i64 { return 0i64 - EIO; }
+            return mrc;
+        }
+        let ret = i64_from_u64_bits(target_va);
+        // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
+        if ret < 0i64 { return 0i64 - EINVAL; }
+        return ret;
+    }
+
+    if (flags & MAP_ANONYMOUS) == 0u32 { return 0i64 - EINVAL; }
+    if arch_syscall_arg5() != 0u64 { return 0i64 - EINVAL; }
+    // Read active brk range [brk_base, cm_page_align_up(brk_cur))
+    let irq = arch_irq_save();
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[0] (offset 0 < 24) is live static U64.
+    // Alignment: 8-byte aligned #align(8) static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for atomic brk snapshot.
+    // Proof: Constant offset 0 < 24.
+    let brk_base = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 0usize) };
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[1] (offset 8 < 24) is live static U64.
+    // Alignment: 8-byte aligned #align(8) static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Thread context with IRQs masked for atomic brk snapshot.
+    // Proof: Constant offset 8 < 24.
+    let brk_cur = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 8usize) };
+    arch_irq_restore(irq);
+    let brk_end = cm_page_align_up(brk_cur);
+
+    // Case 2: Anonymous mmap(addr == 0, ...) auto-placement
+    // Small allocations scan [ubase + 0x20000, ubase + 0x80000); on 64 MiB x86_64 windows,
+    // larger allocations (up to 16 MiB) also scan [ubase + 0x0200_0000, ubase + 0x03A0_0000).
+    var map_addr = a0;
+    var map_len = a1;
+    if a0 == 0u64 && (flags & MAP_FIXED) == 0u32 {
+        if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || !uabi_mmap_sharing_valid(flags) {
+            return 0i64 - EINVAL;
+        }
+        if a1 == 0u64 { return 0i64 - EINVAL; }
+        let alen = cm_page_align_up(a1);
+        let wbase = arch_user_window_base();
+        let wend = arch_user_window_end();
+        let has_wide_win = wend >= wbase + 0x03C0_0000u64;
+        let max_auto = if has_wide_win { SYS_EXEC_STREAM_MAX_SEG } else { 0x0006_0000u64 };
+        if alen == U64_MAX_VAL || alen == 0u64 || alen > max_auto {
+            return 0i64 - ENOMEM;
+        }
+        var found = 0u64;
+        if alen <= 0x0006_0000u64 {
+            let scan_start = wbase + 0x0002_0000u64;
+            let scan_limit = wbase + 0x0008_0000u64;
+            let max_cand = scan_limit - alen;
+            var step = 0u32;
+            while step < 96u32 {
+                invariant step <= 96u32
+                decreases 96u32 - step
+                let cand = scan_start + (u64_from_u32(step) << UABI_PAGE_SHIFT);
+                if cand > max_cand { break; }
+                let cand_end = cand + alen;
+                let hits_brk = brk_base > 0u64 && brk_end != U64_MAX_VAL && brk_base < brk_end && cm_ranges_overlap_u64(cand, cand_end, brk_base, brk_end);
+                if !hits_brk && !vmm_overlaps_any(cand, cand_end) {
+                    found = cand;
+                    break;
+                }
+                step = step + 1u32;
+            }
+        }
+        if found == 0u64 && has_wide_win {
+            let hi_start = wbase + 0x0200_0000u64;
+            let hi_limit = wbase + 0x03A0_0000u64;
+            if alen <= hi_limit - hi_start {
+                let hi_max = hi_limit - alen;
+                var hstep = 0u32;
+                while hstep < 416u32 {
+                    invariant hstep <= 416u32
+                    decreases 416u32 - hstep
+                    let cand = hi_start + (u64_from_u32(hstep) << 16u64);
+                    if cand > hi_max { break; }
+                    let cand_end = cand + alen;
+                    let hits_brk = brk_base > 0u64 && brk_end != U64_MAX_VAL && brk_base < brk_end && cm_ranges_overlap_u64(cand, cand_end, brk_base, brk_end);
+                    if !hits_brk && !vmm_overlaps_any(cand, cand_end) {
+                        found = cand;
+                        break;
+                    }
+                    hstep = hstep + 1u32;
+                }
+            }
+        }
+        if found == 0u64 {
+            return 0i64 - ENOMEM;
+        }
+        map_addr = found;
+        map_len = alen;
+    }
+
+    // Reject mmap overlapping the active brk range [brk_base, cm_page_align_up(brk_cur))
+    if map_len > 0u64 && !cm_add_would_overflow_u64(map_addr, map_len) && brk_base > 0u64 && brk_end != U64_MAX_VAL && brk_base < brk_end {
+        let map_end = map_addr + map_len;
+        if map_end > map_addr && cm_ranges_overlap_u64(map_addr, map_end, brk_base, brk_end) {
+            return 0i64 - EEXIST;
+        }
+    }
+    // vmm_map_region -> vmm_alloc_map_pages pre-zeroes newly allocated physical frames BEFORE mapping
+    // (safe for PROT_READ, PROT_EXEC, and PROT_NONE under CR0.WP=1 without calling uaccess_zero_user!).
+    vmm_map_region(map_addr, map_len, prot, flags)
+}
+
+pub fn sys_handle_munmap(a0: U64, a1: U64) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    let r = vmm_unmap_region(a0, a1);
+    // Retained for K_CORE export: vmm_unmap_region's returns(...) is a 3-way disjunction.
+    if r < -4095i64 { return 0i64 - EIO; }
+    if r > 0i64 { return 0i64; }
+    r
+}
+
+pub fn sys_handle_mprotect(a0: U64, a1: U64, a2: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
+    if !cm_is_page_aligned(a0) || !cm_is_page_aligned(a1) || a1 == 0u64 {
+        return 0i64 - EINVAL;
+    }
+    if a2 > SYS_U32_MAX { return 0i64 - EINVAL; }
+    let prot = u32_from_u64_trunc(a2);
+    if !uabi_prot_valid(prot) { return 0i64 - EINVAL; }
+    if !uabi_prot_is_wx_safe(prot) { return 0i64 - EACCES; }
+    if !cm_access_ok_strict_u64(a0, a1, arch_user_va_max()) {
+        return 0i64 - ENOMEM;
+    }
+    let rc = vmm_protect_range(a0, a1, prot);
+    if rc < -4095i64 { return 0i64 - EIO; }
+    if rc > 0i64 { return 0i64 - EIO; }
+    rc
+}
+
+pub fn sys_handle_mremap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    if !cm_is_page_aligned(a0) || a0 < USER_VA_MIN || a1 == 0u64 || a2 == 0u64 {
+        return 0i64 - EINVAL;
+    }
+    if (a3 & 0xFFFF_FFFF_FFFF_FFFEu64) != 0u64 { return 0i64 - EINVAL; } // only MREMAP_MAYMOVE (1)
+    let old_len = cm_page_align_up(a1);
+    let new_len = cm_page_align_up(a2);
+    if old_len == U64_MAX_VAL || new_len == U64_MAX_VAL || old_len == 0u64 || new_len == 0u64 {
+        return 0i64 - ENOMEM;
+    }
+    if old_len > SYS_EXEC_STREAM_MAX_SEG || new_len > SYS_EXEC_STREAM_MAX_SEG {
+        return 0i64 - ENOMEM;
+    }
+    if new_len == old_len {
+        let r = i64_from_u64_bits(a0);
+        if r < 0i64 { return 0i64 - EINVAL; }
+        return r;
+    }
+    if new_len < old_len {
+        let tail_va = a0 + new_len;
+        if tail_va < a0 { return 0i64 - EINVAL; }
+        let urc = vmm_unmap_region(tail_va, old_len - new_len);
+        if urc < 0i64 { return urc; }
+        let r = i64_from_u64_bits(a0);
+        if r < 0i64 { return 0i64 - EINVAL; }
+        return r;
+    }
+    // Growing mapping: requires MREMAP_MAYMOVE (1) to relocate cleanly into a fresh anonymous region.
+    if (a3 & 1u64) == 0u64 { return 0i64 - ENOMEM; }
+    let dst_i64 = sys_handle_mmap(
+        cur,
+        0u64,
+        new_len,
+        u64_from_u32(PROT_READ | PROT_WRITE),
+        u64_from_u32(MAP_PRIVATE | MAP_ANONYMOUS),
+        U64_MAX_VAL
+    );
+    if dst_i64 < 0i64 { return dst_i64; }
+    let dst_va = u64_from_i64_bits(dst_i64);
+    var copied = 0u64;
+    var chunks = 0u32;
+    while copied < old_len && chunks < 4096u32 {
+        invariant copied <= old_len && old_len <= SYS_EXEC_STREAM_MAX_SEG && chunks <= 4096u32
+        decreases 4096u32 - chunks
+        let rem = old_len - copied;
+        let step = if rem > 4096u64 { 4096u64 } else { rem };
+        let step32 = u32_from_u64_trunc(step);
+        let rc1 = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a0 + copied, step);
+        if rc1 < 0i64 {
+            sys_wipe_io_scratch(step32);
+            let _ = vmm_unmap_region(dst_va, new_len);
+            return rc1;
+        }
+        let rc2 = uaccess_copy_to_user(dst_va + copied, addr_of(SYS_IO_SCRATCH), step);
+        sys_wipe_io_scratch(step32);
+        if rc2 < 0i64 {
+            let _ = vmm_unmap_region(dst_va, new_len);
+            return rc2;
+        }
+        copied = copied + step;
+        chunks = chunks + 1u32;
+    }
+    let _ = vmm_unmap_region(a0, old_len);
+    dst_i64
+}
+
+pub fn sys_handle_arch_prctl(a0: U64, a1: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
+    if a0 == u64_from_u32(UABI_ARCH_SET_FS) {
+        let rc = arch_set_user_tls_base(a1);
+        if rc < -4095i64 || rc > 0i64 { return 0i64 - EINVAL; }
+        return rc;
+    }
+    if a0 == u64_from_u32(UABI_ARCH_GET_FS) {
+        if a1 == 0u64 { return 0i64 - EFAULT; }
+        let base = arch_get_user_tls_base();
+        prove sizeof::<U64>() == 8usize;
+        // SAFETY:
+        // Validity/Bounds: SYS_SIG_SCRATCH is a live static U64 in .bss.
+        // Alignment: 8-byte aligned #align(8) static.
+        // Aliasing: Single-CPU syscall scratch buffer for ARCH_GET_FS copy-out.
+        // Context: Syscall thread context (arch_prctl).
+        // Proof: sizeof::<U64>() == 8usize proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), base); }
+        let cp = uaccess_copy_to_user(a1, addr_of(SYS_SIG_SCRATCH), 8u64);
+        // SAFETY:
+        // Validity/Bounds: SYS_SIG_SCRATCH is a live static U64 in .bss.
+        // Alignment: 8-byte aligned #align(8) static.
+        // Aliasing: Single-CPU syscall scratch buffer wipe after copy-out.
+        // Context: Syscall thread context (arch_prctl).
+        // Proof: Constant address of live static U64.
+        unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), 0u64); }
+        return cp;
+    }
+    0i64 - EINVAL
+}

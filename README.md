@@ -2,7 +2,7 @@
 
 **A formally verified (`--prove-strict`, 0 `assume`), Linux-UABI-compatible operating system kernel written from scratch in [Dew](https://dewdrop.sh).**
 
-> **0 `assume` · 65 kernel `.dew` files · 602 / 638 / 601 verified functions (`x86_64` / `riscv64` / `aarch64`) · 2,211 proof obligations · 589 formal `returns` contracts · 41 universal P4 theorems · 139/139 Linux UABI parity checks · 20B Zone-1 fuzzer checks + 1B live Ring-3 KVM syscalls (0 crashes, 0 leaks) · #1 of 15 Linux-ABI kernels (`1.00x`, 10.0 MiB Guest RAM RSS)**
+> **0 `assume` · 80 kernel `.dew` files · 1,105 / 1,134 / 1,097 verified functions (`x86_64` / `riscv64` / `aarch64`) · 3,954 proof obligations · 1,062 formal `returns` contracts · 51 universal P4 theorems · 255/255 Linux UABI parity checks · True per-process hardware CR3 + `#PF` CoW · Multi-core SMP (`-smp 4`/`-smp 2`) + FIFO ticket spinlocks · Unmodified static `musl` BusyBox 1.35.0 & upstream `ozkl/doomgeneric` + Freedoom · 20B Zone-1 fuzzer checks + 1B live Ring-3 KVM syscalls (0 crashes, 0 leaks) · #1 of 15 Linux-ABI kernels (`1.00x`, 10.0 MiB Guest RAM RSS)**
 
 ---
 
@@ -42,7 +42,7 @@ Read the full story in [**`docs/PHILOSOPHY.md`**](docs/PHILOSOPHY.md) and [**`do
 │ Zone 1 — Pure Verified Core (kernel/00_uabi/, kernel/05_core_math/)     │
 │   • 0 unsafe, 0 raw pointers, 0 assume                                  │
 │   • Compiles identically in host `dewtest` AND `--os=none --profile=kernel` │
-│   • 225 functions, 1,250 proof obligations, 41 universal P4 lemmas      │
+│   • 284 functions, 1,713 proof obligations, 51 universal P4 lemmas      │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ Zone 2 — Audited Unsafe Hardware & Memory Shell (10_arch .. 90_init)    │
 │   • Thin wrappers calling Zone-1 validators before any raw memory op    │
@@ -105,6 +105,15 @@ just test-qemu
 # Run the full suite (all proofs + audits + tests + tri-arch QEMU boots):
 just check-full
 
+# Boot multi-core SMP QEMU across x86_64 (-smp 4), riscv64 (-smp 2), and aarch64 (-smp 2):
+just test-smp
+
+# Boot unmodified upstream static musl BusyBox 1.35.0 + static-PIE ET_DYN binary on DewOS:
+just test-busybox
+
+# Build & smoke-test upstream ozkl/doomgeneric + Freedoom Phase 1 WAD on DewOS x86_64:
+just test-real-doom
+
 # Run the billion-scale Zone-1 (20B checks) + live Ring-3 KVM (1B syscalls) fuzzers:
 just fuzz
 
@@ -118,18 +127,18 @@ just bench
 
 | Layer | Directory | What's Inside |
 |---|---|---|
-| `00` | [`kernel/00_uabi/`](kernel/00_uabi/) | Linux `errno`, `types`, `mm_abi`, `elf_abi`, `x86_64` & `asm-generic` syscall tables (`139/139` host C header parity) |
-| `05` | [`kernel/05_core_math/`](kernel/05_core_math/) | 21 pure verified models (`checked_arith`, `bitops`, `pte_model`, `interval_tree`, `ring_math`, `signal`, `fd_table`, `cbpf`, `perm`, `path_norm`, `cpio`, `epoll`, `futex`, `ext2`, `cgroup`, `io_uring`, `net_proto`, `pci_dtb`, `sched`, `time`, `virtio`) + 41 P4 theorems in [`proofs/kernel_invariants.dew`](kernel/05_core_math/proofs/kernel_invariants.dew) |
-| `10` | [`kernel/10_arch/`](kernel/10_arch/) | Isolated `x86_64`, `riscv64`, and `aarch64` HALs (4-level/Sv39/ARMv8 W^X paging, traps, `.dew_extable` usercopy, serial/SBI/PL011) |
-| `15` | [`kernel/15_sync/`](kernel/15_sync/) | 20-rank static lock hierarchy (`lock_ranks.dew`) and ring-buffered kernel logger (`klog.dew`) |
-| `20` | [`kernel/20_mm/`](kernel/20_mm/) | Per-frame-order buddy PMM (`pmm_buddy.dew`), naturally aligned slab (`kmalloc_slab.dew`), VMA manager (`vmm_aspace.dew`), fault-guarded usercopy (`uaccess.dew`) |
+| `00` | [`kernel/00_uabi/`](kernel/00_uabi/) | Linux `errno`, `types`, `mm_abi`, `elf_abi`, `x86_64` & `asm-generic` syscall tables (`255/255` host C header parity) |
+| `05` | [`kernel/05_core_math/`](kernel/05_core_math/) | 22 pure verified models (`checked_arith`, `bitops`, `pte_model` + CoW, `interval_tree`, `ring_math`, `signal`, `fd_table`, `cbpf`, `perm`, `path_norm`, `cpio`, `epoll`, `futex`, `ext2`, `cgroup`, `io_uring`, `net_proto`, `pci_dtb` + UART/PLIC, `spinlock_model`, `sched`, `time`, `virtio`) + 51 P4 theorems in [`proofs/kernel_invariants.dew`](kernel/05_core_math/proofs/kernel_invariants.dew) |
+| `10` | [`kernel/10_arch/`](kernel/10_arch/) | Isolated `x86_64`, `riscv64`, and `aarch64` HALs (per-process hardware CR3 PML4/Sv39/ARMv8 W^X paging, traps, `.dew_extable` usercopy, SMP bring-up via LAPIC INIT-SIPI-SIPI / SBI HSM / PSCI `CPU_ON`, serial/SBI/PL011) |
+| `15` | [`kernel/15_sync/`](kernel/15_sync/) | 20-rank static lock hierarchy (`lock_ranks.dew`), hardware-atomic FIFO ticket spinlocks & SMP per-CPU accounting (`spinlock.dew`), and SMP-safe ring-buffered kernel logger (`klog.dew`) |
+| `20` | [`kernel/20_mm/`](kernel/20_mm/) | Refcounted buddy PMM (`pmm_buddy.dew`), naturally aligned slab (`kmalloc_slab.dew`), 16-slot hardware CR3 + `#PF` Copy-on-Write VMA manager (`vmm_aspace.dew`), fault-guarded usercopy (`uaccess.dew`) |
 | `30` | [`kernel/30_time/`](kernel/30_time/) | Monotonic/realtime clocksource + `hrtimer` slots |
-| `40` | [`kernel/40_sched/`](kernel/40_sched/) | EEVDF weighted runqueue scheduler, task/PID/signal/FD tables, two-pass ELF64 loader, `futex` (`WAIT`/`WAKE`/`REQUEUE`/`BITSET`) |
-| `50` | [`kernel/50_fs/`](kernel/50_fs/) | FD objects, `tmpfs` (DAC/sticky/SUID strip), pipes, CPIO `newc` initramfs, `devtmpfs`/`procfs`, `epoll` (depth-8 `-ELOOP` + mandatory `EPOLLERR\|EPOLLHUP`), `io_uring`, read-only `ext2` |
-| `60` | [`kernel/60_drivers/`](kernel/60_drivers/) | RFC 8439 ChaCha20 CSPRNG with fast-key-erasure ratchet, `N_TTY` line discipline, VirtIO 1.2 split virtqueue, PCIe ECAM + FDT/DTB validator |
-| `70` | [`kernel/70_net/`](kernel/70_net/) | Loopback ring + RFC 1071 IPv4 checksum + RFC 9293 TCP state machine |
+| `40` | [`kernel/40_sched/`](kernel/40_sched/) | EEVDF weighted runqueue scheduler, 16-slot process/PID/signal/FD tables, two-pass ELF64 loader (full Linux `auxv` + `ET_DYN` static-PIE), `futex` (`WAIT`/`WAKE`/`REQUEUE`/`BITSET`) |
+| `50` | [`kernel/50_fs/`](kernel/50_fs/) | FD objects, `tmpfs` (DAC/sticky/SUID strip), pipes, CPIO `newc` initramfs, `devtmpfs`/`procfs`, `epoll` (depth-8 `-ELOOP` + mandatory `EPOLLERR\|EPOLLHUP`), `io_uring`, writable `e2fsck`-clean `ext2` |
+| `60` | [`kernel/60_drivers/`](kernel/60_drivers/) | RFC 8439 ChaCha20 CSPRNG with fast-key-erasure ratchet, `N_TTY` line discipline, Bochs VGA `/dev/fb0` + PS/2 keyboard, VirtIO 1.2 blk/net split virtqueue, PCIe ECAM + FDT/DTB walker + DW-APB 8250 UART & JH7110 PLIC |
+| `70` | [`kernel/70_net/`](kernel/70_net/) | Wire ARP/ICMP/UDP/TCP-HTTP + loopback ring + RFC 1071 IPv4 checksum + RFC 9293 TCP state machine |
 | `80` | [`kernel/80_security/`](kernel/80_security/) | Fail-closed credentials, POSIX capabilities, monotonic `no_new_privs`, seccomp-cBPF verifier & evaluator, namespaces, hierarchical cgroups v2 |
-| `85` | [`kernel/85_syscall/`](kernel/85_syscall/) | Dual-ABI (`x86_64` & `asm-generic`) verified syscall dispatcher (`dispatch.dew`) |
+| `85` | [`kernel/85_syscall/`](kernel/85_syscall/) | Modular dual-ABI (`x86_64` & `asm-generic`) verified syscall layer (`sys_{state,fs,mm,proc,net}.dew` + `dispatch.dew`) |
 | `90` | [`kernel/90_init/`](kernel/90_init/) | `kmain`, built-in multi-subsystem selftests, scratch scrubbing, and initramfs PID 1 ELF64 launch |
 
 ---

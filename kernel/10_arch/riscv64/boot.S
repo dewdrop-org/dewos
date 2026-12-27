@@ -275,6 +275,25 @@ sbi_ecall:
     ecall
     ret
 
+/* Secondary hart entry via OpenSBI HSM hart_start(hartid, _rv64_ap_entry, target_cpu) */
+.globl _rv64_ap_entry
+.type _rv64_ap_entry, @function
+_rv64_ap_entry:
+    csrci sstatus, 2
+    csrw sie, zero
+    csrw sscratch, zero
+    la tp, __rv64_per_hart_scratch
+    la sp, __rv64_ap_stacks
+    andi t0, a1, 15
+    addi t0, t0, 1
+    slli t0, t0, 12
+    add sp, sp, t0
+    la t0, _rv64_trap_entry
+    csrw stvec, t0
+    mv a0, a1
+    call k_rv64_ap_main
+    j _rv64_halt
+
 .section .bss, "aw", @nobits
 .balign 16
 __rv64_per_hart_scratch:
@@ -289,3 +308,6 @@ saved_rv64_syscall_frame:
 __rv64_trap_stack:
     .space 16384
 __rv64_trap_stack_top:
+.balign 16
+__rv64_ap_stacks:
+    .space 65536

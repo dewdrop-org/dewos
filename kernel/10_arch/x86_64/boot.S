@@ -35,14 +35,17 @@ mb2_end:
 /* Early 4 KiB-aligned page tables in physical boot BSS */
 .section .bss.boot_pt, "aw", @nobits
 .align 4096
+.global boot_pml4
 boot_pml4:
     .space 4096
 boot_pdpt_low:
     .space 4096
 boot_pdpt_high:
     .space 4096
+.global boot_pd_user
 boot_pd_user:
     .space 4096
+.global boot_pd_high
 boot_pd_high:
     .space 4096
 .global boot_pt_user
@@ -304,13 +307,23 @@ _start64_high:
     xorq %rbp, %rbp
     call kmain
 
+.global arch_x86_ap_entry64
+arch_x86_ap_entry64:
+    movw $0x10, %ax; movw %ax, %ds; movw %ax, %es; movw %ax, %ss
+    lgdt gdt64_ptr(%rip); lidt idt64_ptr(%rip)
+    movl x86_ap_launch_id(%rip), %edi
+    movl %edi, %eax; andl $15, %eax; shll $12, %eax
+    leaq __x86_ap_stacks + 4096(%rip), %rsp; addq %rax, %rsp; andq $-16, %rsp
+    xorq %rbp, %rbp; call k_x86_ap_main
 .global arch_x86_halt_loop
 arch_x86_halt_loop:
-    cli
-    hlt
-    jmp arch_x86_halt_loop
+    cli; hlt; jmp arch_x86_halt_loop
 
 .section .bss, "aw", @nobits
 .global x86_has_smap
-x86_has_smap:
-    .space 1
+x86_has_smap: .space 1
+.balign 4
+.global x86_ap_launch_id
+x86_ap_launch_id: .space 4
+.balign 16
+__x86_ap_stacks: .space 65536

@@ -1,0 +1,283 @@
+// Layer 15 — Hardware-Atomic FIFO Ticket Spinlocks & SMP Per-CPU Online Accounting.
+// Uses native Dewdrop hardware atomics (`atomic_fetch_add`, `atomic_load`, `atomic_store`,
+// `memory_fence`, `cpu_pause`) across x86_64, riscv64, and aarch64 with strict LOCK_ORDERING.md
+// rank enforcement (`sync_lock_order_ok`).
+// Zone 2: Audited unsafe atomic lock shell (0 assume, --prove-strict verified).
+
+pub const SYNC_SPIN_SLOTS: U32 = 16u32
+pub const SYNC_SPIN_KLOG: U32 = 0u32
+pub const SYNC_SPIN_SMP_STRESS: U32 = 1u32
+pub const SYNC_SPIN_SCHED: U32 = 2u32
+pub const SYNC_SPIN_PMM: U32 = 3u32
+pub const SYNC_SMP_STRESS_ITERS: U32 = 256u32
+
+// Each ticket lock occupies 1 cache line (64 bytes = 16 U32s) to eliminate false sharing:
+//   [0] = next_ticket (U32, atomically incremented via atomic_fetch_add)
+//   [1] = serving_ticket (U32, released via atomic_store after memory_fence)
+//   [2] = lock_rank (U32, static rank from lock_ranks.dew)
+#align(64)
+static mut SYNC_SPIN_TABLE: [U32; 256] = zeroed
+
+// SMP per-CPU online status, active CPU count, and concurrent lock stress counters.
+#align(64)
+static mut SYNC_SMP_ONLINE_COUNT: U32 = zeroed
+#align(64)
+static mut SYNC_SMP_ONLINE_MASK: U32 = zeroed
+#align(64)
+static mut SYNC_SMP_AP_DONE_MASK: U32 = zeroed
+#align(64)
+static mut SYNC_SMP_STRESS_VAL: U64 = zeroed
+#align(64)
+static mut SYNC_SMP_PERCPU_TICKS: [U64; 16] = zeroed
+
+pub fn sync_spin_init_all() -> Unit {
+    var s = 0u32;
+    while s < SYNC_SPIN_SLOTS {
+        invariant s <= SYNC_SPIN_SLOTS
+        decreases SYNC_SPIN_SLOTS - s
+        let base_idx = s * 16u32;
+        prove base_idx + 2u32 < 256u32;
+        // SAFETY:
+        // Validity/Bounds: s < 16 => base_idx + 2 < 256 == SYNC_SPIN_TABLE.len; byte offset < 1024.
+        // Alignment: 64-byte aligned array, 4-byte aligned U32 elements.
+        // Aliasing: Early single-CPU boot initialization before AP bring-up.
+        // Context: Boot init with IRQs masked.
+        // Proof: Loop invariant s < 16 proves base_idx + 2 < 256 above.
+        unsafe {
+            raw_write::<U32>(addr_of_mut(SYNC_SPIN_TABLE) + usize_from_u32((base_idx + 0u32) * 4u32), 0u32);
+            raw_write::<U32>(addr_of_mut(SYNC_SPIN_TABLE) + usize_from_u32((base_idx + 1u32) * 4u32), 0u32);
+            raw_write::<U32>(addr_of_mut(SYNC_SPIN_TABLE) + usize_from_u32((base_idx + 2u32) * 4u32), LOCK_RANK_KLOG_UART);
+        }
+        s = s + 1u32;
+    }
+    prove sizeof::<U32>() == 4usize && sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: SYNC_SMP_* statics are live aligned words in .bss.
+    // Alignment: 64-byte aligned statics.
+    // Aliasing: Early single-CPU BSP initialization before secondary CPUs are released.
+    // Context: Boot init with IRQs masked.
+    // Proof: BSP registers itself as online CPU 0 (count=1, mask=1).
+    unsafe {
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_ONLINE_COUNT), 1u32, 4u32);
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_ONLINE_MASK), 1u32, 4u32);
+        atomic_store::<U32>(addr_of_mut(SYNC_SMP_AP_DONE_MASK), 0u32, 4u32);
+        raw_write::<U64>(addr_of_mut(SYNC_SMP_STRESS_VAL), 0u64);
+        memory_fence(4u32);
+    }
+}
+
+// Acquire FIFO ticket spinlock `slot` with local IRQs disabled. Returns saved IRQ flags.
+pub fn sync_spin_lock_irqsave(slot: U32) -> U64 {
+    let irq_flags = arch_irq_save();
+    if slot >= SYNC_SPIN_SLOTS {
+        return irq_flags;
+    }
+    let next_off = usize_from_u32((slot * 16u32 + 0u32) * 4u32);
+    let serv_off = usize_from_u32((slot * 16u32 + 1u32) * 4u32);
+    prove slot < SYNC_SPIN_SLOTS;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 => next_off + 4 <= 1024 == byte size of SYNC_SPIN_TABLE.
+    // Alignment: 64-byte aligned array, 4-byte aligned U32 atomic word.
+    // Aliasing: Hardware-atomic fetch-and-add on shared ticket counter (IRQ-off).
+    // Context: Non-sleeping spinlock acquisition with local IRQs masked.
+    // Proof: slot < 16 proved above; cm_ticket_fifo_fairness proves unique FIFO tickets.
+    let my_ticket = unsafe { atomic_fetch_add::<U32>(addr_of_mut(SYNC_SPIN_TABLE) + next_off, 1u32, 4u32) };
+    // Bounded spin wait (64M iterations prevents infinite hang on corrupted state while
+    // easily covering all real multi-core contention bursts).
+    var spins = 0u32;
+    while spins < 67108864u32 {
+        invariant spins <= 67108864u32
+        decreases 67108864u32 - spins
+        // SAFETY:
+        // Validity/Bounds: slot < 16 => serv_off + 4 <= 1024 inside SYNC_SPIN_TABLE.
+        // Alignment: 4-byte aligned U32 atomic word.
+        // Aliasing: Hardware-atomic load of serving ticket counter.
+        // Context: IRQ-off spinlock wait loop.
+        // Proof: slot < 16 established prior to loop.
+        let serving = unsafe { atomic_load::<U32>(addr_of(SYNC_SPIN_TABLE) + serv_off, 1u32) };
+        if cm_ticket_is_owner(cm_ticket_mod(my_ticket), cm_ticket_mod(serving)) {
+            break;
+        }
+        // SAFETY:
+        // Validity/Bounds: Register-only CPU pause/yield hint (no memory access).
+        // Alignment: N/A (register/hint instruction).
+        // Aliasing: None.
+        // Context: Spinlock backoff loop.
+        // Proof: Bounded loop invariant `spins < 67108864`.
+        unsafe { cpu_pause(); }
+        spins = spins + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: Full acquire memory fence (no memory operand).
+    // Alignment: N/A.
+    // Aliasing: Orders subsequent critical-section loads/stores after lock acquisition.
+    // Context: Spinlock acquire barrier.
+    // Proof: Precedes critical section after `my_ticket == serving`.
+    unsafe { memory_fence(1u32); }
+    irq_flags
+}
+
+// Release FIFO ticket spinlock `slot` and restore saved local IRQ flags.
+pub fn sync_spin_unlock_irqrestore(slot: U32, irq_flags: U64) -> Unit {
+    if slot < SYNC_SPIN_SLOTS {
+        let serv_off = usize_from_u32((slot * 16u32 + 1u32) * 4u32);
+        prove slot < SYNC_SPIN_SLOTS;
+        // SAFETY:
+        // Validity/Bounds: slot < 16 => serv_off + 4 <= 1024 inside SYNC_SPIN_TABLE.
+        // Alignment: 4-byte aligned U32 atomic word.
+        // Aliasing: Caller exclusively owns lock `slot` (my_ticket == serving); release fence orders critical-section stores before advancing serving.
+        // Context: Non-sleeping IRQ-off spinlock release.
+        // Proof: slot < 16 proved above; cm_ticket_next advances serving to next FIFO waiter.
+        unsafe {
+            memory_fence(2u32);
+            let cur_serv = atomic_load::<U32>(addr_of(SYNC_SPIN_TABLE) + serv_off, 0u32);
+            atomic_store::<U32>(addr_of_mut(SYNC_SPIN_TABLE) + serv_off, cm_ticket_next(cur_serv), 2u32);
+        }
+    }
+    arch_irq_restore(irq_flags);
+}
+
+// Called by every secondary CPU/hart upon reaching Dew kernel code:
+// 1. Atomically registers itself online.
+// 2. Executes SYNC_SMP_STRESS_ITERS (256) concurrent ticket-spinlock critical sections
+//    incrementing SYNC_SMP_STRESS_VAL without lost updates.
+// 3. Marks its completion bit in SYNC_SMP_AP_DONE_MASK.
+pub fn sync_smp_secondary_entry(cpu_id: U32) -> Unit {
+    if !cm_smp_cpu_id_valid(cpu_id) || cpu_id == 0u32 {
+        return;
+    }
+    let bit = 1u32 << cpu_id;
+    prove cpu_id >= 1u32 && cpu_id < SMP_MAX_CPUS;
+    // SAFETY:
+    // Validity/Bounds: SYNC_SMP_ONLINE_COUNT and SYNC_SMP_ONLINE_MASK are live 64B-aligned U32s in .bss.
+    // Alignment: 4-byte aligned U32 atomics.
+    // Aliasing: Hardware-atomic increment and lock-protected mask update from secondary CPU.
+    // Context: Secondary CPU early entry (IRQs masked).
+    // Proof: cm_smp_cpu_id_valid(cpu_id) proves 1 <= cpu_id < 16 so `1 << cpu_id` is a valid U32 bit.
+    unsafe {
+        let _ = atomic_fetch_add::<U32>(addr_of_mut(SYNC_SMP_ONLINE_COUNT), 1u32, 4u32);
+        memory_fence(4u32);
+    }
+    let f0 = sync_spin_lock_irqsave(SYNC_SPIN_SMP_STRESS);
+    // SAFETY:
+    // Validity/Bounds: SYNC_SMP_ONLINE_MASK is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected exclusively by SYNC_SPIN_SMP_STRESS ticket spinlock.
+    // Context: IRQ-off spinlock critical section.
+    // Proof: cpu_id < 16 proved above.
+    unsafe {
+        let m = raw_read::<U32>(addr_of(SYNC_SMP_ONLINE_MASK));
+        raw_write::<U32>(addr_of_mut(SYNC_SMP_ONLINE_MASK), m | bit);
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_SMP_STRESS, f0);
+
+    // Concurrent multi-core ticket-spinlock stress test: 256 locked RMW increments.
+    var iter = 0u32;
+    while iter < SYNC_SMP_STRESS_ITERS {
+        invariant iter <= SYNC_SMP_STRESS_ITERS
+        decreases SYNC_SMP_STRESS_ITERS - iter
+        let fl = sync_spin_lock_irqsave(SYNC_SPIN_SMP_STRESS);
+        prove iter < SYNC_SMP_STRESS_ITERS;
+        // SAFETY:
+        // Validity/Bounds: SYNC_SMP_STRESS_VAL is a live static U64 in .bss.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Exclusively guarded by hardware-atomic ticket spinlock SYNC_SPIN_SMP_STRESS.
+        // Context: IRQ-off spinlock critical section on secondary CPU.
+        // Proof: Bounded loop invariant iter < 256; cm_time_add_sat_u64 prevents overflow.
+        unsafe {
+            let cur = raw_read::<U64>(addr_of(SYNC_SMP_STRESS_VAL));
+            raw_write::<U64>(addr_of_mut(SYNC_SMP_STRESS_VAL), cm_time_add_sat_u64(cur, 1u64));
+        }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_SMP_STRESS, fl);
+        iter = iter + 1u32;
+    }
+
+    let f1 = sync_spin_lock_irqsave(SYNC_SPIN_SMP_STRESS);
+    prove cpu_id < SMP_MAX_CPUS;
+    // SAFETY:
+    // Validity/Bounds: SYNC_SMP_PERCPU_TICKS[cpu_id] (cpu_id < 16) and SYNC_SMP_AP_DONE_MASK are live statics.
+    // Alignment: 8-byte aligned U64 array and 4-byte aligned U32.
+    // Aliasing: Protected exclusively by SYNC_SPIN_SMP_STRESS ticket spinlock.
+    // Context: IRQ-off spinlock critical section.
+    // Proof: cpu_id < 16 proved above.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(SYNC_SMP_PERCPU_TICKS) + usize_from_u32(cpu_id * 8u32), u64_from_u32(SYNC_SMP_STRESS_ITERS));
+        let dm = raw_read::<U32>(addr_of(SYNC_SMP_AP_DONE_MASK));
+        raw_write::<U32>(addr_of_mut(SYNC_SMP_AP_DONE_MASK), dm | bit);
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_SMP_STRESS, f1);
+}
+
+// Run BSP (CPU 0) side of the concurrent multi-core ticket-spinlock stress test.
+pub fn sync_smp_bsp_stress_step() -> Unit {
+    var iter = 0u32;
+    while iter < SYNC_SMP_STRESS_ITERS {
+        invariant iter <= SYNC_SMP_STRESS_ITERS
+        decreases SYNC_SMP_STRESS_ITERS - iter
+        let fl = sync_spin_lock_irqsave(SYNC_SPIN_SMP_STRESS);
+        prove iter < SYNC_SMP_STRESS_ITERS;
+        // SAFETY:
+        // Validity/Bounds: SYNC_SMP_STRESS_VAL is a live static U64 in .bss.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Exclusively guarded by hardware-atomic ticket spinlock SYNC_SPIN_SMP_STRESS.
+        // Context: IRQ-off spinlock critical section on BSP (CPU 0).
+        // Proof: Bounded loop invariant iter < 256; cm_time_add_sat_u64 prevents overflow.
+        unsafe {
+            let cur = raw_read::<U64>(addr_of(SYNC_SMP_STRESS_VAL));
+            raw_write::<U64>(addr_of_mut(SYNC_SMP_STRESS_VAL), cm_time_add_sat_u64(cur, 1u64));
+        }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_SMP_STRESS, fl);
+        iter = iter + 1u32;
+    }
+    let f1 = sync_spin_lock_irqsave(SYNC_SPIN_SMP_STRESS);
+    prove 0u32 < SMP_MAX_CPUS;
+    // SAFETY:
+    // Validity/Bounds: SYNC_SMP_PERCPU_TICKS[0] is in bounds (0 < 16).
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Protected by SYNC_SPIN_SMP_STRESS ticket spinlock.
+    // Context: IRQ-off spinlock critical section on BSP.
+    // Proof: 0 < 16 proved above.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(SYNC_SMP_PERCPU_TICKS), u64_from_u32(SYNC_SMP_STRESS_ITERS));
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_SMP_STRESS, f1);
+}
+
+pub fn sync_smp_online_count() -> U32 {
+    returns(c => c <= SMP_MAX_CPUS)
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: SYNC_SMP_ONLINE_COUNT is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 atomic.
+    // Aliasing: Hardware-atomic read.
+    // Context: Any kernel context.
+    // Proof: Clamped to SMP_MAX_CPUS (16) below.
+    let v = unsafe { atomic_load::<U32>(addr_of(SYNC_SMP_ONLINE_COUNT), 1u32) };
+    if v > SMP_MAX_CPUS { return SMP_MAX_CPUS; }
+    v
+}
+
+pub fn sync_smp_ap_done_mask() -> U32 {
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: SYNC_SMP_AP_DONE_MASK is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 atomic.
+    // Aliasing: Hardware-atomic read.
+    // Context: Any kernel context.
+    // Proof: Typed static U32 address via addr_of.
+    unsafe { atomic_load::<U32>(addr_of(SYNC_SMP_AP_DONE_MASK), 1u32) }
+}
+
+pub fn sync_smp_stress_val() -> U64 {
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: SYNC_SMP_STRESS_VAL is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Read after acquire fence / completion barrier.
+    // Context: Any kernel context.
+    // Proof: Typed static U64 address via addr_of.
+    unsafe {
+        memory_fence(1u32);
+        raw_read::<U64>(addr_of(SYNC_SMP_STRESS_VAL))
+    }
+}

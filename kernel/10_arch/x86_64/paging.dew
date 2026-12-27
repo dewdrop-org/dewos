@@ -12,8 +12,11 @@ extern "dew.address" {
 local const X86_USER_WIN_BASE: U64 = 0x0000_0000_0040_0000u64
 local const X86_USER_WIN_END: U64 = 0x0000_0000_0440_0000u64
 local const X86_USER_PT_ENTRIES: U32 = 16384u32 // 32 * 512 = 16384 (64 MiB user window)
+local const X86_USER_PD_CHUNKS: U32 = 32u32 // PD[2..33]
+local const X86_AS_MAX: U32 = 16u32
 local const X86_PMM_PHYS_MIN: U64 = 0x0060_0000u64
 local const X86_PMM_PHYS_MAX: U64 = 0x0700_0000u64 // 112 MiB (safely inside [0, 128 MiB) direct map)
+local const X86_DIRECT_MAP_MAX: U64 = 0x0700_0000u64
 local const X86_PT_POOL_PAGES: U32 = 8u32
 local const X86_PT_ENTRIES_PER_PAGE: U32 = 512u32
 local const X86_PT_TOTAL_ENTRIES: U32 = 4096u32 // 8 * 512
@@ -23,6 +26,13 @@ local const X86_PTE_SW_PROT_NONE: U64 = 1u64 << 9u64
 #align(4096)
 static mut X86_PT_POOL: [U64; 4096] = zeroed
 static mut X86_PT_NEXT_PAGE: U32 = zeroed
+#align(64)
+static mut X86_AS_PML4: [U64; 16] = zeroed
+#align(64)
+static mut X86_AS_PDPT: [U64; 16] = zeroed
+#align(64)
+static mut X86_AS_PD: [U64; 16] = zeroed
+static mut X86_ACTIVE_AS: U32 = zeroed
 
 local fn x86_pt_read(page_idx: U32, entry: U32) -> U64 {
     requires page_idx < X86_PT_POOL_PAGES && entry < X86_PT_ENTRIES_PER_PAGE
@@ -265,6 +275,274 @@ pub fn arch_uses_pmm_backing() -> Bool {
     true
 }
 
+// ============================================================================
+// Per-Process Hardware CR3 Address Spaces (16 isolated 4-level x86_64 PML4s)
+// ============================================================================
+
+local fn x86_as_arr_read(arr: USize, slot: U32) -> U64 {
+    requires slot < X86_AS_MAX
+    prove slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == X86_AS_{PML4,PDPT,PD}.len; byte offset slot * 8 < 128.
+    // Alignment: 64-byte aligned array, 8-byte aligned U64 element.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Ring 0 IRQ-off page-table metadata read.
+    // Proof: slot < 16u32 proved above.
+    unsafe { raw_read::<U64>(arr + usize_from_u32(slot * 8u32)) }
+}
+
+local fn x86_as_arr_write(arr: USize, slot: U32, val: U64) -> Unit {
+    requires slot < X86_AS_MAX
+    prove slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == X86_AS_{PML4,PDPT,PD}.len; byte offset slot * 8 < 128.
+    // Alignment: 64-byte aligned array, 8-byte aligned U64 element.
+    // Aliasing: Caller holds exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Ring 0 IRQ-off page-table metadata write.
+    // Proof: slot < 16u32 proved above.
+    unsafe { raw_write::<U64>(arr + usize_from_u32(slot * 8u32), val); }
+}
+
+local fn x86_phys_table_valid(phys: U64) -> Bool {
+    returns(ok => !ok || (phys >= 4096u64 && phys < X86_DIRECT_MAP_MAX))
+    if !cm_is_page_aligned(phys) { return false; }
+    if phys < 4096u64 { return false; }
+    if phys >= X86_DIRECT_MAP_MAX { return false; }
+    true
+}
+
+local fn x86_phys_read_u64(table_phys: U64, entry: U32) -> U64 {
+    requires entry < 512u32
+    if !x86_phys_table_valid(table_phys) || table_phys < 4096u64 || table_phys >= X86_DIRECT_MAP_MAX { return 0u64; }
+    let va = KERNEL_VA_BASE + table_phys;
+    prove entry < 512u32 && table_phys >= 4096u64 && table_phys < X86_DIRECT_MAP_MAX;
+    // SAFETY:
+    // Validity/Bounds: table_phys is 4 KiB-aligned in [4 KiB, 112 MiB) direct-mapped via KERNEL_VA_BASE; entry < 512 => entry * 8 + 8 <= 4096.
+    // Alignment: table_phys is 4096-byte aligned; entry * 8 is 8-byte aligned.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Ring 0 IRQ-off hardware page-table walk.
+    // Proof: entry < 512 and direct-map range proved above.
+    unsafe { raw_read::<U64>(usize_from_u64(va) + usize_from_u32(entry * 8u32)) }
+}
+
+local fn x86_phys_write_u64(table_phys: U64, entry: U32, val: U64) -> Unit {
+    requires entry < 512u32
+    if !x86_phys_table_valid(table_phys) || table_phys < 4096u64 || table_phys >= X86_DIRECT_MAP_MAX { return; }
+    let va = KERNEL_VA_BASE + table_phys;
+    prove entry < 512u32 && table_phys >= 4096u64 && table_phys < X86_DIRECT_MAP_MAX;
+    // SAFETY:
+    // Validity/Bounds: table_phys is 4 KiB-aligned in [4 KiB, 112 MiB) direct-mapped via KERNEL_VA_BASE; entry < 512 => entry * 8 + 8 <= 4096.
+    // Alignment: table_phys is 4096-byte aligned; entry * 8 is 8-byte aligned.
+    // Aliasing: Caller holds exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Ring 0 IRQ-off hardware page-table update.
+    // Proof: entry < 512 and direct-map range proved above.
+    unsafe { raw_write::<U64>(usize_from_u64(va) + usize_from_u32(entry * 8u32), val); }
+}
+
+pub fn arch_aspace_init() -> Unit {
+    let irq_flags = arch_irq_save();
+    var s = 0u32;
+    while s < X86_AS_MAX {
+        invariant s <= X86_AS_MAX
+        decreases X86_AS_MAX - s
+        x86_as_arr_write(addr_of_mut(X86_AS_PML4), s, 0u64);
+        x86_as_arr_write(addr_of_mut(X86_AS_PDPT), s, 0u64);
+        x86_as_arr_write(addr_of_mut(X86_AS_PD), s, 0u64);
+        s = s + 1u32;
+    }
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: Privileged CR3 register read in Ring 0; no memory access.
+    // Alignment: Register-only CPU instruction.
+    // Aliasing: CPU-local CR3 initialized by boot.S to boot_pml4.
+    // Context: Ring 0 IRQ-off address-space table initialization.
+    // Proof: 64-bit CR3 width verified above.
+    let boot_cr3 = cm_x86_pte_phys(unsafe { read_cr3() });
+    if x86_phys_table_valid(boot_cr3) {
+        let pdpt_phys = cm_x86_pte_phys(x86_phys_read_u64(boot_cr3, 0u32));
+        let pd_phys = if x86_phys_table_valid(pdpt_phys) {
+            cm_x86_pte_phys(x86_phys_read_u64(pdpt_phys, 0u32))
+        } else {
+            0u64
+        };
+        x86_as_arr_write(addr_of_mut(X86_AS_PML4), 0u32, boot_cr3);
+        x86_as_arr_write(addr_of_mut(X86_AS_PDPT), 0u32, pdpt_phys);
+        x86_as_arr_write(addr_of_mut(X86_AS_PD), 0u32, pd_phys);
+    }
+    // SAFETY:
+    // Validity/Bounds: X86_ACTIVE_AS is a live static U32 in .bss.
+    // Alignment: 4-byte aligned static U32.
+    // Aliasing: Exclusive arch_irq_save() critical section.
+    // Context: Ring 0 IRQ-off boot initialization.
+    // Proof: Slot 0 < X86_AS_MAX (16).
+    unsafe { raw_write::<U32>(addr_of_mut(X86_ACTIVE_AS), 0u32); }
+    arch_irq_restore(irq_flags);
+}
+
+pub fn arch_aspace_active() -> U32 {
+    returns(s => s < 16u32)
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: X86_ACTIVE_AS is a live static U32 in .bss.
+    // Alignment: 4-byte aligned static U32.
+    // Aliasing: Atomic-width 32-bit read of active address-space slot.
+    // Context: Any ring 0 context (IRQ-safe).
+    // Proof: Clamped strictly < 16 below.
+    let raw = unsafe { raw_read::<U32>(addr_of(X86_ACTIVE_AS)) };
+    if raw >= X86_AS_MAX { return 0u32; }
+    raw
+}
+
+// Create an isolated hardware 4-level PML4 address space for `slot in 1..15` using 3 zeroed PMM frames.
+// Shares higher-half kernel PML4[511] verbatim from boot_pml4 and wires PML4[0] -> pdpt -> pd.
+pub fn arch_aspace_create(slot: U32, pml4_phys: U64, pdpt_phys: U64, pd_phys: U64) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if slot == 0u32 || slot >= X86_AS_MAX { return 0i64 - EINVAL; }
+    if !x86_phys_table_valid(pml4_phys) || !x86_phys_table_valid(pdpt_phys) || !x86_phys_table_valid(pd_phys) {
+        return 0i64 - EINVAL;
+    }
+    if pml4_phys > X86_PTE_ADDR_MASK || pdpt_phys > X86_PTE_ADDR_MASK || pd_phys > X86_PTE_ADDR_MASK {
+        return 0i64 - EINVAL;
+    }
+    if pml4_phys == pdpt_phys || pml4_phys == pd_phys || pdpt_phys == pd_phys {
+        return 0i64 - EINVAL;
+    }
+    let irq_flags = arch_irq_save();
+    let boot_cr3 = x86_as_arr_read(addr_of(X86_AS_PML4), 0u32);
+    if !x86_phys_table_valid(boot_cr3) {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EINVAL;
+    }
+    let kern_pml4e = x86_phys_read_u64(boot_cr3, 511u32);
+    let user_branch_flags = X86_PTE_PRESENT | X86_PTE_WRITABLE | X86_PTE_USER;
+    x86_phys_write_u64(pml4_phys, 511u32, kern_pml4e);
+    x86_phys_write_u64(pml4_phys, 0u32, cm_x86_pte_make(pdpt_phys, user_branch_flags));
+    x86_phys_write_u64(pdpt_phys, 0u32, cm_x86_pte_make(pd_phys, user_branch_flags));
+    x86_as_arr_write(addr_of_mut(X86_AS_PML4), slot, pml4_phys);
+    x86_as_arr_write(addr_of_mut(X86_AS_PDPT), slot, pdpt_phys);
+    x86_as_arr_write(addr_of_mut(X86_AS_PD), slot, pd_phys);
+    arch_irq_restore(irq_flags);
+    0i64
+}
+
+pub fn arch_aspace_get_root_frame(slot: U32, which: U32) -> U64 {
+    returns(p => (slot < X86_AS_MAX && which < 3u32) || p == 0u64)
+    if slot >= X86_AS_MAX || which >= 3u32 { return 0u64; }
+    let irq_flags = arch_irq_save();
+    let res = if which == 0u32 {
+        x86_as_arr_read(addr_of(X86_AS_PML4), slot)
+    } else if which == 1u32 {
+        x86_as_arr_read(addr_of(X86_AS_PDPT), slot)
+    } else {
+        x86_as_arr_read(addr_of(X86_AS_PD), slot)
+    };
+    arch_irq_restore(irq_flags);
+    res
+}
+
+pub fn arch_aspace_clear(slot: U32) -> Unit {
+    if slot == 0u32 || slot >= X86_AS_MAX { return; }
+    prove slot >= 1u32 && slot < X86_AS_MAX;
+    let irq_flags = arch_irq_save();
+    x86_as_arr_write(addr_of_mut(X86_AS_PML4), slot, 0u64);
+    x86_as_arr_write(addr_of_mut(X86_AS_PDPT), slot, 0u64);
+    x86_as_arr_write(addr_of_mut(X86_AS_PD), slot, 0u64);
+    arch_irq_restore(irq_flags);
+}
+
+pub fn arch_aspace_get_pd_pt(slot: U32, chunk: U32) -> U64 {
+    returns(p => (slot < X86_AS_MAX && chunk < X86_USER_PD_CHUNKS) || p == 0u64)
+    if slot >= X86_AS_MAX || chunk >= X86_USER_PD_CHUNKS { return 0u64; }
+    let irq_flags = arch_irq_save();
+    let pd_phys = x86_as_arr_read(addr_of(X86_AS_PD), slot);
+    if !x86_phys_table_valid(pd_phys) {
+        arch_irq_restore(irq_flags);
+        if slot == 0u32 {
+            return boot_pt_user_phys_addr() + (u64_from_u32(chunk) << 12u64);
+        }
+        return 0u64;
+    }
+    let pde = x86_phys_read_u64(pd_phys, 2u32 + chunk);
+    arch_irq_restore(irq_flags);
+    if (pde & X86_PTE_PRESENT) == 0u64 { return 0u64; }
+    cm_x86_pte_phys(pde)
+}
+
+pub fn arch_aspace_set_pd_pt(slot: U32, chunk: U32, pt_phys: U64) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if slot == 0u32 || slot >= X86_AS_MAX || chunk >= X86_USER_PD_CHUNKS { return 0i64 - EINVAL; }
+    if pt_phys > X86_PTE_ADDR_MASK { return 0i64 - EINVAL; }
+    if pt_phys != 0u64 && !x86_phys_table_valid(pt_phys) { return 0i64 - EINVAL; }
+    let irq_flags = arch_irq_save();
+    let pd_phys = x86_as_arr_read(addr_of(X86_AS_PD), slot);
+    if !x86_phys_table_valid(pd_phys) {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EINVAL;
+    }
+    let pde = if pt_phys == 0u64 {
+        0u64
+    } else {
+        cm_x86_pte_make(pt_phys, X86_PTE_PRESENT | X86_PTE_WRITABLE | X86_PTE_USER)
+    };
+    x86_phys_write_u64(pd_phys, 2u32 + chunk, pde);
+    arch_irq_restore(irq_flags);
+    0i64
+}
+
+pub fn arch_aspace_read_pte(slot: U32, idx: U32) -> U64 {
+    returns(p => (slot < X86_AS_MAX && idx < X86_USER_PT_ENTRIES) || p == 0u64)
+    if slot >= X86_AS_MAX || idx >= X86_USER_PT_ENTRIES { return 0u64; }
+    let chunk = idx >> 9u32;
+    let entry = idx & 511u32;
+    let pt_phys = arch_aspace_get_pd_pt(slot, chunk);
+    if pt_phys == 0u64 { return 0u64; }
+    let irq_flags = arch_irq_save();
+    let pte = x86_phys_read_u64(pt_phys, entry);
+    arch_irq_restore(irq_flags);
+    pte
+}
+
+pub fn arch_aspace_write_pte(slot: U32, idx: U32, pte: U64) -> Unit {
+    if slot >= X86_AS_MAX || idx >= X86_USER_PT_ENTRIES { return; }
+    if cm_x86_pte_is_wx_violation(pte) { return; }
+    let chunk = idx >> 9u32;
+    let entry = idx & 511u32;
+    prove chunk < X86_USER_PD_CHUNKS && entry < 512u32;
+    let pt_phys = arch_aspace_get_pd_pt(slot, chunk);
+    if pt_phys == 0u64 { return; }
+    let irq_flags = arch_irq_save();
+    x86_phys_write_u64(pt_phys, entry, pte);
+    if slot == arch_aspace_active() {
+        arch_tlb_flush_page(usize_from_u64(X86_USER_WIN_BASE + (u64_from_u32(idx) << 12u64)));
+    }
+    arch_irq_restore(irq_flags);
+}
+
+// Switch active hardware CR3 to `slot`'s isolated PML4 (O(1) hardware address-space switch).
+pub fn arch_aspace_switch(slot: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if slot >= X86_AS_MAX { return 0i64 - EINVAL; }
+    let irq_flags = arch_irq_save();
+    let pml4 = x86_as_arr_read(addr_of(X86_AS_PML4), slot);
+    if !x86_phys_table_valid(pml4) || pml4 < 4096u64 || pml4 >= X86_DIRECT_MAP_MAX {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EINVAL;
+    }
+    prove slot < 16u32 && pml4 >= 4096u64 && pml4 < X86_DIRECT_MAP_MAX;
+    // SAFETY:
+    // Validity/Bounds: X86_ACTIVE_AS is a live static U32; pml4 is a validated 4 KiB-aligned PML4 sharing higher-half PML4[511].
+    // Alignment: pml4 is 4096-byte aligned for CR3 load.
+    // Aliasing: Exclusive arch_irq_save() critical section; write_cr3 atomically switches user address space & flushes non-global TLB.
+    // Context: Ring 0 IRQ-off hardware address-space switch.
+    // Proof: slot < 16 and x86_phys_table_valid(pml4) proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(X86_ACTIVE_AS), slot);
+        write_cr3(pml4);
+    }
+    arch_irq_restore(irq_flags);
+    0i64
+}
+
 // Return currently mapped physical address for 4 KiB user VA in [0x0040_0000, 0x0440_0000), or 0 if unmapped.
 // Recognizes both live PRESENT PTEs and software-marked PROT_NONE PTEs (P=0, SW_PROT_NONE=1).
 pub fn arch_hw_get_user_phys(va: U64) -> U64 {
@@ -272,15 +550,7 @@ pub fn arch_hw_get_user_phys(va: U64) -> U64 {
     if !cm_is_page_aligned(va) || va < X86_USER_WIN_BASE || va >= X86_USER_WIN_END { return 0u64; }
     let idx_u64 = (va - X86_USER_WIN_BASE) >> 12u64;
     let idx = u32_from_u64_trunc(idx_u64);
-    let pt_vaddr = KERNEL_VA_BASE + boot_pt_user_phys_addr();
-    prove idx < X86_USER_PT_ENTRIES;
-    // SAFETY:
-    // Validity/Bounds: idx < 16384 == boot_pt_user entries (32 * 512, 131072 bytes); accessed via higher-half supervisor alias (U=0).
-    // Alignment: 8-byte aligned PTE in 4096-byte aligned boot_pt_user.
-    // Aliasing: Atomic-width 64-bit PTE read.
-    // Context: Ring 0 page-table query.
-    // Proof: idx < 16384 proved above.
-    let pte = unsafe { raw_read::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(idx * 8u32)) };
+    let pte = arch_aspace_read_pte(arch_aspace_active(), idx);
     if (pte & (X86_PTE_PRESENT | X86_PTE_SW_PROT_NONE)) == 0u64 { return 0u64; }
     cm_x86_pte_phys(pte)
 }
@@ -330,18 +600,10 @@ pub fn arch_hw_map_user_page(va: U64, phys: U64, prot: U32) -> I64 {
     }
     let pte = cm_x86_pte_make(phys, leaf_flags);
     if cm_x86_pte_is_wx_violation(pte) { return 0i64 - EACCES; }
-    let pt_vaddr = KERNEL_VA_BASE + boot_pt_user_phys_addr();
-    let irq_flags = arch_irq_save();
-    prove idx < X86_USER_PT_ENTRIES;
-    // SAFETY:
-    // Validity/Bounds: idx < 16384 == boot_pt_user entries (32 * 512, 131072 bytes); accessed via higher-half supervisor alias (U=0).
-    // Alignment: 8-byte aligned PTE in 4096-byte aligned boot_pt_user.
-    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
-    // Context: Ring 0 IRQ-off live hardware PTE update.
-    // Proof: idx < 16384 proved above; W^X verified via uabi_prot_is_wx_safe & cm_x86_pte_is_wx_violation.
-    unsafe { raw_write::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(idx * 8u32), pte); }
-    arch_tlb_flush_page(usize_from_u64(va));
-    arch_irq_restore(irq_flags);
+    let active = arch_aspace_active();
+    let chunk = idx >> 9u32;
+    if arch_aspace_get_pd_pt(active, chunk) == 0u64 { return 0i64 - ENOMEM; }
+    arch_aspace_write_pte(active, idx, pte);
     0i64
 }
 
@@ -351,25 +613,9 @@ pub fn arch_hw_unmap_user_page(va: U64) -> U64 {
     if !cm_is_page_aligned(va) || va < X86_USER_WIN_BASE || va >= X86_USER_WIN_END { return 0u64; }
     let idx_u64 = (va - X86_USER_WIN_BASE) >> 12u64;
     let idx = u32_from_u64_trunc(idx_u64);
-    let pt_vaddr = KERNEL_VA_BASE + boot_pt_user_phys_addr();
-    let irq_flags = arch_irq_save();
-    prove idx < X86_USER_PT_ENTRIES;
-    // SAFETY:
-    // Validity/Bounds: idx < 16384 == boot_pt_user entries (32 * 512, 131072 bytes); accessed via higher-half supervisor alias (U=0).
-    // Alignment: 8-byte aligned PTE in 4096-byte aligned boot_pt_user.
-    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
-    // Context: Ring 0 IRQ-off live hardware PTE unmap.
-    // Proof: idx < 16384 proved above.
-    let old_pte = unsafe { raw_read::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(idx * 8u32)) };
-    // SAFETY:
-    // Validity/Bounds: Same validated idx < 16384 inside boot_pt_user.
-    // Alignment: 8-byte aligned PTE.
-    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
-    // Context: Ring 0 IRQ-off live hardware PTE clear.
-    // Proof: idx < 16384 proved above.
-    unsafe { raw_write::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(idx * 8u32), 0u64); }
-    arch_tlb_flush_page(usize_from_u64(va));
-    arch_irq_restore(irq_flags);
+    let active = arch_aspace_active();
+    let old_pte = arch_aspace_read_pte(active, idx);
+    arch_aspace_write_pte(active, idx, 0u64);
     if (old_pte & (X86_PTE_PRESENT | X86_PTE_SW_PROT_NONE)) == 0u64 { return 0u64; }
     cm_x86_pte_phys(old_pte)
 }
@@ -421,23 +667,38 @@ pub fn arch_hw_protect_user_range(va: U64, len: U64, prot: U32) -> I64 {
     0i64
 }
 
-// Clear all 16384 live hardware 4 KiB user PTEs in [0x0040_0000, 0x0440_0000) and flush TLB.
+// Clear all live hardware 4 KiB user PTEs in the active CR3 address space and flush TLB.
 pub fn arch_hw_reset_user_pt() -> Unit {
-    let pt_vaddr = KERNEL_VA_BASE + boot_pt_user_phys_addr();
+    let active = arch_aspace_active();
+    var chunk = 0u32;
+    while chunk < X86_USER_PD_CHUNKS {
+        invariant chunk <= X86_USER_PD_CHUNKS
+        decreases X86_USER_PD_CHUNKS - chunk
+        let pt_phys = arch_aspace_get_pd_pt(active, chunk);
+        if pt_phys != 0u64 {
+            let irq_flags = arch_irq_save();
+            var e = 0u32;
+            while e < 512u32 {
+                invariant e <= 512u32
+                decreases 512u32 - e
+                x86_phys_write_u64(pt_phys, e, 0u64);
+                e = e + 1u32;
+            }
+            arch_irq_restore(irq_flags);
+        }
+        chunk = chunk + 1u32;
+    }
     let irq_flags = arch_irq_save();
-    var i = 0u32;
-    while i < X86_USER_PT_ENTRIES {
-        invariant i <= X86_USER_PT_ENTRIES
-        decreases X86_USER_PT_ENTRIES - i
+    let pml4 = x86_as_arr_read(addr_of(X86_AS_PML4), active);
+    if x86_phys_table_valid(pml4) && pml4 >= 4096u64 && pml4 < X86_DIRECT_MAP_MAX {
+        prove pml4 >= 4096u64 && pml4 < X86_DIRECT_MAP_MAX;
         // SAFETY:
-        // Validity/Bounds: i < 16384 == boot_pt_user entries (32 * 512, 131072 bytes); accessed via higher-half supervisor alias (U=0).
-        // Alignment: boot_pt_user is 4096-byte aligned; i * 8 is 8-byte aligned.
-        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
-        // Context: Ring 0 IRQ-off user page-table reset.
-        // Proof: Loop invariant i < 16384.
-        unsafe { raw_write::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(i * 8u32), 0u64); }
-        arch_tlb_flush_page(usize_from_u64(X86_USER_WIN_BASE + (u64_from_u32(i) << 12u64)));
-        i = i + 1u32;
+        // Validity/Bounds: Reloading CR3 with active validated PML4 flushes all non-global TLB entries atomically.
+        // Alignment: pml4 is 4096-byte aligned.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: Ring 0 IRQ-off TLB flush after user PT reset.
+        // Proof: x86_phys_table_valid(pml4) proved above.
+        unsafe { write_cr3(pml4); }
     }
     arch_irq_restore(irq_flags);
 }
@@ -467,18 +728,9 @@ pub fn arch_hw_map_user_mmio_page(va: U64, phys: U64, prot: U32) -> I64 {
 
     let idx_u64 = (va - X86_USER_WIN_BASE) >> 12u64;
     let idx = u32_from_u64_trunc(idx_u64);
-    let pt_vaddr = KERNEL_VA_BASE + boot_pt_user_phys_addr();
-    let irq_flags = arch_irq_save();
-    prove idx < X86_USER_PT_ENTRIES;
-    // SAFETY:
-    // Validity/Bounds: idx < 16384 == boot_pt_user entries (32 * 512, 131072 bytes); phys >= 16 MiB strictly outside kernel RAM.
-    // Alignment: 8-byte aligned PTE in 4096-byte aligned boot_pt_user; va and phys are 4 KiB-aligned.
-    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
-    // Context: Ring 0 IRQ-off live hardware MMIO PTE update.
-    // Proof: idx < 16384 proved above; NX|PCD|PWT enforced and PROT_EXEC rejected with -EACCES.
-    unsafe { raw_write::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(idx * 8u32), pte); }
-    arch_tlb_flush_page(usize_from_u64(va));
-    arch_irq_restore(irq_flags);
+    let active = arch_aspace_active();
+    if arch_aspace_get_pd_pt(active, idx >> 9u32) == 0u64 { return 0i64 - EINVAL; }
+    arch_aspace_write_pte(active, idx, pte);
     0i64
 }
 
@@ -516,39 +768,18 @@ pub fn arch_hw_copy_phys_page(dst_phys: U64, src_phys: U64) -> I64 {
     0i64
 }
 
-// Read live hardware 4 KiB user PTE entry `boot_pt_user[idx]` (0 if idx >= 16384).
+// Read live hardware 4 KiB user PTE entry in active CR3 address space (0 if idx >= 16384).
 pub fn arch_hw_read_user_pte(idx: U32) -> U64 {
+    returns(p => idx < X86_USER_PT_ENTRIES || p == 0u64)
     if idx >= X86_USER_PT_ENTRIES { return 0u64; }
-    let pt_vaddr = KERNEL_VA_BASE + boot_pt_user_phys_addr();
-    let irq_flags = arch_irq_save();
-    prove idx < X86_USER_PT_ENTRIES;
-    // SAFETY:
-    // Validity/Bounds: idx < 16384 == boot_pt_user entries (32 * 512, 131072 bytes); accessed via higher-half supervisor alias (U=0).
-    // Alignment: 8-byte aligned PTE in 4096-byte aligned boot_pt_user; idx * 8 is 8-byte aligned.
-    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
-    // Context: Ring 0 IRQ-off live hardware user PTE read.
-    // Proof: idx < 16384u32 proved above before raw_read::<U64>.
-    let pte = unsafe { raw_read::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(idx * 8u32)) };
-    arch_irq_restore(irq_flags);
-    pte
+    arch_aspace_read_pte(arch_aspace_active(), idx)
 }
 
-// Write live hardware 4 KiB user PTE entry `boot_pt_user[idx]` with W^X enforcement + INVLPG.
+// Write live hardware 4 KiB user PTE entry in active CR3 address space with W^X enforcement + INVLPG.
 pub fn arch_hw_write_user_pte(idx: U32, pte: U64) -> Unit {
     if idx >= X86_USER_PT_ENTRIES { return; }
-    if cm_x86_pte_is_wx_violation(pte) { return; }
-    let pt_vaddr = KERNEL_VA_BASE + boot_pt_user_phys_addr();
-    let irq_flags = arch_irq_save();
     prove idx < X86_USER_PT_ENTRIES;
-    // SAFETY:
-    // Validity/Bounds: idx < 16384 == boot_pt_user entries (32 * 512, 131072 bytes); accessed via higher-half supervisor alias (U=0).
-    // Alignment: 8-byte aligned PTE in 4096-byte aligned boot_pt_user; idx * 8 is 8-byte aligned.
-    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
-    // Context: Ring 0 IRQ-off live hardware user PTE write.
-    // Proof: idx < 16384u32 proved above; W^X violation rejected via cm_x86_pte_is_wx_violation(pte).
-    unsafe { raw_write::<U64>(usize_from_u64(pt_vaddr) + usize_from_u32(idx * 8u32), pte); }
-    arch_tlb_flush_page(usize_from_u64(X86_USER_WIN_BASE + (u64_from_u32(idx) << 12u64)));
-    arch_irq_restore(irq_flags);
+    arch_aspace_write_pte(arch_aspace_active(), idx, pte);
 }
 
 // Validate user-window copy bounds on x86_64 (x86_64 uses per-PTE PMM frames instead of window copy).

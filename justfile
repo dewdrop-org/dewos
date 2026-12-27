@@ -225,6 +225,16 @@ play-doom: build-x86_64
 test-real-doom: build-x86_64
     {{PYTHON}} tools/build_real_doom.py --test-smoke
 
+# Boot unmodified upstream static musl BusyBox 1.35.0 + static-PIE ET_DYN binary live on DewOS x86_64!
+test-busybox: build-x86_64
+    {{PYTHON}} tools/test_busybox.py
+
+# Tier 2 SMP: Boot multi-core QEMU across x86_64 (-smp 4), riscv64 (-smp 2), and aarch64 (-smp 2).
+test-smp: build-all
+    {{PYTHON}} tools/run_qemu.py --arch x86_64 --smp 4
+    {{PYTHON}} tools/run_qemu.py --arch riscv64 --smp 2
+    {{PYTHON}} tools/run_qemu.py --arch aarch64 --smp 2
+
 # Play ACTUAL upstream id Software DOOM (ozkl/doomgeneric + Freedoom Phase 1 WAD) live on DewOS x86_64!
 play-real-doom: build-x86_64
     #!/usr/bin/env bash

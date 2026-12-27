@@ -409,10 +409,13 @@ arch_x86_cpu_init:
     orl $1, %eax
     wrmsr
 
-    /* MSR_STAR (0xC0000081): kernel CS=0x08/SS=0x10, sysret user SS=0x1B/CS=0x23 */
+    /* MSR_STAR (0xC0000081): kernel CS=0x08/SS=0x10, sysret user SS=0x1B/CS=0x23.
+     * Note: STAR[63:48] MUST carry RPL=3 (0x0013, like Linux __USER32_CS|3) so AMD64 hardware
+     * sets SS.Selector=0x1B (RPL=3) rather than 0x18 (RPL=0, which #GPs on subsequent iretq).
+     */
     movl $0xC0000081, %ecx
     xorl %eax, %eax
-    movl $0x00100008, %edx
+    movl $0x00130008, %edx
     wrmsr
 
     /* MSR_LSTAR (0xC0000082) = arch_x86_syscall_entry */
@@ -481,6 +484,7 @@ gdt64_ptr:
     .word gdt64_end - gdt64 - 1
     .quad 0
 
+.global idt64_ptr
 idt64_ptr:
     .word 4095
     .quad 0

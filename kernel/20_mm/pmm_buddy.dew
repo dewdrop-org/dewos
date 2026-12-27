@@ -13,9 +13,36 @@ static mut PMM_USED_BITMAP: [U64; 384] = zeroed
 // Per-frame order tag: stores `order + 1` at the head frame of each allocated block, 0 when free/tail.
 #align(64)
 static mut PMM_FRAME_ORDER: [U8; 24576] = zeroed
+// Per-frame reference count for Copy-on-Write shared pages (0 = free, 1..65535 = live owners).
+#align(64)
+static mut PMM_FRAME_REFCOUNT: [U16; 24576] = zeroed
 static mut PMM_TOTAL_FRAMES: U32 = zeroed
 static mut PMM_FREE_FRAMES: U32 = zeroed
 static mut PMM_BASE_PHYS: U64 = zeroed
+
+local fn pmm_frame_ref_read(idx: U32) -> U16 {
+    requires idx < PMM_POOL_MAX_FRAMES
+    prove idx < 24576u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 24576 == PMM_FRAME_REFCOUNT.len; byte offset idx * 2 < 49152.
+    // Alignment: 2-byte aligned U16 element inside 64-byte aligned array.
+    // Aliasing: Caller holds arch_irq_save() PMM lock (LOCK_RANK_PMM).
+    // Context: IRQ-off.
+    // Proof: Precondition idx < PMM_POOL_MAX_FRAMES (24576) guarantees in-bounds access.
+    unsafe { raw_read::<U16>(addr_of(PMM_FRAME_REFCOUNT) + usize_from_u32(idx * 2u32)) }
+}
+
+local fn pmm_frame_ref_write(idx: U32, rc: U16) -> Unit {
+    requires idx < PMM_POOL_MAX_FRAMES
+    prove idx < 24576u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 24576 == PMM_FRAME_REFCOUNT.len; byte offset idx * 2 < 49152.
+    // Alignment: 2-byte aligned U16 element inside 64-byte aligned array.
+    // Aliasing: Caller holds exclusive arch_irq_save() PMM lock (LOCK_RANK_PMM).
+    // Context: IRQ-off.
+    // Proof: Precondition idx < PMM_POOL_MAX_FRAMES (24576) guarantees in-bounds access.
+    unsafe { raw_write::<U16>(addr_of_mut(PMM_FRAME_REFCOUNT) + usize_from_u32(idx * 2u32), rc); }
+}
 
 local fn pmm_frame_order_read(idx: U32) -> U8 {
     requires idx < PMM_POOL_MAX_FRAMES
@@ -111,6 +138,7 @@ pub fn pmm_init(base_phys: U64, frame_count: U32) -> U32 {
         invariant fi <= PMM_POOL_MAX_FRAMES
         decreases PMM_POOL_MAX_FRAMES - fi
         pmm_frame_order_write(fi, 0u8);
+        pmm_frame_ref_write(fi, 0u16);
         fi = fi + 1u32;
     }
     // SAFETY:
@@ -192,6 +220,7 @@ local fn pmm_block_mark_used(start: U32, end_frame: U32, head_tag: U8) -> Unit {
         pmm_frame_set_used(fidx, true);
         let tag = if fidx == start { head_tag } else { 0u8 };
         pmm_frame_order_write(fidx, tag);
+        pmm_frame_ref_write(fidx, 1u16);
         fidx = fidx + 1u32;
     }
 }
@@ -291,6 +320,7 @@ local fn pmm_block_mark_free(start: U32, end_frame: U32) -> Unit {
         decreases end_frame - fidx
         prove fidx < PMM_POOL_MAX_FRAMES;
         pmm_frame_set_used(fidx, false);
+        pmm_frame_ref_write(fidx, 0u16);
         fidx = fidx + 1u32;
     }
 }
@@ -424,4 +454,102 @@ pub fn pmm_free_pages() -> U32 {
     arch_irq_restore(irq_flags);
     if free > PMM_POOL_MAX_FRAMES { return PMM_POOL_MAX_FRAMES; }
     free
+}
+
+// Resolve a 4 KiB-aligned physical address into its PMM pool frame index, or PMM_POOL_MAX_FRAMES if outside pool.
+local fn pmm_phys_to_idx(phys: U64) -> U32 {
+    returns(idx => idx <= PMM_POOL_MAX_FRAMES)
+    // SAFETY:
+    // Validity/Bounds: PMM_BASE_PHYS is a live static U64 in .bss.
+    // Alignment: 8-byte aligned static U64.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_PMM).
+    // Context: IRQ-off.
+    // Proof: Typed static address via addr_of.
+    let base = unsafe { raw_read::<U64>(addr_of(PMM_BASE_PHYS)) };
+    // SAFETY:
+    // Validity/Bounds: PMM_TOTAL_FRAMES is a live static U32 in .bss.
+    // Alignment: 4-byte aligned static U32.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_PMM).
+    // Context: IRQ-off.
+    // Proof: Typed static address via addr_of.
+    let total = unsafe { raw_read::<U32>(addr_of(PMM_TOTAL_FRAMES)) };
+    let capped = if total > PMM_POOL_MAX_FRAMES { PMM_POOL_MAX_FRAMES } else { total };
+    if phys < base || (phys & UABI_PAGE_MASK) != 0u64 {
+        return PMM_POOL_MAX_FRAMES;
+    }
+    let f_u64 = (phys - base) >> UABI_PAGE_SHIFT;
+    if f_u64 >= u64_from_u32(capped) {
+        return PMM_POOL_MAX_FRAMES;
+    }
+    let idx = u32_from_u64_trunc(f_u64);
+    if idx >= PMM_POOL_MAX_FRAMES { return PMM_POOL_MAX_FRAMES; }
+    idx
+}
+
+// Read CoW reference count of a 4 KiB PMM frame (0 if free or outside pool).
+pub fn pmm_frame_ref_get(phys: U64) -> U16 {
+    returns(rc => phys >= 4096u64 || rc == 0u16)
+    if phys < 4096u64 || (phys & UABI_PAGE_MASK) != 0u64 { return 0u16; }
+    let irq_flags = arch_irq_save();
+    let idx = pmm_phys_to_idx(phys);
+    if idx >= PMM_POOL_MAX_FRAMES {
+        arch_irq_restore(irq_flags);
+        return 0u16;
+    }
+    let rc = pmm_frame_ref_read(idx);
+    arch_irq_restore(irq_flags);
+    rc
+}
+
+// Increment CoW reference count of a live allocated order-0 PMM frame.
+pub fn pmm_frame_ref_inc(phys: U64) -> Bool {
+    returns(ok => !ok || phys >= 4096u64)
+    if phys < 4096u64 || (phys & UABI_PAGE_MASK) != 0u64 { return false; }
+    let irq_flags = arch_irq_save();
+    let idx = pmm_phys_to_idx(phys);
+    if idx >= PMM_POOL_MAX_FRAMES {
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+    if !pmm_frame_is_used(idx) {
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+    let rc = pmm_frame_ref_read(idx);
+    let rc32 = u32_from_u16(rc);
+    if !cm_pmm_refcount_can_inc(rc32) {
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+    pmm_frame_ref_write(idx, u16_from_u32_trunc(rc32 + 1u32));
+    arch_irq_restore(irq_flags);
+    true
+}
+
+// Decrement CoW reference count of an order-0 PMM frame; frees frame to buddy pool iff refcount drops 1 -> 0.
+pub fn pmm_frame_ref_dec_and_free(phys: U64) -> Bool {
+    returns(ok => !ok || phys >= 4096u64)
+    if phys < 4096u64 || (phys & UABI_PAGE_MASK) != 0u64 { return false; }
+    let irq_flags = arch_irq_save();
+    let idx = pmm_phys_to_idx(phys);
+    if idx >= PMM_POOL_MAX_FRAMES {
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+    if !pmm_frame_is_used(idx) {
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+    let rc = pmm_frame_ref_read(idx);
+    if rc == 0u16 {
+        arch_irq_restore(irq_flags);
+        return false;
+    }
+    if rc > 1u16 {
+        pmm_frame_ref_write(idx, rc - 1u16);
+        arch_irq_restore(irq_flags);
+        return true;
+    }
+    arch_irq_restore(irq_flags);
+    pmm_free_order(phys, 0u32)
 }

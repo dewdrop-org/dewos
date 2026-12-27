@@ -271,6 +271,39 @@ arch_arm64_icache_sync:
     isb
     ret
 
+/* PSCI_0_2_FN64_CPU_ON(target_mpidr=x0, entry_pa=x1, ctx_id=x2) -> I64 */
+.global arch_arm64_psci_cpu_on
+.type arch_arm64_psci_cpu_on, @function
+arch_arm64_psci_cpu_on:
+    mov x3, x2
+    mov x2, x1
+    mov x1, x0
+    movz x0, #0x0003
+    movk x0, #0xC400, lsl #16
+    hvc #0
+    ret
+
+.global _arm64_ap_entry
+.type _arm64_ap_entry, @function
+_arm64_ap_entry:
+    msr daifset, #0xf
+    msr spsel, #1
+    and x1, x0, #15
+    lsl x1, x1, #12
+    adrp x2, __arm64_ap_stacks
+    add  x2, x2, :lo12:__arm64_ap_stacks
+    add  x2, x2, x1
+    add  sp, x2, #4096
+    adrp x1, _arm64_vectors
+    add  x1, x1, :lo12:_arm64_vectors
+    msr  vbar_el1, x1
+    mov  x1, #(3 << 20)
+    msr  cpacr_el1, x1
+    isb
+    bl k_arm64_ap_main
+1:  wfe
+    b 1b
+
 _arm64_trap_unhandled:
     b arch_arm64_psci_off
 
@@ -285,3 +318,6 @@ saved_arm64_syscall_frame:
 __boot_stack:
     .space 65536
 __boot_stack_top:
+.balign 16
+__arm64_ap_stacks:
+    .space 65536

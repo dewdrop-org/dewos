@@ -160,6 +160,7 @@ def run_arch(
     *,
     upstream: bool = False,
     elf_override: pathlib.Path | None = None,
+    smp: int = 1,
 ) -> int:
     qemu = f"qemu-system-{arch}"
     if shutil.which(qemu) is None:
@@ -179,6 +180,7 @@ def run_arch(
             qemu,
             "-machine", "q35",
             "-cpu", "qemu64,+smap,+smep",
+            "-smp", str(smp),
             "-m", "128M",
             "-nographic",
             "-vga", "std",
@@ -199,6 +201,7 @@ def run_arch(
         cmd = [
             qemu,
             "-machine", "virt",
+            "-smp", str(smp),
             "-m", "128M",
             "-nographic",
             "-vga", "std",
@@ -235,6 +238,7 @@ def run_arch(
             qemu,
             "-machine", "virt",
             "-cpu", "cortex-a72",
+            "-smp", str(smp),
             "-m", "128M",
             "-nographic",
             "-vga", "std",
@@ -262,6 +266,10 @@ def run_arch(
     ]
     if arch in ("riscv64", "aarch64"):
         expected.append("dtb-walk=ok")
+    if arch == "riscv64":
+        expected.append("dtb-uart+plic=ok")
+    if smp > 1:
+        expected.append("smp-online=ok")
     if upstream:
         expected.append("upstream_conformance: PASS (12/12)")
     else:
@@ -327,6 +335,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", default="all", choices=["all", "x86_64", "riscv64", "aarch64"])
     ap.add_argument("--timeout", type=int, default=20)
+    ap.add_argument("--smp", type=int, default=1, help="Number of virtual CPUs/harts (>= 2 exercises SMP bring-up).")
     ap.add_argument(
         "--upstream",
         action="store_true",
@@ -355,6 +364,7 @@ def main() -> int:
                 disk=disk,
                 upstream=args.upstream,
                 elf_override=args.elf,
+                smp=args.smp,
             )
             if r == 1:
                 return 1

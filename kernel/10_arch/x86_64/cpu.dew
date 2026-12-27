@@ -15,6 +15,11 @@ extern "dew.address" {
     fn extable_stop_addr() -> U64 = "__stop_dew_extable";
     fn initramfs_start_addr() -> U64 = "__initramfs_start";
     fn initramfs_end_addr() -> U64 = "__initramfs_end";
+    fn boot_pml4_phys_addr() -> U64 = "boot_pml4";
+    fn boot_pd_user_phys_addr() -> U64 = "boot_pd_user";
+    fn boot_pd_high_phys_addr() -> U64 = "boot_pd_high";
+    fn arch_x86_ap_entry64_addr() -> U64 = "arch_x86_ap_entry64";
+    fn x86_ap_launch_id_addr() -> U64 = "x86_ap_launch_id";
 }
 
 pub const X86_RFLAGS_IF: U64 = 1u64 << 9u64
@@ -159,6 +164,20 @@ static mut ARCH_TIMER_TICKS: U64 = zeroed
 static mut X86_TIMER_LAST_TSC: U64 = zeroed
 static mut ARCH_BOOT_DTB: U64 = zeroed
 static mut ARCH_USER_TLS_BASE: U64 = zeroed
+static mut ARCH_PF_HANDLER: Option<fn(U64, U64) -> I64> = zeroed
+
+pub fn arch_register_pf_handler(f: fn(U64, U64) -> I64) -> Unit {
+    let irq_flags = arch_irq_save();
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: ARCH_PF_HANDLER is a live static Option<fn> in .bss.
+    // Alignment: 8-byte aligned function pointer option.
+    // Aliasing: Exclusive arch_irq_save() critical section during boot/VMM init.
+    // Context: Ring 0 IRQ-off handler registration.
+    // Proof: Static address obtained via addr_of_mut on typed Option<fn>.
+    unsafe { raw_write::<Option<fn(U64, U64) -> I64>>(addr_of_mut(ARCH_PF_HANDLER), Some(f)); }
+    arch_irq_restore(irq_flags);
+}
 
 pub fn arch_virt_to_phys(va: U64) -> U64 {
     returns(p => p <= va)
@@ -568,6 +587,21 @@ pub fn arch_get_user_tls_base() -> U64 {
     unsafe { raw_read_volatile::<U64>(addr_of(ARCH_USER_TLS_BASE)) }
 }
 
+local fn x86_put_hex_u64(val: U64) -> Unit {
+    arch_console_putc(48u8);
+    arch_console_putc(120u8);
+    var i = 0u32;
+    while i < 16u32 {
+        invariant i <= 16u32
+        decreases 16u32 - i
+        let sh = u64_from_u32((15u32 - i) * 4u32);
+        let nib = u8_from_u32_trunc(u32_from_u64_trunc((val >> sh) & 0xFu64));
+        let ch = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib };
+        arch_console_putc(ch);
+        i = i + 1u32;
+    }
+}
+
 // Default trap handler invoked by trap.S: services PIT IRQ 0 (vector 32), resolves
 // .dew_extable faults on Ring-0 #PF/#GP, cleanly terminates faulting Ring-3 processes,
 // or halts on fatal kernel exceptions.
@@ -591,6 +625,25 @@ export fn k_x86_trap_handler(vec: U64, err: U64, rip: U64, cs: U64) -> U64 {
         return 0u64;
     }
     let from_kernel = (cs & 3u64) == 0u64;
+    if vec == X86_VEC_PF {
+        let fault_va = arch_read_cr2();
+        prove vec == 14u64;
+        // SAFETY:
+        // Validity/Bounds: ARCH_PF_HANDLER is a live static Option<fn> in .bss.
+        // Alignment: 8-byte aligned function pointer option.
+        // Aliasing: 64-bit interrupt gate clears RFLAGS.IF; non-reentrant #PF handler.
+        // Context: Ring 0 #PF handler checking VMM Copy-on-Write resolution before fault abort.
+        // Proof: vec == 14u64 proved above; Option match ensures non-null fn pointer before call.
+        let pf_opt = unsafe { raw_read::<Option<fn(U64, U64) -> I64>>(addr_of(ARCH_PF_HANDLER)) };
+        match pf_opt {
+            Some(handler) => {
+                if handler(fault_va, err) == 0i64 {
+                    return 0u64;
+                }
+            }
+            None => {}
+        }
+    }
     if from_kernel && (vec == X86_VEC_PF || vec == X86_VEC_GP) {
         let fixup = arch_extable_lookup(rip);
         if fixup != 0u64 {
@@ -604,6 +657,231 @@ export fn k_x86_trap_handler(vec: U64, err: U64, rip: U64, cs: U64) -> U64 {
         arch_shutdown(128u64 + vec);
         return 0u64;
     }
+    arch_console_putc(75u8); // 'K'
+    arch_console_putc(32u8);
+    x86_put_hex_u64(vec);
+    arch_console_putc(32u8);
+    x86_put_hex_u64(err);
+    arch_console_putc(32u8);
+    x86_put_hex_u64(rip);
+    arch_console_putc(32u8);
+    x86_put_hex_u64(arch_read_cr2());
+    arch_console_putc(10u8);
     arch_shutdown(1u64);
     0u64
+}
+
+// ============================================================================
+// x86_64 SMP Secondary CPU Bring-Up (LAPIC INIT-SIPI-SIPI + 0x8000 Trampoline)
+// ============================================================================
+
+local const X86_LAPIC_MMIO_VA: U64 = 0xFFFF_FFFF_8800_0000u64 // boot_pd_high[64] -> 0xFEE0_0000
+local const X86_LAPIC_PDE_VAL: U64 = 0x8000_0000_FEE0_009Bu64 // P | RW | PWT | PCD | PS | NX
+local const X86_AP_TRAMP_VA: U64 = 0xFFFF_FFFF_8000_8000u64   // KERNEL_VA_BASE + phys 0x8000 (SIPI vec 0x08)
+
+static mut ARCH_AP_ENTRY: Option<fn(U32) -> Unit> = zeroed
+#align(64)
+static mut X86_AP_ENTERED: U32 = zeroed
+
+pub fn arch_smp_cpu_id() -> U32 {
+    returns(id => id < SMP_MAX_CPUS)
+    0u32
+}
+
+pub fn arch_smp_register_ap_entry(f: fn(U32) -> Unit) -> Unit {
+    let irq_flags = arch_irq_save();
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: ARCH_AP_ENTRY is a live static Option<fn> in .bss.
+    // Alignment: 8-byte aligned function pointer option.
+    // Aliasing: Exclusive arch_irq_save() critical section during early boot.
+    // Context: Ring 0 BSP boot before AP SIPI.
+    // Proof: Static address via addr_of_mut on typed Option<fn>.
+    unsafe { raw_write::<Option<fn(U32) -> Unit>>(addr_of_mut(ARCH_AP_ENTRY), Some(f)); }
+    arch_irq_restore(irq_flags);
+}
+
+local fn x86_ap_install_trampoline() -> Unit {
+    let base = usize_from_u64(X86_AP_TRAMP_VA);
+    let pml4_lo = boot_pml4_phys_addr() & 0xFFFF_FFFFu64;
+    let entry64 = arch_x86_ap_entry64_addr();
+    let gdt_ptr = (0x0000_80A0u64 << 16u64) | 31u64;
+    prove X86_AP_TRAMP_VA == 0xFFFF_FFFF_8000_8000u64;
+    // SAFETY:
+    // Validity/Bounds: Physical page 0x8000..0x8100 is mapped RW at KERNEL_VA_BASE + 0x8000 via boot_pd_high[0], below kernel load at 0x200000.
+    // Alignment: 0x8000 is 4096-byte aligned; all qword offsets 0x00..0xB8 are 8-byte aligned.
+    // Aliasing: Exclusive BSP write before releasing secondary CPU via INIT-SIPI-SIPI.
+    // Context: Ring 0 BSP SMP bring-up (IRQs masked).
+    // Proof: All writes lie inside [0x8000, 0x80C0) inside mapped low-RAM page 0x8000.
+    unsafe {
+        raw_write::<U64>(base + 0x00usize, 0x0f66d88ec031fcfau64);
+        raw_write::<U64>(base + 0x08usize, 0x66c0200f80801601u64);
+        raw_write::<U64>(base + 0x10usize, 0xea66c0220f01c883u64);
+        raw_write::<U64>(base + 0x18usize, 0x0000000800008028u64);
+        raw_write::<U64>(base + 0x20usize, 0x0000000000000000u64);
+        raw_write::<U64>(base + 0x28usize, 0xc08ed88e0010b866u64);
+        raw_write::<U64>(base + 0x30usize, 0x20c883e0200fd08eu64);
+        raw_write::<U64>(base + 0x38usize, 0x00008088a1e0220fu64);
+        raw_write::<U64>(base + 0x40usize, 0xc0000080b9d8220fu64);
+        raw_write::<U64>(base + 0x48usize, 0x0f000009000d320fu64);
+        raw_write::<U64>(base + 0x50usize, 0x0100000dc0200f30u64);
+        raw_write::<U64>(base + 0x58usize, 0x008068eac0220f80u64);
+        raw_write::<U64>(base + 0x60usize, 0x0000000000001800u64);
+        raw_write::<U64>(base + 0x68usize, 0x000000008090a148u64);
+        raw_write::<U64>(base + 0x70usize, 0x00000000e0ff0000u64);
+        raw_write::<U64>(base + 0x80usize, gdt_ptr);
+        raw_write::<U64>(base + 0x88usize, pml4_lo);
+        raw_write::<U64>(base + 0x90usize, entry64);
+        raw_write::<U64>(base + 0xA0usize, 0x0000_0000_0000_0000u64); // null
+        raw_write::<U64>(base + 0xA8usize, 0x00CF_9A00_0000_FFFFu64); // 0x08: 32-bit code
+        raw_write::<U64>(base + 0xB0usize, 0x00CF_9200_0000_FFFFu64); // 0x10: 32-bit data
+        raw_write::<U64>(base + 0xB8usize, 0x00AF_9A00_0000_FFFFu64); // 0x18: 64-bit code
+        memory_fence(4u32);
+    }
+}
+
+pub fn arch_smp_start_secondary(target_cpu: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - ENODEV)
+    if target_cpu == 0u32 || !cm_smp_cpu_id_valid(target_cpu) {
+        return 0i64 - EINVAL;
+    }
+    let pd_high_va = KERNEL_VA_BASE + boot_pd_high_phys_addr();
+    let pd_user_va = KERNEL_VA_BASE + boot_pd_user_phys_addr();
+    let launch_id_va = x86_ap_launch_id_addr();
+    let irq_flags = arch_irq_save();
+    x86_ap_install_trampoline();
+    prove target_cpu >= 1u32 && target_cpu < SMP_MAX_CPUS;
+    // SAFETY:
+    // Validity/Bounds: boot_pd_high[64] maps Local APIC 0xFEE0_0000 at 0xFFFFFFFF88000000; boot_pd_user[0] temporarily identity-maps [0, 2 MiB) for the AP 0x8000 SIPI trampoline and is cleared before returning.
+    // Alignment: Page-directory entries are 8-byte aligned; X86_AP_ENTERED and x86_ap_launch_id are 4-byte aligned.
+    // Aliasing: Exclusive BSP IRQ-off critical section during sequential AP launch.
+    // Context: Ring 0 BSP early SMP bring-up (IRQs masked).
+    // Proof: target_cpu in [1, 15] proved above; low identity mapping unconditionally unmapped below.
+    unsafe {
+        raw_write::<U64>(usize_from_u64(pd_high_va) + 64usize * 8usize, X86_LAPIC_PDE_VAL);
+        raw_write::<U64>(usize_from_u64(pd_user_va) + 0usize, 0x0000_0083u64);
+        write_cr3(read_cr3());
+        raw_write::<U32>(usize_from_u64(launch_id_va), target_cpu);
+        atomic_store::<U32>(addr_of_mut(X86_AP_ENTERED), 0u32, 4u32);
+        memory_fence(4u32);
+        // Enable Local APIC (SVR bit 8 = 0x100 | spurious vec 0xFF)
+        raw_write_volatile::<U32>(usize_from_u64(X86_LAPIC_MMIO_VA + 0xF0u64), 0x1FFu32);
+        // Send INIT IPI (delivery mode 5 = INIT, level assert = 0x4500)
+        raw_write_volatile::<U32>(usize_from_u64(X86_LAPIC_MMIO_VA + 0x310u64), target_cpu << 24u32);
+        raw_write_volatile::<U32>(usize_from_u64(X86_LAPIC_MMIO_VA + 0x300u64), 0x0000_4500u32);
+    }
+    var d1 = 0u32;
+    while d1 < 50000u32 {
+        invariant d1 <= 50000u32
+        decreases 50000u32 - d1
+        // SAFETY:
+        // Validity/Bounds: CPU pause hint (no memory access).
+        // Alignment: N/A.
+        // Aliasing: None.
+        // Context: Bounded INIT-SIPI delay.
+        // Proof: Bounded loop invariant d1 < 50000.
+        unsafe { cpu_pause(); }
+        d1 = d1 + 1u32;
+    }
+    // Send SIPI #1 (vector 0x08 -> physical 0x8000)
+    // SAFETY:
+    // Validity/Bounds: X86_LAPIC_MMIO_VA + 0x300/0x310 are mapped Local APIC ICR registers.
+    // Alignment: 4-byte aligned MMIO registers.
+    // Aliasing: BSP-only LAPIC ICR write.
+    // Context: Ring 0 BSP SMP bring-up.
+    // Proof: target_cpu < 16 proved above.
+    unsafe {
+        raw_write_volatile::<U32>(usize_from_u64(X86_LAPIC_MMIO_VA + 0x310u64), target_cpu << 24u32);
+        raw_write_volatile::<U32>(usize_from_u64(X86_LAPIC_MMIO_VA + 0x300u64), 0x0000_4608u32);
+    }
+    var entered = 0u32;
+    var w1 = 0u32;
+    while w1 < 300000u32 {
+        invariant w1 <= 300000u32
+        decreases 300000u32 - w1
+        // SAFETY:
+        // Validity/Bounds: X86_AP_ENTERED is a live static U32 in .bss.
+        // Alignment: 4-byte aligned U32 atomic.
+        // Aliasing: Hardware-atomic load of AP higher-half entry handshake flag.
+        // Context: BSP wait loop.
+        // Proof: Bounded loop invariant w1 < 300000.
+        entered = unsafe { atomic_load::<U32>(addr_of(X86_AP_ENTERED), 1u32) };
+        if entered != 0u32 { break; }
+        // SAFETY:
+        // Validity/Bounds: CPU pause hint (no memory access).
+        // Alignment: N/A.
+        // Aliasing: None.
+        // Context: Wait backoff.
+        // Proof: Bounded loop invariant w1 < 300000.
+        unsafe { cpu_pause(); }
+        w1 = w1 + 1u32;
+    }
+    if entered == 0u32 {
+        // Send SIPI #2 per Intel MP spec if AP did not respond to SIPI #1
+        // SAFETY:
+        // Validity/Bounds: X86_LAPIC_MMIO_VA + 0x300/0x310 are mapped Local APIC ICR registers.
+        // Alignment: 4-byte aligned MMIO registers.
+        // Aliasing: BSP-only LAPIC ICR write.
+        // Context: Ring 0 BSP SMP bring-up.
+        // Proof: target_cpu < 16 proved above.
+        unsafe {
+            raw_write_volatile::<U32>(usize_from_u64(X86_LAPIC_MMIO_VA + 0x310u64), target_cpu << 24u32);
+            raw_write_volatile::<U32>(usize_from_u64(X86_LAPIC_MMIO_VA + 0x300u64), 0x0000_4608u32);
+        }
+        var w2 = 0u32;
+        while w2 < 300000u32 {
+            invariant w2 <= 300000u32
+            decreases 300000u32 - w2
+            // SAFETY:
+            // Validity/Bounds: X86_AP_ENTERED is a live static U32 in .bss.
+            // Alignment: 4-byte aligned U32 atomic.
+            // Aliasing: Hardware-atomic load.
+            // Context: BSP wait loop.
+            // Proof: Bounded loop invariant w2 < 300000.
+            entered = unsafe { atomic_load::<U32>(addr_of(X86_AP_ENTERED), 1u32) };
+            if entered != 0u32 { break; }
+            // SAFETY:
+            // Validity/Bounds: CPU pause hint.
+            // Alignment: N/A.
+            // Aliasing: None.
+            // Context: Wait backoff.
+            // Proof: Bounded loop invariant w2 < 300000.
+            unsafe { cpu_pause(); }
+            w2 = w2 + 1u32;
+        }
+    }
+    // Unconditionally clear temporary [0, 2 MiB) identity mapping before returning!
+    // SAFETY:
+    // Validity/Bounds: boot_pd_user[0] is the temporary low identity entry; clearing restores strict zero-null-page invariant.
+    // Alignment: 8-byte aligned PDE.
+    // Aliasing: AP has already jumped to higher-half arch_x86_ap_entry64 (or does not exist).
+    // Context: Ring 0 BSP IRQ-off teardown.
+    // Proof: CR3 reload flushes low TLB entry immediately.
+    unsafe {
+        raw_write::<U64>(usize_from_u64(pd_user_va) + 0usize, 0u64);
+        write_cr3(read_cr3());
+    }
+    arch_irq_restore(irq_flags);
+    if entered != 0u32 { return 0i64; }
+    0i64 - ENODEV
+}
+
+export fn k_x86_ap_main(cpu_id: U64) -> Unit {
+    let cid = u32_from_u64_trunc(cpu_id & 0xFu64);
+    prove cid < SMP_MAX_CPUS;
+    // SAFETY:
+    // Validity/Bounds: X86_AP_ENTERED and ARCH_AP_ENTRY are live statics in .bss.
+    // Alignment: 4-byte aligned U32 atomic and 8-byte aligned Option<fn>.
+    // Aliasing: Signals BSP that AP is safely executing in higher-half before BSP clears low identity map.
+    // Context: Secondary CPU higher-half entry (IRQs masked).
+    // Proof: cid < 16 proved above; Option match ensures non-null fn pointer.
+    let cb = unsafe {
+        atomic_store::<U32>(addr_of_mut(X86_AP_ENTERED), 1u32, 4u32);
+        memory_fence(4u32);
+        raw_read::<Option<fn(U32) -> Unit>>(addr_of(ARCH_AP_ENTRY))
+    };
+    match cb {
+        Some(f) => { f(cid); }
+        None => {}
+    }
 }
