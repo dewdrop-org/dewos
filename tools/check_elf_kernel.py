@@ -115,6 +115,8 @@ def _check_x86_function_lines(
     """
     rip_targets: set[int] = set()
     branch_targets: set[int] = set()
+    func_start = func_entries[0][0]
+    func_end = func_entries[-1][0]
 
     for idx, (addr, insn, raw_line) in enumerate(func_entries):
         if "(%rip)" in insn:
@@ -135,7 +137,9 @@ def _check_x86_function_lines(
             if not ops.startswith("*"):
                 tm = HEX_TARGET_RE.search(ops)
                 if tm:
-                    branch_targets.add(int(tm.group(1), 16))
+                    target = int(tm.group(1), 16)
+                    if func_start <= target <= func_end:
+                        branch_targets.add(target)
 
     errs: list[str] = []
     fp_hits = 0
