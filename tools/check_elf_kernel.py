@@ -56,7 +56,30 @@ ARM64_FP_NEON_RE = re.compile(
 ADDR_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s*(.*)$")
 INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2,8}\s+)+\t?(.*)$")
 SYM_LINE_RE = re.compile(r"^([0-9a-fA-F]+)\s+.*?\s(\S+)$")
-SYM_HEADER_RE = re.compile(r"^[0-9a-fA-F]+\s+<[^>]+>:")
+SYM_HEADER_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
+# Exact audited Zone-3 assembly leaf shims permitted to save/restore user FPU/SIMD context on task switch
+# (ONLY allowed in final linked .elf for the matching ISA, NEVER in Dew-compiled kernel_dew.o!).
+ALLOWED_ELF_FPU_CTX_SYMS: dict[str, frozenset[str]] = {
+    "x86_64": frozenset({"arch_x86_fpu_save", "arch_x86_fpu_restore"}),
+    "riscv64": frozenset({"arch_rv64_fpu_save", "arch_rv64_fpu_restore"}),
+    "aarch64": frozenset({"arch_arm64_fpu_save", "arch_arm64_fpu_restore"}),
+}
+# Strict mnemonic whitelist inside allow-listed Zone-3 FPU context leaf shims so arbitrary FP/SIMD
+# arithmetic or calls can never hide under an exempt symbol name.
+ALLOWED_FPU_CTX_MNEMONICS: dict[str, frozenset[str]] = {
+    "x86_64": frozenset({
+        "cmpb", "je", "jz", "movl", "xorl",
+        "xsave64", "xrstor64", "fxsave64", "fxrstor64",
+        "ret", "retq", "nop", "nopl", "nopw", "int3",
+    }),
+    "riscv64": frozenset({
+        "csrr", "csrs", "csrw", "csrrs", "csrrw", "li", "addi", "lui",
+        "fsd", "fld", "frcsr", "fscsr", "sw", "lw", "ret", "nop",
+    }),
+    "aarch64": frozenset({
+        "stp", "ldp", "mrs", "msr", "str", "ldr", "ret", "nop",
+    }),
+}
 RIP_REF_RE = re.compile(r"(-?(?:0x[0-9a-fA-F]+|\d+))\(%rip\)")
 COMMENT_ADDR_RE = re.compile(r"#\s*0x([0-9a-fA-F]+)")
 BRANCH_MNEM_RE = re.compile(r"^(?:j[a-z]+|callq?|loop[a-z]*)$", re.IGNORECASE)
@@ -189,17 +212,45 @@ def _check_x86_function_lines(
     return errs, fp_hits, rz_hits
 
 
-def check_disassembly(arch: str, label: str, dis: str, check_redzone: bool) -> list[str]:
+def check_disassembly(
+    arch: str,
+    label: str,
+    dis: str,
+    check_redzone: bool,
+    allow_fpu_ctx_syms: bool = False,
+) -> list[str]:
     errs: list[str] = []
     fp_hits = 0
     rz_hits = 0
 
+    allowed_syms = ALLOWED_ELF_FPU_CTX_SYMS.get(arch, frozenset())
+    allowed_mnems = ALLOWED_FPU_CTX_MNEMONICS.get(arch, frozenset())
+
     if arch == "x86_64":
         func_entries: list[tuple[int, str, str]] = []
+        cur_sym = ""
 
         def flush() -> None:
             nonlocal fp_hits, rz_hits
             if not func_entries:
+                return
+            is_fpu_shim = allow_fpu_ctx_syms and (cur_sym in allowed_syms)
+            if is_fpu_shim:
+                for _addr, insn, raw_line in func_entries:
+                    if insn.startswith(".") or insn.startswith("<unknown>"):
+                        continue
+                    mnem = insn.split(None, 1)[0].lower()
+                    if mnem not in allowed_mnems:
+                        fp_hits += 1
+                        if fp_hits <= 5:
+                            errs.append(
+                                f"Disallowed instruction `{mnem}` inside FPU ctx shim `{cur_sym}` in {label} (x86_64): {raw_line.strip()}"
+                            )
+                    if check_redzone and REDZONE_RE.search(insn):
+                        rz_hits += 1
+                        if rz_hits <= 5:
+                            errs.append(f"x86_64 System V red-zone access below %rsp in {label}: {raw_line.strip()}")
+                func_entries.clear()
                 return
             ferrs, fh, rh = _check_x86_function_lines(func_entries, label, check_redzone)
             for e in ferrs:
@@ -212,8 +263,14 @@ def check_disassembly(arch: str, label: str, dis: str, check_redzone: bool) -> l
             func_entries.clear()
 
         for line in dis.splitlines():
-            if SYM_HEADER_RE.match(line.strip()):
+            if line.startswith("Disassembly of section "):
                 flush()
+                cur_sym = ""
+                continue
+            sm = SYM_HEADER_RE.match(line.strip())
+            if sm:
+                flush()
+                cur_sym = sm.group(1)
                 continue
             addr, insn = parse_insn_line(line)
             if addr is not None and insn is not None:
@@ -221,9 +278,26 @@ def check_disassembly(arch: str, label: str, dis: str, check_redzone: bool) -> l
         flush()
     else:
         fp_re = RV64_FP_VEC_RE if arch == "riscv64" else ARM64_FP_NEON_RE
+        cur_sym = ""
         for line in dis.splitlines():
+            if line.startswith("Disassembly of section "):
+                cur_sym = ""
+                continue
+            sm = SYM_HEADER_RE.match(line.strip())
+            if sm:
+                cur_sym = sm.group(1)
+                continue
             insn = extract_insn_text(line)
             if not insn or insn.startswith(".") or insn.startswith("<unknown>"):
+                continue
+            if allow_fpu_ctx_syms and cur_sym in allowed_syms:
+                mnem = insn.split(None, 1)[0].lower()
+                if mnem not in allowed_mnems:
+                    fp_hits += 1
+                    if fp_hits <= 5:
+                        errs.append(
+                            f"Disallowed instruction `{mnem}` inside FPU ctx shim `{cur_sym}` in {label} ({arch}): {line.strip()}"
+                        )
                 continue
             if fp_re.search(insn):
                 fp_hits += 1
@@ -307,10 +381,10 @@ def main() -> int:
 
     # 3. Disassembly audit on BOTH Dew kernel object AND final linked ELF across ALL 3 ISAs
     dis_obj = run(["llvm-objdump", "-d", args.obj])
-    errors.extend(check_disassembly(args.arch, args.obj, dis_obj, check_redzone=True))
+    errors.extend(check_disassembly(args.arch, args.obj, dis_obj, check_redzone=True, allow_fpu_ctx_syms=False))
 
     dis_elf = run(["llvm-objdump", "-d", args.elf])
-    errors.extend(check_disassembly(args.arch, args.elf, dis_elf, check_redzone=True))
+    errors.extend(check_disassembly(args.arch, args.elf, dis_elf, check_redzone=True, allow_fpu_ctx_syms=True))
 
     # 4. Verify ELF64 headers & W^X PT_LOAD program headers
     hdr = run(["llvm-objdump", "-f", args.elf])

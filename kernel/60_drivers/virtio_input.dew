@@ -1,0 +1,1295 @@
+// Layer 60 — Tri-Arch Verified Linux Evdev Input Subsystem (`/dev/input/event0` kbd, `/dev/input/event1` pointer)
+// backed by VirtIO-Input 1.2 (PCI Modern `0x1AF4:0x1052` + MMIO v2 `device_id == 18`) and x86_64 PS/2 i8042 kbd/mouse.
+// Built on Layer 00 `gfx_input_abi.dew` (`UabiInputEvent`, `VirtioInputEvent`), Layer 05 `evdev_model.dew`,
+// Layer 15 `SYNC_SPIN_EVDEV`/`SYNC_SPIN_PS2`, and Layer 50 `fd_obj_has_any_ref(FD_KIND_EVDEV, 0)`.
+// Zone 2: Audited unsafe ring & MMIO/IOPort shell (0 assume, --prove-strict verified).
+
+local const EVDEV_NUM_DEVS: U32 = 2u32 // 0 = keyboard, 1 = pointer/mouse/tablet
+local const EVDEV_TOTAL_SLOTS: U32 = 512u32 // 2 * 256 events
+
+local const VINPUT_TR_NONE: U32 = 0u32
+local const VINPUT_TR_MMIO_V2: U32 = 1u32
+local const VINPUT_TR_PCI_MOD: U32 = 2u32
+local const VINPUT_QSIZE: U32 = 16u32
+
+local const VINPUT_MMIO_MAGIC: U64 = 0x00u64
+local const VINPUT_MMIO_VERSION: U64 = 0x04u64
+local const VINPUT_MMIO_DEVICE_ID: U64 = 0x08u64
+local const VINPUT_MMIO_DEV_FEAT: U64 = 0x10u64
+local const VINPUT_MMIO_DEV_FEAT_SEL: U64 = 0x14u64
+local const VINPUT_MMIO_DRV_FEAT: U64 = 0x20u64
+local const VINPUT_MMIO_DRV_FEAT_SEL: U64 = 0x24u64
+local const VINPUT_MMIO_QUEUE_SEL: U64 = 0x30u64
+local const VINPUT_MMIO_QUEUE_NUM_MAX: U64 = 0x34u64
+local const VINPUT_MMIO_QUEUE_NUM: U64 = 0x38u64
+local const VINPUT_MMIO_QUEUE_READY: U64 = 0x44u64
+local const VINPUT_MMIO_QUEUE_NOTIFY: U64 = 0x50u64
+local const VINPUT_MMIO_STATUS: U64 = 0x70u64
+local const VINPUT_MMIO_QUEUE_DESC_LO: U64 = 0x80u64
+local const VINPUT_MMIO_QUEUE_DESC_HI: U64 = 0x84u64
+local const VINPUT_MMIO_QUEUE_DRV_LO: U64 = 0x90u64
+local const VINPUT_MMIO_QUEUE_DRV_HI: U64 = 0x94u64
+local const VINPUT_MMIO_QUEUE_DEV_LO: U64 = 0xA0u64
+local const VINPUT_MMIO_QUEUE_DEV_HI: U64 = 0xA4u64
+
+local const PS2_CMD_PORT: U16 = 0x0064u16
+local const PS2_IO_DATA: U16 = 0x0060u16
+local const PS2_ST_OBF: U8 = 0x01u8
+local const PS2_ST_IBF: U8 = 0x02u8
+local const PS2_ST_AUX: U8 = 0x20u8
+
+// Compact 2 x 256-entry evdev rings (8 KiB total: 512 U64 timestamps + 512 packed event words)
+#align(64)
+static mut EVDEV_TS_NS: [U64; 512] = zeroed
+#align(64)
+static mut EVDEV_PACKED: [U64; 512] = zeroed // low16=type, bits16..31=code, high32=value_bits
+#align(16)
+static mut EVDEV_HEAD: [U32; 2] = zeroed
+#align(16)
+static mut EVDEV_TAIL: [U32; 2] = zeroed
+#align(16)
+static mut EVDEV_READ_BUSY: [U32; 2] = zeroed // Serializes peek -> copy_to_user -> consume per device
+#align(16)
+static mut EVDEV_PEEK_TAIL: [U32; 2] = zeroed
+#align(16)
+static mut EVDEV_DROPPED_SENT: [U32; 2] = zeroed
+
+// PS/2 keyboard extended/pause prefix & 3-byte mouse packet assembly state (guarded by SYNC_SPIN_PS2)
+static mut PS2_KBD_EXT: U32 = zeroed
+static mut PS2_KBD_SKIP: U32 = zeroed
+static mut PS2_MOUSE_IDX: U32 = zeroed
+static mut PS2_MOUSE_B0: U8 = zeroed
+static mut PS2_MOUSE_B1: U8 = zeroed
+static mut PS2_MOUSE_PREV_BTN: U8 = zeroed
+static mut PS2_MOUSE_EMITTING: U32 = zeroed
+
+// Compact VirtIO-Input eventq DMA rings (for up to 2 devices; ~1.5 KiB total)
+#align(4096)
+static mut VINPUT_DESC0: [U8; 256] = zeroed
+#align(4096)
+static mut VINPUT_AVAIL0: [U8; 64] = zeroed
+#align(4096)
+static mut VINPUT_USED0: [U8; 256] = zeroed
+#align(64)
+static mut VINPUT_EV0: [U8; 128] = zeroed // 16 * 8B VirtioInputEvent
+
+#align(4096)
+static mut VINPUT_DESC1: [U8; 256] = zeroed
+#align(4096)
+static mut VINPUT_AVAIL1: [U8; 64] = zeroed
+#align(4096)
+static mut VINPUT_USED1: [U8; 256] = zeroed
+#align(64)
+static mut VINPUT_EV1: [U8; 128] = zeroed // 16 * 8B VirtioInputEvent
+
+#align(16)
+static mut VINPUT_TR: [U32; 2] = zeroed
+#align(16)
+static mut VINPUT_NOTIFY: [U64; 2] = zeroed
+#align(16)
+static mut VINPUT_AIDX: [U16; 2] = zeroed
+#align(16)
+static mut VINPUT_LUSED: [U16; 2] = zeroed
+#align(16)
+static mut VINPUT_LAST_TARGET: [U32; 2] = zeroed // Routes EV_SYN to same device as preceding event
+
+local fn evdev_head_read(dev: U32) -> U32 {
+    requires dev < EVDEV_NUM_DEVS
+    prove dev < 2u32;
+    // SAFETY:
+    // Validity/Bounds: dev < 2 == EVDEV_HEAD.len.
+    // Alignment: 4-byte aligned U32 in #align(16) array.
+    // Aliasing: Protected by SYNC_SPIN_EVDEV (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off evdev ring read.
+    // Proof: dev < 2 proved above.
+    unsafe { raw_read::<U32>(addr_of(EVDEV_HEAD) + usize_from_u32(dev * 4u32)) }
+}
+
+local fn evdev_head_write(dev: U32, v: U32) -> Unit {
+    requires dev < EVDEV_NUM_DEVS
+    prove dev < 2u32;
+    // SAFETY:
+    // Validity/Bounds: dev < 2 == EVDEV_HEAD.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+    // Context: IRQ-off evdev ring write.
+    // Proof: dev < 2 proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(EVDEV_HEAD) + usize_from_u32(dev * 4u32), v); }
+}
+
+local fn evdev_tail_read(dev: U32) -> U32 {
+    requires dev < EVDEV_NUM_DEVS
+    prove dev < 2u32;
+    // SAFETY:
+    // Validity/Bounds: dev < 2 == EVDEV_TAIL.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by SYNC_SPIN_EVDEV.
+    // Context: IRQ-off evdev ring read.
+    // Proof: dev < 2 proved above.
+    unsafe { raw_read::<U32>(addr_of(EVDEV_TAIL) + usize_from_u32(dev * 4u32)) }
+}
+
+local fn evdev_tail_write(dev: U32, v: U32) -> Unit {
+    requires dev < EVDEV_NUM_DEVS
+    prove dev < 2u32;
+    // SAFETY:
+    // Validity/Bounds: dev < 2 == EVDEV_TAIL.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+    // Context: IRQ-off evdev ring write.
+    // Proof: dev < 2 proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(EVDEV_TAIL) + usize_from_u32(dev * 4u32), v); }
+}
+
+// Internal locked enqueue (caller MUST hold SYNC_SPIN_EVDEV).
+// Reserves the final slot (count == 255) for EV_SYN/SYN_DROPPED so userspace always learns of ring overflow!
+local fn evdev_push_locked(dev_id: U32, ts_ns: U64, ev_type: U16, code: U16, value: I32) -> Bool {
+    requires dev_id < EVDEV_NUM_DEVS
+    if !cm_virtio_input_ev_valid(ev_type) { return false; }
+    let h = evdev_head_read(dev_id);
+    let t = evdev_tail_read(dev_id);
+    let cnt = cm_evdev_ring_count(h, t);
+    if !cm_evdev_ring_has_space(h, t) { return false; }
+    if cnt + 1u32 >= EVDEV_RING_CAP {
+        // Exactly 1 slot left: emit EV_SYN/SYN_DROPPED once and drop the incoming event.
+        prove dev_id < 2u32;
+        // SAFETY:
+        // Validity/Bounds: dev_id < 2 == EVDEV_DROPPED_SENT.len.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Caller holds SYNC_SPIN_EVDEV.
+        // Context: IRQ-off ring overflow signaling.
+        // Proof: dev_id < 2 proved above.
+        let sent = unsafe { raw_read::<U32>(addr_of(EVDEV_DROPPED_SENT) + usize_from_u32(dev_id * 4u32)) };
+        if sent == 0u32 {
+            let slot_d = cm_evdev_ring_slot(h);
+            let idx_d = dev_id * EVDEV_RING_CAP + slot_d;
+            let drop_pk = u64_from_u16(UABI_EV_SYN) | (u64_from_u16(UABI_SYN_DROPPED) << 16u64);
+            prove idx_d < EVDEV_TOTAL_SLOTS;
+            // SAFETY:
+            // Validity/Bounds: idx_d < 512 == EVDEV_{TS_NS,PACKED}.len; dev_id < 2 == EVDEV_DROPPED_SENT.len.
+            // Alignment: 8-byte U64 and 4-byte U32 in aligned arrays.
+            // Aliasing: Caller holds SYNC_SPIN_EVDEV.
+            // Context: IRQ-off SYN_DROPPED enqueue.
+            // Proof: idx_d < 512 proved above.
+            unsafe {
+                raw_write::<U64>(addr_of_mut(EVDEV_TS_NS) + usize_from_u32(idx_d * 8u32), ts_ns);
+                raw_write::<U64>(addr_of_mut(EVDEV_PACKED) + usize_from_u32(idx_d * 8u32), drop_pk);
+                raw_write::<U32>(addr_of_mut(EVDEV_DROPPED_SENT) + usize_from_u32(dev_id * 4u32), 1u32);
+            }
+            evdev_head_write(dev_id, h + 1u32);
+        }
+        return false;
+    }
+    let val_u32 = u32_from_i32_bits(value);
+    let packed = u64_from_u16(ev_type) | (u64_from_u16(code) << 16u64) | (u64_from_u32(val_u32) << 32u64);
+    let slot = cm_evdev_ring_slot(h);
+    let idx = dev_id * EVDEV_RING_CAP + slot;
+    prove idx < EVDEV_TOTAL_SLOTS && dev_id < 2u32;
+    // SAFETY:
+    // Validity/Bounds: dev_id < 2 && slot < 256 => idx < 512 == EVDEV_{TS_NS,PACKED}.len.
+    // Alignment: 8-byte aligned U64s in #align(64) static arrays.
+    // Aliasing: Caller holds SYNC_SPIN_EVDEV (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off evdev event enqueue.
+    // Proof: idx < 512 proved above.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(EVDEV_TS_NS) + usize_from_u32(idx * 8u32), ts_ns);
+        raw_write::<U64>(addr_of_mut(EVDEV_PACKED) + usize_from_u32(idx * 8u32), packed);
+        raw_write::<U32>(addr_of_mut(EVDEV_DROPPED_SENT) + usize_from_u32(dev_id * 4u32), 0u32);
+    }
+    evdev_head_write(dev_id, h + 1u32);
+    true
+}
+
+// Push one Linux input event into evdev device `dev_id` (0 = kbd, 1 = pointer).
+// Uses verified `cm_virtio_input_ev_valid`, `cm_evdev_ring_has_space`, and `cm_evdev_ring_slot`.
+pub fn drv_evdev_push_event(dev_id: U32, ev_type: U16, code: U16, value: I32) -> Bool {
+    returns(ok => !ok || (dev_id < EVDEV_NUM_DEVS && ev_type <= UABI_EV_MAX))
+    if dev_id >= EVDEV_NUM_DEVS || !cm_virtio_input_ev_valid(ev_type) {
+        return false;
+    }
+    let ns_i64 = time_get_ns(CLOCK_MONOTONIC);
+    let ts_ns = if ns_i64 > 0i64 { u64_from_i64_bits(ns_i64) } else { 0u64 };
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_EVDEV);
+    let ok = evdev_push_locked(dev_id, ts_ns, ev_type, code, value);
+    sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+    ok
+}
+
+local fn vinput_desc_base(slot: U32) -> USize {
+    requires slot < 2u32
+    prove slot <= 1u32;
+    if slot == 0u32 { addr_of_mut(VINPUT_DESC0) } else { addr_of_mut(VINPUT_DESC1) }
+}
+
+local fn vinput_avail_base(slot: U32) -> USize {
+    requires slot < 2u32
+    prove slot <= 1u32;
+    if slot == 0u32 { addr_of_mut(VINPUT_AVAIL0) } else { addr_of_mut(VINPUT_AVAIL1) }
+}
+
+local fn vinput_used_base(slot: U32) -> USize {
+    requires slot < 2u32
+    prove slot <= 1u32;
+    if slot == 0u32 { addr_of_mut(VINPUT_USED0) } else { addr_of_mut(VINPUT_USED1) }
+}
+
+local fn vinput_ev_base(slot: U32) -> USize {
+    requires slot < 2u32
+    prove slot <= 1u32;
+    if slot == 0u32 { addr_of_mut(VINPUT_EV0) } else { addr_of_mut(VINPUT_EV1) }
+}
+
+// Pre-populate all 16 RX event descriptors for VirtIO-Input slot (0 or 1).
+local fn vinput_prime_rx(slot: U32) -> Unit {
+    requires slot < 2u32
+    let dbase = vinput_desc_base(slot);
+    let abase = vinput_avail_base(slot);
+    let ubase = vinput_used_base(slot);
+    let ebase = vinput_ev_base(slot);
+    var i = 0u32;
+    while i < 256u32 {
+        invariant i <= 256u32
+        decreases 256u32 - i
+        prove i < 256u32;
+        // SAFETY:
+        // Validity/Bounds: i < 256 == len of VINPUT_DESC{0,1} and VINPUT_USED{0,1}.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive init before DRIVER_OK.
+        // Context: VirtIO-Input eventq reset.
+        // Proof: i < 256 proved above.
+        unsafe {
+            raw_write_volatile::<U8>(dbase + usize_from_u32(i), 0u8);
+            raw_write_volatile::<U8>(ubase + usize_from_u32(i), 0u8);
+        }
+        i = i + 1u32;
+    }
+    var j = 0u32;
+    while j < 128u32 {
+        invariant j <= 128u32
+        decreases 128u32 - j
+        prove j < 128u32;
+        // SAFETY:
+        // Validity/Bounds: j < 128 == len of VINPUT_EV{0,1}; when j < 64 also < VINPUT_AVAIL{0,1}.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive init before DRIVER_OK.
+        // Context: VirtIO-Input eventq & event-buffer zeroing.
+        // Proof: j < 128 proved above.
+        unsafe {
+            raw_write_volatile::<U8>(ebase + usize_from_u32(j), 0u8);
+            if j < 64u32 {
+                raw_write_volatile::<U8>(abase + usize_from_u32(j), 0u8);
+            }
+        }
+        j = j + 1u32;
+    }
+    var k = 0u32;
+    while k < VINPUT_QSIZE {
+        invariant k <= VINPUT_QSIZE
+        decreases VINPUT_QSIZE - k
+        let ev_pa = arch_virt_to_phys(u64_from_usize(ebase + usize_from_u32(k * 8u32)));
+        let doff = k * 16u32;
+        let roff = 4u32 + k * 2u32;
+        prove doff + 16u32 <= 256u32 && roff + 2u32 <= 64u32;
+        // SAFETY:
+        // Validity/Bounds: k < 16 => doff + 16 <= 256, roff + 2 <= 36 <= 64, ev_pa points to 8B VirtioInputEvent.
+        // Alignment: #align(4096) rings; naturally aligned descriptor and avail ring fields.
+        // Aliasing: Exclusive init before DRIVER_OK.
+        // Context: VirtIO-Input eventq RX buffer priming.
+        // Proof: doff + 16 <= 256 and roff + 2 <= 64 proved above.
+        unsafe {
+            raw_write_volatile::<U64>(dbase + usize_from_u32(doff) + 0usize, ev_pa);
+            raw_write_volatile::<U32>(dbase + usize_from_u32(doff) + 8usize, 8u32);
+            raw_write_volatile::<U16>(dbase + usize_from_u32(doff) + 12usize, 2u16); // VIRTQ_DESC_F_WRITE
+            raw_write_volatile::<U16>(dbase + usize_from_u32(doff) + 14usize, 0u16);
+            raw_write_volatile::<U16>(abase + usize_from_u32(roff), u16_from_u32_trunc(k));
+        }
+        k = k + 1u32;
+    }
+    arch_mmio_fence();
+    prove slot < 2u32;
+    // SAFETY:
+    // Validity/Bounds: avail.idx at offset 2..4 inside 64-byte VINPUT_AVAIL{0,1}; VINPUT_{AIDX,LUSED}[slot] < 2.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Exclusive init before DRIVER_OK.
+    // Context: VirtIO-Input eventq RX buffer publication.
+    // Proof: slot < 2 proved above.
+    unsafe {
+        raw_write_volatile::<U16>(abase + 2usize, 16u16);
+        raw_write::<U16>(addr_of_mut(VINPUT_AIDX) + usize_from_u32(slot * 2u32), 16u16);
+        raw_write::<U16>(addr_of_mut(VINPUT_LUSED) + usize_from_u32(slot * 2u32), 0u16);
+    }
+}
+
+local fn vinput_pci_read_mem_bar(dev: U32, bar_idx: U32) -> U64 {
+    if dev >= 32u32 || bar_idx >= 6u32 { return 0u64; }
+    let reg = 0x10u32 + bar_idx * 4u32;
+    prove reg >= 0x10u32 && reg <= 0x24u32;
+    let lo = arch_pci_cfg_read32(0u32, dev, 0u32, reg);
+    if (lo & 1u32) != 0u32 { return 0u64; }
+    let btype = (lo >> 1u32) & 3u32;
+    if btype == 1u32 || btype == 3u32 { return 0u64; }
+    let addr_lo = u64_from_u32(lo & 0xFFFF_FFF0u32);
+    if btype == 2u32 {
+        if bar_idx >= 5u32 { return 0u64; }
+        let hi = arch_pci_cfg_read32(0u32, dev, 0u32, reg + 4u32);
+        return addr_lo | (u64_from_u32(hi) << 32u64);
+    }
+    addr_lo
+}
+
+local fn vinput_init_pci_modern(slot: U32, cva: U64, notify_phys: U64, notify_len: U32, notify_mult: U32) -> Bool {
+    requires slot < 2u32
+    if cva == 0u64 || notify_phys < 0x1000_0000u64 || notify_len < 2u32 { return false; }
+    arch_mmio_write8(cva + 0x14u64, 0u8);
+    arch_mmio_fence();
+    var rw = 0u32;
+    while rw < 1000u32 {
+        invariant rw <= 1000u32
+        decreases 1000u32 - rw
+        if arch_mmio_read8(cva + 0x14u64) == 0u8 { break; }
+        // SAFETY:
+        // Validity/Bounds: Register-only CPU pause hint.
+        // Alignment: N/A.
+        // Aliasing: None.
+        // Context: Reset completion wait.
+        // Proof: rw < 1000.
+        unsafe { cpu_pause(); }
+        rw = rw + 1u32;
+    }
+    if arch_mmio_read8(cva + 0x14u64) != 0u8 { return false; }
+    arch_mmio_write8(cva + 0x14u64, 3u8);
+    // Verify device actually offers VIRTIO_F_VERSION_1 (bit 32 -> sel=1, bit 0)
+    arch_mmio_write32(cva + 0x00u64, 1u32);
+    if (arch_mmio_read32(cva + 0x04u64) & 1u32) == 0u32 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    arch_mmio_write32(cva + 0x08u64, 1u32);
+    arch_mmio_write32(cva + 0x0Cu64, 1u32);
+    arch_mmio_write32(cva + 0x08u64, 0u32);
+    arch_mmio_write32(cva + 0x0Cu64, 0u32);
+    arch_mmio_write8(cva + 0x14u64, 11u8);
+    let st_feat = arch_mmio_read8(cva + 0x14u64);
+    if (st_feat & 8u8) == 0u8 || (st_feat & 0xC0u8) != 0u8 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    arch_mmio_write16(cva + 0x16u64, 0u16); // queue 0 = eventq
+    let qmax = u32_from_u16(arch_mmio_read16(cva + 0x18u64));
+    if qmax < VINPUT_QSIZE {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    let q_noff = u32_from_u16(arch_mmio_read16(cva + 0x1Eu64));
+    let q_koff = u64_from_u32(q_noff) * u64_from_u32(notify_mult);
+    if q_koff > u64_from_u32(notify_len) - 2u64 || cm_add_would_overflow_u64(notify_phys, q_koff) {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    let kick_phys = notify_phys + q_koff;
+    if (kick_phys & 1u64) != 0u64 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    let mmio_slot = 2u32 + slot * 2u32;
+    let kick_va = arch_hw_map_kern_mmio(kick_phys, 2u64, mmio_slot + 1u32);
+    if kick_va == 0u64 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_EVDEV);
+    vinput_prime_rx(slot);
+    arch_mmio_write16(cva + 0x18u64, u16_from_u32_trunc(VINPUT_QSIZE));
+    let dpa = arch_virt_to_phys(u64_from_usize(vinput_desc_base(slot)));
+    let apa = arch_virt_to_phys(u64_from_usize(vinput_avail_base(slot)));
+    let upa = arch_virt_to_phys(u64_from_usize(vinput_used_base(slot)));
+    arch_mmio_write32(cva + 0x20u64, u32_from_u64_trunc(dpa));
+    arch_mmio_write32(cva + 0x24u64, u32_from_u64_trunc(dpa >> 32u64));
+    arch_mmio_write32(cva + 0x28u64, u32_from_u64_trunc(apa));
+    arch_mmio_write32(cva + 0x2Cu64, u32_from_u64_trunc(apa >> 32u64));
+    arch_mmio_write32(cva + 0x30u64, u32_from_u64_trunc(upa));
+    arch_mmio_write32(cva + 0x34u64, u32_from_u64_trunc(upa >> 32u64));
+    arch_mmio_write16(cva + 0x1Cu64, 1u16);
+    arch_mmio_fence();
+    arch_mmio_write8(cva + 0x14u64, 15u8);
+    arch_mmio_fence();
+    let st_ok = arch_mmio_read8(cva + 0x14u64);
+    if (st_ok & 0xC0u8) != 0u8 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+        return false;
+    }
+    arch_mmio_write16(kick_va, 0u16);
+    prove slot < 2u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 2 == VINPUT_{TR,NOTIFY,LAST_TARGET}.len.
+    // Alignment: 4-byte U32 and 8-byte U64 in #align(16) arrays.
+    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+    // Context: VirtIO-Input PCI probe commit.
+    // Proof: slot < 2 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VINPUT_TR) + usize_from_u32(slot * 4u32), VINPUT_TR_PCI_MOD);
+        raw_write::<U64>(addr_of_mut(VINPUT_NOTIFY) + usize_from_u32(slot * 8u32), kick_va);
+        raw_write::<U32>(addr_of_mut(VINPUT_LAST_TARGET) + usize_from_u32(slot * 4u32), slot);
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+    true
+}
+
+local fn vinput_pci_cap_phys(dev: U32, cap_ptr: U32) -> U64 {
+    requires dev < 32u32 && cap_ptr <= 0xF0u32
+    prove dev < 32u32 && cap_ptr <= 0xF0u32;
+    let w1 = arch_pci_cfg_read32(0u32, dev, 0u32, cap_ptr + 4u32);
+    let bar_idx = w1 & 0xFFu32;
+    if bar_idx >= 6u32 { return 0u64; }
+    let cap_off = arch_pci_cfg_read32(0u32, dev, 0u32, cap_ptr + 8u32);
+    let bar_base = vinput_pci_read_mem_bar(dev, bar_idx);
+    if bar_base < 0x1000_0000u64 || cm_add_would_overflow_u64(bar_base, u64_from_u32(cap_off)) {
+        return 0u64;
+    }
+    bar_base + u64_from_u32(cap_off)
+}
+
+local fn vinput_probe_pci_one(dev: U32, slot: U32) -> Bool {
+    if dev >= 32u32 || slot >= 2u32 { return false; }
+    prove dev < 32u32 && slot < 2u32;
+    let vd = arch_pci_cfg_read32(0u32, dev, 0u32, 0u32);
+    let vendor = vd & 0xFFFFu32;
+    let dev_id = vd >> 16u32;
+    if vendor != VIRTIO_PCI_VENDOR || dev_id != VIRTIO_PCI_DEV_INPUT { return false; }
+    let cmd_st = arch_pci_cfg_read32(0u32, dev, 0u32, 0x04u32);
+    if ((cmd_st >> 16u32) & 0x10u32) == 0u32 { return false; }
+    let orig_cmd = cmd_st & 0xFFFFu32;
+    var cap_ptr = arch_pci_cfg_read32(0u32, dev, 0u32, 0x34u32) & 0xFCu32;
+    var common_phys = 0u64;
+    var notify_phys = 0u64;
+    var notify_len = 0u32;
+    var notify_mult = 0u32;
+    var steps = 0u32;
+    while cap_ptr >= 0x40u32 && cap_ptr <= 0xFCu32 && steps < 32u32 {
+        invariant steps <= 32u32 && dev < 32u32
+        decreases 32u32 - steps
+        let w0 = arch_pci_cfg_read32(0u32, dev, 0u32, cap_ptr);
+        let cid = w0 & 0xFFu32;
+        let next_p = (w0 >> 8u32) & 0xFCu32;
+        let cap_len = (w0 >> 16u32) & 0xFFu32;
+        let cfg_type = (w0 >> 24u32) & 0xFFu32;
+        if cid == 0x09u32 && cap_ptr <= 0xF0u32 && cap_len >= 16u32 {
+            let p = vinput_pci_cap_phys(dev, cap_ptr);
+            let region_len = arch_pci_cfg_read32(0u32, dev, 0u32, cap_ptr + 12u32);
+            if p >= 0x1000_0000u64 {
+                if cfg_type == 1u32 && common_phys == 0u64 && region_len >= 0x38u32 && (p & 3u64) == 0u64 {
+                    common_phys = p;
+                } else if cfg_type == 2u32 && notify_phys == 0u64 && cap_ptr <= 0xECu32 && cap_len >= 20u32 && region_len >= 2u32 && (p & 1u64) == 0u64 {
+                    let mult = arch_pci_cfg_read32(0u32, dev, 0u32, cap_ptr + 16u32);
+                    if mult != 0xFFFF_FFFFu32 && (mult & 1u32) == 0u32 {
+                        notify_phys = p;
+                        notify_len = region_len;
+                        notify_mult = mult;
+                    }
+                }
+            }
+        }
+        cap_ptr = next_p;
+        steps = steps + 1u32;
+    }
+    if common_phys < 0x1000_0000u64 || notify_phys < 0x1000_0000u64 || notify_len < 2u32 { return false; }
+    let mmio_slot = 2u32 + slot * 2u32;
+    let cva = arch_hw_map_kern_mmio(common_phys, 0x38u64, mmio_slot);
+    if cva == 0u64 { return false; }
+    arch_pci_cfg_write32(0u32, dev, 0u32, 0x04u32, orig_cmd | 0x06u32);
+    if !vinput_init_pci_modern(slot, cva, notify_phys, notify_len, notify_mult) {
+        arch_pci_cfg_write32(0u32, dev, 0u32, 0x04u32, orig_cmd);
+        return false;
+    }
+    true
+}
+
+local fn vinput_probe_pci_all() -> U32 {
+    returns(cnt => cnt <= 2u32)
+    if arch_id_tag() != EM_X86_64 { return 0u32; }
+    var found = 0u32;
+    var dev = 0u32;
+    while dev < 32u32 && found < 2u32 {
+        invariant dev <= 32u32 && found <= 2u32
+        decreases 32u32 - dev
+        if vinput_probe_pci_one(dev, found) {
+            found = found + 1u32;
+        }
+        dev = dev + 1u32;
+    }
+    found
+}
+
+local fn vinput_init_mmio_slot(addr: U64, slot: U32) -> Bool {
+    if slot >= 2u32 { return false; }
+    if addr == 0u64 || addr > U64_MAX_VAL - 0x108u64 { return false; }
+    let magic = arch_mmio_read32(addr + VINPUT_MMIO_MAGIC);
+    let ver = arch_mmio_read32(addr + VINPUT_MMIO_VERSION);
+    let dev_id = arch_mmio_read32(addr + VINPUT_MMIO_DEVICE_ID);
+    if magic != VIRTIO_MMIO_MAGIC || ver != VIRTIO_MMIO_VERSION_MODERN || dev_id != VIRTIO_DEV_INPUT {
+        return false;
+    }
+    arch_mmio_write32(addr + VINPUT_MMIO_STATUS, 0u32);
+    arch_mmio_fence();
+    var rw = 0u32;
+    while rw < 1000u32 {
+        invariant rw <= 1000u32
+        decreases 1000u32 - rw
+        if arch_mmio_read32(addr + VINPUT_MMIO_STATUS) == 0u32 { break; }
+        // SAFETY:
+        // Validity/Bounds: Register-only CPU pause hint.
+        // Alignment: N/A.
+        // Aliasing: None.
+        // Context: Reset completion wait.
+        // Proof: rw < 1000.
+        unsafe { cpu_pause(); }
+        rw = rw + 1u32;
+    }
+    if arch_mmio_read32(addr + VINPUT_MMIO_STATUS) != 0u32 { return false; }
+    arch_mmio_write32(addr + VINPUT_MMIO_STATUS, 3u32);
+    arch_mmio_write32(addr + VINPUT_MMIO_DEV_FEAT_SEL, 1u32);
+    if (arch_mmio_read32(addr + VINPUT_MMIO_DEV_FEAT) & 1u32) == 0u32 {
+        arch_mmio_write32(addr + VINPUT_MMIO_STATUS, 0u32);
+        return false;
+    }
+    arch_mmio_write32(addr + VINPUT_MMIO_DRV_FEAT_SEL, 1u32);
+    arch_mmio_write32(addr + VINPUT_MMIO_DRV_FEAT, 1u32);
+    arch_mmio_write32(addr + VINPUT_MMIO_DRV_FEAT_SEL, 0u32);
+    arch_mmio_write32(addr + VINPUT_MMIO_DRV_FEAT, 0u32);
+    arch_mmio_write32(addr + VINPUT_MMIO_STATUS, 11u32);
+    let st_feat = arch_mmio_read32(addr + VINPUT_MMIO_STATUS);
+    if (st_feat & 8u32) == 0u32 || (st_feat & 0xC0u32) != 0u32 {
+        arch_mmio_write32(addr + VINPUT_MMIO_STATUS, 0u32);
+        return false;
+    }
+    arch_mmio_write32(addr + VINPUT_MMIO_QUEUE_SEL, 0u32);
+    let qmax = arch_mmio_read32(addr + VINPUT_MMIO_QUEUE_NUM_MAX);
+    if qmax < VINPUT_QSIZE {
+        arch_mmio_write32(addr + VINPUT_MMIO_STATUS, 0u32);
+        return false;
+    }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_EVDEV);
+    vinput_prime_rx(slot);
+    arch_mmio_write32(addr + VINPUT_MMIO_QUEUE_NUM, VINPUT_QSIZE);
+    let dpa = arch_virt_to_phys(u64_from_usize(vinput_desc_base(slot)));
+    let apa = arch_virt_to_phys(u64_from_usize(vinput_avail_base(slot)));
+    let upa = arch_virt_to_phys(u64_from_usize(vinput_used_base(slot)));
+    arch_mmio_write32(addr + VINPUT_MMIO_QUEUE_DESC_LO, u32_from_u64_trunc(dpa));
+    arch_mmio_write32(addr + VINPUT_MMIO_QUEUE_DESC_HI, u32_from_u64_trunc(dpa >> 32u64));
+    arch_mmio_write32(addr + VINPUT_MMIO_QUEUE_DRV_LO, u32_from_u64_trunc(apa));
+    arch_mmio_write32(addr + VINPUT_MMIO_QUEUE_DRV_HI, u32_from_u64_trunc(apa >> 32u64));
+    arch_mmio_write32(addr + VINPUT_MMIO_QUEUE_DEV_LO, u32_from_u64_trunc(upa));
+    arch_mmio_write32(addr + VINPUT_MMIO_QUEUE_DEV_HI, u32_from_u64_trunc(upa >> 32u64));
+    arch_mmio_write32(addr + VINPUT_MMIO_QUEUE_READY, 1u32);
+    arch_mmio_fence();
+    arch_mmio_write32(addr + VINPUT_MMIO_STATUS, 15u32);
+    arch_mmio_fence();
+    let st_ok = arch_mmio_read32(addr + VINPUT_MMIO_STATUS);
+    if (st_ok & 0xC0u32) != 0u32 {
+        arch_mmio_write32(addr + VINPUT_MMIO_STATUS, 0u32);
+        sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+        return false;
+    }
+    arch_mmio_write32(addr + VINPUT_MMIO_QUEUE_NOTIFY, 0u32);
+    prove slot < 2u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 2 == VINPUT_{TR,NOTIFY,LAST_TARGET}.len.
+    // Alignment: 4-byte U32 and 8-byte U64.
+    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+    // Context: VirtIO-Input MMIO probe commit.
+    // Proof: slot < 2 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VINPUT_TR) + usize_from_u32(slot * 4u32), VINPUT_TR_MMIO_V2);
+        raw_write::<U64>(addr_of_mut(VINPUT_NOTIFY) + usize_from_u32(slot * 8u32), addr + VINPUT_MMIO_QUEUE_NOTIFY);
+        raw_write::<U32>(addr_of_mut(VINPUT_LAST_TARGET) + usize_from_u32(slot * 4u32), slot);
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+    true
+}
+
+local fn vinput_probe_mmio_all() -> U32 {
+    returns(cnt => cnt <= 2u32)
+    let mbase = arch_virtio_mmio_base();
+    let mstride = arch_virtio_mmio_stride();
+    let raw_slots = arch_virtio_mmio_slots();
+    let mslots = if raw_slots > 64u32 { 64u32 } else { raw_slots };
+    var found = 0u32;
+    if mbase != 0u64 && mstride != 0u64 && mslots > 0u32 {
+        var s = 0u32;
+        while s < mslots {
+            invariant s <= mslots && found <= 2u32
+            decreases mslots - s
+            if found < 2u32 {
+                let addr = cm_virtio_mmio_slot_addr(mbase, mstride, s, mslots);
+                if vinput_init_mmio_slot(addr, found) {
+                    found = found + 1u32;
+                }
+            }
+            s = s + 1u32;
+        }
+    }
+    found
+}
+
+local fn ps2_wait_ibf_clear() -> Bool {
+    var i = 0u32;
+    while i < 2000u32 {
+        invariant i <= 2000u32
+        decreases 2000u32 - i
+        if (arch_ioport_in8(PS2_CMD_PORT) & PS2_ST_IBF) == 0u8 { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn ps2_enable_mouse_best_effort() -> Unit {
+    if arch_id_tag() != EM_X86_64 { return; }
+    let fl = sync_spin_lock_irqsave(SYNC_SPIN_PS2);
+    if !ps2_wait_ibf_clear() {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+        return;
+    }
+    arch_ioport_out8(PS2_CMD_PORT, 0xA8u8); // Enable auxiliary mouse port
+    if !ps2_wait_ibf_clear() {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+        return;
+    }
+    arch_ioport_out8(PS2_CMD_PORT, 0xD4u8); // Route next byte to PS/2 mouse
+    if !ps2_wait_ibf_clear() {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+        return;
+    }
+    arch_ioport_out8(PS2_IO_DATA, 0xF4u8);  // Enable mouse data reporting
+    // Drain ACK byte if present
+    var d = 0u32;
+    while d < 100u32 {
+        invariant d <= 100u32
+        decreases 100u32 - d
+        let st = arch_ioport_in8(PS2_CMD_PORT);
+        if (st & PS2_ST_OBF) != 0u8 && (st & PS2_ST_AUX) != 0u8 {
+            let _ = arch_ioport_in8(PS2_IO_DATA);
+            break;
+        }
+        d = d + 1u32;
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+}
+
+pub fn drv_evdev_init() -> I64 {
+    returns(r => r >= 0i64 && r <= 2i64)
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_EVDEV);
+    var d = 0u32;
+    while d < EVDEV_NUM_DEVS {
+        invariant d <= EVDEV_NUM_DEVS
+        decreases EVDEV_NUM_DEVS - d
+        evdev_head_write(d, 0u32);
+        evdev_tail_write(d, 0u32);
+        prove d < 2u32;
+        // SAFETY:
+        // Validity/Bounds: d < 2 == len of EVDEV_* and VINPUT_* 2-element arrays.
+        // Alignment: Naturally aligned static arrays.
+        // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+        // Context: Boot-time evdev init.
+        // Proof: d < 2 proved above.
+        unsafe {
+            raw_write::<U32>(addr_of_mut(EVDEV_READ_BUSY) + usize_from_u32(d * 4u32), 0u32);
+            raw_write::<U32>(addr_of_mut(EVDEV_PEEK_TAIL) + usize_from_u32(d * 4u32), 0u32);
+            raw_write::<U32>(addr_of_mut(EVDEV_DROPPED_SENT) + usize_from_u32(d * 4u32), 0u32);
+            raw_write::<U32>(addr_of_mut(VINPUT_TR) + usize_from_u32(d * 4u32), VINPUT_TR_NONE);
+            raw_write::<U64>(addr_of_mut(VINPUT_NOTIFY) + usize_from_u32(d * 8u32), 0u64);
+            raw_write::<U16>(addr_of_mut(VINPUT_AIDX) + usize_from_u32(d * 2u32), 0u16);
+            raw_write::<U16>(addr_of_mut(VINPUT_LUSED) + usize_from_u32(d * 2u32), 0u16);
+            raw_write::<U32>(addr_of_mut(VINPUT_LAST_TARGET) + usize_from_u32(d * 4u32), d);
+        }
+        d = d + 1u32;
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+
+    let irq_p = sync_spin_lock_irqsave(SYNC_SPIN_PS2);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: PS2_* statics are live scalars in .bss.
+    // Alignment: Naturally aligned U32/U8 statics.
+    // Aliasing: Exclusive SYNC_SPIN_PS2.
+    // Context: Boot-time PS/2 state reset.
+    // Proof: Constant live static addresses.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(PS2_KBD_EXT), 0u32);
+        raw_write::<U32>(addr_of_mut(PS2_KBD_SKIP), 0u32);
+        raw_write::<U32>(addr_of_mut(PS2_MOUSE_IDX), 0u32);
+        raw_write::<U8>(addr_of_mut(PS2_MOUSE_B0), 0u8);
+        raw_write::<U8>(addr_of_mut(PS2_MOUSE_B1), 0u8);
+        raw_write::<U8>(addr_of_mut(PS2_MOUSE_PREV_BTN), 0u8);
+        raw_write::<U32>(addr_of_mut(PS2_MOUSE_EMITTING), 0u32);
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, irq_p);
+
+    // Probe PCI/MMIO hardware & map kernel MMIO slots OUTSIDE SYNC_SPIN_EVDEV (preserves LOCK_RANK_MM_PTL < LOCK_RANK_DRIVER_MMIO).
+    let found = if arch_id_tag() == EM_X86_64 { vinput_probe_pci_all() } else { vinput_probe_mmio_all() };
+    ps2_enable_mouse_best_effort();
+    let r = i64_from_u64_bits(u64_from_u32(found));
+    if r < 0i64 || r > 2i64 { return 0i64; }
+    r
+}
+
+local fn vinput_poll_slot(slot: U32) -> Unit {
+    requires slot < 2u32
+    let ns_i64 = time_get_ns(CLOCK_MONOTONIC);
+    let ts_ns = if ns_i64 > 0i64 { u64_from_i64_bits(ns_i64) } else { 0u64 };
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_EVDEV);
+    prove slot < 2u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 2 == VINPUT_{TR,NOTIFY,LUSED,AIDX,LAST_TARGET}.len.
+    // Alignment: Naturally aligned static arrays.
+    // Aliasing: Exclusive SYNC_SPIN_EVDEV (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VirtIO-Input hardware drain.
+    // Proof: slot < 2 proved above.
+    let tr = unsafe { raw_read::<U32>(addr_of(VINPUT_TR) + usize_from_u32(slot * 4u32)) };
+    if tr == VINPUT_TR_NONE {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+        return;
+    }
+    let ubase = vinput_used_base(slot);
+    let abase = vinput_avail_base(slot);
+    let ebase = vinput_ev_base(slot);
+    var processed = 0u32;
+    var rearmed = 0u32;
+    while processed < 16u32 {
+        invariant processed <= 16u32
+        decreases 16u32 - processed
+        prove slot < 2u32;
+        // SAFETY:
+        // Validity/Bounds: used.idx at offset 2..4 inside 256-byte VINPUT_USED{0,1}; VINPUT_LUSED[slot] < 2.
+        // Alignment: 2-byte aligned U16.
+        // Aliasing: Volatile DMA observation under SYNC_SPIN_EVDEV.
+        // Context: VirtIO-Input event drain.
+        // Proof: slot < 2 proved above.
+        let cur_used = unsafe { raw_read_volatile::<U16>(ubase + 2usize) };
+        // SAFETY:
+        // Validity/Bounds: slot < 2 == VINPUT_LUSED.len.
+        // Alignment: 2-byte aligned U16.
+        // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+        // Context: VirtIO-Input event drain.
+        // Proof: slot < 2 proved above.
+        let lused = unsafe { raw_read::<U16>(addr_of(VINPUT_LUSED) + usize_from_u32(slot * 2u32)) };
+        if cur_used == lused { break; }
+        arch_mmio_fence();
+        let uslot = u32_from_u16(lused) & 15u32;
+        let uoff = 4u32 + uslot * 8u32;
+        prove uoff + 8u32 <= 256u32;
+        // SAFETY:
+        // Validity/Bounds: uslot < 16 => uoff + 8 <= 132 <= 256 == VINPUT_USED{0,1}.len.
+        // Alignment: 4-byte aligned U32s.
+        // Aliasing: DMA completed; fence issued above.
+        // Context: VirtIO-Input used ring pop.
+        // Proof: uoff + 8 <= 256 proved above.
+        let raw_desc_id = unsafe { raw_read_volatile::<U32>(ubase + usize_from_u32(uoff)) };
+        // SAFETY:
+        // Validity/Bounds: uoff + 4..8 inside 256-byte VINPUT_USED{0,1}.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: DMA completed; fence issued above.
+        // Context: VirtIO-Input used element length check.
+        // Proof: uoff + 8 <= 256 proved above.
+        let used_len = unsafe { raw_read_volatile::<U32>(ubase + usize_from_u32(uoff + 4u32)) };
+        if raw_desc_id < VINPUT_QSIZE {
+            if used_len >= 8u32 {
+                let ev_off = raw_desc_id * 8u32;
+                prove ev_off + 8u32 <= 128u32;
+                // SAFETY:
+                // Validity/Bounds: raw_desc_id < 16 => ev_off + 8 <= 128 == VINPUT_EV{0,1}.len.
+                // Alignment: #align(64) VINPUT_EV{0,1}; naturally aligned VirtioInputEvent fields.
+                // Aliasing: DMA completed under SYNC_SPIN_EVDEV.
+                // Context: VirtIO-Input event read.
+                // Proof: ev_off + 8 <= 128 proved above.
+                let ev_type = unsafe { raw_read_volatile::<U16>(ebase + usize_from_u32(ev_off) + 0usize) };
+                // SAFETY:
+                // Validity/Bounds: ev_off + 2 < 128.
+                // Alignment: 2-byte aligned U16.
+                // Aliasing: DMA completed.
+                // Context: VirtIO-Input event read.
+                // Proof: ev_off + 8 <= 128 proved above.
+                let ev_code = unsafe { raw_read_volatile::<U16>(ebase + usize_from_u32(ev_off) + 2usize) };
+                // SAFETY:
+                // Validity/Bounds: ev_off + 4 < 128.
+                // Alignment: 4-byte aligned U32.
+                // Aliasing: DMA completed.
+                // Context: VirtIO-Input event read.
+                // Proof: ev_off + 8 <= 128 proved above.
+                let ev_val = i32_from_u32_bits(unsafe { raw_read_volatile::<U32>(ebase + usize_from_u32(ev_off) + 4usize) });
+
+                // Route REL/ABS/BTN_*(0x110..=0x15F) to evdev1 (pointer), keyboard EV_KEY to evdev0 (kbd),
+                // and EV_SYN to the same target device as the preceding event on this slot!
+                let is_ptr_btn = ev_type == UABI_EV_KEY && ev_code >= UABI_BTN_LEFT && ev_code <= 0x015Fu16;
+                var target_dev = 0u32;
+                if ev_type == UABI_EV_REL || ev_type == UABI_EV_ABS || is_ptr_btn {
+                    target_dev = 1u32;
+                    // SAFETY:
+                    // Validity/Bounds: slot < 2 == VINPUT_LAST_TARGET.len.
+                    // Alignment: 4-byte aligned U32.
+                    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+                    // Context: Track last target for EV_SYN pairing.
+                    // Proof: slot < 2 proved above.
+                    unsafe { raw_write::<U32>(addr_of_mut(VINPUT_LAST_TARGET) + usize_from_u32(slot * 4u32), 1u32); }
+                } else if ev_type == UABI_EV_SYN {
+                    // SAFETY:
+                    // Validity/Bounds: slot < 2 == VINPUT_LAST_TARGET.len.
+                    // Alignment: 4-byte aligned U32.
+                    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+                    // Context: Pair EV_SYN with preceding event's device.
+                    // Proof: slot < 2 proved above.
+                    let last_t = unsafe { raw_read::<U32>(addr_of(VINPUT_LAST_TARGET) + usize_from_u32(slot * 4u32)) };
+                    target_dev = if last_t < EVDEV_NUM_DEVS { last_t } else { slot };
+                } else if cm_virtio_input_ev_valid(ev_type) {
+                    target_dev = 0u32;
+                    // SAFETY:
+                    // Validity/Bounds: slot < 2 == VINPUT_LAST_TARGET.len.
+                    // Alignment: 4-byte aligned U32.
+                    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+                    // Context: Track last target for EV_SYN pairing.
+                    // Proof: slot < 2 proved above.
+                    unsafe { raw_write::<U32>(addr_of_mut(VINPUT_LAST_TARGET) + usize_from_u32(slot * 4u32), 0u32); }
+                }
+                if cm_virtio_input_ev_valid(ev_type) {
+                    let _ = evdev_push_locked(target_dev, ts_ns, ev_type, ev_code, ev_val);
+                }
+            }
+
+            // Re-post validated descriptor back to avail ring
+            // SAFETY:
+            // Validity/Bounds: slot < 2 == VINPUT_{LUSED,AIDX}.len.
+            // Alignment: 2-byte aligned U16.
+            // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+            // Context: VirtIO-Input RX descriptor re-arm.
+            // Proof: slot < 2 proved above.
+            let aidx = unsafe { raw_read::<U16>(addr_of(VINPUT_AIDX) + usize_from_u32(slot * 2u32)) };
+            let aslot = u32_from_u16(aidx) & 15u32;
+            let roff = 4u32 + aslot * 2u32;
+            prove roff + 2u32 <= 64u32 && slot < 2u32;
+            // SAFETY:
+            // Validity/Bounds: aslot < 16 => roff + 2 <= 36 <= 64 == VINPUT_AVAIL{0,1}.len.
+            // Alignment: 2-byte aligned U16.
+            // Aliasing: Ordered by arch_mmio_fence() before avail.idx update under SYNC_SPIN_EVDEV.
+            // Context: VirtIO-Input RX descriptor re-arm.
+            // Proof: roff + 2 <= 64 and slot < 2 proved above.
+            unsafe {
+                raw_write_volatile::<U16>(abase + usize_from_u32(roff), u16_from_u32_trunc(raw_desc_id));
+                raw_write::<U16>(addr_of_mut(VINPUT_LUSED) + usize_from_u32(slot * 2u32), lused + 1u16);
+                raw_write::<U16>(addr_of_mut(VINPUT_AIDX) + usize_from_u32(slot * 2u32), aidx + 1u16);
+            }
+            arch_mmio_fence();
+            // SAFETY:
+            // Validity/Bounds: avail.idx at offset 2..4 inside 64-byte VINPUT_AVAIL{0,1}.
+            // Alignment: 2-byte aligned U16.
+            // Aliasing: Ordered after ring entry write by arch_mmio_fence().
+            // Context: VirtIO-Input RX descriptor re-arm.
+            // Proof: Byte span [2, 4) inside 64-byte VINPUT_AVAIL.
+            unsafe { raw_write_volatile::<U16>(abase + 2usize, aidx + 1u16); }
+            rearmed = rearmed + 1u32;
+        } else {
+            // Corrupt out-of-range desc_id from device: advance LUSED without duplicating a live descriptor.
+            // SAFETY:
+            // Validity/Bounds: slot < 2 == VINPUT_LUSED.len.
+            // Alignment: 2-byte aligned U16.
+            // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+            // Context: Corrupt used-ring recovery.
+            // Proof: slot < 2 proved above.
+            unsafe { raw_write::<U16>(addr_of_mut(VINPUT_LUSED) + usize_from_u32(slot * 2u32), lused + 1u16); }
+        }
+        processed = processed + 1u32;
+    }
+    if rearmed > 0u32 {
+        arch_mmio_fence();
+        prove slot < 2u32;
+        // SAFETY:
+        // Validity/Bounds: slot < 2 == VINPUT_NOTIFY.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+        // Context: VirtIO-Input kick after re-arming RX descriptors.
+        // Proof: slot < 2 proved above.
+        let nva = unsafe { raw_read::<U64>(addr_of(VINPUT_NOTIFY) + usize_from_u32(slot * 8u32)) };
+        if nva != 0u64 {
+            if tr == VINPUT_TR_MMIO_V2 { arch_mmio_write32(nva, 0u32); } else { arch_mmio_write16(nva, 0u16); }
+        }
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+}
+
+// Drain one byte from x86_64 PS/2 i8042 under SYNC_SPIN_PS2 (never nested with SYNC_SPIN_EVDEV!)
+// and deliver decoded keyboard/mouse events via `drv_evdev_push_event`.
+// When /dev/input/event0 is closed, non-AUX keyboard bytes are drained into `drv_ps2_console_push_locked`
+// so the PS/2 mouse never wedges behind an unread keystroke and Doom never loses a key.
+local fn ps2_poll_one_byte(kbd_open: Bool) -> Bool {
+    let fl = sync_spin_lock_irqsave(SYNC_SPIN_PS2);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: PS2_MOUSE_EMITTING is live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive SYNC_SPIN_PS2; serializes 3-byte mouse packet button-edge emission across SMP CPUs.
+    // Context: IRQ-off PS/2 poll guard.
+    // Proof: Constant live static address.
+    let emitting = unsafe { raw_read::<U32>(addr_of(PS2_MOUSE_EMITTING)) };
+    if emitting != 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+        return false;
+    }
+    let st = arch_ioport_in8(PS2_CMD_PORT);
+    if (st & PS2_ST_OBF) == 0u8 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+        return false;
+    }
+    let is_aux = (st & PS2_ST_AUX) != 0u8;
+    let data = arch_ioport_in8(PS2_IO_DATA);
+    if !is_aux && !kbd_open {
+        drv_ps2_console_push_locked(data);
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+        return true;
+    }
+    if is_aux {
+        prove sizeof::<U32>() == 4usize;
+        // SAFETY:
+        // Validity/Bounds: PS2_MOUSE_* are live statics in .bss.
+        // Alignment: Naturally aligned statics.
+        // Aliasing: Exclusive SYNC_SPIN_PS2 (LOCK_RANK_DRIVER_MMIO).
+        // Context: IRQ-off PS/2 3-byte mouse packet assembly.
+        // Proof: Constant live static addresses.
+        let midx = unsafe { raw_read::<U32>(addr_of(PS2_MOUSE_IDX)) };
+        if midx == 0u32 {
+            // Sync bit 3 (0x08) must be set; accept overflow packets too so we consume all 3 bytes without losing phase!
+            if (data & 0x08u8) != 0u8 {
+                // SAFETY:
+                // Validity/Bounds: PS2_MOUSE_{B0,IDX} are live statics.
+                // Alignment: Naturally aligned.
+                // Aliasing: Exclusive SYNC_SPIN_PS2.
+                // Context: PS/2 mouse byte 0.
+                // Proof: Constant live static addresses.
+                unsafe {
+                    raw_write::<U8>(addr_of_mut(PS2_MOUSE_B0), data);
+                    raw_write::<U32>(addr_of_mut(PS2_MOUSE_IDX), 1u32);
+                }
+            }
+            sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+            return true;
+        }
+        if midx == 1u32 {
+            // SAFETY:
+            // Validity/Bounds: PS2_MOUSE_{B1,IDX} are live statics.
+            // Alignment: Naturally aligned.
+            // Aliasing: Exclusive SYNC_SPIN_PS2.
+            // Context: PS/2 mouse byte 1.
+            // Proof: Constant live static addresses.
+            unsafe {
+                raw_write::<U8>(addr_of_mut(PS2_MOUSE_B1), data);
+                raw_write::<U32>(addr_of_mut(PS2_MOUSE_IDX), 2u32);
+            }
+            sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+            return true;
+        }
+        // SAFETY:
+        // Validity/Bounds: PS2_MOUSE_{B0,B1,PREV_BTN,IDX} are live statics.
+        // Alignment: Naturally aligned.
+        // Aliasing: Exclusive SYNC_SPIN_PS2.
+        // Context: PS/2 mouse byte 2 completion.
+        // Proof: Constant live static addresses.
+        let b0 = unsafe { raw_read::<U8>(addr_of(PS2_MOUSE_B0)) };
+        // SAFETY:
+        // Validity/Bounds: PS2_MOUSE_B1 is live static.
+        // Alignment: 1-byte U8.
+        // Aliasing: Exclusive SYNC_SPIN_PS2.
+        // Context: PS/2 mouse decode.
+        // Proof: Constant live static address.
+        let b1 = unsafe { raw_read::<U8>(addr_of(PS2_MOUSE_B1)) };
+        // SAFETY:
+        // Validity/Bounds: PS2_MOUSE_{IDX,PREV_BTN} are live statics.
+        // Alignment: Naturally aligned.
+        // Aliasing: Exclusive SYNC_SPIN_PS2.
+        // Context: PS/2 mouse decode.
+        // Proof: Constant live static addresses.
+        let prev_btn = unsafe {
+            raw_write::<U32>(addr_of_mut(PS2_MOUSE_IDX), 0u32);
+            raw_write::<U32>(addr_of_mut(PS2_MOUSE_EMITTING), 1u32);
+            raw_read::<U8>(addr_of(PS2_MOUSE_PREV_BTN))
+        };
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+
+        // If overflow bits (0xC0) were set, discard deltas cleanly while keeping 3-byte packet alignment intact.
+        let dx = if cm_ps2_mouse_hdr_valid(b0) { cm_ps2_mouse_dx(b0, b1) } else { 0i32 };
+        let dy = if cm_ps2_mouse_hdr_valid(b0) { cm_ps2_mouse_dy_screen(b0, data) } else { 0i32 };
+        let btn = cm_ps2_mouse_buttons(b0);
+        let diff = btn ^ prev_btn;
+        var emitted = false;
+        if dx != 0i32 {
+            if drv_evdev_push_event(1u32, UABI_EV_REL, UABI_REL_X, dx) { emitted = true; }
+        }
+        if dy != 0i32 {
+            if drv_evdev_push_event(1u32, UABI_EV_REL, UABI_REL_Y, dy) { emitted = true; }
+        }
+        var committed_btn = prev_btn;
+        if (diff & 1u8) != 0u8 {
+            if drv_evdev_push_event(1u32, UABI_EV_KEY, UABI_BTN_LEFT, if (btn & 1u8) != 0u8 { 1i32 } else { 0i32 }) {
+                committed_btn = (committed_btn & 0xFEu8) | (btn & 1u8);
+                emitted = true;
+            }
+        }
+        if (diff & 2u8) != 0u8 {
+            if drv_evdev_push_event(1u32, UABI_EV_KEY, UABI_BTN_RIGHT, if (btn & 2u8) != 0u8 { 1i32 } else { 0i32 }) {
+                committed_btn = (committed_btn & 0xFDu8) | (btn & 2u8);
+                emitted = true;
+            }
+        }
+        if (diff & 4u8) != 0u8 {
+            if drv_evdev_push_event(1u32, UABI_EV_KEY, UABI_BTN_MIDDLE, if (btn & 4u8) != 0u8 { 1i32 } else { 0i32 }) {
+                committed_btn = (committed_btn & 0xFBu8) | (btn & 4u8);
+                emitted = true;
+            }
+        }
+        let fl2 = sync_spin_lock_irqsave(SYNC_SPIN_PS2);
+        prove sizeof::<U8>() == 1usize;
+        // SAFETY:
+        // Validity/Bounds: PS2_MOUSE_{PREV_BTN,EMITTING} are live statics.
+        // Alignment: Naturally aligned.
+        // Aliasing: Exclusive SYNC_SPIN_PS2; releases PS2_MOUSE_EMITTING after committing button transitions.
+        // Context: Commit only successfully enqueued button transitions.
+        // Proof: Constant live static addresses.
+        unsafe {
+            raw_write::<U8>(addr_of_mut(PS2_MOUSE_PREV_BTN), committed_btn);
+            raw_write::<U32>(addr_of_mut(PS2_MOUSE_EMITTING), 0u32);
+        }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl2);
+        if emitted {
+            let _ = drv_evdev_push_event(1u32, UABI_EV_SYN, UABI_SYN_REPORT, 0i32);
+        }
+        return true;
+    }
+
+    // Keyboard byte while /dev/input/event0 is open
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: PS2_KBD_{SKIP,EXT} are live static U32s.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive SYNC_SPIN_PS2.
+    // Context: PS/2 keyboard prefix/pause state decode.
+    // Proof: Constant live static addresses.
+    let skip = unsafe { raw_read::<U32>(addr_of(PS2_KBD_SKIP)) };
+    if skip > 0u32 {
+        // SAFETY:
+        // Validity/Bounds: PS2_KBD_SKIP is live static U32.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Exclusive SYNC_SPIN_PS2.
+        // Context: Skip remaining Pause/Break (0xE1) sequence bytes.
+        // Proof: skip > 0 proved above.
+        unsafe { raw_write::<U32>(addr_of_mut(PS2_KBD_SKIP), skip - 1u32); }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+        return true;
+    }
+    if data == 0xE1u8 {
+        // SAFETY:
+        // Validity/Bounds: PS2_KBD_{SKIP,EXT} are live static U32s.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Exclusive SYNC_SPIN_PS2.
+        // Context: Handle 0xE1 Pause/Break prefix cleanly (skip next 2 bytes).
+        // Proof: Constant live static addresses.
+        unsafe {
+            raw_write::<U32>(addr_of_mut(PS2_KBD_SKIP), 2u32);
+            raw_write::<U32>(addr_of_mut(PS2_KBD_EXT), 0u32);
+        }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+        return true;
+    }
+    if data == 0xE0u8 {
+        // SAFETY:
+        // Validity/Bounds: PS2_KBD_EXT is live static U32.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Exclusive SYNC_SPIN_PS2.
+        // Context: PS/2 extended scancode prefix.
+        // Proof: Constant live static address.
+        unsafe { raw_write::<U32>(addr_of_mut(PS2_KBD_EXT), 1u32); }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+        return true;
+    }
+    // SAFETY:
+    // Validity/Bounds: PS2_KBD_EXT is live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive SYNC_SPIN_PS2.
+    // Context: PS/2 scancode decode.
+    // Proof: Constant live static address.
+    let ext = unsafe {
+        let e = raw_read::<U32>(addr_of(PS2_KBD_EXT));
+        raw_write::<U32>(addr_of_mut(PS2_KBD_EXT), 0u32);
+        e != 0u32
+    };
+    sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+
+    let lkey = cm_ps2_set1_to_linux_key(data, ext);
+    if lkey != 0u16 {
+        let val = if cm_ps2_is_release(data) { 0i32 } else { 1i32 };
+        if drv_evdev_push_event(0u32, UABI_EV_KEY, lkey, val) {
+            let _ = drv_evdev_push_event(0u32, UABI_EV_SYN, UABI_SYN_REPORT, 0i32);
+        }
+    }
+    true
+}
+
+local fn ps2_poll_evdev() -> Unit {
+    if arch_id_tag() != EM_X86_64 { return; }
+    let kbd_open = fd_obj_has_any_ref(FD_KIND_EVDEV, 0u32);
+    var iter = 0u32;
+    while iter < 16u32 {
+        invariant iter <= 16u32
+        decreases 16u32 - iter
+        if !ps2_poll_one_byte(kbd_open) { break; }
+        iter = iter + 1u32;
+    }
+}
+
+pub fn drv_evdev_poll_hw() -> Unit {
+    var s = 0u32;
+    while s < EVDEV_NUM_DEVS {
+        invariant s <= EVDEV_NUM_DEVS
+        decreases EVDEV_NUM_DEVS - s
+        vinput_poll_slot(s);
+        s = s + 1u32;
+    }
+    ps2_poll_evdev();
+}
+
+pub fn drv_evdev_poll_events(dev_id: U32) -> U32 {
+    returns(ev => ev <= 1u32)
+    if dev_id >= EVDEV_NUM_DEVS { return 0u32; }
+    drv_evdev_poll_hw();
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_EVDEV);
+    let h = evdev_head_read(dev_id);
+    let t = evdev_tail_read(dev_id);
+    sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+    if cm_evdev_ring_count(h, t) > 0u32 { 1u32 } else { 0u32 }
+}
+
+// Peek whole 24-byte `UabiInputEvent` records from evdev device `dev_id` into kernel buffer `dst_kern`
+// WITHOUT advancing tail, claiming EVDEV_READ_BUSY[dev_id] to prevent duplicate/dropped events under concurrent readers.
+// Caller MUST pair every positive return with `drv_evdev_consume_events(dev_id, n_ev)` (or `0u32` on copy-to-user fault).
+pub fn drv_evdev_peek_events(dev_id: U32, dst_kern: USize, max_bytes: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 384i64)
+    if dev_id >= EVDEV_NUM_DEVS { return 0i64 - EBADF; }
+    if dst_kern == 0usize || (dst_kern & 7usize) != 0usize { return 0i64 - EINVAL; }
+    if u64_from_usize(dst_kern) > U64_MAX_VAL - 384u64 { return 0i64 - EINVAL; }
+    if max_bytes < 24u32 { return 0i64 - EINVAL; }
+    drv_evdev_poll_hw();
+    let cap_ev_raw = cm_evdev_read_max_events(u64_from_u32(max_bytes));
+    let cap_ev = if cap_ev_raw > 16u32 { 16u32 } else { cap_ev_raw };
+    if cap_ev == 0u32 { return 0i64 - EINVAL; }
+
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_EVDEV);
+    prove dev_id < 2u32;
+    // SAFETY:
+    // Validity/Bounds: dev_id < 2 == EVDEV_READ_BUSY.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+    // Context: Serialize concurrent evdev readers across peek -> copy_to_user -> consume.
+    // Proof: dev_id < 2 proved above.
+    let busy = unsafe { raw_read::<U32>(addr_of(EVDEV_READ_BUSY) + usize_from_u32(dev_id * 4u32)) };
+    if busy != 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+        return 0i64 - EAGAIN;
+    }
+    let h = evdev_head_read(dev_id);
+    let orig_t = evdev_tail_read(dev_id);
+    let avail = cm_evdev_ring_count(h, orig_t);
+    if avail == 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+        return 0i64 - EAGAIN;
+    }
+    // SAFETY:
+    // Validity/Bounds: dev_id < 2 == EVDEV_{READ_BUSY,PEEK_TAIL}.len.
+    // Alignment: 4-byte aligned U32s.
+    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+    // Context: Claim in-flight read lease and record tail snapshot.
+    // Proof: dev_id < 2 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(EVDEV_READ_BUSY) + usize_from_u32(dev_id * 4u32), 1u32);
+        raw_write::<U32>(addr_of_mut(EVDEV_PEEK_TAIL) + usize_from_u32(dev_id * 4u32), orig_t);
+    }
+    let to_read = if avail < cap_ev { avail } else { cap_ev };
+    var t = orig_t;
+    var k = 0u32;
+    while k < to_read {
+        invariant k <= to_read && to_read <= 16u32
+        decreases to_read - k
+        let slot = cm_evdev_ring_slot(t);
+        let idx = dev_id * EVDEV_RING_CAP + slot;
+        let out_off = k * 24u32;
+        prove idx < EVDEV_TOTAL_SLOTS && out_off + 24u32 <= 384u32;
+        // SAFETY:
+        // Validity/Bounds: idx < 512 == EVDEV_{TS_NS,PACKED}.len; out_off + 24 <= 384 <= caller scratch buffer; non-wrapping dst_kern proved above.
+        // Alignment: (dst_kern & 7) == 0 and out_off = k * 24 is 8-byte aligned, satisfying UabiInputEvent align 8.
+        // Aliasing: Exclusive SYNC_SPIN_EVDEV (LOCK_RANK_DRIVER_MMIO).
+        // Context: IRQ-off evdev event peek into kernel scratch.
+        // Proof: idx < 512 and out_off + 24 <= 384 proved above.
+        unsafe {
+            let ts = raw_read::<U64>(addr_of(EVDEV_TS_NS) + usize_from_u32(idx * 8u32));
+            let pk = raw_read::<U64>(addr_of(EVDEV_PACKED) + usize_from_u32(idx * 8u32));
+            let sec = i64_from_u64_bits(ts / 1000000000u64);
+            let usec = i64_from_u64_bits((ts % 1000000000u64) / 1000u64);
+            let et = u16_from_u32_trunc(u32_from_u64_trunc(pk & 0xFFFFu64));
+            let ec = u16_from_u32_trunc(u32_from_u64_trunc((pk >> 16u64) & 0xFFFFu64));
+            let ev = i32_from_u32_bits(u32_from_u64_trunc(pk >> 32u64));
+            let dst = dst_kern + usize_from_u32(out_off);
+            raw_write::<I64>(dst + 0usize, sec);
+            raw_write::<I64>(dst + 8usize, usec);
+            raw_write::<U16>(dst + 16usize, et);
+            raw_write::<U16>(dst + 18usize, ec);
+            raw_write::<I32>(dst + 20usize, ev);
+        }
+        t = t + 1u32;
+        k = k + 1u32;
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+    let bytes = to_read * 24u32;
+    let r = i64_from_u64_bits(u64_from_u32(bytes));
+    if r < 24i64 || r > 384i64 {
+        drv_evdev_consume_events(dev_id, 0u32);
+        return 0i64 - EIO;
+    }
+    r
+}
+
+// Advance evdev ring tail by `n_events` (if tail matches peek snapshot) and release EVDEV_READ_BUSY[dev_id].
+// Pass `n_events == 0` on `-EFAULT` to release the read lease without losing events.
+pub fn drv_evdev_consume_events(dev_id: U32, n_events: U32) -> Unit {
+    if dev_id >= EVDEV_NUM_DEVS { return; }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_EVDEV);
+    prove dev_id < 2u32;
+    // SAFETY:
+    // Validity/Bounds: dev_id < 2 == EVDEV_{READ_BUSY,PEEK_TAIL}.len.
+    // Alignment: 4-byte aligned U32s.
+    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+    // Context: Complete in-flight peek->copy->consume transaction.
+    // Proof: dev_id < 2 proved above.
+    let busy = unsafe { raw_read::<U32>(addr_of(EVDEV_READ_BUSY) + usize_from_u32(dev_id * 4u32)) };
+    // SAFETY:
+    // Validity/Bounds: dev_id < 2 == EVDEV_PEEK_TAIL.len.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+    // Context: Verify tail token matches peek snapshot.
+    // Proof: dev_id < 2 proved above.
+    let expected_t = unsafe { raw_read::<U32>(addr_of(EVDEV_PEEK_TAIL) + usize_from_u32(dev_id * 4u32)) };
+    if busy != 0u32 {
+        if n_events > 0u32 {
+            let h = evdev_head_read(dev_id);
+            let t = evdev_tail_read(dev_id);
+            if t == expected_t {
+                let avail = cm_evdev_ring_count(h, t);
+                let adv = if n_events < avail { n_events } else { avail };
+                prove adv <= avail && adv <= EVDEV_RING_CAP;
+                evdev_tail_write(dev_id, t + adv);
+            }
+        }
+        // SAFETY:
+        // Validity/Bounds: dev_id < 2 == EVDEV_READ_BUSY.len.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Exclusive SYNC_SPIN_EVDEV.
+        // Context: Release read lease.
+        // Proof: dev_id < 2 proved above.
+        unsafe { raw_write::<U32>(addr_of_mut(EVDEV_READ_BUSY) + usize_from_u32(dev_id * 4u32), 0u32); }
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
+}

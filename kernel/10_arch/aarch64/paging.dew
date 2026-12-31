@@ -17,6 +17,7 @@ local const ARM64_AS_MAX: U32 = 16u32
 local const ARM64_TABLE_PHYS_MIN: U64 = 0x4008_0000u64
 local const ARM64_PMM_PHYS_MIN: U64 = 0x4100_0000u64
 local const ARM64_PMM_PHYS_MAX: U64 = 0x4200_0000u64 // 16 MiB (4096 frames inside 128 MiB QEMU virt RAM)
+local const ARM64_PTE_ATTR_NC: U64 = 2u64 << 2u64    // MAIR_EL1 Attr2 = 0x44 (Normal Outer/Inner Non-Cacheable / WC)
 
 local fn arm64_va_is_canonical(va: U64) -> Bool {
     returns(ok => !ok || va <= 0x0000_FFFF_FFFF_FFFFu64 || va >= 0xFFFF_0000_0000_0000u64)
@@ -803,13 +804,14 @@ pub fn arch_hw_reset_user_pt() -> Unit {
     arch_irq_restore(irq_flags);
 }
 
-// Validate & map one 4 KiB user MMIO BAR page `va -> phys` (Device-nGnRnE AttrIndx=0, strictly PXN|UXN).
+// Validate & map one 4 KiB user MMIO BAR page `va -> phys` (Device-nGnRnE AttrIndx=0, strictly PXN|UXN; rejects RAM [0x4000_0000, 0x4800_0000)).
 pub fn arch_hw_map_user_mmio_page(va: U64, phys: U64, prot: U32) -> I64 {
     returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - EACCES)
     if !cm_is_page_aligned(va) || va < ARM64_USER_WIN_BASE || va >= ARM64_USER_WIN_END { return 0i64 - EINVAL; }
     if !cm_is_page_aligned(phys) || phys < 0x0100_0000u64 || phys > ARM64_PTE_ADDR_MASK {
         return 0i64 - EINVAL;
     }
+    if phys >= 0x4000_0000u64 && phys < 0x4800_0000u64 { return 0i64 - EINVAL; }
     if !uabi_prot_valid(prot) { return 0i64 - EINVAL; }
     if (prot & PROT_EXEC) != 0u32 { return 0i64 - EACCES; }
 
@@ -823,9 +825,47 @@ pub fn arch_hw_map_user_mmio_page(va: U64, phys: U64, prot: U32) -> I64 {
     let pte = cm_arm64_pte_make(phys, attr);
     if cm_arm64_pte_is_wx_violation(pte) { return 0i64 - EACCES; }
     let idx = u32_from_u64_trunc((va - ARM64_USER_WIN_BASE) >> 12u64);
+    let irq_flags = arch_irq_save();
     let active = arch_aspace_active();
-    if arch_aspace_get_pd_pt(active, idx >> 9u32) == 0u64 { return 0i64 - EINVAL; }
+    if arch_aspace_get_pd_pt(active, idx >> 9u32) == 0u64 {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EINVAL;
+    }
     arch_aspace_write_pte(active, idx, pte);
+    arch_irq_restore(irq_flags);
+    0i64
+}
+
+// Map one 4 KiB user framebuffer VRAM page `va -> phys` with Normal Non-Cacheable (MAIR Attr2 = 0x44, WC-equivalent)
+// and strict PXN|UXN; rejects kernel/PMM RAM [0x4000_0000, 0x4800_0000).
+pub fn arch_hw_map_user_wc_page(va: U64, phys: U64, prot: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - EACCES)
+    if !cm_is_page_aligned(va) || va < ARM64_USER_WIN_BASE || va >= ARM64_USER_WIN_END { return 0i64 - EINVAL; }
+    if !cm_is_page_aligned(phys) || phys < 0x0100_0000u64 || phys > ARM64_PTE_ADDR_MASK {
+        return 0i64 - EINVAL;
+    }
+    if phys >= 0x4000_0000u64 && phys < 0x4800_0000u64 { return 0i64 - EINVAL; }
+    if !uabi_prot_valid(prot) { return 0i64 - EINVAL; }
+    if (prot & PROT_EXEC) != 0u32 { return 0i64 - EACCES; }
+
+    var attr = 0u64;
+    if prot == PROT_NONE {
+        attr = ARM64_PTE_SW_PROT_NONE;
+    } else {
+        attr = ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_ATTR_NC | ARM64_PTE_SH_INNER | ARM64_PTE_AF | ARM64_PTE_AP_USER | ARM64_PTE_PXN | ARM64_PTE_UXN;
+        if (prot & PROT_WRITE) == 0u32 { attr = attr | ARM64_PTE_AP_RO; }
+    }
+    let pte = cm_arm64_pte_make(phys, attr);
+    if cm_arm64_pte_is_wx_violation(pte) { return 0i64 - EACCES; }
+    let idx = u32_from_u64_trunc((va - ARM64_USER_WIN_BASE) >> 12u64);
+    let irq_flags = arch_irq_save();
+    let active = arch_aspace_active();
+    if arch_aspace_get_pd_pt(active, idx >> 9u32) == 0u64 {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EINVAL;
+    }
+    arch_aspace_write_pte(active, idx, pte);
+    arch_irq_restore(irq_flags);
     0i64
 }
 
@@ -861,6 +901,120 @@ pub fn arch_hw_copy_phys_page(dst_phys: U64, src_phys: U64) -> I64 {
     0i64
 }
 
+// Copy `len` bytes from PMM physical frame `src_phys + page_off` into kernel VA `dst_va`.
+pub fn arch_hw_copy_from_phys(dst_va: USize, src_phys: U64, page_off: U32, len: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if dst_va == 0usize { return 0i64 - EINVAL; }
+    let b_start = u64_from_usize(dst_va);
+    if !arm64_va_is_canonical(b_start) { return 0i64 - EINVAL; }
+    if !cm_is_page_aligned(src_phys) { return 0i64 - EINVAL; }
+    if src_phys < ARM64_PMM_PHYS_MIN { return 0i64 - EINVAL; }
+    if src_phys >= ARM64_PMM_PHYS_MAX { return 0i64 - EINVAL; }
+    if len > 4096u32 { return 0i64 - EINVAL; }
+    if page_off >= 4096u32 { return 0i64 - EINVAL; }
+    if b_start > U64_MAX_VAL - u64_from_u32(len) { return 0i64 - EINVAL; }
+    let b_end = b_start + u64_from_u32(len);
+    if len > 0u32 && !arm64_va_is_canonical(b_end - 1u64) { return 0i64 - EINVAL; }
+    if b_start < ARM64_USER_WIN_END && ARM64_USER_WIN_BASE < b_end { return 0i64 - EINVAL; }
+    let end_off = page_off + len;
+    if end_off > 4096u32 { return 0i64 - EINVAL; }
+    if page_off > end_off { return 0i64 - EINVAL; }
+    let f_start = src_phys + u64_from_u32(page_off);
+    let f_end = f_start + u64_from_u32(len);
+    if b_start < f_end && f_start < b_end { return 0i64 - EINVAL; }
+    var i = 0u32;
+    while i < len {
+        invariant i <= len && len <= 4096u32 && dst_va != 0usize
+        decreases len - i
+        let pos = page_off + i;
+        if pos >= 4096u32 { break; }
+        prove pos < 4096u32 && i < 4096u32 && dst_va != 0usize;
+        // SAFETY:
+        // Validity/Bounds: src_phys is 4 KiB-aligned inside identity-mapped PMM RAM [0x4100_0000, 0x4200_0000); pos < 4096; caller supplies valid canonical kernel dst_va outside user window of length >= len.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Non-overlap [b_start, b_end) vs [f_start, f_end) verified above.
+        // Context: EL1 non-sleeping PMM frame byte copy.
+        // Proof: pos < 4096, i < 4096, canonical kernel VA, and non-overlap proved above.
+        unsafe {
+            let b = raw_read::<U8>(usize_from_u64(src_phys) + usize_from_u32(pos));
+            raw_write::<U8>(dst_va + usize_from_u32(i), b);
+        }
+        i = i + 1u32;
+    }
+    0i64
+}
+
+// Copy `len` bytes from kernel VA `src_va` into PMM physical frame `dst_phys + page_off`.
+pub fn arch_hw_copy_to_phys(dst_phys: U64, page_off: U32, src_va: USize, len: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if src_va == 0usize { return 0i64 - EINVAL; }
+    let b_start = u64_from_usize(src_va);
+    if !arm64_va_is_canonical(b_start) { return 0i64 - EINVAL; }
+    if !cm_is_page_aligned(dst_phys) { return 0i64 - EINVAL; }
+    if dst_phys < ARM64_PMM_PHYS_MIN { return 0i64 - EINVAL; }
+    if dst_phys >= ARM64_PMM_PHYS_MAX { return 0i64 - EINVAL; }
+    if len > 4096u32 { return 0i64 - EINVAL; }
+    if page_off >= 4096u32 { return 0i64 - EINVAL; }
+    if b_start > U64_MAX_VAL - u64_from_u32(len) { return 0i64 - EINVAL; }
+    let b_end = b_start + u64_from_u32(len);
+    if len > 0u32 && !arm64_va_is_canonical(b_end - 1u64) { return 0i64 - EINVAL; }
+    if b_start < ARM64_USER_WIN_END && ARM64_USER_WIN_BASE < b_end { return 0i64 - EINVAL; }
+    let end_off = page_off + len;
+    if end_off > 4096u32 { return 0i64 - EINVAL; }
+    if page_off > end_off { return 0i64 - EINVAL; }
+    let f_start = dst_phys + u64_from_u32(page_off);
+    let f_end = f_start + u64_from_u32(len);
+    if b_start < f_end && f_start < b_end { return 0i64 - EINVAL; }
+    var i = 0u32;
+    while i < len {
+        invariant i <= len && len <= 4096u32 && src_va != 0usize
+        decreases len - i
+        let pos = page_off + i;
+        if pos >= 4096u32 { break; }
+        prove pos < 4096u32 && i < 4096u32 && src_va != 0usize;
+        // SAFETY:
+        // Validity/Bounds: dst_phys is 4 KiB-aligned inside identity-mapped PMM RAM [0x4100_0000, 0x4200_0000); pos < 4096; caller supplies valid canonical kernel src_va outside user window of length >= len.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Non-overlap [b_start, b_end) vs [f_start, f_end) verified above.
+        // Context: EL1 non-sleeping PMM frame byte copy.
+        // Proof: pos < 4096, i < 4096, canonical kernel VA, and non-overlap proved above.
+        unsafe {
+            let b = raw_read::<U8>(src_va + usize_from_u32(i));
+            raw_write::<U8>(usize_from_u64(dst_phys) + usize_from_u32(pos), b);
+        }
+        i = i + 1u32;
+    }
+    0i64
+}
+
+// Zero `len` bytes inside PMM physical frame `dst_phys` starting at `page_off`.
+pub fn arch_hw_zero_phys_range(dst_phys: U64, page_off: U32, len: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if !cm_is_page_aligned(dst_phys) { return 0i64 - EINVAL; }
+    if dst_phys < ARM64_PMM_PHYS_MIN { return 0i64 - EINVAL; }
+    if dst_phys >= ARM64_PMM_PHYS_MAX { return 0i64 - EINVAL; }
+    if len > 4096u32 { return 0i64 - EINVAL; }
+    if page_off >= 4096u32 { return 0i64 - EINVAL; }
+    let end_off = page_off + len;
+    if end_off > 4096u32 { return 0i64 - EINVAL; }
+    if page_off > end_off { return 0i64 - EINVAL; }
+    var pos = page_off;
+    while pos < end_off {
+        invariant pos <= end_off && end_off <= 4096u32
+        decreases end_off - pos
+        prove pos < 4096u32;
+        // SAFETY:
+        // Validity/Bounds: dst_phys is 4 KiB-aligned inside identity-mapped PMM RAM [0x4100_0000, 0x4200_0000); pos < 4096.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive tail-zeroing on memfd truncate.
+        // Context: EL1 non-sleeping PMM frame partial zero.
+        // Proof: pos < 4096 proved above.
+        unsafe { raw_write::<U8>(usize_from_u64(dst_phys) + usize_from_u32(pos), 0u8); }
+        pos = pos + 1u32;
+    }
+    0i64
+}
+
 pub fn arch_hw_read_user_pte(idx: U32) -> U64 {
     returns(p => idx < ARM64_USER_PT_ENTRIES || p == 0u64)
     if idx >= ARM64_USER_PT_ENTRIES { return 0u64; }
@@ -871,4 +1025,12 @@ pub fn arch_hw_write_user_pte(idx: U32, pte: U64) -> Unit {
     if idx >= ARM64_USER_PT_ENTRIES { return; }
     prove idx < ARM64_USER_PT_ENTRIES;
     arch_aspace_write_pte(arch_aspace_active(), idx, pte);
+}
+
+// Validate & return kernel MMIO address for `[phys, phys + len)` (AArch64 identity-maps device MMIO strictly below 0x4000_0000 RAM).
+pub fn arch_hw_map_kern_mmio(phys: U64, len: U64, slot_idx: U32) -> U64 {
+    returns(va => va == 0u64 || va == phys)
+    if slot_idx >= 16u32 || len == 0u64 || len > 0x0010_0000u64 { return 0u64; }
+    if phys < 0x0100_0000u64 || phys > 0x4000_0000u64 - len { return 0u64; }
+    phys
 }

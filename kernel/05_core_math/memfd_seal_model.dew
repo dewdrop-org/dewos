@@ -1,0 +1,168 @@
+// Layer 05 — Pure verified memfd_create Sealing FSM & eventfd2 64-bit Counter Model.
+// Guarantees monotonic irreversible seals (F_SEAL_SEAL), F_SEAL_WRITE protection against
+// concurrent writable MAP_SHARED mappings, ftruncate shrink/grow seal enforcement, and
+// overflow-free eventfd2 counter arithmetic (< UINT64_MAX).
+// Zone 1: 0 unsafe, 0 assume.
+
+pub const MEMFD_MAX_OBJECTS: U32 = 32u32
+pub const MEMFD_MAX_PAGES: U32 = 8192u32         // 32 MiB per memfd object (covers 4K ARGB32 & 2x1080p SHM surfaces)
+pub const MEMFD_MAX_BYTES: U64 = 33554432u64     // 32 MiB
+pub const EVENTFD_MAX_OBJECTS: U32 = 32u32
+pub const EVENTFD_MAX_VAL: U64 = 0xFFFF_FFFF_FFFF_FFFEu64 // UINT64_MAX - 1 per Linux eventfd(2)
+
+// Validate memfd_create(2) flags (only MFD_CLOEXEC | MFD_ALLOW_SEALING permitted in Step 1).
+pub fn cm_memfd_flags_valid(flags: U32) -> Bool {
+    returns(ok => !ok || flags <= (UABI_MFD_CLOEXEC | UABI_MFD_ALLOW_SEALING))
+    returns(ok => ok <==> (flags <= (UABI_MFD_CLOEXEC | UABI_MFD_ALLOW_SEALING)))
+    if flags > (UABI_MFD_CLOEXEC | UABI_MFD_ALLOW_SEALING) { return false; }
+    true
+}
+
+// Compute 4 KiB page count needed to back `size_bytes` in [0, MEMFD_MAX_BYTES].
+pub fn cm_memfd_pages_for_size(size_bytes: U64) -> U32 {
+    requires size_bytes <= MEMFD_MAX_BYTES
+    returns(p => p <= MEMFD_MAX_PAGES)
+    returns(p => size_bytes != 0u64 || p == 0u32)
+    if size_bytes == 0u64 { return 0u32; }
+    let rounded = (size_bytes + UABI_PAGE_MASK) >> UABI_PAGE_SHIFT;
+    prove rounded >= 1u64 && rounded <= 8192u64;
+    prove (((size_bytes + UABI_PAGE_MASK) >> UABI_PAGE_SHIFT) << UABI_PAGE_SHIFT) >= size_bytes by bitvec;
+    u32_from_u64_trunc(rounded)
+}
+
+// Validate that `seals` only sets recognized F_SEAL_* bits (0..0x1F).
+pub fn cm_memfd_seals_mask_valid(seals: U32) -> Bool {
+    returns(ok => !ok || seals <= UABI_F_SEAL_ALL_MASK)
+    returns(ok => ok <==> (seals <= UABI_F_SEAL_ALL_MASK))
+    if seals > UABI_F_SEAL_ALL_MASK { return false; }
+    true
+}
+
+// Check whether `F_ADD_SEALS(add_seals)` is allowed given current state and active writable MAP_SHARED count.
+// Returns 0 on success, -EINVAL on unknown seal bits, -EPERM if sealing disallowed or F_SEAL_SEAL set,
+// or -EBUSY if adding F_SEAL_WRITE while writable shared mappings exist.
+pub fn cm_memfd_add_seals_check(allow_sealing: Bool, cur_seals: U32, add_seals: U32, writable_shared_maps: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - EPERM || r == 0i64 - EBUSY)
+    returns(r => r != 0i64 || (allow_sealing && add_seals <= UABI_F_SEAL_ALL_MASK))
+    if !cm_memfd_seals_mask_valid(add_seals) { return 0i64 - EINVAL; }
+    if !allow_sealing { return 0i64 - EPERM; }
+    if (cur_seals & UABI_F_SEAL_SEAL) != 0u32 { return 0i64 - EPERM; }
+    if (add_seals & UABI_F_SEAL_WRITE) != 0u32 && (cur_seals & UABI_F_SEAL_WRITE) == 0u32 && writable_shared_maps > 0u32 {
+        return 0i64 - EBUSY;
+    }
+    0i64
+}
+
+// Pure monotonic seal union: preserves all existing seal bits and stays within UABI_F_SEAL_ALL_MASK.
+pub fn cm_memfd_apply_seals(cur_seals: U32, add_seals: U32) -> U32 {
+    requires cur_seals <= UABI_F_SEAL_ALL_MASK && add_seals <= UABI_F_SEAL_ALL_MASK
+    returns(next => next <= UABI_F_SEAL_ALL_MASK)
+    returns(next => next == (cur_seals | add_seals))
+    cur_seals | add_seals
+}
+
+// Check whether resizing a memfd from `cur_size` to `new_size` is permitted by active seals & cap.
+pub fn cm_memfd_resize_check(cur_seals: U32, cur_size: U64, new_size: U64) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - EPERM)
+    returns(r => r != 0i64 || new_size <= MEMFD_MAX_BYTES)
+    returns(r => new_size <= MEMFD_MAX_BYTES || r == 0i64 - EINVAL)
+    if new_size > MEMFD_MAX_BYTES { return 0i64 - EINVAL; }
+    if new_size < cur_size && (cur_seals & UABI_F_SEAL_SHRINK) != 0u32 {
+        return 0i64 - EPERM;
+    }
+    if new_size > cur_size && (cur_seals & UABI_F_SEAL_GROW) != 0u32 {
+        return 0i64 - EPERM;
+    }
+    0i64
+}
+
+// Check whether a writable MAP_SHARED mapping is permitted under current memfd seals.
+pub fn cm_memfd_can_mmap_write(cur_seals: U32) -> Bool {
+    returns(ok => cur_seals != 0u32 || ok)
+    (cur_seals & (UABI_F_SEAL_WRITE | UABI_F_SEAL_FUTURE_WRITE)) == 0u32
+}
+
+// Validate eventfd2(2) flags (EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC).
+pub fn cm_eventfd_flags_valid(flags: U32) -> Bool {
+    returns(ok => !ok || flags <= (UABI_EFD_SEMAPHORE | UABI_EFD_NONBLOCK | UABI_EFD_CLOEXEC))
+    returns(ok => flags != 0u32 || ok)
+    let allowed = UABI_EFD_SEMAPHORE | UABI_EFD_NONBLOCK | UABI_EFD_CLOEXEC;
+    if flags > allowed { return false; }
+    (flags & (0xFFFF_FFFFu32 ^ allowed)) == 0u32
+}
+
+// Validate eventfd2 write(2) value: U64_MAX is always -EINVAL; overflow past EVENTFD_MAX_VAL is -EAGAIN.
+pub fn cm_eventfd_write_check(cur_val: U64, add_val: U64) -> I64 {
+    requires cur_val <= EVENTFD_MAX_VAL
+    returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - EAGAIN)
+    returns(r => r != 0i64 || add_val <= EVENTFD_MAX_VAL)
+    returns(r => add_val != U64_MAX_VAL || r == 0i64 - EINVAL)
+    if add_val > EVENTFD_MAX_VAL { return 0i64 - EINVAL; }
+    let room = EVENTFD_MAX_VAL - cur_val;
+    if add_val > room { return 0i64 - EAGAIN; }
+    0i64
+}
+
+// Compute new eventfd counter after a validated write (saturates at EVENTFD_MAX_VAL if called unchecked).
+pub fn cm_eventfd_write_apply(cur_val: U64, add_val: U64) -> U64 {
+    requires cur_val <= EVENTFD_MAX_VAL
+    returns(next => next >= cur_val && next <= EVENTFD_MAX_VAL)
+    if add_val > EVENTFD_MAX_VAL { return EVENTFD_MAX_VAL; }
+    let room = EVENTFD_MAX_VAL - cur_val;
+    if add_val > room { return EVENTFD_MAX_VAL; }
+    cur_val + add_val
+}
+
+// Compute value returned to userspace on a non-empty eventfd read(2).
+pub fn cm_eventfd_read_value(cur_val: U64, semaphore_mode: Bool) -> U64 {
+    requires cur_val >= 1u64 && cur_val <= EVENTFD_MAX_VAL
+    returns(v => v >= 1u64 && v <= cur_val)
+    returns(v => !semaphore_mode || v == 1u64)
+    returns(v => semaphore_mode || v == cur_val)
+    if semaphore_mode { return 1u64; }
+    cur_val
+}
+
+// Compute remaining eventfd counter after a non-empty read(2).
+pub fn cm_eventfd_read_next(cur_val: U64, semaphore_mode: Bool) -> U64 {
+    requires cur_val >= 1u64 && cur_val <= EVENTFD_MAX_VAL
+    returns(next => next < cur_val && next <= EVENTFD_MAX_VAL)
+    returns(next => semaphore_mode || next == 0u64)
+    if semaphore_mode { return cur_val - 1u64; }
+    0u64
+}
+
+proof "memfd sealing and eventfd counter invariants" {
+    prove cm_memfd_flags_valid(0u32);
+    prove cm_memfd_flags_valid(UABI_MFD_CLOEXEC | UABI_MFD_ALLOW_SEALING);
+    prove !cm_memfd_flags_valid(0x100u32);
+    prove cm_memfd_pages_for_size(0u64) == 0u32;
+    prove cm_memfd_pages_for_size(1u64) == 1u32;
+    prove cm_memfd_pages_for_size(4096u64) == 1u32;
+    prove cm_memfd_pages_for_size(4097u64) == 2u32;
+    prove cm_memfd_pages_for_size(MEMFD_MAX_BYTES) == MEMFD_MAX_PAGES;
+
+    // Seal FSM checks (exact Hayai wl_shm sequence: F_SEAL_SHRINK | F_SEAL_SEAL)
+    prove cm_memfd_add_seals_check(true, 0u32, UABI_F_SEAL_SHRINK | UABI_F_SEAL_SEAL, 0u32) == 0i64;
+    let hayai_seals = cm_memfd_apply_seals(0u32, UABI_F_SEAL_SHRINK | UABI_F_SEAL_SEAL);
+    prove hayai_seals == (UABI_F_SEAL_SHRINK | UABI_F_SEAL_SEAL);
+    prove cm_memfd_add_seals_check(true, hayai_seals, UABI_F_SEAL_GROW, 0u32) == 0i64 - EPERM;
+    prove cm_memfd_add_seals_check(false, 0u32, UABI_F_SEAL_SHRINK, 0u32) == 0i64 - EPERM;
+    prove cm_memfd_add_seals_check(true, 0u32, UABI_F_SEAL_WRITE, 1u32) == 0i64 - EBUSY;
+    prove cm_memfd_resize_check(hayai_seals, 8192u64, 4096u64) == 0i64 - EPERM;
+    prove cm_memfd_resize_check(hayai_seals, 8192u64, 16384u64) == 0i64;
+    prove cm_memfd_can_mmap_write(hayai_seals);
+    prove !cm_memfd_can_mmap_write(UABI_F_SEAL_WRITE);
+
+    // eventfd2 checks (exact Hayai WakeFd sequence)
+    prove cm_eventfd_flags_valid(UABI_EFD_NONBLOCK | UABI_EFD_CLOEXEC);
+    prove !cm_eventfd_flags_valid(0x4000u32);
+    prove cm_eventfd_write_check(0u64, 1u64) == 0i64;
+    prove cm_eventfd_write_apply(0u64, 1u64) == 1u64;
+    prove cm_eventfd_write_check(0u64, U64_MAX_VAL) == 0i64 - EINVAL;
+    prove cm_eventfd_write_check(EVENTFD_MAX_VAL, 1u64) == 0i64 - EAGAIN;
+    prove cm_eventfd_read_value(5u64, false) == 5u64;
+    prove cm_eventfd_read_next(5u64, false) == 0u64;
+    prove cm_eventfd_read_value(5u64, true) == 1u64;
+    prove cm_eventfd_read_next(5u64, true) == 4u64;
+}

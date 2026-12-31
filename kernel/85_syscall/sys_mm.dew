@@ -99,54 +99,195 @@ pub fn sys_handle_brk(a0: U64) -> I64 {
     res
 }
 
+local fn sys_handle_mmap_gfx(cur: U32, a0: U64, a1: U64, prot: U32, flags: U32, fd_gfx: U32) -> I64 {
+    returns(r => r >= -4095i64)
+    let is_drm_fd = fd_obj_kind(cur, fd_gfx) == FD_KIND_DRM;
+    // Enforce Linux DRM render-node isolation: /dev/dri/renderD128 (oid=1) may NOT mmap KMS scanout dumb buffer!
+    if is_drm_fd && fd_obj_id(cur, fd_gfx) != 0u32 { return 0i64 - EACCES; }
+    let foff_gfx = arch_syscall_arg5();
+    if !is_drm_fd && foff_gfx != 0u64 { return 0i64 - EINVAL; }
+    if is_drm_fd && foff_gfx != 0u64 && foff_gfx != 0x1000_0000u64 { return 0i64 - EINVAL; }
+    if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || (prot & PROT_EXEC) != 0u32 {
+        return 0i64 - EINVAL;
+    }
+    if !uabi_mmap_sharing_valid(flags) {
+        return 0i64 - EINVAL;
+    }
+    let sh_mode = flags & 3u32;
+    if sh_mode != MAP_SHARED && sh_mode != MAP_SHARED_VALIDATE {
+        return 0i64 - EINVAL;
+    }
+    let fd_fl = fd_obj_flags(cur, fd_gfx);
+    if (fd_fl & FD_FLAG_READ) == 0u32 { return 0i64 - EACCES; }
+    if (prot & PROT_WRITE) != 0u32 && (fd_fl & FD_FLAG_WRITE) == 0u32 { return 0i64 - EACCES; }
+
+    let min_len = if is_drm_fd { UABI_PAGE_SIZE } else { 256000u64 };
+    if a1 < min_len || a1 > 16777216u64 {
+        return 0i64 - EINVAL;
+    }
+    let alen = cm_page_align_up(a1);
+    if alen == U64_MAX_VAL || alen < min_len || alen > 16777216u64 {
+        return 0i64 - EINVAL;
+    }
+    let wbase_fb = arch_user_window_base();
+    let raw_wend = arch_user_window_end();
+    // On non-PMM ISAs (riscv64/aarch64), stay strictly below VMM_PROC_SNAP_OFFSET (wbase + 2 MiB)!
+    let eff_wend = if !arch_uses_pmm_backing() && raw_wend > wbase_fb + 0x0020_0000u64 {
+        wbase_fb + 0x0020_0000u64
+    } else {
+        raw_wend
+    };
+
+    let irq_b = arch_irq_save();
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[0..1] are live static U64s in .bss.
+    // Alignment: 8-byte aligned static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Atomic brk snapshot for overlap check.
+    // Proof: Constant offsets 0 and 8 < 24.
+    let brk_base = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 0usize) };
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[1] is live static U64.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: Atomic brk snapshot.
+    // Proof: Constant offset 8 < 24.
+    let brk_cur = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 8usize) };
+    arch_irq_restore(irq_b);
+    let brk_end = cm_page_align_up(brk_cur);
+
+    var target_va = 0u64;
+    if a0 != 0u64 {
+        target_va = a0;
+    } else {
+        // Prefer Doom-compatible address for <= 256 KiB when unoccupied
+        if alen <= 262144u64 {
+            let pref = if wbase_fb == 0x0020_0000u64 { 0x0048_0000u64 } else { wbase_fb + 0x0008_0000u64 };
+            if !cm_add_would_overflow_u64(pref, alen) && pref + alen <= eff_wend {
+                let pb = brk_base > 0u64 && brk_end != U64_MAX_VAL && brk_base < brk_end && cm_ranges_overlap_u64(pref, pref + alen, brk_base, brk_end);
+                if !pb && !vmm_overlaps_any(pref, pref + alen) {
+                    target_va = pref;
+                }
+            }
+        }
+        // Dynamic free-range scan across wide user window (avoids colliding with Case 2 anonymous mmaps)
+        if target_va == 0u64 && eff_wend >= wbase_fb + 0x03A0_0000u64 {
+            let hi_start = wbase_fb + 0x0100_0000u64;
+            let hi_limit = wbase_fb + 0x03A0_0000u64;
+            if alen <= hi_limit - hi_start {
+                let hi_max = hi_limit - alen;
+                var step = 0u32;
+                while step < 672u32 {
+                    invariant step <= 672u32
+                    decreases 672u32 - step
+                    let cand = hi_start + (u64_from_u32(step) << 16u64);
+                    if cand > hi_max { break; }
+                    let cand_end = cand + alen;
+                    let hb = brk_base > 0u64 && brk_end != U64_MAX_VAL && brk_base < brk_end && cm_ranges_overlap_u64(cand, cand_end, brk_base, brk_end);
+                    if !hb && !vmm_overlaps_any(cand, cand_end) {
+                        target_va = cand;
+                        break;
+                    }
+                    step = step + 1u32;
+                }
+            }
+        }
+        if target_va == 0u64 { return 0i64 - ENOMEM; }
+    }
+    if !cm_is_page_aligned(target_va) || cm_add_would_overflow_u64(target_va, alen) {
+        return 0i64 - EINVAL;
+    }
+    if target_va < wbase_fb || target_va + alen > eff_wend || target_va > arch_user_va_max() {
+        return 0i64 - EINVAL;
+    }
+    let hits_brk = brk_base > 0u64 && brk_end != U64_MAX_VAL && brk_base < brk_end && cm_ranges_overlap_u64(target_va, target_va + alen, brk_base, brk_end);
+    if hits_brk || vmm_overlaps_any(target_va, target_va + alen) {
+        return 0i64 - EEXIST;
+    }
+    let cg = sec_task_cgroup_get(cur);
+    if cg >= 1u32 {
+        let chc = sec_cgroup_charge_mem(cg, alen);
+        if chc < 0i64 {
+            if chc < -4095i64 { return 0i64 - ENOMEM; }
+            return chc;
+        }
+    }
+    // Ensure active 2 MiB page-table chunks exist across the entire mapped framebuffer span.
+    var pt_off = 0u64;
+    var pt_steps = 0u32;
+    while pt_off < alen && pt_steps < 16u32 {
+        invariant pt_off <= alen && pt_steps <= 16u32
+        decreases 16u32 - pt_steps
+        if vmm_ensure_active_pt_chunk(target_va + pt_off) < 0i64 {
+            if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, alen); }
+            return 0i64 - ENOMEM;
+        }
+        let rem_pt = alen - pt_off;
+        pt_off = pt_off + (if rem_pt > 0x0020_0000u64 { 0x0020_0000u64 } else { rem_pt });
+        pt_steps = pt_steps + 1u32;
+    }
+    if vmm_ensure_active_pt_chunk(target_va + alen - UABI_PAGE_SIZE) < 0i64 {
+        if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, alen); }
+        return 0i64 - ENOMEM;
+    }
+    let mrc = if is_drm_fd {
+        drv_drm_mmap_user(target_va, alen, prot)
+    } else {
+        drv_fb_map_user(target_va, alen, prot)
+    };
+    if mrc < 0i64 {
+        if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, alen); }
+        if mrc < -4095i64 { return 0i64 - EIO; }
+        return mrc;
+    }
+    let ret = i64_from_u64_bits(target_va);
+    // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
+    if ret < 0i64 { return 0i64 - EINVAL; }
+    ret
+}
+
 #locality("syscall_hot")
 pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> I64 {
     returns(r => r >= -4095i64)
     if a2 > SYS_U32_MAX || a3 > SYS_U32_MAX { return 0i64 - EINVAL; }
     let prot = u32_from_u64_trunc(a2);
     let flags = u32_from_u64_trunc(a3);
+    let is_anon = (flags & MAP_ANONYMOUS) != 0u32;
 
-    // Case 1: /dev/fb0 file-backed framebuffer mmap (W^X NX RW, 256000..262144 bytes)
-    if a4 <= 63u64 && fd_obj_kind(cur, u32_from_u64_trunc(a4)) == FD_KIND_FB {
-        if arch_syscall_arg5() != 0u64 { return 0i64 - EINVAL; }
-        if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || (prot & PROT_EXEC) != 0u32 {
-            return 0i64 - EINVAL;
+    // Case 1: Non-anonymous /dev/fb0 linear framebuffer or /dev/dri/card0 DRM dumb-buffer mmap (strict W^X NX, MAP_SHARED, up to 16 MiB)
+    if !is_anon && a4 <= 63u64 {
+        let fd_gfx = u32_from_u64_trunc(a4);
+        let k_gfx = fd_obj_kind(cur, fd_gfx);
+        if k_gfx == FD_KIND_FB || k_gfx == FD_KIND_DRM {
+            return sys_handle_mmap_gfx(cur, a0, a1, prot, flags, fd_gfx);
         }
-        if !uabi_mmap_sharing_valid(flags) {
-            return 0i64 - EINVAL;
-        }
-        if a1 < 256000u64 || a1 > 262144u64 {
-            return 0i64 - EINVAL;
-        }
-        let alen = cm_page_align_up(a1);
-        if alen == U64_MAX_VAL || alen < 256000u64 || alen > 262144u64 {
-            return 0i64 - EINVAL;
-        }
-        let wbase_fb = arch_user_window_base();
-        let target_va = if a0 != 0u64 { a0 } else if wbase_fb == 0x0020_0000u64 { 0x0048_0000u64 } else { wbase_fb + 0x0008_0000u64 };
-        if target_va > arch_user_va_max() {
-            return 0i64 - EINVAL;
-        }
-        if vmm_ensure_active_pt_chunk(target_va) < 0i64 { return 0i64 - ENOMEM; }
-        if vmm_ensure_active_pt_chunk(target_va + alen - UABI_PAGE_SIZE) < 0i64 { return 0i64 - ENOMEM; }
-        let mrc = drv_fb_map_user(target_va, alen);
-        if mrc < 0i64 {
-            if mrc < -4095i64 { return 0i64 - EIO; }
-            return mrc;
-        }
-        let ret = i64_from_u64_bits(target_va);
-        // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
-        if ret < 0i64 { return 0i64 - EINVAL; }
-        return ret;
     }
 
-    let is_anon = (flags & MAP_ANONYMOUS) != 0u32;
+    let sh_mode = flags & 3u32;
+    let is_shared_flag = sh_mode == MAP_SHARED || sh_mode == MAP_SHARED_VALIDATE;
     let file_off = arch_syscall_arg5();
     if is_anon && file_off != 0u64 { return 0i64 - EINVAL; }
+    var is_memfd = false;
+    var memfd_id = 0u32;
+    var fd_flags_m = 0u32;
     if !is_anon {
         if a4 > 63u64 || (file_off & UABI_PAGE_MASK) != 0u64 { return 0i64 - EINVAL; }
-        let fkind = fd_obj_kind(cur, u32_from_u64_trunc(a4));
-        if fkind != FD_KIND_TMPFS && fkind != FD_KIND_EXT2 { return 0i64 - EINVAL; }
+        let fd_chk = u32_from_u64_trunc(a4);
+        let fkind = fd_obj_kind(cur, fd_chk);
+        fd_flags_m = fd_obj_flags(cur, fd_chk);
+        if fkind == FD_KIND_MEMFD {
+            is_memfd = true;
+            memfd_id = fd_obj_id(cur, fd_chk);
+        } else if fkind != FD_KIND_TMPFS && fkind != FD_KIND_EXT2 {
+            return 0i64 - EINVAL;
+        }
+        if (fd_flags_m & FD_FLAG_READ) == 0u32 {
+            return 0i64 - EACCES;
+        }
+        if is_shared_flag && (prot & PROT_WRITE) != 0u32 && (fd_flags_m & FD_FLAG_WRITE) == 0u32 {
+            return 0i64 - EACCES;
+        }
         if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || !uabi_mmap_sharing_valid(flags) {
             return 0i64 - EINVAL;
         }
@@ -256,6 +397,32 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
             return 0i64 - EEXIST;
         }
     }
+    let vg = task_ctx_vm_group(cur);
+    let want_write_sh = (prot & PROT_WRITE) != 0u32;
+    var mfd_gen = 0u64;
+    var mfd_max_pages = 0u32;
+    // Validate ALL Case 1b MAP_SHARED memfd preconditions BEFORE MAP_FIXED unmaps any existing VMA!
+    if is_memfd && is_shared_flag {
+        if file_off > ANON_MEMFD_MAX_BYTES || map_len > ANON_MEMFD_MAX_BYTES - file_off {
+            return 0i64 - EINVAL;
+        }
+        mfd_gen = anon_memfd_get_gen(memfd_id);
+        if mfd_gen == 0u64 {
+            return 0i64 - EBADF;
+        }
+        if want_write_sh && anon_memfd_is_write_sealed(memfd_id) {
+            return 0i64 - EPERM;
+        }
+        let msz = anon_memfd_get_size(memfd_id);
+        mfd_max_pages = cm_memfd_pages_for_size(msz);
+        let req_pages = map_len >> UABI_PAGE_SHIFT;
+        let req_base_pg = file_off >> UABI_PAGE_SHIFT;
+        let max_pg64 = u64_from_u32(mfd_max_pages);
+        if msz == 0u64 || req_base_pg >= max_pg64 || req_pages > max_pg64 - req_base_pg {
+            return 0i64 - EINVAL;
+        }
+    }
+    let cg = sec_task_cgroup_get(cur);
     // MAP_FIXED atomically replaces existing user mappings in [map_addr, map_addr + map_len)
     // (required by ld-musl when overlaying PT_LOAD segments onto its PROT_NONE library reservation).
     if is_fixed && map_addr >= wbase && !cm_add_would_overflow_u64(map_addr, map_len) && map_addr + map_len <= wend && cm_is_page_aligned(map_addr) {
@@ -263,15 +430,89 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
             return 0i64 - EINVAL;
         }
         if vmm_overlaps_any(map_addr, map_addr + map_len) {
-            let _ = vmm_unmap_region(map_addr, map_len);
+            if vmm_unmap_region(map_addr, map_len) == 0i64 {
+                sys_mfd_wr_map_untrack_range(vg, map_addr, map_addr + map_len);
+                if cg >= 1u32 {
+                    let _ = sec_cgroup_uncharge_mem(cg, map_len);
+                }
+            }
         }
     }
     // Enforce live cgroup v2 memory.max quota for tasks attached to a non-root cgroup.
-    let cg = sec_task_cgroup_get(cur);
     if cg >= 1u32 {
         let chg = sec_cgroup_charge_mem(cg, map_len);
         if chg < 0i64 { return chg; }
     }
+
+    // Case 1b: True zero-copy MAP_SHARED memfd mapping (maps the exact same PMM physical frames across processes!)
+    if is_memfd && is_shared_flag {
+        if cm_add_would_overflow_u64(map_addr, map_len) {
+            if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
+            return 0i64 - EINVAL;
+        }
+        if want_write_sh {
+            if !anon_memfd_writable_map_inc(memfd_id) {
+                if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
+                return 0i64 - EPERM;
+            }
+            if !sys_mfd_wr_map_track(vg, map_addr, map_addr + map_len, memfd_id, mfd_gen, 1u32) {
+                anon_memfd_writable_map_dec_gen(memfd_id, mfd_gen);
+                if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
+                return 0i64 - ENOMEM;
+            }
+        } else {
+            if !sys_mfd_wr_map_track(vg, map_addr, map_addr + map_len, memfd_id, mfd_gen, 0u32) {
+                if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
+                return 0i64 - ENOMEM;
+            }
+        }
+        let reg_rc = vmm_register_shared_vma(map_addr, map_len, prot, flags);
+        if reg_rc < 0i64 {
+            sys_mfd_wr_map_untrack_range(vg, map_addr, map_addr + map_len);
+            if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
+            return reg_rc;
+        }
+        let pages64 = map_len >> UABI_PAGE_SHIFT;
+        let base_pg64 = file_off >> UABI_PAGE_SHIFT;
+        let lim_pg64 = u64_from_u32(mfd_max_pages);
+        var pk = 0u64;
+        while pk < pages64 && pk < 2048u64 {
+            invariant pk <= pages64 && pk <= 2048u64
+            decreases 2048u64 - pk
+            let pg_idx64 = base_pg64 + pk;
+            if pg_idx64 >= u64_from_u32(ANON_MEMFD_MAX_PAGES) || pg_idx64 >= lim_pg64 {
+                let _ = vmm_unmap_region(map_addr, map_len);
+                sys_mfd_wr_map_untrack_range(vg, map_addr, map_addr + map_len);
+                if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
+                return 0i64 - EINVAL;
+            }
+            let phys = anon_memfd_get_or_alloc_page(memfd_id, u32_from_u64_trunc(pg_idx64));
+            if phys == 0u64 {
+                let _ = vmm_unmap_region(map_addr, map_len);
+                sys_mfd_wr_map_untrack_range(vg, map_addr, map_addr + map_len);
+                if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
+                return 0i64 - ENOMEM;
+            }
+            let page_va = map_addr + (pk << UABI_PAGE_SHIFT);
+            let mrc = vmm_map_shared_phys_page(page_va, phys, prot);
+            if mrc < 0i64 {
+                let _ = vmm_unmap_region(map_addr, map_len);
+                sys_mfd_wr_map_untrack_range(vg, map_addr, map_addr + map_len);
+                if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
+                return mrc;
+            }
+            pk = pk + 1u64;
+        }
+        let sh_ret = i64_from_u64_bits(map_addr);
+        if sh_ret < 0i64 {
+            let _ = vmm_unmap_region(map_addr, map_len);
+            sys_mfd_wr_map_untrack_range(vg, map_addr, map_addr + map_len);
+            if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
+            return 0i64 - EINVAL;
+        }
+        return sh_ret;
+    }
+
     // vmm_map_region -> vmm_alloc_map_pages pre-zeroes newly allocated physical frames BEFORE mapping
     // (safe for PROT_READ, PROT_EXEC, and PROT_NONE under CR0.WP=1 without calling uaccess_zero_user!).
     let mres = vmm_map_region(map_addr, map_len, prot, flags | MAP_ANONYMOUS);
@@ -291,20 +532,24 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
     if needs_rw_tmp {
         if arch_hw_protect_user_range(va_base, map_len, PROT_READ | PROT_WRITE) < 0i64 {
             let _ = vmm_unmap_region(va_base, map_len);
+            if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
             return 0i64 - EIO;
         }
     }
     var copied = 0u64;
     var chunks = 0u32;
-    while copied < map_len && chunks < 4096u32 {
-        invariant copied <= map_len && chunks <= 4096u32
-        decreases 4096u32 - chunks
+    while copied < map_len && chunks < 8192u32 {
+        invariant copied <= map_len && chunks <= 8192u32
+        decreases 8192u32 - chunks
         let rem = map_len - copied;
         let chunk_u64 = if rem > 4096u64 { 4096u64 } else { rem };
         let chunk32 = u32_from_u64_trunc(chunk_u64);
         if chunk32 == 0u32 || chunk32 > 4096u32 { break; }
+        if cm_add_would_overflow_u64(file_off, copied) { break; }
         let cur_off = file_off + copied;
-        let rd = if fkind == FD_KIND_EXT2 && foid >= SYS_EXT2_STREAM_BASE && foid < SYS_EXT2_STREAM_END {
+        let rd = if fkind == FD_KIND_MEMFD {
+            anon_memfd_read_buf(foid, cur_off, addr_of_mut(SYS_IO_SCRATCH), chunk32)
+        } else if fkind == FD_KIND_EXT2 && foid >= SYS_EXT2_STREAM_BASE && foid < SYS_EXT2_STREAM_END {
             drv_virtio_blk_ext2_stream_read(foid - SYS_EXT2_STREAM_BASE, cur_off, addr_of_mut(SYS_IO_SCRATCH), chunk32)
         } else if fkind == FD_KIND_TMPFS && cur_off <= SYS_U32_MAX {
             let ug = u64_from_u32(sec_get_euid(cur)) | (u64_from_u32(sec_get_egid(cur)) << 32u64);
@@ -321,6 +566,7 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
         sys_wipe_io_scratch(chunk32);
         if cp < 0i64 {
             let _ = vmm_unmap_region(va_base, map_len);
+            if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
             return cp;
         }
         if got_u64 < chunk_u64 { break; }
@@ -330,6 +576,7 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
     if needs_rw_tmp {
         if arch_hw_protect_user_range(va_base, map_len, prot) < 0i64 {
             let _ = vmm_unmap_region(va_base, map_len);
+            if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, map_len); }
             return 0i64 - EIO;
         }
     }
@@ -338,13 +585,19 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
 
 #locality("syscall_hot")
 pub fn sys_handle_munmap(a0: U64, a1: U64) -> I64 {
-    returns(r => r >= -4095i64 && r <= 0i64)
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
+    let alen = cm_page_align_up(a1);
+    let valid_span = alen != U64_MAX_VAL && alen > 0u64 && !cm_add_would_overflow_u64(a0, alen);
+    let had_vma = if valid_span { vmm_overlaps_any(a0, a0 + alen) } else { false };
     let r = vmm_unmap_region(a0, a1);
-    if r == 0i64 {
-        let cg = sec_task_cgroup_get(task_current_slot());
-        if cg >= 1u32 {
-            let alen = cm_page_align_up(a1);
-            if alen != U64_MAX_VAL && alen > 0u64 {
+    if r == 0i64 && valid_span {
+        let cur = task_current_slot();
+        let vg = task_ctx_vm_group(cur);
+        sys_mfd_wr_map_untrack_range(vg, a0, a0 + alen);
+        if had_vma {
+            let cg = sec_task_cgroup_get(cur);
+            if cg >= 1u32 {
                 let _ = sec_cgroup_uncharge_mem(cg, alen);
             }
         }
@@ -367,6 +620,15 @@ pub fn sys_handle_mprotect(a0: U64, a1: U64, a2: U64) -> I64 {
     if !uabi_prot_is_wx_safe(prot) { return 0i64 - EACCES; }
     if !cm_access_ok_strict_u64(a0, a1, arch_user_va_max()) {
         return 0i64 - ENOMEM;
+    }
+    if (prot & PROT_WRITE) != 0u32 && !cm_add_would_overflow_u64(a0, a1) {
+        let cur = task_current_slot();
+        let vg = task_ctx_vm_group(cur);
+        let seal_rc = sys_mfd_map_check_mprotect_write(vg, a0, a0 + a1);
+        if seal_rc < 0i64 {
+            if seal_rc < -4095i64 { return 0i64 - EPERM; }
+            return seal_rc;
+        }
     }
     let rc = vmm_protect_range(a0, a1, prot);
     if rc < -4095i64 { return 0i64 - EIO; }
@@ -394,14 +656,22 @@ pub fn sys_handle_mremap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64) -> I64 {
         if r < 0i64 { return 0i64 - EINVAL; }
         return r;
     }
+    let vg = task_ctx_vm_group(cur);
     if new_len < old_len {
         let tail_va = a0 + new_len;
         if tail_va < a0 { return 0i64 - EINVAL; }
         let urc = vmm_unmap_region(tail_va, old_len - new_len);
         if urc < 0i64 { return urc; }
+        if !cm_add_would_overflow_u64(a0, old_len) {
+            sys_mfd_wr_map_untrack_range(vg, tail_va, a0 + old_len);
+        }
         let r = i64_from_u64_bits(a0);
         if r < 0i64 { return 0i64 - EINVAL; }
         return r;
+    }
+    // Reject growing MAP_SHARED memfd mappings (must not silently convert into writable MAP_PRIVATE!).
+    if !cm_add_would_overflow_u64(a0, old_len) && sys_mfd_map_overlaps_vg(vg, a0, a0 + old_len) {
+        return 0i64 - EOPNOTSUPP;
     }
     // Growing mapping: requires MREMAP_MAYMOVE (1) to relocate cleanly into a fresh anonymous region.
     if (a3 & 1u64) == 0u64 { return 0i64 - ENOMEM; }
@@ -417,9 +687,9 @@ pub fn sys_handle_mremap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64) -> I64 {
     let dst_va = u64_from_i64_bits(dst_i64);
     var copied = 0u64;
     var chunks = 0u32;
-    while copied < old_len && chunks < 4096u32 {
-        invariant copied <= old_len && old_len <= SYS_EXEC_STREAM_MAX_SEG && chunks <= 4096u32
-        decreases 4096u32 - chunks
+    while copied < old_len && chunks < 8192u32 {
+        invariant copied <= old_len && old_len <= SYS_EXEC_STREAM_MAX_SEG && chunks <= 8192u32
+        decreases 8192u32 - chunks
         let rem = old_len - copied;
         let step = if rem > 4096u64 { 4096u64 } else { rem };
         let step32 = u32_from_u64_trunc(step);

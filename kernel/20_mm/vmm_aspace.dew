@@ -389,6 +389,46 @@ pub fn vmm_overlaps_any(start: U64, end: U64) -> Bool {
     false
 }
 
+// Return true iff EVERY 4 KiB page in `[start, start + len)` is covered by an active VMA
+// with non-PROT_NONE permissions satisfying `(vma.prot & need_prot) == need_prot`.
+pub fn vmm_range_has_prot(start: U64, len: U64, need_prot: U32) -> Bool {
+    if len == 0u64 || !cm_is_page_aligned(start) || !cm_is_page_aligned(len) { return false; }
+    if len > 33554432u64 || cm_add_would_overflow_u64(start, len) { return false; }
+    let pages = u32_from_u64_trunc(len / UABI_PAGE_SIZE);
+    if pages == 0u32 || pages > 8192u32 { return false; }
+    let irq_flags = arch_irq_save();
+    let cnt = vmm_count();
+    var p = 0u32;
+    while p < pages {
+        invariant p <= pages && pages <= 8192u32 && cnt <= VMM_MAX_VMAS
+        decreases pages - p
+        let va = start + u64_from_u32(p) * UABI_PAGE_SIZE;
+        var ok = false;
+        var i = 0u32;
+        while i < cnt {
+            invariant i <= cnt && cnt <= VMM_MAX_VMAS
+            decreases cnt - i
+            let s = vmm_slot_read(i, 0u32);
+            let e = vmm_slot_read(i, 1u32);
+            if s < e && cm_vma_contains_addr(s, e, va) {
+                let prot = u32_from_u64_trunc(vmm_slot_read(i, 2u32));
+                if prot != PROT_NONE && (prot & need_prot) == need_prot {
+                    ok = true;
+                }
+                break;
+            }
+            i = i + 1u32;
+        }
+        if !ok {
+            arch_irq_restore(irq_flags);
+            return false;
+        }
+        p = p + 1u32;
+    }
+    arch_irq_restore(irq_flags);
+    true
+}
+
 // Check overlap across `[0..cnt)` and return the number of trailing slots to shift right
 // (`delta = cnt - pos <= cnt`), or `VMM_MAX_VMAS` if `[start, end)` overlaps any active VMA.
 local fn vmm_find_shift_count(start: U64, end: U64, cnt: U32) -> U32 {
@@ -487,6 +527,141 @@ pub fn vmm_map_region(start: U64, len: U64, prot: U32, flags: U32) -> I64 {
     // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
     if r < 4096i64 { return 0i64 - EINVAL; }
     r
+}
+
+// Return true iff `va` falls inside an active MAP_SHARED / MAP_SHARED_VALIDATE VMA (single IRQ-off scan).
+pub fn vmm_is_va_shared(va: U64) -> Bool {
+    returns(sh => !sh || va >= USER_VA_MIN)
+    if va < USER_VA_MIN { return false; }
+    let irq_flags = arch_irq_save();
+    let cnt = vmm_count();
+    var is_sh = false;
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt && cnt <= VMM_MAX_VMAS
+        decreases cnt - i
+        let s = vmm_slot_read(i, 0u32);
+        let e = vmm_slot_read(i, 1u32);
+        if va >= s && va < e {
+            let attr = vmm_slot_read(i, 2u32);
+            let flags = u32_from_u64_trunc(attr >> 32u64);
+            let mode = flags & 3u32;
+            if mode == MAP_SHARED || mode == MAP_SHARED_VALIDATE {
+                is_sh = true;
+            }
+            arch_irq_restore(irq_flags);
+            return is_sh;
+        }
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq_flags);
+    false
+}
+
+// Register a MAP_SHARED VMA range `[start, start + len)` without allocating anonymous frames
+// (used for true frame-sharing MAP_SHARED memfd mappings and device VRAM mappings).
+pub fn vmm_register_shared_vma(start: U64, len: U64, prot: U32, flags: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - ENOMEM || r == 0i64 - EEXIST)
+    let sh_mode = flags & 3u32;
+    if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || !uabi_mmap_sharing_valid(flags) {
+        return 0i64 - EINVAL;
+    }
+    if sh_mode != MAP_SHARED && sh_mode != MAP_SHARED_VALIDATE {
+        return 0i64 - EINVAL;
+    }
+    if len == 0u64 || (len & UABI_PAGE_MASK) != 0u64 {
+        return 0i64 - EINVAL;
+    }
+    let umax = arch_user_va_max();
+    if start < USER_VA_MIN || !cm_access_ok_u64(start, len, umax) {
+        return 0i64 - EINVAL;
+    }
+    let end = start + len;
+    if !cm_vma_valid(start, end, umax) {
+        return 0i64 - EINVAL;
+    }
+    let irq_flags = arch_irq_save();
+    let cnt = vmm_count();
+    if cnt >= VMM_MAX_VMAS {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOMEM;
+    }
+    let delta = vmm_find_shift_count(start, end, cnt);
+    if delta > cnt {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EEXIST;
+    }
+    let pos = cnt - delta;
+    var dst = cnt;
+    while dst > pos && dst < VMM_MAX_VMAS {
+        invariant pos <= dst && dst <= cnt && cnt < VMM_MAX_VMAS && pos < VMM_MAX_VMAS
+        decreases dst
+        let src = dst - 1u32;
+        vmm_slot_write(dst, 0u32, vmm_slot_read(src, 0u32));
+        vmm_slot_write(dst, 1u32, vmm_slot_read(src, 1u32));
+        vmm_slot_write(dst, 2u32, vmm_slot_read(src, 2u32));
+        vmm_slot_write(dst, 3u32, vmm_slot_read(src, 3u32));
+        dst = dst - 1u32;
+    }
+    let attr = u64_from_u32(prot) | (u64_from_u32(flags) << 32u64);
+    vmm_slot_write(pos, 0u32, start);
+    vmm_slot_write(pos, 1u32, end);
+    vmm_slot_write(pos, 2u32, attr);
+    vmm_slot_write(pos, 3u32, 0u64);
+    prove cnt + 1u32 <= VMM_MAX_VMAS;
+    // SAFETY:
+    // Validity/Bounds: VMM_COUNT is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: IRQ-off shared VMA registration.
+    // Proof: cnt < VMM_MAX_VMAS => cnt + 1 <= VMM_MAX_VMAS proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(VMM_COUNT), cnt + 1u32); }
+    arch_irq_restore(irq_flags);
+    0i64
+}
+
+// Map one existing PMM physical frame `phys` into active userspace at `va` as a true shared page:
+// increments PMM frame refcount (retaining frame across processes) and maps directly without CoW.
+// Strictly FD-agnostic (Layer 20); Layer 85 validates memfd seals & ownership before calling.
+pub fn vmm_map_shared_phys_page(va: U64, phys: U64, prot: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    if !cm_is_page_aligned(va) || !cm_is_page_aligned(phys) { return 0i64 - EINVAL; }
+    if !uabi_prot_valid(prot) { return 0i64 - EINVAL; }
+    if !uabi_prot_is_wx_safe(prot) { return 0i64 - EACCES; }
+    let wbase = arch_user_window_base();
+    let wend = arch_user_window_end();
+    if va < wbase || va >= wend { return 0i64 - EINVAL; }
+    let use_pmm = arch_uses_pmm_backing();
+    if !use_pmm { return 0i64 - EINVAL; }
+    let pbase = pmm_pool_base();
+    let pend = pmm_pool_end();
+    if phys < pbase || phys >= pend { return 0i64 - EINVAL; }
+
+    let irq_flags = arch_irq_save();
+    let pt_rc = vmm_ensure_active_pt_chunk(va);
+    if pt_rc < 0i64 {
+        arch_irq_restore(irq_flags);
+        if pt_rc == 0i64 - ENOMEM { return 0i64 - ENOMEM; }
+        return 0i64 - EINVAL;
+    }
+    if arch_hw_get_user_phys(va) != 0u64 {
+        arch_irq_restore(irq_flags);
+        return 0i64 - EEXIST;
+    }
+    if !pmm_frame_ref_inc(phys) {
+        arch_irq_restore(irq_flags);
+        return 0i64 - ENOMEM;
+    }
+    let mrc = arch_hw_map_user_page(va, phys, prot);
+    if mrc < 0i64 {
+        let _ = pmm_frame_ref_dec_and_free(phys);
+        arch_irq_restore(irq_flags);
+        if mrc == 0i64 - EACCES { return 0i64 - EACCES; }
+        if mrc == 0i64 - ENOMEM { return 0i64 - ENOMEM; }
+        return 0i64 - EINVAL;
+    }
+    arch_irq_restore(irq_flags);
+    0i64
 }
 
 local fn vmm_remove_slot(idx: U32, cnt: U32) -> Unit {
@@ -844,6 +1019,30 @@ local fn vmm_alloc_zeroed_pt_frame() -> U64 {
     phys
 }
 
+// Scan saved VMA table of `slot` under caller's `arch_irq_save()` to check MAP_SHARED/MAP_SHARED_VALIDATE.
+local fn vmm_proc_is_va_shared(slot: U32, va: U64) -> Bool {
+    requires slot < VMM_PROC_MAX
+    returns(sh => !sh || va >= USER_VA_MIN)
+    if va < USER_VA_MIN { return false; }
+    let cnt = vmm_proc_vma_count_read(slot);
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt && cnt <= VMM_MAX_VMAS
+        decreases cnt - i
+        let base_w = i * 4u32;
+        let s = vmm_proc_vma_read(slot, base_w);
+        let e = vmm_proc_vma_read(slot, base_w + 1u32);
+        if va >= s && va < e {
+            let attr = vmm_proc_vma_read(slot, base_w + 2u32);
+            let flags = u32_from_u64_trunc(attr >> 32u64);
+            let mode = flags & 3u32;
+            return mode == MAP_SHARED || mode == MAP_SHARED_VALIDATE;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
 // Clone `parent_slot` into isolated hardware CR3 address space `child_slot` using zero-copy
 // Copy-on-Write (CoW) refcounted RAM frames, full OOM rollback, and strict W^X enforcement.
 #cold
@@ -853,10 +1052,12 @@ pub fn vmm_proc_fork_clone(parent_slot: U32, child_slot: U32) -> I64 {
         return 0i64 - EINVAL;
     }
     let irq_flags = arch_irq_save();
-    let sav_rc = vmm_proc_save_active(parent_slot);
-    if sav_rc < 0i64 {
-        arch_irq_restore(irq_flags);
-        return 0i64 - EINVAL;
+    if parent_slot == arch_aspace_active() {
+        let sav_rc = vmm_proc_save_active(parent_slot);
+        if sav_rc < 0i64 {
+            arch_irq_restore(irq_flags);
+            return 0i64 - EINVAL;
+        }
     }
     vmm_proc_free(child_slot);
 
@@ -934,17 +1135,29 @@ pub fn vmm_proc_fork_clone(parent_slot: U32, child_slot: U32) -> I64 {
                                 arch_irq_restore(irq_flags);
                                 return 0i64 - ENOMEM;
                             }
-                            let cow_pte = arch_pte_mark_cow(pte);
-                            if arch_pte_is_wx_violation(cow_pte) {
-                                let _ = pmm_frame_ref_dec_and_free(phys);
-                                vmm_proc_free(child_slot);
-                                arch_irq_restore(irq_flags);
-                                return 0i64 - EINVAL;
+                            let page_va = arch_user_window_base() + (u64_from_u32(idx) << UABI_PAGE_SHIFT);
+                            if vmm_proc_is_va_shared(parent_slot, page_va) {
+                                // MAP_SHARED pages stay shared writable across fork() (never CoW-demoted!)
+                                if arch_pte_is_wx_violation(pte) {
+                                    let _ = pmm_frame_ref_dec_and_free(phys);
+                                    vmm_proc_free(child_slot);
+                                    arch_irq_restore(irq_flags);
+                                    return 0i64 - EINVAL;
+                                }
+                                arch_aspace_write_pte(child_slot, idx, pte);
+                            } else {
+                                let cow_pte = arch_pte_mark_cow(pte);
+                                if arch_pte_is_wx_violation(cow_pte) {
+                                    let _ = pmm_frame_ref_dec_and_free(phys);
+                                    vmm_proc_free(child_slot);
+                                    arch_irq_restore(irq_flags);
+                                    return 0i64 - EINVAL;
+                                }
+                                if cow_pte != pte {
+                                    arch_aspace_write_pte(parent_slot, idx, cow_pte);
+                                }
+                                arch_aspace_write_pte(child_slot, idx, cow_pte);
                             }
-                            if cow_pte != pte {
-                                arch_aspace_write_pte(parent_slot, idx, cow_pte);
-                            }
-                            arch_aspace_write_pte(child_slot, idx, cow_pte);
                         }
                     }
                     e = e + 1u32;

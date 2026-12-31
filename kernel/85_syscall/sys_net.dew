@@ -75,13 +75,159 @@ pub fn sys_handle_socket(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     fd
 }
 
+// Copy-once sockaddr snapshot from userspace into SYS_IO_SCRATCH (eliminates TOCTOU double-fetch!).
+// Copies `min(addrlen, UABI_SOCKADDR_UN_SIZE)` (2..110 bytes) once, returning copied byte count or negative errno.
+local fn sys_snapshot_user_sockaddr(addr_ptr: U64, addrlen: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 110i64)
+    if addr_ptr == 0u64 { return 0i64 - EFAULT; }
+    if addrlen < 2u64 { return 0i64 - EINVAL; }
+    let copy_len = if addrlen > UABI_SOCKADDR_UN_SIZE { UABI_SOCKADDR_UN_SIZE } else { addrlen };
+    let copy32 = u32_from_u64_trunc(copy_len);
+    let rc = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), addr_ptr, copy_len);
+    if rc < 0i64 {
+        sys_wipe_io_scratch(copy32);
+        return rc;
+    }
+    let r = i64_from_u64_bits(copy_len);
+    if r < 2i64 || r > 110i64 {
+        sys_wipe_io_scratch(copy32);
+        return 0i64 - EINVAL;
+    }
+    r
+}
+
+// Parse AF_UNIX sun_path from an already-snapshotted SYS_IO_SCRATCH[0..copy32) into SYS_PATH_SCRATCH.
+// Rejects sun_path longer than NET_UNIX_PATH_MAX (64 bytes) with -ENAMETOOLONG instead of silent truncation!
+local fn sys_parse_snap_sockaddr_un(copy32: U32, orig_addrlen: U64) -> I64 {
+    requires copy32 >= 2u32 && copy32 <= 110u32
+    returns(r => r >= -4095i64)
+    returns(r => r <= 64i64)
+    if orig_addrlen < 3u64 || orig_addrlen > UABI_SOCKADDR_UN_SIZE || copy32 < 3u32 {
+        return 0i64 - EINVAL;
+    }
+    let avail = copy32 - 2u32;
+    let _ = sys_wipe_path_scratch();
+    var plen = 0u32;
+    var found_nul = false;
+    while plen < avail {
+        invariant plen <= avail && avail <= 108u32
+        decreases avail - plen
+        let src_off = 2u32 + plen;
+        prove src_off < 110u32;
+        // SAFETY:
+        // Validity/Bounds: src_off = 2 + plen < 110 < 4096 == SYS_IO_SCRATCH.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-CPU syscall snapshot buffer.
+        // Context: Syscall thread context (AF_UNIX bind/connect).
+        // Proof: src_off < 110 proved above.
+        let ch = unsafe { raw_read::<U8>(addr_of(SYS_IO_SCRATCH) + usize_from_u32(src_off)) };
+        if ch == 0u8 {
+            found_nul = true;
+            break;
+        }
+        if plen >= NET_UNIX_PATH_MAX {
+            let _ = sys_wipe_path_scratch();
+            return 0i64 - ENAMETOOLONG;
+        }
+        prove plen < 64u32;
+        // SAFETY:
+        // Validity/Bounds: plen < 64 < 128 == SYS_PATH_SCRATCH.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-CPU syscall path scratch copy.
+        // Context: Syscall thread context (AF_UNIX bind/connect).
+        // Proof: plen < 64 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(SYS_PATH_SCRATCH) + usize_from_u32(plen), ch); }
+        plen = plen + 1u32;
+    }
+    let _ = found_nul;
+    if plen == 0u32 {
+        let _ = sys_wipe_path_scratch();
+        return 0i64 - EINVAL;
+    }
+    let r = i64_from_u64_bits(u64_from_u32(plen));
+    if r < 1i64 || r > 64i64 {
+        let _ = sys_wipe_path_scratch();
+        return 0i64 - EINVAL;
+    }
+    r
+}
+
+// Parse AF_INET sockaddr_in from an already-snapshotted SYS_IO_SCRATCH[0..copy32).
+local fn sys_parse_snap_sockaddr_in(copy32: U32, orig_addrlen: U64) -> I64 {
+    requires copy32 >= 2u32 && copy32 <= 110u32
+    returns(r => r >= -4095i64)
+    if orig_addrlen < u64_from_u32(UABI_SOCKADDR_IN_SIZE) || copy32 < UABI_SOCKADDR_IN_SIZE {
+        return 0i64 - EINVAL;
+    }
+    prove sizeof::<UabiSockAddrIn>() == 16usize && copy32 >= 16u32;
+    // SAFETY:
+    // Validity/Bounds: SYS_IO_SCRATCH[0..16) populated by copy-once snapshot; offsets 0, 2, 4 match UabiSockAddrIn.
+    // Alignment: #align(64) static array satisfies U16/U32 alignment.
+    // Aliasing: Single-CPU syscall scratch buffer.
+    // Context: Syscall thread context.
+    // Proof: copy32 >= 16 && sizeof::<UabiSockAddrIn>() == 16 proved above.
+    let sin_family = unsafe { raw_read::<U16>(addr_of(SYS_IO_SCRATCH) + 0usize) };
+    // SAFETY:
+    // Validity/Bounds: Offset 2..4 inside 16-byte snapshot.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Single-CPU syscall scratch buffer.
+    // Context: Syscall thread context.
+    // Proof: copy32 >= 16 proved above.
+    let sin_port = unsafe { raw_read::<U16>(addr_of(SYS_IO_SCRATCH) + 2usize) };
+    // SAFETY:
+    // Validity/Bounds: Offset 4..8 inside 16-byte snapshot.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Single-CPU syscall scratch buffer.
+    // Context: Syscall thread context.
+    // Proof: copy32 >= 16 proved above.
+    let sin_addr = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 4usize) };
+    if u32_from_u16(sin_family) != UABI_AF_INET {
+        return 0i64 - EINVAL;
+    }
+    let packed_u64 = (u64_from_u32(sin_addr) << 16u64) | u64_from_u16(sin_port);
+    let res = i64_from_u64_bits(packed_u64);
+    if res < 0i64 { return 0i64 - EINVAL; }
+    res
+}
+
 pub fn sys_handle_bind(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
-    returns(r => r >= -4095i64 && r <= 0i64)
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
     if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
     let fd = u32_from_u64_trunc(a0);
     if fd_obj_kind(cur, fd) != FD_KIND_SOCKET { return 0i64 - EBADF; }
     let sid = fd_obj_id(cur, fd);
-    let packed = sys_read_user_sockaddr_in(a1, a2);
+    let snap_i64 = sys_snapshot_user_sockaddr(a1, a2);
+    if snap_i64 < 0i64 {
+        if snap_i64 < -4095i64 { return 0i64 - EIO; }
+        return snap_i64;
+    }
+    if snap_i64 < 2i64 || snap_i64 > 110i64 { return 0i64 - EINVAL; }
+    let copy32 = u32_from_u64_trunc(u64_from_i64_bits(snap_i64));
+    prove copy32 >= 2u32 && copy32 <= 110u32;
+    // SAFETY:
+    // Validity/Bounds: SYS_IO_SCRATCH[0..2) populated by copy-once snapshot.
+    // Alignment: #align(64) static array satisfies 2-byte U16 alignment.
+    // Aliasing: Single-CPU syscall scratch buffer.
+    // Context: Syscall thread context (bind).
+    // Proof: copy32 >= 2 && copy32 <= 110 proved above.
+    let fam = u32_from_u16(unsafe { raw_read::<U16>(addr_of(SYS_IO_SCRATCH) + 0usize) });
+    if fam == UABI_AF_UNIX {
+        let plen_i64 = sys_parse_snap_sockaddr_un(copy32, a2);
+        sys_wipe_io_scratch(copy32);
+        if plen_i64 < 0i64 {
+            if plen_i64 < -4095i64 { return 0i64 - EIO; }
+            return plen_i64;
+        }
+        let plen = u32_from_u64_trunc(u64_from_i64_bits(plen_i64));
+        let r = net_socket_bind_unix(sid, addr_of(SYS_PATH_SCRATCH), plen);
+        let _ = sys_wipe_path_scratch();
+        if r < -4095i64 || r > 0i64 { return 0i64 - EIO; }
+        return r;
+    }
+    let packed = sys_parse_snap_sockaddr_in(copy32, a2);
+    sys_wipe_io_scratch(copy32);
     if packed < 0i64 {
         if packed < -4095i64 { return 0i64 - EIO; }
         return packed;
@@ -113,12 +259,45 @@ pub fn sys_handle_listen(cur: U32, a0: U64, a1: U64) -> I64 {
 }
 
 pub fn sys_handle_connect(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
-    returns(r => r >= -4095i64 && r <= 0i64)
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
     if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
     let fd = u32_from_u64_trunc(a0);
     if fd_obj_kind(cur, fd) != FD_KIND_SOCKET { return 0i64 - EBADF; }
     let sid = fd_obj_id(cur, fd);
-    let packed = sys_read_user_sockaddr_in(a1, a2);
+    let snap_i64 = sys_snapshot_user_sockaddr(a1, a2);
+    if snap_i64 < 0i64 {
+        if snap_i64 < -4095i64 { return 0i64 - EIO; }
+        return snap_i64;
+    }
+    if snap_i64 < 2i64 || snap_i64 > 110i64 { return 0i64 - EINVAL; }
+    let copy32 = u32_from_u64_trunc(u64_from_i64_bits(snap_i64));
+    prove copy32 >= 2u32 && copy32 <= 110u32;
+    // SAFETY:
+    // Validity/Bounds: SYS_IO_SCRATCH[0..2) populated by copy-once snapshot.
+    // Alignment: #align(64) static array satisfies 2-byte U16 alignment.
+    // Aliasing: Single-CPU syscall scratch buffer.
+    // Context: Syscall thread context (connect).
+    // Proof: copy32 >= 2 && copy32 <= 110 proved above.
+    let fam = u32_from_u16(unsafe { raw_read::<U16>(addr_of(SYS_IO_SCRATCH) + 0usize) });
+    if fam == UABI_AF_UNIX {
+        let plen_i64 = sys_parse_snap_sockaddr_un(copy32, a2);
+        sys_wipe_io_scratch(copy32);
+        if plen_i64 < 0i64 {
+            if plen_i64 < -4095i64 { return 0i64 - EIO; }
+            return plen_i64;
+        }
+        let plen = u32_from_u64_trunc(u64_from_i64_bits(plen_i64));
+        let r = net_socket_connect_unix(sid, addr_of(SYS_PATH_SCRATCH), plen);
+        let _ = sys_wipe_path_scratch();
+        if r == 0i64 {
+            net_socket_set_self_cred(sid, u32_from_u64_trunc(task_pid(cur)), sec_get_euid(cur), sec_get_egid(cur));
+        }
+        if r < -4095i64 || r > 0i64 { return 0i64 - EIO; }
+        return r;
+    }
+    let packed = sys_parse_snap_sockaddr_in(copy32, a2);
+    sys_wipe_io_scratch(copy32);
     if packed < 0i64 {
         if packed < -4095i64 { return 0i64 - EIO; }
         return packed;
@@ -175,6 +354,14 @@ pub fn sys_handle_accept4(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64) -> I64 {
         if new_fd < -4095i64 { return 0i64 - EIO; }
         return new_fd;
     }
+    if net_socket_is_unix(new_sid) {
+        let peer_i64 = net_socket_peer_id(new_sid);
+        if peer_i64 >= 0i64 && peer_i64 < 32i64 {
+            let peer_sid = u32_from_u64_trunc(u64_from_i64_bits(peer_i64));
+            net_socket_copy_self_to_peer(peer_sid, new_sid);
+            net_socket_set_peer_cred(peer_sid, u32_from_u64_trunc(task_pid(cur)), sec_get_euid(cur), sec_get_egid(cur));
+        }
+    }
     if new_fd >= 64i64 { return 0i64 - EIO; }
     new_fd
 }
@@ -185,7 +372,7 @@ pub fn sys_handle_accept(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
 }
 
 pub fn sys_handle_sendto(cur: U32, a0: U64, a1: U64, a2: U64, a4: U64) -> I64 {
-    returns(r => r >= -4095i64 && r <= 256i64)
+    returns(r => r >= -4095i64 && r <= 2048i64)
     if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
     let fd = u32_from_u64_trunc(a0);
     if fd_obj_kind(cur, fd) != FD_KIND_SOCKET { return 0i64 - EBADF; }
@@ -204,7 +391,7 @@ pub fn sys_handle_sendto(cur: U32, a0: U64, a1: U64, a2: U64, a4: U64) -> I64 {
         dst_port = u16_from_u32_trunc(u32_from_u64_trunc(p_u64 & 0xFFFFu64));
     }
     if a2 == 0u64 { return 0i64; }
-    let n = if a2 > 256u64 { 256u64 } else { a2 };
+    let n = if a2 > 2048u64 { 2048u64 } else { a2 };
     let n32 = u32_from_u64_trunc(n);
     let rc = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a1, n);
     if rc < 0i64 {
@@ -229,27 +416,27 @@ pub fn sys_handle_sendto(cur: U32, a0: U64, a1: U64, a2: U64, a4: U64) -> I64 {
     };
     sys_wipe_io_scratch(n32);
     if sent < -4095i64 { return 0i64 - EIO; }
-    if sent > 256i64 { return 256i64; }
+    if sent > 2048i64 { return 2048i64; }
     sent
 }
 
 pub fn sys_handle_recvfrom(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
-    returns(r => r >= -4095i64 && r <= 256i64)
+    returns(r => r >= -4095i64 && r <= 2048i64)
     if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
     let fd = u32_from_u64_trunc(a0);
     if fd_obj_kind(cur, fd) != FD_KIND_SOCKET { return 0i64 - EBADF; }
     let sid = fd_obj_id(cur, fd);
     if a2 == 0u64 { return 0i64; }
-    let n = if a2 > 256u64 { 256u64 } else { a2 };
+    let n = if a2 > 2048u64 { 2048u64 } else { a2 };
     if !cm_access_ok_strict_u64(a1, n, arch_user_va_max()) {
         return 0i64 - EFAULT;
     }
     let n32 = u32_from_u64_trunc(n);
     if n32 == 0u32 { return 0i64 - EIO; }
-    if n32 > 256u32 { return 0i64 - EIO; }
+    if n32 > 2048u32 { return 0i64 - EIO; }
     let res = sys_read_socket(sid, a1, n32);
     if res < -4095i64 { return 0i64 - EIO; }
-    if res > 256i64 { return 256i64; }
+    if res > 2048i64 { return 2048i64; }
     res
 }
 
@@ -441,7 +628,8 @@ pub fn sys_handle_getsockopt(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U
     if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
     let fd = u32_from_u64_trunc(a0);
     if fd_obj_kind(cur, fd) != FD_KIND_SOCKET { return 0i64 - EBADF; }
-    if !sys_sockopt_supported(a1, a2) { return 0i64 - EINVAL; }
+    let is_peercred = a1 == u64_from_u32(UABI_SOL_SOCKET) && a2 == u64_from_u32(UABI_SO_PEERCRED);
+    if !is_peercred && !sys_sockopt_supported(a1, a2) { return 0i64 - EINVAL; }
     if a3 == 0u64 || a4 == 0u64 { return 0i64 - EFAULT; }
     let clen_rc = uaccess_copy_from_user(addr_of_mut(SYS_PAIR_SCRATCH), a4, 4u64);
     if clen_rc < 0i64 {
@@ -467,8 +655,48 @@ pub fn sys_handle_getsockopt(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U
         raw_write::<U32>(addr_of_mut(SYS_PAIR_SCRATCH), 0u32);
         v
     };
-    if optlen < 4u32 { return 0i64 - EINVAL; }
     let sid = fd_obj_id(cur, fd);
+    if is_peercred {
+        if !net_socket_is_unix(sid) { return 0i64 - EOPNOTSUPP; }
+        if u64_from_u32(optlen) < UABI_UCRED_SIZE { return 0i64 - EINVAL; }
+        sys_wipe_io_scratch(16u32);
+        if !net_socket_get_peer_cred(sid, addr_of_mut(SYS_IO_SCRATCH)) {
+            prove 12u32 <= 4096u32;
+            // SAFETY:
+            // Validity/Bounds: Offsets 0..12 inside 4096-byte SYS_IO_SCRATCH for Linux unconnected struct ucred { 0, -1, -1 }.
+            // Alignment: #align(64) static array satisfies 4-byte U32 alignment.
+            // Aliasing: Single-CPU syscall scratch buffer.
+            // Context: Syscall thread context (getsockopt SO_PEERCRED unconnected).
+            // Proof: 12 <= 4096 proved above.
+            unsafe {
+                let b = addr_of_mut(SYS_IO_SCRATCH);
+                raw_write::<U32>(b + 0usize, 0u32);
+                raw_write::<U32>(b + 4usize, 0xFFFF_FFFFu32);
+                raw_write::<U32>(b + 8usize, 0xFFFF_FFFFu32);
+            }
+        }
+        let cp_cr = uaccess_copy_to_user(a3, addr_of(SYS_IO_SCRATCH), UABI_UCRED_SIZE);
+        sys_wipe_io_scratch(16u32);
+        if cp_cr < 0i64 { return cp_cr; }
+        prove sizeof::<U32>() == 4usize;
+        // SAFETY:
+        // Validity/Bounds: SYS_PAIR_SCRATCH offset 0 is valid U32.
+        // Alignment: 4-byte aligned in #align(8) static array.
+        // Aliasing: Single-CPU scratch.
+        // Context: Syscall thread context (getsockopt SO_PEERCRED optlen).
+        // Proof: sizeof::<U32>() == 4 proved above.
+        unsafe { raw_write::<U32>(addr_of_mut(SYS_PAIR_SCRATCH), 12u32); }
+        let cp_clen = uaccess_copy_to_user(a4, addr_of(SYS_PAIR_SCRATCH), 4u64);
+        // SAFETY:
+        // Validity/Bounds: Wipe SYS_PAIR_SCRATCH offset 0.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Single-CPU scratch wipe.
+        // Context: Syscall thread context.
+        // Proof: Constant offset 0 inside [U32; 2].
+        unsafe { raw_write::<U32>(addr_of_mut(SYS_PAIR_SCRATCH), 0u32); }
+        return cp_clen;
+    }
+    if optlen < 4u32 { return 0i64 - EINVAL; }
     let cur_bits = sys_sock_opts_get(sid);
     var out_val = 0u32;
     if a1 == u64_from_u32(UABI_SOL_SOCKET) && a2 == u64_from_u32(UABI_SO_REUSEADDR) {
@@ -529,6 +757,13 @@ pub fn sys_handle_socketpair(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64) -> I6
     let packed = u64_from_i64_bits(pair_i64);
     let s0 = u32_from_u64_trunc(packed & 0xFFFFu64);
     let s1 = u32_from_u64_trunc((packed >> 16u64) & 0xFFFFu64);
+    let sp_pid = u32_from_u64_trunc(task_pid(cur));
+    let sp_uid = sec_get_euid(cur);
+    let sp_gid = sec_get_egid(cur);
+    net_socket_set_self_cred(s0, sp_pid, sp_uid, sp_gid);
+    net_socket_set_self_cred(s1, sp_pid, sp_uid, sp_gid);
+    net_socket_set_peer_cred(s0, sp_pid, sp_uid, sp_gid);
+    net_socket_set_peer_cred(s1, sp_pid, sp_uid, sp_gid);
     if s0 < 32u32 {
         sys_sock_wire_set(s0, 0u32);
         sys_sock_udp_port_set(s0, 0u16);
@@ -594,9 +829,22 @@ pub fn sys_handle_socketpair(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64) -> I6
     0i64
 }
 
+local fn sys_scm_rollback(peer_sid: U32, count: U32) -> Unit {
+    if peer_sid >= 32u32 || count == 0u32 { return; }
+    let lim = if count > 4u32 { 4u32 } else { count };
+    var rb = 0u32;
+    while rb < lim {
+        invariant rb <= lim && lim <= 4u32
+        decreases lim - rb
+        let p = net_socket_scm_pop_back(peer_sid);
+        if p != 0u32 { fd_obj_scm_release(p); }
+        rb = rb + 1u32;
+    }
+}
+
 pub fn sys_handle_sendmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     returns(r => r >= -4095i64)
-    returns(r => r <= 256i64)
+    returns(r => r <= 2048i64)
     let _ = a2;
     if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
     if a1 == 0u64 { return 0i64 - EFAULT; }
@@ -642,11 +890,10 @@ pub fn sys_handle_sendmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     let ctrl_len = unsafe { raw_read_field::<UabiMsghdr>(mb, "msg_controllen") };
     sys_wipe_io_scratch(64u32);
 
-    // Optional SCM_RIGHTS ancillary FD passing to paired peer socket
+    // Optional SCM_RIGHTS ancillary FD passing on AF_UNIX sockets (with full atomic rollback on error!)
+    var pushed_cnt = 0u32;
+    var pushed_peer = 32u32;
     if ctrl_uptr != 0u64 && ctrl_len >= 20u64 {
-        let peer_i64 = net_socket_peer(sid);
-        if peer_i64 < 0i64 || peer_i64 >= 32i64 { return 0i64 - ENOTCONN; }
-        let peer_sid = u32_from_u64_trunc(u64_from_i64_bits(peer_i64));
         let cl = if ctrl_len > 48u64 { 48u64 } else { ctrl_len };
         let cpc = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), ctrl_uptr, cl);
         if cpc < 0i64 {
@@ -677,12 +924,23 @@ pub fn sys_handle_sendmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         // Proof: sizeof::<UabiCmsghdr>() == 16 proved above.
         let cmsg_typ = unsafe { raw_read_field::<UabiCmsghdr>(cb, "cmsg_type") };
         if cmsg_lvl == 1i32 && cmsg_typ == 1i32 && cmsg_len >= 20u64 && cmsg_len <= cl {
+            if !net_socket_is_unix(sid) {
+                sys_wipe_io_scratch(48u32);
+                return 0i64 - EINVAL;
+            }
+            let peer_i64 = net_socket_peer(sid);
+            if peer_i64 < 0i64 || peer_i64 >= 32i64 {
+                sys_wipe_io_scratch(48u32);
+                return 0i64 - ENOTCONN;
+            }
+            let peer_sid = u32_from_u64_trunc(u64_from_i64_bits(peer_i64));
+            pushed_peer = peer_sid;
             let n_fds64 = (cmsg_len - 16u64) >> 2u64;
             var n_fds = u32_from_u64_trunc(n_fds64);
             if n_fds > 4u32 { n_fds = 4u32; }
             var fi = 0u32;
             while fi < n_fds {
-                invariant fi <= n_fds && n_fds <= 4u32
+                invariant fi <= n_fds && n_fds <= 4u32 && pushed_cnt <= fi
                 decreases n_fds - fi
                 let foff = 16u32 + fi * 4u32;
                 prove foff + 4u32 <= 32u32;
@@ -695,14 +953,18 @@ pub fn sys_handle_sendmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
                 let sfd = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + usize_from_u32(foff)) };
                 let packed = fd_obj_scm_export(cur, sfd);
                 if packed == 0u32 {
+                    sys_scm_rollback(peer_sid, pushed_cnt);
                     sys_wipe_io_scratch(48u32);
                     return 0i64 - EBADF;
                 }
                 let prc = net_socket_scm_push(peer_sid, packed);
                 if prc < 0i64 {
+                    fd_obj_scm_release(packed);
+                    sys_scm_rollback(peer_sid, pushed_cnt);
                     sys_wipe_io_scratch(48u32);
                     return prc;
                 }
+                pushed_cnt = pushed_cnt + 1u32;
                 fi = fi + 1u32;
             }
         }
@@ -713,6 +975,7 @@ pub fn sys_handle_sendmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     let cpi = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), iov_uptr, UABI_IOVEC_SIZE);
     if cpi < 0i64 {
         sys_wipe_io_scratch(16u32);
+        sys_scm_rollback(pushed_peer, pushed_cnt);
         return cpi;
     }
     prove sizeof::<UabiIovec>() == 16usize;
@@ -732,12 +995,16 @@ pub fn sys_handle_sendmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     let buf_len = unsafe { raw_read_field::<UabiIovec>(addr_of(SYS_IO_SCRATCH), "iov_len") };
     sys_wipe_io_scratch(16u32);
     if buf_len == 0u64 { return 0i64; }
-    sys_handle_sendto(cur, a0, buf_va, buf_len, 0u64)
+    let sres = sys_handle_sendto(cur, a0, buf_va, buf_len, 0u64);
+    if sres < 0i64 {
+        sys_scm_rollback(pushed_peer, pushed_cnt);
+    }
+    sres
 }
 
 pub fn sys_handle_recvmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     returns(r => r >= -4095i64)
-    returns(r => r <= 256i64)
+    returns(r => r <= 2048i64)
     if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
     if a1 == 0u64 { return 0i64 - EFAULT; }
     let fd = u32_from_u64_trunc(a0);
@@ -783,6 +1050,7 @@ pub fn sys_handle_recvmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     sys_wipe_io_scratch(64u32);
 
     var n_recv = 0i64;
+    var saw_eagain = false;
     if iov_len > 0u64 && iov_uptr != 0u64 {
         let cpi = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), iov_uptr, UABI_IOVEC_SIZE);
         if cpi < 0i64 {
@@ -807,16 +1075,27 @@ pub fn sys_handle_recvmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         sys_wipe_io_scratch(16u32);
         if buf_len > 0u64 {
             let rr = sys_handle_recvfrom(cur, a0, buf_va, buf_len);
-            if rr < 0i64 { return rr; }
-            n_recv = rr;
+            if rr < 0i64 {
+                if rr == 0i64 - EAGAIN && ctrl_uptr != 0u64 && ctrl_len >= 20u64 {
+                    saw_eagain = true;
+                } else {
+                    return rr;
+                }
+            } else {
+                n_recv = rr;
+            }
         }
     }
 
-    // Deliver any queued SCM_RIGHTS passed FDs into receiver's msg_control buffer
+    // Deliver any queued SCM_RIGHTS passed FDs into receiver's msg_control buffer (closing imported FDs on -EFAULT!)
+    var got_fds = 0u32;
     if ctrl_uptr != 0u64 && ctrl_len >= 20u64 {
         let cloexec = (a2 & 0x4000_0000u64) != 0u64; // MSG_CMSG_CLOEXEC
         sys_wipe_io_scratch(48u32);
-        var got_fds = 0u32;
+        var imp0 = 64u32;
+        var imp1 = 64u32;
+        var imp2 = 64u32;
+        var imp3 = 64u32;
         while got_fds < 4u32 {
             invariant got_fds <= 4u32
             decreases 4u32 - got_fds
@@ -825,7 +1104,15 @@ pub fn sys_handle_recvmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
             let packed = net_socket_scm_pop(sid);
             if packed == 0u32 { break; }
             let new_fd = fd_obj_scm_import(cur, packed, cloexec);
-            if new_fd < 0i64 || new_fd >= 64i64 { break; }
+            if new_fd < 0i64 || new_fd >= 64i64 {
+                fd_obj_scm_release(packed);
+                break;
+            }
+            let nfd_u32 = u32_from_u64_trunc(u64_from_i64_bits(new_fd));
+            if got_fds == 0u32 { imp0 = nfd_u32; }
+            else if got_fds == 1u32 { imp1 = nfd_u32; }
+            else if got_fds == 2u32 { imp2 = nfd_u32; }
+            else { imp3 = nfd_u32; }
             let foff = 16u32 + got_fds * 4u32;
             prove foff + 4u32 <= 32u32;
             // SAFETY:
@@ -834,10 +1121,11 @@ pub fn sys_handle_recvmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
             // Aliasing: Single-CPU syscall SCM_RIGHTS control buffer build.
             // Context: Syscall thread context (recvmsg).
             // Proof: foff + 4 <= 32 proved above.
-            unsafe { raw_write::<U32>(addr_of_mut(SYS_IO_SCRATCH) + usize_from_u32(foff), u32_from_u64_trunc(u64_from_i64_bits(new_fd))); }
+            unsafe { raw_write::<U32>(addr_of_mut(SYS_IO_SCRATCH) + usize_from_u32(foff), nfd_u32); }
             got_fds = got_fds + 1u32;
         }
         var out_clen = 0u64;
+        var cp_err = 0i64;
         if got_fds > 0u32 {
             let cmsg_len = u64_from_u32(16u32 + got_fds * 4u32);
             let padded_len = (cmsg_len + 7u64) & (U64_MAX_VAL ^ 7u64);
@@ -854,26 +1142,39 @@ pub fn sys_handle_recvmsg(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
                 raw_write::<I32>(addr_of_mut(SYS_IO_SCRATCH) + 8usize, 1i32);  // SOL_SOCKET
                 raw_write::<I32>(addr_of_mut(SYS_IO_SCRATCH) + 12usize, 1i32); // SCM_RIGHTS
             }
-            let _ = uaccess_copy_to_user(ctrl_uptr, addr_of(SYS_IO_SCRATCH), out_clen);
+            cp_err = uaccess_copy_to_user(ctrl_uptr, addr_of(SYS_IO_SCRATCH), out_clen);
         }
         sys_wipe_io_scratch(48u32);
-        // Update msghdr.msg_controllen (offset 40 inside 56-byte UabiMsghdr)
-        prove offsetof::<UabiMsghdr>("msg_controllen") == 40usize;
-        // SAFETY:
-        // Validity/Bounds: SYS_SIG_SCRATCH holds 8-byte msg_controllen for copy-to-user.
-        // Alignment: 8-byte aligned #align(8) U64.
-        // Aliasing: Syscall scratch buffer.
-        // Context: Syscall thread context (recvmsg).
-        // Proof: offsetof msg_controllen == 40 proved above.
-        unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), out_clen); }
-        let _ = uaccess_copy_to_user(a1 + 40u64, addr_of(SYS_SIG_SCRATCH), 8u64);
-        // SAFETY:
-        // Validity/Bounds: Wipe SYS_SIG_SCRATCH.
-        // Alignment: 8-byte aligned U64.
-        // Aliasing: Syscall scratch wipe.
-        // Context: Syscall thread context.
-        // Proof: Constant live static address.
-        unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), 0u64); }
+        if cp_err == 0i64 && (!saw_eagain || got_fds > 0u32) {
+            // Update msghdr.msg_controllen (offset 40 inside 56-byte UabiMsghdr)
+            prove offsetof::<UabiMsghdr>("msg_controllen") == 40usize;
+            // SAFETY:
+            // Validity/Bounds: SYS_SIG_SCRATCH holds 8-byte msg_controllen for copy-to-user.
+            // Alignment: 8-byte aligned #align(8) U64.
+            // Aliasing: Syscall scratch buffer.
+            // Context: Syscall thread context (recvmsg).
+            // Proof: offsetof msg_controllen == 40 proved above.
+            unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), out_clen); }
+            cp_err = uaccess_copy_to_user(a1 + 40u64, addr_of(SYS_SIG_SCRATCH), 8u64);
+            // SAFETY:
+            // Validity/Bounds: Wipe SYS_SIG_SCRATCH.
+            // Alignment: 8-byte aligned U64.
+            // Aliasing: Syscall scratch wipe.
+            // Context: Syscall thread context.
+            // Proof: Constant live static address.
+            unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), 0u64); }
+        }
+        if cp_err < 0i64 {
+            if imp0 < 64u32 { let _ = sys_handle_close(cur, u64_from_u32(imp0)); }
+            if imp1 < 64u32 { let _ = sys_handle_close(cur, u64_from_u32(imp1)); }
+            if imp2 < 64u32 { let _ = sys_handle_close(cur, u64_from_u32(imp2)); }
+            if imp3 < 64u32 { let _ = sys_handle_close(cur, u64_from_u32(imp3)); }
+            if cp_err < -4095i64 { return 0i64 - EFAULT; }
+            return cp_err;
+        }
+    }
+    if saw_eagain && got_fds == 0u32 {
+        return 0i64 - EAGAIN;
     }
     n_recv
 }

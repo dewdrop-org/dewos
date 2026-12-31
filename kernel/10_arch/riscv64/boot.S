@@ -149,9 +149,10 @@ _rv64_trap_entry:
     ld t0, 144(sp)
     csrw sepc, t0
     ld t0, 152(sp)
-    csrw sstatus, t0
     andi t1, t0, (1 << 8)           /* sstatus.SPP: 0 = returning to U-mode */
-    bnez t1, .Lrv_ret_smode
+    bnez t1, .Lrv_ret_smode_sstatus
+    li t2, (3 << 13); and t2, t0, t2; bnez t2, 1f; li t2, (1 << 13); or t0, t0, t2
+1:  csrw sstatus, t0
 
     /* Re-arm sscratch with kernel trap stack top and restore user tp/s0..s11/GPRs/sp */
     addi t2, sp, 272
@@ -188,6 +189,8 @@ _rv64_trap_entry:
     ld sp,  128(sp)
     sret
 
+.Lrv_ret_smode_sstatus:
+    csrw sstatus, t0
 .Lrv_ret_smode:
     ld s11, 256(sp)
     ld s10, 248(sp)
@@ -228,8 +231,9 @@ arch_rv64_enter_userspace:
     la t0, __rv64_trap_stack_top
     csrw sscratch, t0
     csrw sepc, a0
-    li t1, ((1 << 8) | (1 << 5))    /* clear SPP (U-mode) and SPIE (IRQs masked) */
+    li t1, ((1 << 8) | (1 << 5) | (3 << 13)) /* clear SPP (U-mode), SPIE (IRQs masked), FS */
     csrc sstatus, t1
+    li t1, (1 << 13); csrs sstatus, t1       /* set FS = Initial (01) for U-mode FP */
     mv sp, a1
     fence.i
     /* Scrub ALL 30 non-SP GPRs before U-mode entry to prevent kernel register leaks */
@@ -307,6 +311,28 @@ _rv64_ap_entry:
     mv a0, a1
     call k_rv64_ap_main
     j _rv64_halt
+
+.globl arch_rv64_fpu_save
+arch_rv64_fpu_save:
+    csrr t2, sstatus; li t0, (1 << 13); csrs sstatus, t0
+    fsd f0, 0(a0); fsd f1, 8(a0); fsd f2, 16(a0); fsd f3, 24(a0); fsd f4, 32(a0); fsd f5, 40(a0); fsd f6, 48(a0); fsd f7, 56(a0)
+    fsd f8, 64(a0); fsd f9, 72(a0); fsd f10, 80(a0); fsd f11, 88(a0); fsd f12, 96(a0); fsd f13, 104(a0); fsd f14, 112(a0); fsd f15, 120(a0)
+    fsd f16, 128(a0); fsd f17, 136(a0); fsd f18, 144(a0); fsd f19, 152(a0); fsd f20, 160(a0); fsd f21, 168(a0); fsd f22, 176(a0); fsd f23, 184(a0)
+    fsd f24, 192(a0); fsd f25, 200(a0); fsd f26, 208(a0); fsd f27, 216(a0); fsd f28, 224(a0); fsd f29, 232(a0); fsd f30, 240(a0); fsd f31, 248(a0)
+    frcsr t1; sw t1, 256(a0); csrw sstatus, t2; ret
+
+.globl arch_rv64_fpu_restore
+arch_rv64_fpu_restore:
+    csrr t2, sstatus; li t0, (1 << 13); csrs sstatus, t0
+    fld f0, 0(a0); fld f1, 8(a0); fld f2, 16(a0); fld f3, 24(a0); fld f4, 32(a0); fld f5, 40(a0); fld f6, 48(a0); fld f7, 56(a0)
+    fld f8, 64(a0); fld f9, 72(a0); fld f10, 80(a0); fld f11, 88(a0); fld f12, 96(a0); fld f13, 104(a0); fld f14, 112(a0); fld f15, 120(a0)
+    fld f16, 128(a0); fld f17, 136(a0); fld f18, 144(a0); fld f19, 152(a0); fld f20, 160(a0); fld f21, 168(a0); fld f22, 176(a0); fld f23, 184(a0)
+    fld f24, 192(a0); fld f25, 200(a0); fld f26, 208(a0); fld f27, 216(a0); fld f28, 224(a0); fld f29, 232(a0); fld f30, 240(a0); fld f31, 248(a0)
+    lw t1, 256(a0); fscsr t1; csrw sstatus, t2; ret
+
+.globl arch_rv64_mmio_fence_hw
+arch_rv64_mmio_fence_hw:
+    fence iorw, iorw; ret
 
 .section .bss, "aw", @nobits
 .balign 16

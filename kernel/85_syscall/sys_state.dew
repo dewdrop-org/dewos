@@ -39,7 +39,7 @@ pub const SYS_EXEC_STREAM_MAX_PHDRS: U32 = 16u32
 
 pub const SYS_EXEC_STREAM_PHDR_BYTES: U32 = 896u32
 
-pub const SYS_EXEC_STREAM_MAX_SEG: U64 = 16777216u64 // 16 MiB
+pub const SYS_EXEC_STREAM_MAX_SEG: U64 = 33554432u64 // 32 MiB
 
 pub const SYS_LSEEK_MAX_OFF: I64 = 67108864i64 // 64 MiB
 
@@ -71,6 +71,22 @@ static mut SYS_SIG_SCRATCH: U64 = zeroed
 
 #align(8)
 static mut SYS_SOCKADDR_SCRATCH: [U8; 16] = zeroed
+
+// Per-mapping tracker for all MAP_SHARED memfd mappings keyed by vm_group + memfd generation
+// (enforces F_SEAL_WRITE -EBUSY accurately across partial munmap, MAP_FIXED, mprotect, fork, CLONE_VM, and slot reuse).
+local const SYS_MFD_MAP_SLOTS: U32 = 32u32
+#align(64)
+static mut SYS_MFD_MAP_VG: [U32; 32] = zeroed
+#align(64)
+static mut SYS_MFD_MAP_MID: [U32; 32] = zeroed
+#align(64)
+static mut SYS_MFD_MAP_WR: [U32; 32] = zeroed
+#align(64)
+static mut SYS_MFD_MAP_GEN: [U64; 32] = zeroed
+#align(64)
+static mut SYS_MFD_MAP_VA: [U64; 32] = zeroed
+#align(64)
+static mut SYS_MFD_MAP_END: [U64; 32] = zeroed
 
 #align(8)
 static mut SYS_BRK_STATE: [U64; 3] = zeroed // [base, cur, limit]
@@ -117,34 +133,226 @@ static mut SYS_SOCK_OPTS: [U32; 32] = zeroed // bit 0 = SO_REUSEADDR, bit 1 = TC
 #align(8)
 static mut SYS_SOCK_PORTS: [U32; 32] = zeroed // low 16 = bound local sin_port (net), high 16 = peer sin_port (net)
 
+// Per-task signal handlers & restorers (16 tasks * 64 signals = 1024 entries each = 8 KiB).
 #align(8)
-static mut SYS_SIG_HANDLERS: [U64; 64] = zeroed
+static mut SYS_SIG_HANDLERS: [U64; 1024] = zeroed
 #align(8)
-static mut SYS_SIG_RESTORERS: [U64; 64] = zeroed
+static mut SYS_SIG_RESTORERS: [U64; 1024] = zeroed
+// Per-task saved pre-signal syscall register frame (16 tasks * 16 words = 2 KiB), return value, in-handler flag, & 1024B FPU state (16 KiB).
 #align(8)
-static mut SYS_SIG_SAVED_FRAME: [U64; 40] = zeroed
-static mut SYS_SIG_SAVED_RET: I64 = zeroed
+static mut SYS_SIG_SAVED_FRAME: [U64; 256] = zeroed
+#align(8)
+static mut SYS_SIG_SAVED_RET: [I64; 16] = zeroed
 #align(16)
 static mut SYS_SIG_IN_HANDLER: [U32; 16] = zeroed
+#align(64)
+static mut SYS_SIG_SAVED_FPU: [U8; 16384] = zeroed
+
+pub fn sys_sig_wipe_fpu_slot(slot: U32) -> Unit {
+    if slot >= 16u32 { return; }
+    let base = slot * 1024u32;
+    var i = 0u32;
+    while i < 1024u32 {
+        invariant i <= 1024u32 && base <= 15360u32
+        decreases 1024u32 - i
+        let off = base + i;
+        prove off < 16384u32;
+        // SAFETY:
+        // Validity/Bounds: slot < 16 => base <= 15360, off = base + i < 16384 == SYS_SIG_SAVED_FPU.len.
+        // Alignment: 1-byte U8 store in #align(64) static array.
+        // Aliasing: Single-CPU per-task signal FPU buffer scrub.
+        // Context: Thread context (execve / exit / kill / rt_sigreturn cleanup).
+        // Proof: off < 16384 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(SYS_SIG_SAVED_FPU) + usize_from_u32(off), 0u8); }
+        i = i + 1u32;
+    }
+}
+
+pub fn sys_sig_save_fpu_slot(slot: U32) -> Unit {
+    if slot >= 16u32 { return; }
+    let off = slot * 1024u32;
+    prove off <= 15360u32;
+    let dst = addr_of_mut(SYS_SIG_SAVED_FPU) + usize_from_u32(off);
+    if dst != 0usize {
+        prove dst != 0usize;
+        arch_fpu_save(dst);
+    }
+}
+
+pub fn sys_sig_restore_fpu_slot(slot: U32) -> Unit {
+    if slot >= 16u32 { return; }
+    let off = slot * 1024u32;
+    prove off <= 15360u32;
+    let src = addr_of(SYS_SIG_SAVED_FPU) + usize_from_u32(off);
+    if src != 0usize {
+        prove src != 0usize;
+        arch_fpu_restore(src);
+    }
+    sys_sig_wipe_fpu_slot(slot);
+}
+
+// Clear all saved signal handler state (in_handler, frame, saved_ret, saved_fpu, handlers, restorers) for `slot` on execve/exit/kill/seccomp.
+pub fn sys_sig_clear_slot(slot: U32) -> Unit {
+    if slot >= 16u32 { return; }
+    let hbase = slot * 64u32;
+    var hi = 0u32;
+    while hi < 64u32 {
+        invariant hi <= 64u32 && hbase <= 960u32
+        decreases 64u32 - hi
+        let hidx = hbase + hi;
+        prove hidx < 1024u32;
+        // SAFETY:
+        // Validity/Bounds: hidx < 1024 == SYS_SIG_HANDLERS.len == SYS_SIG_RESTORERS.len.
+        // Alignment: 8-byte aligned U64s in #align(8) arrays.
+        // Aliasing: Exclusive syscall thread context.
+        // Context: Per-task signal disposition reset on execve/exit/kill/seccomp.
+        // Proof: hidx < 1024 proved above.
+        unsafe {
+            raw_write::<U64>(addr_of_mut(SYS_SIG_HANDLERS) + usize_from_u32(hidx * 8u32), 0u64);
+            raw_write::<U64>(addr_of_mut(SYS_SIG_RESTORERS) + usize_from_u32(hidx * 8u32), 0u64);
+        }
+        hi = hi + 1u32;
+    }
+    let fbase = slot * 16u32;
+    var wi = 0u32;
+    while wi < 16u32 {
+        invariant wi <= 16u32 && fbase <= 240u32
+        decreases 16u32 - wi
+        let widx = fbase + wi;
+        prove widx < 256u32;
+        // SAFETY:
+        // Validity/Bounds: widx < 256 == SYS_SIG_SAVED_FRAME.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Exclusive syscall thread context.
+        // Context: Per-task signal frame scrub.
+        // Proof: widx < 256 proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SAVED_FRAME) + usize_from_u32(widx * 8u32), 0u64); }
+        wi = wi + 1u32;
+    }
+    prove slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == SYS_SIG_IN_HANDLER.len == SYS_SIG_SAVED_RET.len.
+    // Alignment: 4-byte aligned U32 and 8-byte aligned I64.
+    // Aliasing: Exclusive syscall thread context.
+    // Context: Per-task signal state clear.
+    // Proof: slot < 16 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(SYS_SIG_IN_HANDLER) + usize_from_u32(slot * 4u32), 0u32);
+        raw_write::<I64>(addr_of_mut(SYS_SIG_SAVED_RET) + usize_from_u32(slot * 8u32), 0i64);
+    }
+    sys_sig_wipe_fpu_slot(slot);
+}
+
+// Inherit per-task signal dispositions (and active in-handler saved state on fork) from `parent` to `child`.
+pub fn sys_sig_fork_clone(parent: U32, child: U32, copy_active: Bool) -> Unit {
+    if parent >= 16u32 || child >= 16u32 || parent == child { return; }
+    let pbase = parent * 64u32;
+    let cbase = child * 64u32;
+    var hi = 0u32;
+    while hi < 64u32 {
+        invariant hi <= 64u32 && pbase <= 960u32 && cbase <= 960u32
+        decreases 64u32 - hi
+        let pidx = pbase + hi;
+        let cidx = cbase + hi;
+        prove pidx < 1024u32 && cidx < 1024u32;
+        // SAFETY:
+        // Validity/Bounds: pidx < 1024 && cidx < 1024 == SYS_SIG_{HANDLERS,RESTORERS}.len.
+        // Alignment: 8-byte aligned U64s in #align(8) arrays.
+        // Aliasing: Exclusive fork/clone parent-to-child copy.
+        // Context: Syscall thread context (fork/clone).
+        // Proof: pidx < 1024 && cidx < 1024 proved above.
+        unsafe {
+            let h = raw_read::<U64>(addr_of(SYS_SIG_HANDLERS) + usize_from_u32(pidx * 8u32));
+            let r = raw_read::<U64>(addr_of(SYS_SIG_RESTORERS) + usize_from_u32(pidx * 8u32));
+            raw_write::<U64>(addr_of_mut(SYS_SIG_HANDLERS) + usize_from_u32(cidx * 8u32), h);
+            raw_write::<U64>(addr_of_mut(SYS_SIG_RESTORERS) + usize_from_u32(cidx * 8u32), r);
+        }
+        hi = hi + 1u32;
+    }
+    prove parent < 16u32 && child < 16u32;
+    // SAFETY:
+    // Validity/Bounds: parent < 16 && child < 16 == SYS_SIG_IN_HANDLER.len == SYS_SIG_SAVED_RET.len.
+    // Alignment: 4-byte aligned U32 and 8-byte aligned I64.
+    // Aliasing: Exclusive fork/clone copy.
+    // Context: Syscall thread context (fork inside signal handler).
+    // Proof: parent < 16 && child < 16 proved above.
+    let pin = unsafe { raw_read::<U32>(addr_of(SYS_SIG_IN_HANDLER) + usize_from_u32(parent * 4u32)) };
+    if copy_active && pin != 0u32 {
+        let pfbase = parent * 16u32;
+        let cfbase = child * 16u32;
+        var wi = 0u32;
+        while wi < 16u32 {
+            invariant wi <= 16u32 && pfbase <= 240u32 && cfbase <= 240u32
+            decreases 16u32 - wi
+            let pw = pfbase + wi;
+            let cw = cfbase + wi;
+            prove pw < 256u32 && cw < 256u32;
+            // SAFETY:
+            // Validity/Bounds: pw < 256 && cw < 256 == SYS_SIG_SAVED_FRAME.len.
+            // Alignment: 8-byte aligned U64s.
+            // Aliasing: Exclusive fork copy.
+            // Context: Fork inside signal handler.
+            // Proof: pw < 256 && cw < 256 proved above.
+            unsafe {
+                let w = raw_read::<U64>(addr_of(SYS_SIG_SAVED_FRAME) + usize_from_u32(pw * 8u32));
+                raw_write::<U64>(addr_of_mut(SYS_SIG_SAVED_FRAME) + usize_from_u32(cw * 8u32), w);
+            }
+            wi = wi + 1u32;
+        }
+        let pb = parent * 1024u32;
+        let cb = child * 1024u32;
+        var fi = 0u32;
+        while fi < 1024u32 {
+            invariant fi <= 1024u32 && pb <= 15360u32 && cb <= 15360u32
+            decreases 1024u32 - fi
+            let po = pb + fi;
+            let co = cb + fi;
+            prove po < 16384u32 && co < 16384u32;
+            // SAFETY:
+            // Validity/Bounds: po < 16384 && co < 16384 == SYS_SIG_SAVED_FPU.len.
+            // Alignment: 1-byte U8 copy.
+            // Aliasing: Exclusive fork copy.
+            // Context: Fork inside signal handler.
+            // Proof: po < 16384 && co < 16384 proved above.
+            unsafe {
+                let b = raw_read::<U8>(addr_of(SYS_SIG_SAVED_FPU) + usize_from_u32(po));
+                raw_write::<U8>(addr_of_mut(SYS_SIG_SAVED_FPU) + usize_from_u32(co), b);
+            }
+            fi = fi + 1u32;
+        }
+        // SAFETY:
+        // Validity/Bounds: parent < 16 && child < 16 == SYS_SIG_{IN_HANDLER,SAVED_RET}.len.
+        // Alignment: 4-byte aligned U32 and 8-byte aligned I64.
+        // Aliasing: Exclusive fork copy.
+        // Context: Fork inside signal handler.
+        // Proof: parent < 16 && child < 16 proved above.
+        unsafe {
+            let sr = raw_read::<I64>(addr_of(SYS_SIG_SAVED_RET) + usize_from_u32(parent * 8u32));
+            raw_write::<I64>(addr_of_mut(SYS_SIG_SAVED_RET) + usize_from_u32(child * 8u32), sr);
+            raw_write::<U32>(addr_of_mut(SYS_SIG_IN_HANDLER) + usize_from_u32(child * 4u32), 1u32);
+        }
+    }
+}
 
 pub fn sys_deliver_user_signal(cur: U32, sig: U32, saved_ret: I64) -> Bool {
     if cur >= 16u32 || sig < 1u32 || sig > SIG_MAX { return false; }
     let idx = sig - 1u32;
-    prove idx < 64u32 && cur < 16u32;
+    let hidx = cur * 64u32 + idx;
+    prove hidx < 1024u32 && cur < 16u32;
     // SAFETY:
-    // Validity/Bounds: idx < 64 == SYS_SIG_HANDLERS.len == SYS_SIG_RESTORERS.len; cur < 16 == SYS_SIG_IN_HANDLER.len.
+    // Validity/Bounds: hidx < 1024 == SYS_SIG_HANDLERS.len == SYS_SIG_RESTORERS.len; cur < 16 == SYS_SIG_IN_HANDLER.len.
     // Alignment: 8-byte aligned U64 arrays and 4-byte aligned U32 array.
     // Aliasing: Single-CPU syscall signal delivery.
     // Context: Syscall thread context.
-    // Proof: idx < 64 and cur < 16 proved above.
-    let h = unsafe { raw_read::<U64>(addr_of(SYS_SIG_HANDLERS) + usize_from_u32(idx * 8u32)) };
+    // Proof: hidx < 1024 and cur < 16 proved above.
+    let h = unsafe { raw_read::<U64>(addr_of(SYS_SIG_HANDLERS) + usize_from_u32(hidx * 8u32)) };
     // SAFETY:
-    // Validity/Bounds: idx < 64 == SYS_SIG_RESTORERS.len.
+    // Validity/Bounds: hidx < 1024 == SYS_SIG_RESTORERS.len.
     // Alignment: 8-byte aligned U64.
     // Aliasing: Single-CPU syscall signal delivery.
     // Context: Syscall thread context.
-    // Proof: idx < 64 proved above.
-    let rest = unsafe { raw_read::<U64>(addr_of(SYS_SIG_RESTORERS) + usize_from_u32(idx * 8u32)) };
+    // Proof: hidx < 1024 proved above.
+    let rest = unsafe { raw_read::<U64>(addr_of(SYS_SIG_RESTORERS) + usize_from_u32(hidx * 8u32)) };
     // SAFETY:
     // Validity/Bounds: cur < 16 == SYS_SIG_IN_HANDLER.len.
     // Alignment: 4-byte aligned U32.
@@ -160,23 +368,7 @@ pub fn sys_deliver_user_signal(cur: U32, sig: U32, saved_ret: I64) -> Bool {
     if fptr == 0usize || (u64_from_usize(fptr) & 7u64) != 0u64 || arch_id_tag() != EM_X86_64 || fwords != 16u32 {
         return false;
     }
-    var wi = 0u32;
-    while wi < 16u32 {
-        invariant wi <= 16u32
-        decreases 16u32 - wi
-        prove wi < 40u32;
-        // SAFETY:
-        // Validity/Bounds: wi < 16 == fwords == live x86_64 syscall frame words; wi < 40 == SYS_SIG_SAVED_FRAME.len.
-        // Alignment: 8-byte aligned U64.
-        // Aliasing: Exclusive syscall thread context.
-        // Context: Signal frame save.
-        // Proof: wi < 16 < 40 proved above.
-        unsafe {
-            let w = raw_read::<U64>(fptr + usize_from_u32(wi * 8u32));
-            raw_write::<U64>(addr_of_mut(SYS_SIG_SAVED_FRAME) + usize_from_u32(wi * 8u32), w);
-        }
-        wi = wi + 1u32;
-    }
+    // Validate user stack & write sa_restorer BEFORE mutating any saved signal frame/FPU state!
     // SAFETY:
     // Validity/Bounds: fptr + 120 (word 15 = saved_user_rsp) inside 128-byte x86_64 syscall frame.
     // Alignment: 8-byte aligned.
@@ -203,15 +395,36 @@ pub fn sys_deliver_user_signal(cur: U32, sig: U32, saved_ret: I64) -> Bool {
     // Proof: Constant live static address.
     unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), 0u64); }
     if cp_r != 0i64 { return false; }
+
+    let fbase = cur * 16u32;
+    var wi = 0u32;
+    while wi < 16u32 {
+        invariant wi <= 16u32 && fbase <= 240u32
+        decreases 16u32 - wi
+        let widx = fbase + wi;
+        prove widx < 256u32;
+        // SAFETY:
+        // Validity/Bounds: wi < 16 == fwords == live x86_64 syscall frame words; widx < 256 == SYS_SIG_SAVED_FRAME.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Exclusive syscall thread context.
+        // Context: Per-task signal frame save.
+        // Proof: widx < 256 proved above.
+        unsafe {
+            let w = raw_read::<U64>(fptr + usize_from_u32(wi * 8u32));
+            raw_write::<U64>(addr_of_mut(SYS_SIG_SAVED_FRAME) + usize_from_u32(widx * 8u32), w);
+        }
+        wi = wi + 1u32;
+    }
+    sys_sig_save_fpu_slot(cur);
     prove cur < 16u32;
     // SAFETY:
-    // Validity/Bounds: Patch live x86_64 syscall frame words 6 (RDI=sig), 14 (RIP=handler), 15 (RSP=sig_sp) and SYS_SIG_IN_HANDLER[cur].
-    // Alignment: 8-byte aligned frame and 4-byte aligned U32 array.
+    // Validity/Bounds: Patch live x86_64 syscall frame words 6 (RDI=sig), 14 (RIP=handler), 15 (RSP=sig_sp) and per-task SYS_SIG_{SAVED_RET,IN_HANDLER}[cur].
+    // Alignment: 8-byte aligned frame and 4/8-byte aligned per-task arrays.
     // Aliasing: Exclusive syscall thread context.
     // Context: Signal frame trampoline activation.
     // Proof: cur < 16 and fptr 8-byte aligned proved above.
     unsafe {
-        raw_write::<I64>(addr_of_mut(SYS_SIG_SAVED_RET), saved_ret);
+        raw_write::<I64>(addr_of_mut(SYS_SIG_SAVED_RET) + usize_from_u32(cur * 8u32), saved_ret);
         raw_write::<U32>(addr_of_mut(SYS_SIG_IN_HANDLER) + usize_from_u32(cur * 4u32), 1u32);
         raw_write::<U64>(fptr + 48usize, u64_from_u32(sig));
         raw_write::<U64>(fptr + 112usize, h);
@@ -470,6 +683,7 @@ pub fn sys_scrub_scratch() -> Unit {
     sys_wipe_exec_stream_scratch();
     let wiped_path = sys_wipe_path_scratch();
     sys_wipe_sockaddr_scratch();
+    sys_mfd_wr_map_reset_all();
     var ei = 0u32;
     while ei < 1024u32 {
         invariant ei <= 1024u32
@@ -561,17 +775,10 @@ pub fn sys_scrub_scratch() -> Unit {
         raw_write::<U32>(addr_of_mut(SYS_TASK_CWD_LEN), 1u32);
     }
     var si = 0u32;
-    while si < 64u32 {
-        invariant si <= 64u32
-        decreases 64u32 - si
-        prove si < 64u32;
-        // SAFETY:
-        // Validity/Bounds: si < 64 == SYS_SIG_HANDLERS.len; byte offset si * 8 < 512.
-        // Alignment: 8-byte aligned U64 in #align(8) static array.
-        // Aliasing: Post-selftest boot scrub.
-        // Context: Thread context.
-        // Proof: Loop invariant si < 64 proved above.
-        unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_HANDLERS) + usize_from_u32(si * 8u32), 0u64); }
+    while si < 16u32 {
+        invariant si <= 16u32
+        decreases 16u32 - si
+        sys_sig_clear_slot(si);
         si = si + 1u32;
     }
     var pci = 0u32;
@@ -829,26 +1036,488 @@ local fn sys_brk_load_slot(slot: U32) -> Unit {
 pub fn sys_switch_to_task(from_slot: U32, to_slot: U32, save_from: Bool, from_ret: I64) -> I64 {
     requires from_slot < 16u32 && to_slot < 16u32
     returns(r => r >= -4095i64)
+    if from_slot == to_slot {
+        if from_ret < -4095i64 { return 0i64 - EINVAL; }
+        return from_ret;
+    }
+    // Pre-validate target frame availability BEFORE mutating CR3, freeing from_vg, or clobbering FPU/TLS/brk/cwd.
+    if !task_ctx_has(to_slot) { return 0i64 - EINVAL; }
+    let fptr = arch_syscall_frame_ptr();
+    let fptr_mis = fptr & 7usize;
+    let nwords = arch_syscall_frame_words();
+    if fptr == 0usize || fptr_mis != 0usize || nwords == 0u32 || nwords > 40u32 {
+        return 0i64 - EINVAL;
+    }
+    let frame_bytes = u64_from_u32(nwords * 8u32);
+    if u64_from_usize(fptr) > U64_MAX_VAL - frame_bytes { return 0i64 - EINVAL; }
+
     let from_vg = task_ctx_vm_group(from_slot);
     let to_vg = task_ctx_vm_group(to_slot);
     if save_from {
         sys_brk_save_slot(from_slot);
         sys_proc_save_cwd(from_slot);
         task_ctx_tls_set(from_slot, arch_get_user_tls_base());
+        task_fpu_save_slot(from_slot);
         let _ = task_ctx_save_frame(from_slot, from_ret);
     }
     if from_vg != to_vg {
         let _ = vmm_proc_switch(from_vg, to_vg);
     }
-    if !save_from && from_slot != to_slot && !task_vm_group_has_other_live(from_vg, from_slot) {
+    if !save_from && !task_vm_group_has_other_live(from_vg, from_slot) {
         vmm_proc_free(from_vg);
     }
     sys_brk_load_slot(to_slot);
     sys_proc_load_cwd(to_slot);
     let to_tls = task_ctx_tls_get(to_slot);
     let _ = arch_set_user_tls_base(to_tls);
+    task_fpu_restore_slot(to_slot);
     let _ = task_set_current_slot(to_slot);
     task_ctx_load_frame(to_slot)
+}
+
+pub fn sys_mfd_wr_map_reset_all() -> Unit {
+    let irq = arch_irq_save();
+    var i = 0u32;
+    while i < SYS_MFD_MAP_SLOTS {
+        invariant i <= SYS_MFD_MAP_SLOTS
+        decreases SYS_MFD_MAP_SLOTS - i
+        prove i < 32u32;
+        // SAFETY:
+        // Validity/Bounds: i < 32 == len of SYS_MFD_MAP_{VG,MID,WR,GEN,VA,END}.
+        // Alignment: 4-byte U32 and 8-byte U64 in #align(64) static arrays.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+        // Context: IRQ-off boot/scrub reset.
+        // Proof: i < 32u32 proved above.
+        unsafe {
+            raw_write::<U32>(addr_of_mut(SYS_MFD_MAP_VG) + usize_from_u32(i * 4u32), 0u32);
+            raw_write::<U32>(addr_of_mut(SYS_MFD_MAP_MID) + usize_from_u32(i * 4u32), 0u32);
+            raw_write::<U32>(addr_of_mut(SYS_MFD_MAP_WR) + usize_from_u32(i * 4u32), 0u32);
+            raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_GEN) + usize_from_u32(i * 8u32), 0u64);
+            raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_VA) + usize_from_u32(i * 8u32), 0u64);
+            raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_END) + usize_from_u32(i * 8u32), 0u64);
+        }
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq);
+}
+
+pub fn sys_mfd_wr_map_track(vg: U32, va: U64, end_va: U64, mid: U32, gen: U64, is_wr: U32) -> Bool {
+    returns(ok => !ok || va < end_va)
+    if va >= end_va || mid >= ANON_MEMFD_MAX || gen == 0u64 { return false; }
+    let irq = arch_irq_save();
+    var i = 0u32;
+    while i < SYS_MFD_MAP_SLOTS {
+        invariant i <= SYS_MFD_MAP_SLOTS
+        decreases SYS_MFD_MAP_SLOTS - i
+        prove i < 32u32;
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_END.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+        // Context: IRQ-off shared memfd mapping registration.
+        // Proof: i < 32u32 proved above.
+        let e = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_END) + usize_from_u32(i * 8u32)) };
+        if e == 0u64 {
+            // SAFETY:
+            // Validity/Bounds: i < 32 == len of SYS_MFD_MAP_{VG,MID,WR,GEN,VA,END}.
+            // Alignment: 4-byte U32 and 8-byte U64 in #align(64) arrays.
+            // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_MM_PTL).
+            // Context: IRQ-off shared memfd mapping registration.
+            // Proof: i < 32u32 proved above.
+            unsafe {
+                raw_write::<U32>(addr_of_mut(SYS_MFD_MAP_VG) + usize_from_u32(i * 4u32), vg);
+                raw_write::<U32>(addr_of_mut(SYS_MFD_MAP_MID) + usize_from_u32(i * 4u32), mid);
+                raw_write::<U32>(addr_of_mut(SYS_MFD_MAP_WR) + usize_from_u32(i * 4u32), is_wr);
+                raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_GEN) + usize_from_u32(i * 8u32), gen);
+                raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_VA) + usize_from_u32(i * 8u32), va);
+                raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_END) + usize_from_u32(i * 8u32), end_va);
+            }
+            arch_irq_restore(irq);
+            return true;
+        }
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq);
+    false
+}
+
+// Interval-accurate untrack for `[va, end_va)` in `vg`:
+// handles full removal (decrements WR_MAPS with gen check), prefix trim, suffix trim, and interior split!
+pub fn sys_mfd_wr_map_untrack_range(vg: U32, va: U64, end_va: U64) -> Unit {
+    if va >= end_va { return; }
+    var i = 0u32;
+    while i < SYS_MFD_MAP_SLOTS {
+        invariant i <= SYS_MFD_MAP_SLOTS
+        decreases SYS_MFD_MAP_SLOTS - i
+        let irq = arch_irq_save();
+        prove i < 32u32;
+        // SAFETY:
+        // Validity/Bounds: i < 32 == len of SYS_MFD_MAP_{VG,MID,WR,GEN,VA,END}.
+        // Alignment: 4-byte U32 and 8-byte U64 in #align(64) arrays.
+        // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+        // Context: IRQ-off shared memfd mapping lookup.
+        // Proof: i < 32u32 proved above.
+        let t = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_VG) + usize_from_u32(i * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_MID.len.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off shared memfd mapping lookup.
+        // Proof: i < 32u32 proved above.
+        let mid = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_MID) + usize_from_u32(i * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_WR.len.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off shared memfd mapping lookup.
+        // Proof: i < 32u32 proved above.
+        let wr = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_WR) + usize_from_u32(i * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_GEN.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off shared memfd mapping lookup.
+        // Proof: i < 32u32 proved above.
+        let gen = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_GEN) + usize_from_u32(i * 8u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_VA.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off shared memfd mapping lookup.
+        // Proof: i < 32u32 proved above.
+        let s = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_VA) + usize_from_u32(i * 8u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_END.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off shared memfd mapping lookup.
+        // Proof: i < 32u32 proved above.
+        let e = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_END) + usize_from_u32(i * 8u32)) };
+        var dec_mid = ANON_MEMFD_MAX;
+        var dec_gen = 0u64;
+        var split_need = false;
+        if e != 0u64 && t == vg && s < end_va && va < e {
+            if va <= s && end_va >= e {
+                // Full / superset unmap: remove slot and decrement writable refcount
+                // SAFETY:
+                // Validity/Bounds: i < 32 == len of SYS_MFD_MAP_{VG,MID,WR,GEN,VA,END}.
+                // Alignment: 4-byte U32 and 8-byte U64.
+                // Aliasing: Exclusive arch_irq_save().
+                // Context: IRQ-off shared memfd mapping removal.
+                // Proof: i < 32u32 proved above.
+                unsafe {
+                    raw_write::<U32>(addr_of_mut(SYS_MFD_MAP_VG) + usize_from_u32(i * 4u32), 0u32);
+                    raw_write::<U32>(addr_of_mut(SYS_MFD_MAP_MID) + usize_from_u32(i * 4u32), 0u32);
+                    raw_write::<U32>(addr_of_mut(SYS_MFD_MAP_WR) + usize_from_u32(i * 4u32), 0u32);
+                    raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_GEN) + usize_from_u32(i * 8u32), 0u64);
+                    raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_VA) + usize_from_u32(i * 8u32), 0u64);
+                    raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_END) + usize_from_u32(i * 8u32), 0u64);
+                }
+                if wr != 0u32 {
+                    dec_mid = mid;
+                    dec_gen = gen;
+                }
+            } else if va <= s && end_va < e {
+                // Prefix trim: remaining [end_va, e) still mapped
+                // SAFETY:
+                // Validity/Bounds: i < 32 == SYS_MFD_MAP_VA.len.
+                // Alignment: 8-byte aligned U64.
+                // Aliasing: Exclusive arch_irq_save().
+                // Context: IRQ-off shared memfd prefix trim.
+                // Proof: i < 32u32 proved above.
+                unsafe { raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_VA) + usize_from_u32(i * 8u32), end_va); }
+            } else if va > s && end_va >= e {
+                // Suffix trim: remaining [s, va) still mapped
+                // SAFETY:
+                // Validity/Bounds: i < 32 == SYS_MFD_MAP_END.len.
+                // Alignment: 8-byte aligned U64.
+                // Aliasing: Exclusive arch_irq_save().
+                // Context: IRQ-off shared memfd suffix trim.
+                // Proof: i < 32u32 proved above.
+                unsafe { raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_END) + usize_from_u32(i * 8u32), va); }
+            } else {
+                // Interior split: keep [s, va) in slot i and register [end_va, e) in a fresh slot
+                // SAFETY:
+                // Validity/Bounds: i < 32 == SYS_MFD_MAP_END.len.
+                // Alignment: 8-byte aligned U64.
+                // Aliasing: Exclusive arch_irq_save().
+                // Context: IRQ-off shared memfd interior split.
+                // Proof: i < 32u32 proved above.
+                unsafe { raw_write::<U64>(addr_of_mut(SYS_MFD_MAP_END) + usize_from_u32(i * 8u32), va); }
+                split_need = true;
+            }
+        }
+        arch_irq_restore(irq);
+        if dec_mid < ANON_MEMFD_MAX && dec_gen != 0u64 {
+            anon_memfd_writable_map_dec_gen(dec_mid, dec_gen);
+        }
+        if split_need && mid < ANON_MEMFD_MAX && gen != 0u64 && end_va < e {
+            if wr != 0u32 {
+                if anon_memfd_writable_map_clone_gen(mid, gen) {
+                    if !sys_mfd_wr_map_track(vg, end_va, e, mid, gen, wr) {
+                        anon_memfd_writable_map_dec_gen(mid, gen);
+                    }
+                }
+            } else {
+                let _ = sys_mfd_wr_map_track(vg, end_va, e, mid, gen, 0u32);
+            }
+        }
+        i = i + 1u32;
+    }
+}
+
+pub fn sys_mfd_wr_map_release_vg(vg: U32) -> Unit {
+    if vg < TASK_MAX_SLOTS {
+        prove vg < TASK_MAX_SLOTS;
+        sys_mfd_wr_map_untrack_range(vg, 0u64, U64_MAX_VAL);
+    }
+}
+
+// Return true iff `[va, end_va)` in `vg` overlaps any tracked MAP_SHARED memfd mapping.
+pub fn sys_mfd_map_overlaps_vg(vg: U32, va: U64, end_va: U64) -> Bool {
+    returns(hit => !hit || va < end_va)
+    if va >= end_va { return false; }
+    let irq = arch_irq_save();
+    var i = 0u32;
+    while i < SYS_MFD_MAP_SLOTS {
+        invariant i <= SYS_MFD_MAP_SLOTS
+        decreases SYS_MFD_MAP_SLOTS - i
+        prove i < 32u32;
+        // SAFETY:
+        // Validity/Bounds: i < 32 == len of SYS_MFD_MAP_{VG,VA,END}.
+        // Alignment: 4-byte U32 and 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off shared memfd overlap check.
+        // Proof: i < 32u32 proved above.
+        let t = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_VG) + usize_from_u32(i * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_VA.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off shared memfd overlap check.
+        // Proof: i < 32u32 proved above.
+        let s = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_VA) + usize_from_u32(i * 8u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_END.len.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off shared memfd overlap check.
+        // Proof: i < 32u32 proved above.
+        let e = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_END) + usize_from_u32(i * 8u32)) };
+        if e != 0u64 && t == vg && s < end_va && va < e {
+            arch_irq_restore(irq);
+            return true;
+        }
+        i = i + 1u32;
+    }
+    arch_irq_restore(irq);
+    false
+}
+
+// Enforce F_SEAL_WRITE / F_SEAL_FUTURE_WRITE and upgrade WR tracking when `mprotect` adds `PROT_WRITE`
+// to a range `[va, end_va)` in `vg`. Returns 0 on success or -EPERM if any overlapping memfd is write-sealed.
+pub fn sys_mfd_map_check_mprotect_write(vg: U32, va: U64, end_va: U64) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EPERM)
+    if va >= end_va { return 0i64; }
+    // Pass 1: reject immediately if ANY overlapping tracked MAP_SHARED memfd is write-sealed
+    var i = 0u32;
+    while i < SYS_MFD_MAP_SLOTS {
+        invariant i <= SYS_MFD_MAP_SLOTS
+        decreases SYS_MFD_MAP_SLOTS - i
+        let irq = arch_irq_save();
+        prove i < 32u32;
+        // SAFETY:
+        // Validity/Bounds: i < 32 == len of SYS_MFD_MAP_{VG,MID,GEN,VA,END}.
+        // Alignment: 4-byte U32 and 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect seal check.
+        // Proof: i < 32u32 proved above.
+        let t = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_VG) + usize_from_u32(i * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_MID.len.
+        // Alignment: 4-byte U32.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect seal check.
+        // Proof: i < 32u32 proved above.
+        let mid = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_MID) + usize_from_u32(i * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_GEN.len.
+        // Alignment: 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect seal check.
+        // Proof: i < 32u32 proved above.
+        let gen = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_GEN) + usize_from_u32(i * 8u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_VA.len.
+        // Alignment: 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect seal check.
+        // Proof: i < 32u32 proved above.
+        let s = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_VA) + usize_from_u32(i * 8u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_END.len.
+        // Alignment: 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect seal check.
+        // Proof: i < 32u32 proved above.
+        let e = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_END) + usize_from_u32(i * 8u32)) };
+        arch_irq_restore(irq);
+        if e != 0u64 && t == vg && s < end_va && va < e && mid < ANON_MEMFD_MAX {
+            if gen != 0u64 && anon_memfd_get_gen(mid) == gen && anon_memfd_is_write_sealed(mid) {
+                return 0i64 - EPERM;
+            }
+        }
+        i = i + 1u32;
+    }
+    // Pass 2: upgrade any RO tracked entries to WR and increment ANON_MFD_WR_MAPS
+    var j = 0u32;
+    while j < SYS_MFD_MAP_SLOTS {
+        invariant j <= SYS_MFD_MAP_SLOTS
+        decreases SYS_MFD_MAP_SLOTS - j
+        let irq2 = arch_irq_save();
+        prove j < 32u32;
+        // SAFETY:
+        // Validity/Bounds: j < 32 == len of SYS_MFD_MAP_{VG,MID,WR,GEN,VA,END}.
+        // Alignment: 4-byte U32 and 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect WR upgrade.
+        // Proof: j < 32u32 proved above.
+        let t = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_VG) + usize_from_u32(j * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: j < 32 == SYS_MFD_MAP_MID.len.
+        // Alignment: 4-byte U32.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect WR upgrade.
+        // Proof: j < 32u32 proved above.
+        let mid = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_MID) + usize_from_u32(j * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: j < 32 == SYS_MFD_MAP_WR.len.
+        // Alignment: 4-byte U32.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect WR upgrade.
+        // Proof: j < 32u32 proved above.
+        let wr = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_WR) + usize_from_u32(j * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: j < 32 == SYS_MFD_MAP_GEN.len.
+        // Alignment: 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect WR upgrade.
+        // Proof: j < 32u32 proved above.
+        let gen = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_GEN) + usize_from_u32(j * 8u32)) };
+        // SAFETY:
+        // Validity/Bounds: j < 32 == SYS_MFD_MAP_VA.len.
+        // Alignment: 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect WR upgrade.
+        // Proof: j < 32u32 proved above.
+        let s = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_VA) + usize_from_u32(j * 8u32)) };
+        // SAFETY:
+        // Validity/Bounds: j < 32 == SYS_MFD_MAP_END.len.
+        // Alignment: 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off mprotect WR upgrade.
+        // Proof: j < 32u32 proved above.
+        let e = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_END) + usize_from_u32(j * 8u32)) };
+        var upgrade = false;
+        if e != 0u64 && t == vg && wr == 0u32 && s < end_va && va < e && mid < ANON_MEMFD_MAX && gen != 0u64 {
+            upgrade = true;
+        }
+        arch_irq_restore(irq2);
+        if upgrade && anon_memfd_get_gen(mid) == gen {
+            if !anon_memfd_writable_map_inc(mid) {
+                return 0i64 - EPERM;
+            }
+            let irq3 = arch_irq_save();
+            prove j < 32u32;
+            // SAFETY:
+            // Validity/Bounds: j < 32 == SYS_MFD_MAP_WR.len.
+            // Alignment: 4-byte U32.
+            // Aliasing: Exclusive arch_irq_save().
+            // Context: IRQ-off mprotect WR flag commit.
+            // Proof: j < 32u32 proved above.
+            unsafe { raw_write::<U32>(addr_of_mut(SYS_MFD_MAP_WR) + usize_from_u32(j * 4u32), 1u32); }
+            arch_irq_restore(irq3);
+        }
+        j = j + 1u32;
+    }
+    0i64
+}
+
+// Clone all tracked MAP_SHARED memfd entries from `parent_vg` to `child_vg` on fork(),
+// incrementing ANON_MFD_WR_MAPS for each live writable entry (rolling back on table full).
+pub fn sys_mfd_wr_map_fork_clone(parent_vg: U32, child_vg: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - ENOMEM)
+    if parent_vg == child_vg { return 0i64; }
+    var i = 0u32;
+    while i < SYS_MFD_MAP_SLOTS {
+        invariant i <= SYS_MFD_MAP_SLOTS
+        decreases SYS_MFD_MAP_SLOTS - i
+        let irq = arch_irq_save();
+        prove i < 32u32;
+        // SAFETY:
+        // Validity/Bounds: i < 32 == len of SYS_MFD_MAP_{VG,MID,WR,GEN,VA,END}.
+        // Alignment: 4-byte U32 and 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off fork memfd mapping scan.
+        // Proof: i < 32u32 proved above.
+        let t = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_VG) + usize_from_u32(i * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_MID.len.
+        // Alignment: 4-byte U32.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off fork memfd mapping scan.
+        // Proof: i < 32u32 proved above.
+        let mid = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_MID) + usize_from_u32(i * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_WR.len.
+        // Alignment: 4-byte U32.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off fork memfd mapping scan.
+        // Proof: i < 32u32 proved above.
+        let wr = unsafe { raw_read::<U32>(addr_of(SYS_MFD_MAP_WR) + usize_from_u32(i * 4u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_GEN.len.
+        // Alignment: 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off fork memfd mapping scan.
+        // Proof: i < 32u32 proved above.
+        let gen = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_GEN) + usize_from_u32(i * 8u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_VA.len.
+        // Alignment: 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off fork memfd mapping scan.
+        // Proof: i < 32u32 proved above.
+        let s = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_VA) + usize_from_u32(i * 8u32)) };
+        // SAFETY:
+        // Validity/Bounds: i < 32 == SYS_MFD_MAP_END.len.
+        // Alignment: 8-byte U64.
+        // Aliasing: Protected by arch_irq_save().
+        // Context: IRQ-off fork memfd mapping scan.
+        // Proof: i < 32u32 proved above.
+        let e = unsafe { raw_read::<U64>(addr_of(SYS_MFD_MAP_END) + usize_from_u32(i * 8u32)) };
+        arch_irq_restore(irq);
+        if e != 0u64 && t == parent_vg && s < e && mid < ANON_MEMFD_MAX && gen != 0u64 {
+            if wr != 0u32 {
+                if !anon_memfd_writable_map_clone_gen(mid, gen) {
+                    sys_mfd_wr_map_release_vg(child_vg);
+                    return 0i64 - ENOMEM;
+                }
+                if !sys_mfd_wr_map_track(child_vg, s, e, mid, gen, wr) {
+                    anon_memfd_writable_map_dec_gen(mid, gen);
+                    sys_mfd_wr_map_release_vg(child_vg);
+                    return 0i64 - ENOMEM;
+                }
+            } else {
+                if !sys_mfd_wr_map_track(child_vg, s, e, mid, gen, 0u32) {
+                    sys_mfd_wr_map_release_vg(child_vg);
+                    return 0i64 - ENOMEM;
+                }
+            }
+        }
+        i = i + 1u32;
+    }
+    0i64
 }
 
 pub fn sys_ext2_lookup_interned_len(oid: U32) -> U32 {
