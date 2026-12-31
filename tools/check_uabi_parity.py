@@ -42,6 +42,14 @@ C_PROBE = r"""
 #include <asm/unistd_64.h>
 #include <linux/auxvec.h>
 #include <linux/fb.h>
+#include <linux/input.h>
+#include <linux/memfd.h>
+#include <linux/virtio_ids.h>
+#include <linux/virtio_gpu.h>
+#include <linux/virtio_input.h>
+#include <drm/drm.h>
+#include <sys/eventfd.h>
+#include <sys/un.h>
 
 #define P(name, val) printf("%s=%lld\n", name, (long long)(val))
 
@@ -253,6 +261,10 @@ int main(void) {
     P("SYS_X86_FTRUNCATE", __NR_ftruncate);
     P("SYS_X86_FCHMOD", __NR_fchmod);
     P("SYS_X86_OPENAT2", __NR_openat2);
+    P("SYS_X86_EVENTFD2", __NR_eventfd2);
+    P("SYS_X86_MEMFD_CREATE", __NR_memfd_create);
+    P("SYS_X86_SCHED_GETAFFINITY", __NR_sched_getaffinity);
+    P("SYS_X86_CLOCK_NANOSLEEP", __NR_clock_nanosleep);
 
     /* Signals */
     P("SIGHUP", SIGHUP);
@@ -283,7 +295,82 @@ int main(void) {
     P("UABI_DT_DIR", DT_DIR);
     P("UABI_DT_REG", DT_REG);
     P("UABI_FBIOGET_VSCREENINFO", FBIOGET_VSCREENINFO);
+    P("UABI_FBIOPUT_VSCREENINFO", FBIOPUT_VSCREENINFO);
     P("UABI_FBIOGET_FSCREENINFO", FBIOGET_FSCREENINFO);
+    P("UABI_FBIOPAN_DISPLAY", FBIOPAN_DISPLAY);
+    P("UABI_FB_FIX_INFO_SIZE", sizeof(struct fb_fix_screeninfo));
+    P("UABI_FB_VAR_INFO_SIZE", sizeof(struct fb_var_screeninfo));
+    P("UABI_EFD_SEMAPHORE", EFD_SEMAPHORE);
+    P("UABI_EFD_NONBLOCK", EFD_NONBLOCK);
+    P("UABI_EFD_CLOEXEC", EFD_CLOEXEC);
+    P("UABI_MFD_CLOEXEC", MFD_CLOEXEC);
+    P("UABI_MFD_ALLOW_SEALING", MFD_ALLOW_SEALING);
+    P("UABI_F_ADD_SEALS", F_ADD_SEALS);
+    P("UABI_F_GET_SEALS", F_GET_SEALS);
+    P("UABI_F_SEAL_SEAL", F_SEAL_SEAL);
+    P("UABI_F_SEAL_SHRINK", F_SEAL_SHRINK);
+    P("UABI_F_SEAL_GROW", F_SEAL_GROW);
+    P("UABI_F_SEAL_WRITE", F_SEAL_WRITE);
+    P("UABI_F_SEAL_FUTURE_WRITE", F_SEAL_FUTURE_WRITE);
+    P("UABI_SOCKADDR_UN_SIZE", sizeof(struct sockaddr_un));
+    P("UABI_UNIX_PATH_MAX", sizeof(((struct sockaddr_un *)0)->sun_path));
+    P("UABI_EV_SYN", EV_SYN);
+    P("UABI_EV_KEY", EV_KEY);
+    P("UABI_EV_REL", EV_REL);
+    P("UABI_EV_ABS", EV_ABS);
+    P("UABI_EV_MAX", EV_MAX);
+    P("UABI_SYN_REPORT", SYN_REPORT);
+    P("UABI_SYN_DROPPED", SYN_DROPPED);
+    P("UABI_REL_X", REL_X);
+    P("UABI_REL_Y", REL_Y);
+    P("UABI_REL_WHEEL", REL_WHEEL);
+    P("UABI_ABS_X", ABS_X);
+    P("UABI_ABS_Y", ABS_Y);
+    P("UABI_BTN_LEFT", BTN_LEFT);
+    P("UABI_BTN_RIGHT", BTN_RIGHT);
+    P("UABI_BTN_MIDDLE", BTN_MIDDLE);
+    P("UABI_INPUT_EVENT_SIZE", sizeof(struct input_event));
+    P("VIRTIO_DEV_GPU", VIRTIO_ID_GPU);
+    P("VIRTIO_DEV_INPUT", VIRTIO_ID_INPUT);
+    P("VIRTIO_GPU_CMD_GET_DISPLAY_INFO", VIRTIO_GPU_CMD_GET_DISPLAY_INFO);
+    P("VIRTIO_GPU_CMD_RESOURCE_CREATE_2D", VIRTIO_GPU_CMD_RESOURCE_CREATE_2D);
+    P("VIRTIO_GPU_CMD_RESOURCE_UNREF", VIRTIO_GPU_CMD_RESOURCE_UNREF);
+    P("VIRTIO_GPU_CMD_SET_SCANOUT", VIRTIO_GPU_CMD_SET_SCANOUT);
+    P("VIRTIO_GPU_CMD_RESOURCE_FLUSH", VIRTIO_GPU_CMD_RESOURCE_FLUSH);
+    P("VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D", VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
+    P("VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING", VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING);
+    P("VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING", VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING);
+    P("VIRTIO_GPU_CMD_GET_CAPSET_INFO", VIRTIO_GPU_CMD_GET_CAPSET_INFO);
+    P("VIRTIO_GPU_CMD_GET_CAPSET", VIRTIO_GPU_CMD_GET_CAPSET);
+    P("VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB", VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB);
+    P("VIRTIO_GPU_CMD_SET_SCANOUT_BLOB", VIRTIO_GPU_CMD_SET_SCANOUT_BLOB);
+    P("VIRTIO_GPU_CMD_CTX_CREATE", VIRTIO_GPU_CMD_CTX_CREATE);
+    P("VIRTIO_GPU_CMD_CTX_DESTROY", VIRTIO_GPU_CMD_CTX_DESTROY);
+    P("VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE", VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE);
+    P("VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE", VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE);
+    P("VIRTIO_GPU_CMD_RESOURCE_CREATE_3D", VIRTIO_GPU_CMD_RESOURCE_CREATE_3D);
+    P("VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D", VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D);
+    P("VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D", VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D);
+    P("VIRTIO_GPU_CMD_SUBMIT_3D", VIRTIO_GPU_CMD_SUBMIT_3D);
+    P("VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB", VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB);
+    P("VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB", VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB);
+    P("VIRTIO_GPU_RESP_OK_NODATA", VIRTIO_GPU_RESP_OK_NODATA);
+    P("VIRTIO_GPU_RESP_OK_DISPLAY_INFO", VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
+    P("VIRTIO_GPU_RESP_ERR_UNSPEC", VIRTIO_GPU_RESP_ERR_UNSPEC);
+    P("VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM", VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM);
+    P("VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM", VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
+    P("VIRTIO_GPU_FLAG_FENCE", VIRTIO_GPU_FLAG_FENCE);
+    P("VIRTIO_GPU_MAX_SCANOUTS", VIRTIO_GPU_MAX_SCANOUTS);
+    P("VIRTIO_GPU_F_VIRGL", VIRTIO_GPU_F_VIRGL);
+    P("VIRTIO_GPU_F_EDID", VIRTIO_GPU_F_EDID);
+    P("VIRTIO_GPU_F_RESOURCE_UUID", VIRTIO_GPU_F_RESOURCE_UUID);
+    P("VIRTIO_GPU_F_RESOURCE_BLOB", VIRTIO_GPU_F_RESOURCE_BLOB);
+    P("VIRTIO_GPU_F_CONTEXT_INIT", VIRTIO_GPU_F_CONTEXT_INIT);
+    P("UABI_DRM_IOCTL_VERSION", DRM_IOCTL_VERSION);
+    P("UABI_DRM_IOCTL_GET_CAP", DRM_IOCTL_GET_CAP);
+    P("UABI_DRM_IOCTL_MODE_CREATE_DUMB", DRM_IOCTL_MODE_CREATE_DUMB);
+    P("UABI_DRM_IOCTL_MODE_MAP_DUMB", DRM_IOCTL_MODE_MAP_DUMB);
+    P("UABI_DRM_IOCTL_MODE_DESTROY_DUMB", DRM_IOCTL_MODE_DESTROY_DUMB);
     P("UABI_TCGETS", TCGETS);
     P("UABI_TCSETS", TCSETS);
     P("UABI_TIOCGWINSZ", TIOCGWINSZ);
@@ -389,6 +476,10 @@ int main(void) {
     P("SYS_GEN_SETNS", __NR_setns);
     P("SYS_GEN_PIDFD_SEND_SIGNAL", __NR_pidfd_send_signal);
     P("SYS_GEN_PIDFD_OPEN", __NR_pidfd_open);
+    P("SYS_GEN_EVENTFD2", __NR_eventfd2);
+    P("SYS_GEN_MEMFD_CREATE", __NR_memfd_create);
+    P("SYS_GEN_SCHED_GETAFFINITY", __NR_sched_getaffinity);
+    P("SYS_GEN_CLOCK_NANOSLEEP", __NR_clock_nanosleep);
     return 0;
 }
 """
@@ -414,6 +505,7 @@ def main() -> int:
         linux_vals[k] = int(v)
 
     dew_vals: dict[str, tuple[int, str]] = {}
+    dup_errors: list[str] = []
     for path in sorted(UABI_DIR.glob("*.dew")):
         rel = str(path.relative_to(ROOT))
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -421,10 +513,12 @@ def main() -> int:
             if m:
                 name = m.group(1)
                 raw_num = m.group(2).replace("_", "")
+                if name in dew_vals:
+                    dup_errors.append(f"DUPLICATE {name}: defined in both {dew_vals[name][1]} and {rel}")
                 dew_vals[name] = (int(raw_num, 0), rel)
 
     checked = 0
-    errors: list[str] = []
+    errors: list[str] = list(dup_errors)
     for name, expected in sorted(linux_vals.items()):
         if name not in dew_vals:
             errors.append(f"MISSING in kernel/00_uabi/: {name} (Linux={expected})")
