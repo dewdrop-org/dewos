@@ -66,8 +66,7 @@ def main():
     ap = argparse.ArgumentParser(description="DewOS Step-3 NVIDIA VFIO preflight & QEMU launcher (read-only)")
     ap.add_argument("--launch", action="store_true", help="Launch QEMU with VFIO passthrough if GPU & IOMMU group are already bound to vfio-pci")
     ap.add_argument("--bdf", default="", help="PCI BDF (e.g. 0000:01:00.0); selects first NVIDIA GPU if omitted")
-    ap.add_argument("--kernel", default="build/dewos-x86_64.elf", help="Path to DewOS x86_64 ELF")
-    ap.add_argument("--initrd", default="build/desktop_test/initrd.cpio", help="Path to initrd CPIO")
+    ap.add_argument("--kernel", default="build/desktop_test/dewos-desktop-x86_64.elf", help="Path to DewOS x86_64 ELF (with embedded initramfs)")
     args = ap.parse_args()
 
     gpus = find_nvidia_gpus()
@@ -127,7 +126,11 @@ def main():
         return 0
 
     if not pathlib.Path(args.kernel).exists():
-        print(f"ERROR: kernel ELF not found at {args.kernel}. Run `just build-all` first.")
+        print(f"ERROR: kernel ELF not found at {args.kernel}. Run `just test-desktop` or `just build-all` first.")
+        return 1
+
+    if not (os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK)):
+        print("ERROR: /dev/kvm is not readable/writable; VFIO passthrough requires KVM acceleration.")
         return 1
 
     cmd = [
@@ -142,8 +145,6 @@ def main():
         "-serial", "stdio",
         "-kernel", args.kernel,
     ]
-    if pathlib.Path(args.initrd).exists():
-        cmd += ["-initrd", args.initrd]
     print("Launching:", " ".join(cmd))
     return subprocess.call(cmd)
 

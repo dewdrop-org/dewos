@@ -241,9 +241,13 @@ test-self-host-smoke: build-x86_64
 test-alpine-dyn: build-x86_64
     {{PYTHON}} tools/test_alpine_dyn.py
 
-# Milestone M13: Live 1280x720 double-buffered WC /dev/fb0 + /dev/dri/card0 + evdev + AF_UNIX/memfd/SCM_RIGHTS + SSE2 desktop compositor!
+# Milestone M13: Live 1280x720 double-buffered WC /dev/fb0 + DRM KMS + renderD128 + Syncobj + VFIO + timerfd + Wayland wire + SO_PEERCRED + SSE2 signal FPU!
 test-desktop: build-x86_64
     {{PYTHON}} tools/test_desktop.py
+
+# Launch the live interactive 1280x720 DewOS desktop compositor in a QEMU window!
+play-desktop: build-x86_64
+    {{PYTHON}} tools/test_desktop.py --interactive
 
 # Tier 2 SMP: Boot multi-core QEMU across x86_64 (-smp 4), riscv64 (-smp 2), and aarch64 (-smp 2).
 test-smp: build-all

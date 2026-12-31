@@ -673,6 +673,7 @@ def run_qemu_smoke(screenshot_png: pathlib.Path | None) -> None:
     print(f"[qemu-smoke] Booting DewOS x86_64 + doomgeneric + Freedoom ({'KVM' if use_kvm else 'TCG'})...")
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         bufsize=0,
