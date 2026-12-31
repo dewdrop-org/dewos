@@ -1015,6 +1015,654 @@ __asm__(
 """
 
 
+INTERACTIVE_DESKTOP_C_SRC = r"""
+#include <emmintrin.h>
+
+typedef unsigned long u64;
+typedef long i64;
+typedef unsigned int u32;
+typedef int i32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+static __attribute__((noinline)) i64 sc6(u64 nr, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    i64 ret;
+    register u64 r10 __asm__("r10") = a3;
+    register u64 r8  __asm__("r8")  = a4;
+    register u64 r9  __asm__("r9")  = a5;
+    __asm__ volatile("syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory");
+    return ret;
+}
+
+static __attribute__((noinline)) i64 sc3(u64 nr, u64 a0, u64 a1, u64 a2) {
+    return sc6(nr, a0, a1, a2, 0, 0, 0);
+}
+
+static __attribute__((noinline)) i64 ioc(i64 fd, u32 cmd, u64 arg) {
+    return sc6(16, (u64)fd, cmd, arg, 0, 0, 0);
+}
+
+static __attribute__((noinline)) void zero_mem(void *p, u64 n) {
+    u8 *b = (u8 *)p;
+    for (u64 i = 0; i < n; i++) b[i] = 0;
+}
+
+static void wr_str(const char *s) {
+    u64 n = 0;
+    while (s[n]) n++;
+    (void)sc3(1, 1, (u64)s, n);
+}
+
+#define NR_READ            0
+#define NR_WRITE           1
+#define NR_CLOSE           3
+#define NR_MMAP            9
+#define NR_MUNMAP          11
+#define NR_SCHED_YIELD     24
+#define NR_GETPID          39
+#define NR_SOCKET          41
+#define NR_CONNECT         42
+#define NR_SENDMSG         46
+#define NR_RECVMSG         47
+#define NR_BIND            49
+#define NR_LISTEN          50
+#define NR_FORK            57
+#define NR_WAIT4           61
+#define NR_FCNTL           72
+#define NR_FTRUNCATE       77
+#define NR_CLOCK_GETTIME   228
+#define NR_CLOCK_NANOSLEEP 230
+#define NR_EXIT_GROUP      231
+#define NR_OPENAT          257
+#define NR_ACCEPT4         288
+#define NR_MEMFD_CREATE    319
+
+#define AT_FDCWD           ((u64)(i64)-100)
+#define O_RDONLY           0
+#define O_RDWR             2
+#define O_NONBLOCK         0x800
+#define O_CLOEXEC          0x80000
+#define PROT_READ          1
+#define PROT_WRITE         2
+#define MAP_SHARED         1
+#define AF_UNIX            1
+#define SOCK_STREAM        1
+#define SOCK_CLOEXEC       0x80000
+#define SOL_SOCKET         1
+#define SCM_RIGHTS         1
+#define MSG_CMSG_CLOEXEC   0x40000000u
+#define MFD_CLOEXEC        1
+#define MFD_ALLOW_SEALING  2
+#define F_ADD_SEALS        1033
+#define F_SEAL_ALL         0x0Fu
+#define CLOCK_MONOTONIC    1
+#define TIMER_ABSTIME      1
+
+#define FBIOGET_VSCREENINFO 0x4600u
+#define FBIOPUT_VSCREENINFO 0x4601u
+#define FBIOPAN_DISPLAY     0x4606u
+#define DEW_GPU_IOC_GET_TIER 0x4701u
+
+#define EV_SYN   0u
+#define EV_KEY   1u
+#define EV_REL   2u
+#define EV_ABS   3u
+#define REL_X    0u
+#define REL_Y    1u
+#define ABS_X    0u
+#define ABS_Y    1u
+#define BTN_LEFT 0x110u
+#define KEY_ESC  1u
+#define KEY_BS   14u
+#define KEY_ENT  28u
+
+#define W_SCR    1280
+#define H_SCR    720
+#define WIN_W    128u
+#define WIN_H    128u
+#define WIN_BYTES (WIN_W * WIN_H * 4u)
+
+struct timespec { i64 tv_sec; i64 tv_nsec; };
+struct input_event { i64 tv_sec; i64 tv_usec; u16 type; u16 code; i32 value; };
+struct iovec { void *iov_base; u64 iov_len; };
+struct msghdr {
+    void *msg_name; u32 msg_namelen; u32 _p0;
+    struct iovec *msg_iov; u64 msg_iovlen;
+    void *msg_control; u64 msg_controllen;
+    u32 msg_flags; u32 _p1;
+};
+struct cmsghdr_fd { u64 cmsg_len; i32 cmsg_level; i32 cmsg_type; i32 fd; i32 _p; };
+struct sockaddr_un { u16 sun_family; char sun_path[108]; };
+
+static inline u32 rgb(u32 r, u32 g, u32 b) {
+    return (0xFFu << 24) | ((r & 0xFFu) << 16) | ((g & 0xFFu) << 8) | (b & 0xFFu);
+}
+
+/* Compact 5x7 bitmap font for ASCII 32..90 (space, symbols, 0-9, :, A-Z). Each byte is a 5-bit row. */
+static const u8 FONT5X7[59][7] = {
+    {0,0,0,0,0,0,0},             /* ' ' */
+    {4,4,4,4,4,0,4},             /* '!' */
+    {10,10,0,0,0,0,0},           /* '"' */
+    {10,31,10,10,31,10,0},       /* '#' */
+    {4,15,20,14,5,30,4},         /* '$' */
+    {24,25,2,4,8,19,3},          /* '%' */
+    {12,18,20,8,21,18,13},       /* '&' */
+    {4,4,0,0,0,0,0},             /* '\'' */
+    {2,4,8,8,8,4,2},             /* '(' */
+    {8,4,2,2,2,4,8},             /* ')' */
+    {0,4,21,14,21,4,0},          /* '*' */
+    {0,4,4,31,4,4,0},            /* '+' */
+    {0,0,0,0,0,4,8},             /* ',' */
+    {0,0,0,31,0,0,0},            /* '-' */
+    {0,0,0,0,0,12,12},           /* '.' */
+    {1,1,2,4,8,16,16},           /* '/' */
+    {14,17,19,21,25,17,14},      /* '0' */
+    {4,12,4,4,4,4,14},           /* '1' */
+    {14,17,1,2,4,8,31},          /* '2' */
+    {14,17,1,6,1,17,14},         /* '3' */
+    {2,6,10,18,31,2,2},          /* '4' */
+    {31,16,30,1,1,17,14},        /* '5' */
+    {6,8,16,30,17,17,14},        /* '6' */
+    {31,1,2,4,8,8,8},            /* '7' */
+    {14,17,17,14,17,17,14},      /* '8' */
+    {14,17,17,15,1,2,12},        /* '9' */
+    {0,12,12,0,12,12,0},         /* ':' */
+    {0,4,4,0,4,4,8},             /* ';' */
+    {2,4,8,16,8,4,2},            /* '<' */
+    {0,0,31,0,31,0,0},           /* '=' */
+    {8,4,2,1,2,4,8},             /* '>' */
+    {14,17,1,2,4,0,4},           /* '?' */
+    {14,17,23,21,23,16,14},      /* '@' */
+    {14,17,17,31,17,17,17},      /* 'A' */
+    {30,17,17,30,17,17,30},      /* 'B' */
+    {14,17,16,16,16,17,14},      /* 'C' */
+    {28,18,17,17,17,18,28},      /* 'D' */
+    {31,16,16,30,16,16,31},      /* 'E' */
+    {31,16,16,30,16,16,16},      /* 'F' */
+    {14,17,16,23,17,17,15},      /* 'G' */
+    {17,17,17,31,17,17,17},      /* 'H' */
+    {14,4,4,4,4,4,14},           /* 'I' */
+    {7,2,2,2,18,18,12},          /* 'J' */
+    {17,18,20,24,20,18,17},      /* 'K' */
+    {16,16,16,16,16,16,31},      /* 'L' */
+    {17,27,21,21,17,17,17},      /* 'M' */
+    {17,25,21,19,17,17,17},      /* 'N' */
+    {14,17,17,17,17,17,14},      /* 'O' */
+    {30,17,17,30,16,16,16},      /* 'P' */
+    {14,17,17,17,21,18,13},      /* 'Q' */
+    {30,17,17,30,20,18,17},      /* 'R' */
+    {15,16,16,14,1,1,30},        /* 'S' */
+    {31,4,4,4,4,4,4},            /* 'T' */
+    {17,17,17,17,17,17,14},      /* 'U' */
+    {17,17,17,17,17,10,4},       /* 'V' */
+    {17,17,17,21,21,27,17},      /* 'W' */
+    {17,17,10,4,10,17,17},       /* 'X' */
+    {17,17,10,4,4,4,4},          /* 'Y' */
+    {31,1,2,4,8,16,31},          /* 'Z' */
+};
+
+static __attribute__((noinline)) void fill_rect(u32 *fb, i32 x0, i32 y0, i32 rw, i32 rh, u32 c) {
+    if (x0 < 0) { rw += x0; x0 = 0; }
+    if (y0 < 0) { rh += y0; y0 = 0; }
+    if (x0 + rw > W_SCR) rw = W_SCR - x0;
+    if (y0 + rh > H_SCR) rh = H_SCR - y0;
+    if (rw <= 0 || rh <= 0) return;
+    __m128i vc = _mm_set1_epi32((int)c);
+    for (i32 y = y0; y < y0 + rh; y++) {
+        u32 *row = fb + (u64)y * W_SCR + x0;
+        i32 x = 0;
+        for (; x + 4 <= rw; x += 4) _mm_storeu_si128((__m128i *)(row + x), vc);
+        for (; x < rw; x++) row[x] = c;
+    }
+}
+
+static __attribute__((noinline)) void draw_char(u32 *fb, i32 x0, i32 y0, char ch, u32 c, i32 sc) {
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+    if (ch < 32 || ch > 90) return;
+    const u8 *g = FONT5X7[ch - 32];
+    for (i32 r = 0; r < 7; r++) {
+        u8 bits = g[r];
+        for (i32 col = 0; col < 5; col++) {
+            if (bits & (16 >> col)) fill_rect(fb, x0 + col * sc, y0 + r * sc, sc, sc, c);
+        }
+    }
+}
+
+static __attribute__((noinline)) void draw_text(u32 *fb, i32 x, i32 y, const char *s, u32 c, i32 sc) {
+    while (*s) {
+        draw_char(fb, x, y, *s, c, sc);
+        x += 6 * sc;
+        s++;
+    }
+}
+
+static void draw_num(u32 *fb, i32 x, i32 y, i32 v, u32 c, i32 sc) {
+    char buf[12];
+    int n = 0;
+    if (v < 0) { buf[n++] = '-'; v = -v; }
+    if (v == 0) buf[n++] = '0';
+    else {
+        char tmp[10];
+        int t = 0;
+        while (v > 0 && t < 10) { tmp[t++] = (char)('0' + (v % 10)); v /= 10; }
+        while (t > 0) buf[n++] = tmp[--t];
+    }
+    buf[n] = 0;
+    draw_text(fb, x, y, buf, c, sc);
+}
+
+static void draw_cursor(u32 *fb, i32 cx, i32 cy, int down) {
+    static const u16 mask[14] = {
+        0x8000,0xC000,0xE000,0xF000,0xF800,0xFC00,0xFE00,
+        0xFF00,0xF800,0xDC00,0x8C00,0x0600,0x0600,0x0000
+    };
+    static const u16 fill[14] = {
+        0x0000,0x4000,0x6000,0x7000,0x7800,0x7C00,0x7E00,
+        0x7000,0x6000,0x4C00,0x0400,0x0200,0x0000,0x0000
+    };
+    u32 col = down ? rgb(120, 220, 255) : rgb(255, 255, 255);
+    u32 brd = rgb(10, 12, 18);
+    for (i32 r = 0; r < 14; r++) {
+        i32 py = cy + r;
+        if (py < 0 || py >= H_SCR) continue;
+        u32 *row = fb + (u64)py * W_SCR;
+        for (i32 c = 0; c < 12; c++) {
+            i32 px = cx + c;
+            if (px < 0 || px >= W_SCR) continue;
+            u16 bit = (u16)(0x8000u >> c);
+            if (fill[r] & bit) row[px] = col;
+            else if (mask[r] & bit) row[px] = brd;
+        }
+    }
+}
+
+/* Map Linux evdev keycodes (1..57) to uppercase ASCII */
+static char keycode_to_char(u16 code) {
+    static const char map[58] =
+        "\0\0" "1234567890-=\0\0"
+        "QWERTYUIOP[]\0\0"
+        "ASDFGHJKL;'\0\0\0"
+        "ZXCVBNM,./\0\0\0 ";
+    if (code < 58u) return map[code];
+    return 0;
+}
+
+/* Wayland-style child process: renders SSE2 surface into sealed memfd & sends via SCM_RIGHTS */
+static __attribute__((noinline)) void run_wayland_client(void) {
+    i64 sock = sc3(NR_SOCKET, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un addr;
+    zero_mem(&addr, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    const char *p = "/run/wayland-0";
+    for (u64 i = 0; p[i]; i++) addr.sun_path[i] = p[i];
+    for (int t = 0; t < 64; t++) {
+        if (sc3(NR_CONNECT, (u64)sock, (u64)&addr, sizeof(addr)) == 0) break;
+        (void)sc3(NR_SCHED_YIELD, 0, 0, 0);
+    }
+    i64 mfd = sc3(NR_MEMFD_CREATE, (u64)"wl_win", MFD_ALLOW_SEALING | MFD_CLOEXEC, 0);
+    (void)sc3(NR_FTRUNCATE, (u64)mfd, WIN_BYTES, 0);
+    i64 map = sc6(NR_MMAP, 0, WIN_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, (u64)mfd, 0);
+    u32 *px = (u32 *)(u64)map;
+    for (u32 y = 0; y < WIN_H; y++) {
+        for (u32 x = 0; x < WIN_W; x++) {
+            u32 r = (u32)(50 + ((x + y) >> 1) * 3 / 2) & 0xFFu;
+            u32 g = (u32)(30 + y * 2) & 0xFFu;
+            u32 b = (u32)(70 + x * 2) & 0xFFu;
+            u32 c = rgb(r, g, b);
+            if (((x ^ y) & 16u) == 0u) c = rgb((r + 20) & 255, (g + 25) & 255, (b + 20) & 255);
+            px[y * WIN_W + x] = c;
+        }
+    }
+    (void)sc3(NR_MUNMAP, (u64)map, WIN_BYTES, 0);
+    (void)sc3(NR_FCNTL, (u64)mfd, F_ADD_SEALS, F_SEAL_ALL);
+    u32 hdr[2] = { 3u, WIN_W };
+    struct iovec iov = { hdr, sizeof(hdr) };
+    struct cmsghdr_fd cmsg = { 20, SOL_SOCKET, SCM_RIGHTS, (i32)mfd, 0 };
+    struct msghdr mh;
+    zero_mem(&mh, sizeof(mh));
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = &cmsg;
+    mh.msg_controllen = 24;
+    for (int t = 0; t < 128; t++) {
+        if (sc3(NR_SENDMSG, (u64)sock, (u64)&mh, 0) > 0) break;
+        (void)sc3(NR_SCHED_YIELD, 0, 0, 0);
+    }
+    u8 ack = 0;
+    for (int t = 0; t < 256; t++) {
+        if (sc3(NR_READ, (u64)sock, (u64)&ack, 1) == 1) break;
+        (void)sc3(NR_SCHED_YIELD, 0, 0, 0);
+    }
+    (void)sc3(NR_CLOSE, (u64)mfd, 0, 0);
+    (void)sc3(NR_CLOSE, (u64)sock, 0, 0);
+    (void)sc3(NR_EXIT_GROUP, 0, 0, 0);
+    for (;;) {}
+}
+
+#define TERM_LINES 11
+#define TERM_COLS  34
+static char g_lines[TERM_LINES][TERM_COLS + 1];
+static char g_input[TERM_COLS + 1];
+static int g_in_len = 0;
+
+static void term_push(const char *s) {
+    for (int i = 0; i < TERM_LINES - 1; i++) {
+        for (int c = 0; c <= TERM_COLS; c++) g_lines[i][c] = g_lines[i + 1][c];
+    }
+    int k = 0;
+    while (s[k] && k < TERM_COLS) { g_lines[TERM_LINES - 1][k] = s[k]; k++; }
+    g_lines[TERM_LINES - 1][k] = 0;
+}
+
+static int eq_cmd(const char *a, const char *b) {
+    while (*a && *b) { if (*a != *b) return 0; a++; b++; }
+    return *a == 0 && *b == 0;
+}
+
+void desktop_main(void) {
+    wr_str("desktop: launching interactive 1280x720 DewOS desktop\n");
+    i64 fb_fd = sc3(NR_OPENAT, AT_FDCWD, (u64)"/dev/fb0", O_RDWR | O_CLOEXEC);
+    i64 drm_fd = sc3(NR_OPENAT, AT_FDCWD, (u64)"/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    i64 ev0 = sc3(NR_OPENAT, AT_FDCWD, (u64)"/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    i64 ev1 = sc3(NR_OPENAT, AT_FDCWD, (u64)"/dev/input/event1", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+    u32 vinfo[40];
+    (void)ioc(fb_fd, FBIOGET_VSCREENINFO, (u64)vinfo);
+    vinfo[0] = W_SCR; vinfo[1] = H_SCR; vinfo[2] = W_SCR; vinfo[3] = H_SCR * 2;
+    vinfo[4] = 0; vinfo[5] = 0; vinfo[6] = 32;
+    (void)ioc(fb_fd, FBIOPUT_VSCREENINFO, (u64)vinfo);
+
+    u32 tier_info[4] = { 1, W_SCR, H_SCR, 0 };
+    (void)ioc(drm_fd, DEW_GPU_IOC_GET_TIER, (u64)tier_info);
+
+    u64 fb_bytes = (u64)W_SCR * H_SCR * 4u * 2u;
+    i64 fb_map = sc6(NR_MMAP, 0, fb_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, (u64)fb_fd, 0);
+    u32 *fb_base = (u32 *)(u64)fb_map;
+
+    /* Spawn real Wayland-style child process and receive its sealed memfd surface via SCM_RIGHTS */
+    i64 srv = sc3(NR_SOCKET, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un saddr;
+    zero_mem(&saddr, sizeof(saddr));
+    saddr.sun_family = AF_UNIX;
+    const char *wp = "/run/wayland-0";
+    for (u64 i = 0; wp[i]; i++) saddr.sun_path[i] = wp[i];
+    (void)sc3(NR_BIND, (u64)srv, (u64)&saddr, sizeof(saddr));
+    (void)sc3(NR_LISTEN, (u64)srv, 4, 0);
+
+    i64 cpid = sc3(NR_FORK, 0, 0, 0);
+    if (cpid == 0) run_wayland_client();
+
+    i64 cli = -1;
+    for (int t = 0; t < 128 && cli < 0; t++) {
+        cli = sc6(NR_ACCEPT4, (u64)srv, 0, 0, SOCK_CLOEXEC, 0, 0);
+        if (cli < 0) (void)sc3(NR_SCHED_YIELD, 0, 0, 0);
+    }
+    u32 rhdr[2] = { 0, 0 };
+    struct iovec riov = { rhdr, sizeof(rhdr) };
+    struct cmsghdr_fd rcmsg;
+    zero_mem(&rcmsg, sizeof(rcmsg));
+    struct msghdr rmh;
+    zero_mem(&rmh, sizeof(rmh));
+    rmh.msg_iov = &riov; rmh.msg_iovlen = 1;
+    rmh.msg_control = &rcmsg; rmh.msg_controllen = sizeof(rcmsg);
+    for (int t = 0; t < 256; t++) {
+        rmh.msg_controllen = sizeof(rcmsg);
+        if (sc3(NR_RECVMSG, (u64)cli, (u64)&rmh, MSG_CMSG_CLOEXEC) > 0) break;
+        (void)sc3(NR_SCHED_YIELD, 0, 0, 0);
+    }
+    i64 win_map = (rcmsg.fd > 0) ? sc6(NR_MMAP, 0, WIN_BYTES, PROT_READ, MAP_SHARED, (u64)rcmsg.fd, 0) : -22;
+    u32 *win_px = (win_map > 0) ? (u32 *)(u64)win_map : (u32 *)0;
+    u8 ack_b = 0xA5u;
+    (void)sc3(NR_WRITE, (u64)cli, (u64)&ack_b, 1);
+    (void)sc3(NR_CLOSE, (u64)cli, 0, 0);
+    (void)sc3(NR_CLOSE, (u64)srv, 0, 0);
+    i32 wst = 0;
+    (void)sc6(NR_WAIT4, (u64)cpid, (u64)&wst, 0, 0, 0, 0);
+
+    /* Interactive window state: 0 = Terminal, 1 = Wayland Client */
+    i32 wx[2] = { 90, 680 }, wy[2] = { 96, 110 };
+    i32 ww[2] = { 490, 384 }, wh[2] = { 390, 412 };
+    int order[2] = { 1, 0 }; /* order[1] is top-most window */
+    int drag_win = -1;
+    i32 drag_ox = 0, drag_oy = 0;
+    i32 mx = 640, my = 360;
+    int mdown = 0, theme = 0, buf_idx = 0, dirty = 1, running = 1;
+    u32 tick = 0;
+
+    term_push("WELCOME TO DEWOS DESKTOP (M13)");
+    term_push("DRAG TITLEBARS OR CLICK DOCK");
+    term_push("TYPE HELP, INFO, THEME, CLEAR");
+    term_push("OR PRESS ESC TO EXIT");
+
+    wr_str("DESKTOP_INTERACTIVE_READY\n");
+
+    while (running) {
+        /* Drain keyboard events from /dev/input/event0 */
+        struct input_event evs[16];
+        i64 kn = sc3(NR_READ, (u64)ev0, (u64)evs, sizeof(evs));
+        if (kn >= 24) {
+            i64 cnt = kn / 24;
+            for (i64 i = 0; i < cnt; i++) {
+                if (evs[i].type == EV_KEY && evs[i].value == 1) {
+                    u16 code = evs[i].code;
+                    if (code == KEY_ESC) {
+                        running = 0;
+                    } else if (code == KEY_BS) {
+                        if (g_in_len > 0) { g_input[--g_in_len] = 0; dirty = 1; }
+                    } else if (code == KEY_ENT) {
+                        g_input[g_in_len] = 0;
+                        char echo[TERM_COLS + 1];
+                        echo[0] = '>'; echo[1] = ' ';
+                        int e = 2;
+                        for (int k = 0; k < g_in_len && e < TERM_COLS; k++) echo[e++] = g_input[k];
+                        echo[e] = 0;
+                        term_push(echo);
+                        if (eq_cmd(g_input, "HELP")) {
+                            term_push("CMDS: HELP INFO THEME CLEAR QUIT");
+                        } else if (eq_cmd(g_input, "INFO")) {
+                            term_push("DEWOS X86_64 1280X720 WC-FB0");
+                            term_push("PROVE-STRICT 0 ASSUME EVDEV+WL");
+                        } else if (eq_cmd(g_input, "THEME")) {
+                            theme = (theme + 1) & 3;
+                            term_push("WALLPAPER THEME UPDATED");
+                        } else if (eq_cmd(g_input, "CLEAR")) {
+                            for (int l = 0; l < TERM_LINES; l++) g_lines[l][0] = 0;
+                        } else if (eq_cmd(g_input, "QUIT")) {
+                            running = 0;
+                        }
+                        g_in_len = 0;
+                        g_input[0] = 0;
+                        dirty = 1;
+                    } else {
+                        char ch = keycode_to_char(code);
+                        if (ch && g_in_len < TERM_COLS - 3) {
+                            g_input[g_in_len++] = ch;
+                            g_input[g_in_len] = 0;
+                            dirty = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Drain pointer events from /dev/input/event1 (supports both EV_ABS tablet and EV_REL mouse!) */
+        i64 pn = sc3(NR_READ, (u64)ev1, (u64)evs, sizeof(evs));
+        if (pn >= 24) {
+            i64 cnt = pn / 24;
+            for (i64 i = 0; i < cnt; i++) {
+                u16 tp = evs[i].type, cd = evs[i].code;
+                i32 val = evs[i].value;
+                if (tp == EV_ABS) {
+                    if (cd == ABS_X) { mx = (val * W_SCR) / 32768; dirty = 1; }
+                    else if (cd == ABS_Y) { my = (val * H_SCR) / 32768; dirty = 1; }
+                } else if (tp == EV_REL) {
+                    if (cd == REL_X) { mx += val; dirty = 1; }
+                    else if (cd == REL_Y) { my += val; dirty = 1; }
+                } else if (tp == EV_KEY && cd == BTN_LEFT) {
+                    int now_down = (val != 0);
+                    if (now_down && !mdown) {
+                        /* Top-right panel close button */
+                        if (mx >= W_SCR - 34 && my < 32) { running = 0; }
+                        /* Bottom dock buttons */
+                        else if (my >= 656 && my <= 704 && mx >= 424 && mx <= 856) {
+                            if (mx >= 445 && mx <= 495) { wx[0] = 90; wy[0] = 96; order[0] = 1; order[1] = 0; }
+                            else if (mx >= 505 && mx <= 555) { wx[1] = 680; wy[1] = 110; order[0] = 0; order[1] = 1; }
+                            else if (mx >= 565 && mx <= 615) { theme = (theme + 1) & 3; }
+                        } else {
+                            /* Hit-test top-most window first */
+                            for (int z = 1; z >= 0; z--) {
+                                int id = order[z];
+                                if (mx >= wx[id] && mx < wx[id] + ww[id] && my >= wy[id] && my < wy[id] + wh[id]) {
+                                    if (z == 0) { int tmp = order[1]; order[1] = order[0]; order[0] = tmp; }
+                                    if (my < wy[id] + 28) {
+                                        drag_win = id;
+                                        drag_ox = mx - wx[id];
+                                        drag_oy = my - wy[id];
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (!now_down) {
+                        drag_win = -1;
+                    }
+                    mdown = now_down;
+                    dirty = 1;
+                }
+            }
+            if (mx < 0) mx = 0;
+            if (mx >= W_SCR) mx = W_SCR - 1;
+            if (my < 0) my = 0;
+            if (my >= H_SCR) my = H_SCR - 1;
+            if (drag_win >= 0) {
+                wx[drag_win] = mx - drag_ox;
+                wy[drag_win] = my - drag_oy;
+                if (wy[drag_win] < 36) wy[drag_win] = 36;
+                if (wy[drag_win] > H_SCR - 70) wy[drag_win] = H_SCR - 70;
+                if (wx[drag_win] < -200) wx[drag_win] = -200;
+                if (wx[drag_win] > W_SCR - 80) wx[drag_win] = W_SCR - 80;
+            }
+        }
+
+        if ((tick & 31u) == 0u) dirty = 1; /* blink terminal cursor */
+        tick++;
+
+        if (dirty && running) {
+            dirty = 0;
+            buf_idx ^= 1;
+            u32 *fb = fb_base + (u64)buf_idx * (u64)W_SCR * H_SCR;
+
+            /* 1. Fast SSE2 themed wallpaper gradient */
+            for (i32 y = 0; y < H_SCR; y++) {
+                u32 t = (u32)(y * 255 / H_SCR);
+                u32 r, g, b;
+                if (theme == 0) { r = 14 + (t >> 3); g = 24 + (t >> 2); b = 50 + (t >> 1); }
+                else if (theme == 1) { r = 10 + (t >> 4); g = 42 + (t >> 2); b = 36 + (t >> 2); }
+                else if (theme == 2) { r = 48 + (t >> 2); g = 22 + (t >> 3); b = 46 + (t >> 3); }
+                else { r = 24 + (t >> 3); g = 28 + (t >> 3); b = 34 + (t >> 3); }
+                u32 row_c = rgb(r, g, b);
+                __m128i vc = _mm_set1_epi32((int)row_c);
+                u32 *row = fb + (u64)y * W_SCR;
+                for (i32 x = 0; x < W_SCR; x += 4) _mm_storeu_si128((__m128i *)(row + x), vc);
+            }
+
+            /* 2. Top Wayland Panel Bar */
+            fill_rect(fb, 0, 0, W_SCR, 32, rgb(18, 22, 34));
+            fill_rect(fb, 0, 32, W_SCR, 2, rgb(72, 160, 255));
+            draw_text(fb, 14, 9, "DEWOS M13 INTERACTIVE DESKTOP", rgb(225, 240, 255), 2);
+            draw_text(fb, 760, 9, "X:", rgb(130, 170, 220), 2);
+            draw_num(fb, 788, 9, mx, rgb(255, 255, 255), 2);
+            draw_text(fb, 860, 9, "Y:", rgb(130, 170, 220), 2);
+            draw_num(fb, 888, 9, my, rgb(255, 255, 255), 2);
+            draw_text(fb, 970, 9, "TIER:", rgb(130, 170, 220), 2);
+            draw_num(fb, 1036, 9, (i32)tier_info[0], rgb(120, 245, 160), 2);
+            fill_rect(fb, W_SCR - 30, 6, 20, 20, rgb(210, 65, 75));
+            draw_char(fb, W_SCR - 25, 9, 'X', rgb(255, 255, 255), 2);
+
+            /* 3. Draw windows in back-to-front Z-order */
+            for (int z = 0; z < 2; z++) {
+                int id = order[z];
+                int focused = (z == 1);
+                i32 x = wx[id], y = wy[id], w = ww[id], h = wh[id];
+                u32 tbar = focused ? rgb(52, 118, 225) : rgb(42, 54, 78);
+                fill_rect(fb, x + 8, y + 8, w, h, rgb(8, 10, 16));
+                fill_rect(fb, x - 1, y - 1, w + 2, h + 2, focused ? rgb(110, 180, 255) : rgb(55, 65, 85));
+                fill_rect(fb, x, y, w, h, rgb(20, 24, 36));
+                fill_rect(fb, x, y, w, 28, tbar);
+                if (id == 0) {
+                    draw_text(fb, x + 10, y + 7, "DEWOS TERMINAL (TYPE HERE)", rgb(255, 255, 255), 2);
+                    for (int l = 0; l < TERM_LINES; l++) {
+                        draw_text(fb, x + 14, y + 40 + l * 26, g_lines[l], rgb(140, 245, 185), 2);
+                    }
+                    i32 py = y + 40 + TERM_LINES * 26 + 6;
+                    draw_text(fb, x + 14, py, ">", rgb(90, 190, 255), 2);
+                    draw_text(fb, x + 32, py, g_input, rgb(255, 245, 160), 2);
+                    if ((tick & 32u) == 0u) {
+                        fill_rect(fb, x + 32 + g_in_len * 12, py, 10, 14, rgb(120, 230, 255));
+                    }
+                } else {
+                    draw_text(fb, x + 10, y + 7, "WAYLAND CLIENT (SCM-RIGHTS)", rgb(255, 255, 255), 2);
+                    if (win_px) {
+                        i32 bx = x, by = y + 28;
+                        for (i32 sy = 0; sy < (i32)(WIN_H * 3u); sy++) {
+                            i32 dy = by + sy;
+                            if (dy < 34 || dy >= H_SCR) continue;
+                            u32 *dst = fb + (u64)dy * W_SCR;
+                            u32 *src = win_px + (u64)(sy / 3) * WIN_W;
+                            for (i32 sx = 0; sx < (i32)(WIN_W * 3u); sx++) {
+                                i32 dx = bx + sx;
+                                if (dx >= 0 && dx < W_SCR) dst[dx] = src[sx / 3];
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* 4. Interactive Bottom Dock */
+            fill_rect(fb, 424, 656, 432, 48, rgb(20, 26, 42));
+            fill_rect(fb, 424, 656, 432, 2, rgb(70, 130, 210));
+            fill_rect(fb, 448, 666, 36, 28, rgb(70, 175, 255));
+            draw_char(fb, 461, 673, 'T', rgb(10, 16, 28), 2);
+            fill_rect(fb, 508, 666, 36, 28, rgb(115, 235, 155));
+            draw_char(fb, 521, 673, 'W', rgb(10, 16, 28), 2);
+            fill_rect(fb, 568, 666, 36, 28, rgb(255, 170, 85));
+            draw_char(fb, 581, 673, 'C', rgb(10, 16, 28), 2);
+            draw_text(fb, 626, 673, "TERM / WL / THEME", rgb(180, 205, 240), 2);
+
+            /* 5. Arrow Cursor & Tear-Free Atomic Page Flip */
+            draw_cursor(fb, mx, my, mdown);
+            vinfo[4] = 0;
+            vinfo[5] = (u32)(buf_idx * H_SCR);
+            (void)ioc(fb_fd, FBIOPAN_DISPLAY, (u64)vinfo);
+        }
+
+        /* Sleep 12ms (~60-80 Hz input/render cadence, near-zero idle CPU) */
+        struct timespec ts;
+        if (sc3(NR_CLOCK_GETTIME, CLOCK_MONOTONIC, (u64)&ts, 0) == 0) {
+            ts.tv_nsec += 12000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+            (void)sc6(NR_CLOCK_NANOSLEEP, CLOCK_MONOTONIC, TIMER_ABSTIME, (u64)&ts, 0, 0, 0);
+        }
+    }
+
+    wr_str("DESKTOP_INTERACTIVE_EXIT_OK\n");
+    (void)sc3(NR_EXIT_GROUP, 0, 0, 0);
+    for (;;) {}
+}
+
+__asm__(
+    ".globl _start\n"
+    "_start:\n"
+    "  and $-16, %rsp\n"
+    "  call desktop_main\n"
+    "1: jmp 1b\n"
+);
+"""
+
+
 def run_cmd(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True)
 
@@ -1079,7 +1727,7 @@ def _ppm_to_png(ppm_path: pathlib.Path, png_path: pathlib.Path) -> tuple[int, in
 
 def build_desktop_kernel(interactive: bool = False) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    DESKTOP_C.write_text(DESKTOP_C_SRC, encoding="utf-8")
+    DESKTOP_C.write_text(INTERACTIVE_DESKTOP_C_SRC if interactive else DESKTOP_C_SRC, encoding="utf-8")
 
     obj_path = OUT_DIR / "desktop_compositor.o"
     lds_path = OUT_DIR / "desktop_user.ld"
@@ -1379,14 +2027,14 @@ def run_desktop_interactive() -> None:
         *disp_args,
         "-vga", "std",
         "-device", "virtio-keyboard-pci",
-        "-device", "virtio-mouse-pci",
+        "-device", "virtio-tablet-pci",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         "-serial", "stdio",
         "-no-reboot",
         "-kernel", str(KERN_ELF),
     ]
     print(f"[desktop-play] Launching interactive 1280x720 DewOS desktop ({' '.join(disp_args)}, {'KVM' if use_kvm else 'TCG'})...")
-    rc = subprocess.call(cmd)
+    rc = subprocess.call(cmd, stdin=subprocess.DEVNULL)
     if rc not in (0, 33):
         raise SystemExit(rc)
 
