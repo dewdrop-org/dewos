@@ -1,0 +1,687 @@
+// DewUI — Pure-Dew Official-Wire Wayland Client Library (Ring 3, --prove-strict, 0 assume).
+// Connects to `/run/wayland-0`, binds wl_compositor / wl_shm / xdg_wm_base / wl_seat,
+// allocates a wl_shm memfd pixel surface via SCM_RIGHTS, receives xdg_toplevel::configure +
+// wl_keyboard::key + wl_pointer::{motion, button} + xdg_toplevel::close events.
+
+pub const WLC_OBJ_REGISTRY: U32 = 2u32
+pub const WLC_OBJ_COMPOSITOR: U32 = 3u32
+pub const WLC_OBJ_SHM: U32 = 4u32
+pub const WLC_OBJ_XDG_BASE: U32 = 5u32
+pub const WLC_OBJ_SEAT: U32 = 6u32
+pub const WLC_OBJ_SURFACE: U32 = 7u32
+pub const WLC_OBJ_XDG_SURF: U32 = 8u32
+pub const WLC_OBJ_TOPLEVEL: U32 = 9u32
+pub const WLC_OBJ_KEYBOARD: U32 = 10u32
+pub const WLC_OBJ_POINTER: U32 = 11u32
+pub const WLC_OBJ_POOL_BASE: U32 = 12u32
+
+pub const WLC_EV_NONE: U32 = 0u32
+pub const WLC_EV_CONFIGURE: U32 = 1u32
+pub const WLC_EV_KEY: U32 = 2u32
+pub const WLC_EV_POINTER_MOTION: U32 = 3u32
+pub const WLC_EV_POINTER_BUTTON: U32 = 4u32
+pub const WLC_EV_CLOSE: U32 = 5u32
+
+pub struct WlcEvent {
+    kind: U32
+    a: U32
+    b: U32
+}
+
+// Client connection state (single-window DewUI client process).
+static mut WLC_READY: U32 = zeroed
+static mut WLC_SOCK: I64 = zeroed
+static mut WLC_MEMFD: I64 = zeroed
+static mut WLC_MAP_BASE: USize = zeroed
+static mut WLC_MAP_BYTES: U64 = zeroed
+static mut WLC_CUR_W: U32 = zeroed
+static mut WLC_CUR_H: U32 = zeroed
+static mut WLC_NEXT_OBJ: U32 = zeroed
+static mut WLC_BUF_ID: U32 = zeroed
+static mut WLC_POOL_ID: U32 = zeroed
+static mut WLC_CLOSED: U32 = zeroed
+static mut WLC_SHIFT: U32 = zeroed
+static mut WLC_CTRL: U32 = zeroed
+static mut WLC_RX_LEN: U32 = zeroed
+
+#align(16)
+static mut WLC_RX_BUF: [U8; 4096] = zeroed
+#align(16)
+static mut WLC_TX_BUF: [U8; 512] = zeroed
+
+local fn wlc_read_sock() -> I64 {
+    returns(_ => true)
+    prove sizeof::<I64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: WLC_READY and WLC_SOCK are live static scalars in .bss.
+    // Alignment: Natural scalar alignments.
+    // Aliasing: Single-threaded Ring-3 Wayland client.
+    // Context: Ring-3 Wayland client state read.
+    // Proof: sizeof::<I64>() == 8usize proved above.
+    let ready = unsafe { raw_read::<U32>(addr_of(WLC_READY)) };
+    if ready == 0u32 { return -1i64; }
+    // SAFETY:
+    // Validity/Bounds: WLC_SOCK is a live static I64 in .bss.
+    // Alignment: 8-byte aligned static scalar.
+    // Aliasing: Single-threaded Ring-3 Wayland client.
+    // Context: Ring-3 Wayland client state read.
+    // Proof: sizeof::<I64>() == 8usize proved above.
+    unsafe { raw_read::<I64>(addr_of(WLC_SOCK)) }
+}
+
+local fn wlc_send_array(msg: &Array<U8>, attach_fd: I32) -> Bool {
+    returns(_ => true)
+    let sock = wlc_read_sock();
+    let n = msg.length;
+    if sock < 0i64 || n == 0u32 || n > 512u32 { return false; }
+    var i = 0u32;
+    while i < n {
+        invariant i <= n && n <= 512u32
+        decreases n - i
+        prove i < 512u32;
+        // SAFETY:
+        // Validity/Bounds: i < n <= 512 == WLC_TX_BUF.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded Ring-3 Wayland client TX staging buffer.
+        // Context: Ring-3 Wayland wire send.
+        // Proof: i < 512 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(WLC_TX_BUF) + usize_from_u32(i), msg[i]); }
+        i = i + 1u32;
+    }
+    if n > 512u32 { return false; }
+    var off = 0u32;
+    var tries = 0u32;
+    while off < n && tries < 64u32 {
+        invariant tries <= 64u32
+        decreases 64u32 - tries
+        if off > 512u32 || off >= n { return off == n; }
+        let rem = n - off;
+        let fd_now = if off == 0u32 { attach_fd } else { -1i32 };
+        let sent = lsys_sendmsg_fd(sock, addr_of(WLC_TX_BUF) + usize_from_u32(off), u64_from_u32(rem), fd_now);
+        if sent > 0i64 {
+            let s32 = u32_from_u64_trunc(u64_from_i64_bits(sent));
+            if s32 == 0u32 || s32 > rem { return false; }
+            let next_off = off + s32;
+            if next_off > 512u32 || next_off > n { return false; }
+            off = next_off;
+            if off == n { return true; }
+        } else if sent == -11i64 || sent == -4i64 {
+            lsys_yield();
+        } else {
+            return false;
+        }
+        tries = tries + 1u32;
+    }
+    off == n
+}
+
+// Connect to `/run/wayland-0`, bind core globals, create xdg_toplevel, and set window title.
+pub fn wlc_init(title: &Array<U8>) -> Bool {
+    returns(_ => true)
+    let sock = lsys_socket_unix(true);
+    if sock < 0i64 { return false; }
+    var connected = false;
+    var tries = 0u32;
+    while tries < 128u32 {
+        invariant tries <= 128u32
+        decreases 128u32 - tries
+        let rc = lsys_connect_unix(sock, bytes_ptr(b"/run/wayland-0"), 14u32);
+        if rc == 0i64 {
+            connected = true;
+            break;
+        }
+        lsys_sleep_ms(5u32);
+        tries = tries + 1u32;
+    }
+    if !connected {
+        let _ = lsys_close(sock);
+        return false;
+    }
+    prove sizeof::<I64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: Live static client state scalars in .bss.
+    // Alignment: Natural scalar alignments.
+    // Aliasing: Single-threaded Ring-3 Wayland client init.
+    // Context: Ring-3 Wayland client startup.
+    // Proof: Static scalars always live and aligned.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(WLC_READY), 1u32);
+        raw_write::<I64>(addr_of_mut(WLC_SOCK), sock);
+        raw_write::<I64>(addr_of_mut(WLC_MEMFD), -1i64);
+        raw_write::<USize>(addr_of_mut(WLC_MAP_BASE), 0usize);
+        raw_write::<U64>(addr_of_mut(WLC_MAP_BYTES), 0u64);
+        raw_write::<U32>(addr_of_mut(WLC_CUR_W), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_CUR_H), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_NEXT_OBJ), WLC_OBJ_POOL_BASE);
+        raw_write::<U32>(addr_of_mut(WLC_BUF_ID), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_POOL_ID), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_CLOSED), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_SHIFT), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_CTRL), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_RX_LEN), 0u32);
+    }
+
+    // 1. wl_display::get_registry(2) + bind globals 1..4
+    let m: Array<U8> = [];
+    wl_enc_msg1(&m, WL_DISPLAY_ID, WL_DISPLAY_GET_REGISTRY, WLC_OBJ_REGISTRY);
+    if !wlc_send_array(&m, -1i32) {
+        wlc_shutdown();
+        return false;
+    }
+
+    let g1: Array<U8> = [119u8,108u8,95u8,99u8,111u8,109u8,112u8,111u8,115u8,105u8,116u8,111u8,114u8]; // wl_compositor
+    let g2: Array<U8> = [119u8,108u8,95u8,115u8,104u8,109u8]; // wl_shm
+    let g3: Array<U8> = [120u8,100u8,103u8,95u8,119u8,109u8,95u8,98u8,97u8,115u8,101u8]; // xdg_wm_base
+    let g4: Array<U8> = [119u8,108u8,95u8,115u8,101u8,97u8,116u8]; // wl_seat
+
+    let m2: Array<U8> = [];
+    wl_enc_registry_bind(&m2, WLC_OBJ_REGISTRY, WL_GLOBAL_COMPOSITOR, &g1, 4u32, WLC_OBJ_COMPOSITOR);
+    wl_enc_registry_bind(&m2, WLC_OBJ_REGISTRY, WL_GLOBAL_SHM, &g2, 1u32, WLC_OBJ_SHM);
+    wl_enc_registry_bind(&m2, WLC_OBJ_REGISTRY, WL_GLOBAL_XDG_WM_BASE, &g3, 1u32, WLC_OBJ_XDG_BASE);
+    wl_enc_registry_bind(&m2, WLC_OBJ_REGISTRY, WL_GLOBAL_SEAT, &g4, 5u32, WLC_OBJ_SEAT);
+    if !wlc_send_array(&m2, -1i32) {
+        wlc_shutdown();
+        return false;
+    }
+
+    // 2. Create surface, xdg_surface, xdg_toplevel, title, keyboard, pointer, and initial empty commit
+    let m3: Array<U8> = [];
+    wl_enc_msg1(&m3, WLC_OBJ_COMPOSITOR, WL_COMPOSITOR_CREATE_SURFACE, WLC_OBJ_SURFACE);
+    wl_enc_msg2(&m3, WLC_OBJ_XDG_BASE, XDG_WM_BASE_GET_XDG_SURFACE, WLC_OBJ_XDG_SURF, WLC_OBJ_SURFACE);
+    wl_enc_msg1(&m3, WLC_OBJ_XDG_SURF, XDG_SURFACE_GET_TOPLEVEL, WLC_OBJ_TOPLEVEL);
+    wl_enc_set_title(&m3, WLC_OBJ_TOPLEVEL, title);
+    wl_enc_msg1(&m3, WLC_OBJ_SEAT, WL_SEAT_GET_KEYBOARD, WLC_OBJ_KEYBOARD);
+    wl_enc_msg1(&m3, WLC_OBJ_SEAT, WL_SEAT_GET_POINTER, WLC_OBJ_POINTER);
+    wl_enc_msg0(&m3, WLC_OBJ_SURFACE, WL_SURFACE_COMMIT);
+    if !wlc_send_array(&m3, -1i32) {
+        wlc_shutdown();
+        return false;
+    }
+    true
+}
+
+// Allocate or reallocate the client's `wl_shm` memfd surface to `(w, h)` and attach a new `wl_buffer`.
+pub fn wlc_resize_surface(w: U32, h: U32) -> UiCanvas {
+    returns(_ => true)
+    let cw = if w < 64u32 { 64u32 } else if w > 1280u32 { 1280u32 } else { w };
+    let ch = if h < 64u32 { 64u32 } else if h > 720u32 { 720u32 } else { h };
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: Live static client dimension/mapping scalars in .bss.
+    // Alignment: Natural scalar alignments.
+    // Aliasing: Single-threaded Ring-3 Wayland client.
+    // Context: Ring-3 wl_shm surface check/reallocation.
+    // Proof: Static scalars always valid.
+    let old_w = unsafe { raw_read::<U32>(addr_of(WLC_CUR_W)) };
+    // SAFETY:
+    // Validity/Bounds: Live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_shm surface check.
+    // Proof: Static scalar.
+    let old_h = unsafe { raw_read::<U32>(addr_of(WLC_CUR_H)) };
+    // SAFETY:
+    // Validity/Bounds: Live static USize.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_shm surface check.
+    // Proof: Static scalar.
+    let old_base = unsafe { raw_read::<USize>(addr_of(WLC_MAP_BASE)) };
+    if old_w == cw && old_h == ch && old_base != 0usize {
+        return UiCanvas::{ base: old_base; w: cw; h: ch; stride_px: cw };
+    }
+
+    // Tear down previous pool/buffer/mapping cleanly
+    // SAFETY:
+    // Validity/Bounds: Live static mapping/fd/object scalars in .bss.
+    // Alignment: Natural scalar alignments.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_shm surface teardown before reallocation.
+    // Proof: Static scalars always valid.
+    let old_bytes = unsafe { raw_read::<U64>(addr_of(WLC_MAP_BYTES)) };
+    // SAFETY:
+    // Validity/Bounds: Live static I64.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_shm teardown.
+    // Proof: Static scalar.
+    let old_fd = unsafe { raw_read::<I64>(addr_of(WLC_MEMFD)) };
+    // SAFETY:
+    // Validity/Bounds: Live static U32s.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_shm teardown.
+    // Proof: Static scalars.
+    let old_buf = unsafe { raw_read::<U32>(addr_of(WLC_BUF_ID)) };
+    // SAFETY:
+    // Validity/Bounds: Live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_shm teardown.
+    // Proof: Static scalar.
+    let old_pool = unsafe { raw_read::<U32>(addr_of(WLC_POOL_ID)) };
+    if old_buf != 0u32 || old_pool != 0u32 {
+        let md: Array<U8> = [];
+        if old_buf != 0u32 { wl_enc_msg0(&md, old_buf, WL_BUFFER_DESTROY); }
+        if old_pool != 0u32 { wl_enc_msg0(&md, old_pool, WL_SHM_POOL_DESTROY); }
+        let _ = wlc_send_array(&md, -1i32);
+    }
+    if old_base != 0usize && old_bytes > 0u64 {
+        let _ = lsys_munmap(old_base, old_bytes);
+    }
+    if old_fd >= 0i64 {
+        let _ = lsys_close(old_fd);
+    }
+    // Immediately clear all surface state so any allocation/send error below never leaves dangling pointers/fds.
+    // SAFETY:
+    // Validity/Bounds: Live static surface state scalars in .bss.
+    // Alignment: Natural scalar alignments.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_shm surface teardown scrub.
+    // Proof: Static scalars always valid.
+    unsafe {
+        raw_write::<I64>(addr_of_mut(WLC_MEMFD), -1i64);
+        raw_write::<USize>(addr_of_mut(WLC_MAP_BASE), 0usize);
+        raw_write::<U64>(addr_of_mut(WLC_MAP_BYTES), 0u64);
+        raw_write::<U32>(addr_of_mut(WLC_CUR_W), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_CUR_H), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_POOL_ID), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_BUF_ID), 0u32);
+    }
+
+    let stride = cw * 4u32;
+    let raw_bytes = u64_from_u32(stride) * u64_from_u32(ch);
+    let page_bytes = ((raw_bytes + 4095u64) / 4096u64) * 4096u64;
+    let mfd = lsys_memfd_create(bytes_ptr(b"dewui_shm\0"), LMFD_ALLOW_SEALING | LMFD_CLOEXEC);
+    if mfd < 0i64 {
+        return UiCanvas::{ base: 0usize; w: 0u32; h: 0u32; stride_px: 0u32 };
+    }
+    if lsys_ftruncate(mfd, page_bytes) < 0i64 {
+        let _ = lsys_close(mfd);
+        return UiCanvas::{ base: 0usize; w: 0u32; h: 0u32; stride_px: 0u32 };
+    }
+    let _ = lsys_fcntl(mfd, LF_ADD_SEALS, LF_SEAL_SHRINK_GROW);
+    let map = lsys_mmap(page_bytes, LPROT_READ | LPROT_WRITE, LMAP_SHARED, mfd, 0u64);
+    if map <= 0i64 {
+        let _ = lsys_close(mfd);
+        return UiCanvas::{ base: 0usize; w: 0u32; h: 0u32; stride_px: 0u32 };
+    }
+    let base = usize_from_u64(u64_from_i64_bits(map));
+
+    // SAFETY:
+    // Validity/Bounds: Live static object counter & surface scalars.
+    // Alignment: Natural alignments.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_shm pool & buffer creation.
+    // Proof: Static scalars always valid.
+    let next_id = unsafe { raw_read::<U32>(addr_of(WLC_NEXT_OBJ)) };
+    let pool_id = if next_id < WLC_OBJ_POOL_BASE || next_id > 100000u32 { WLC_OBJ_POOL_BASE } else { next_id };
+    let buf_id = pool_id + 1u32;
+
+    // Send wl_shm::create_pool(pool_id, fd=mfd, size=page_bytes) with SCM_RIGHTS
+    let mp: Array<U8> = [];
+    wl_enc_msg2(&mp, WLC_OBJ_SHM, WL_SHM_CREATE_POOL, pool_id, u32_from_u64_trunc(page_bytes));
+    if !wlc_send_array(&mp, i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(mfd)))) {
+        let _ = lsys_munmap(base, page_bytes);
+        let _ = lsys_close(mfd);
+        return UiCanvas::{ base: 0usize; w: 0u32; h: 0u32; stride_px: 0u32 };
+    }
+    lsys_yield(); // let compositor drain SCM_RIGHTS fd cleanly before next pool resize
+
+    // Send wl_shm_pool::create_buffer(buf_id, 0, cw, ch, stride, XRGB8888)
+    let mb: Array<U8> = [];
+    wl_enc_msg6(
+        &mb,
+        pool_id,
+        WL_SHM_POOL_CREATE_BUFFER,
+        wl_pair(buf_id, 0u32),
+        wl_pair(cw, ch),
+        wl_pair(stride, WL_SHM_FORMAT_XRGB8888)
+    );
+    if !wlc_send_array(&mb, -1i32) {
+        let _ = lsys_munmap(base, page_bytes);
+        let _ = lsys_close(mfd);
+        return UiCanvas::{ base: 0usize; w: 0u32; h: 0u32; stride_px: 0u32 };
+    }
+
+    // SAFETY:
+    // Validity/Bounds: Live static scalars in .bss.
+    // Alignment: Natural scalar alignments.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_shm surface state update.
+    // Proof: Static scalars always valid.
+    unsafe {
+        raw_write::<I64>(addr_of_mut(WLC_MEMFD), mfd);
+        raw_write::<USize>(addr_of_mut(WLC_MAP_BASE), base);
+        raw_write::<U64>(addr_of_mut(WLC_MAP_BYTES), page_bytes);
+        raw_write::<U32>(addr_of_mut(WLC_CUR_W), cw);
+        raw_write::<U32>(addr_of_mut(WLC_CUR_H), ch);
+        raw_write::<U32>(addr_of_mut(WLC_POOL_ID), pool_id);
+        raw_write::<U32>(addr_of_mut(WLC_BUF_ID), buf_id);
+        raw_write::<U32>(addr_of_mut(WLC_NEXT_OBJ), buf_id + 1u32);
+    }
+
+    UiCanvas::{ base: base; w: cw; h: ch; stride_px: cw }
+}
+
+// Present the current `wl_shm` canvas to DewWM via `wl_surface::attach + damage + commit`.
+pub fn wlc_present() -> Unit {
+    returns(_ => true)
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: Live static client scalars in .bss.
+    // Alignment: 4-byte aligned U32s.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_surface commit.
+    // Proof: Static scalars always valid.
+    let buf_id = unsafe { raw_read::<U32>(addr_of(WLC_BUF_ID)) };
+    // SAFETY:
+    // Validity/Bounds: Live static U32s.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_surface commit.
+    // Proof: Static scalars.
+    let cw = unsafe { raw_read::<U32>(addr_of(WLC_CUR_W)) };
+    // SAFETY:
+    // Validity/Bounds: Live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 wl_surface commit.
+    // Proof: Static scalar.
+    let ch = unsafe { raw_read::<U32>(addr_of(WLC_CUR_H)) };
+    if buf_id == 0u32 || cw == 0u32 || ch == 0u32 { return; }
+    let m: Array<U8> = [];
+    wl_enc_msg3(&m, WLC_OBJ_SURFACE, WL_SURFACE_ATTACH, buf_id, 0u32, 0u32);
+    wl_enc_msg4(&m, WLC_OBJ_SURFACE, WL_SURFACE_DAMAGE, wl_pair(0u32, 0u32), wl_pair(cw, ch));
+    wl_enc_msg0(&m, WLC_OBJ_SURFACE, WL_SURFACE_COMMIT);
+    let _ = wlc_send_array(&m, -1i32);
+}
+
+local fn wlc_rx_u32(off: U32) -> U32 {
+    requires off <= 4092u32
+    returns(_ => true)
+    prove off + 3u32 < 4096u32;
+    // SAFETY:
+    // Validity/Bounds: off + 3 < 4096 == WLC_RX_BUF.len.
+    // Alignment: 1-byte U8 loads assemble little-endian U32 safely at any offset.
+    // Aliasing: Single-threaded Ring-3 RX buffer.
+    // Context: Ring-3 Wayland wire decode.
+    // Proof: off + 3 < 4096 proved above.
+    unsafe {
+        let base = addr_of(WLC_RX_BUF);
+        let b0 = u32_from_u8(raw_read::<U8>(base + usize_from_u32(off)));
+        let b1 = u32_from_u8(raw_read::<U8>(base + usize_from_u32(off + 1u32)));
+        let b2 = u32_from_u8(raw_read::<U8>(base + usize_from_u32(off + 2u32)));
+        let b3 = u32_from_u8(raw_read::<U8>(base + usize_from_u32(off + 3u32)));
+        b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    }
+}
+
+local fn wlc_rx_consume(n: U32) -> Unit {
+    returns(_ => true)
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: Live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded Ring-3 RX buffer.
+    // Context: Ring-3 Wayland RX shift.
+    // Proof: Static scalar.
+    let cur_len = unsafe { raw_read::<U32>(addr_of(WLC_RX_LEN)) };
+    if cur_len > 4096u32 || n >= cur_len {
+        // SAFETY:
+        // Validity/Bounds: Live static U32.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Single-threaded Ring-3 RX buffer.
+        // Context: Ring-3 Wayland RX reset.
+        // Proof: Static scalar.
+        unsafe { raw_write::<U32>(addr_of_mut(WLC_RX_LEN), 0u32); }
+        return;
+    }
+    let rem = cur_len - n;
+    var i = 0u32;
+    while i < rem {
+        invariant i <= rem && rem <= 4096u32
+        decreases rem - i
+        if n >= 4096u32 || i >= 4096u32 - n { break; }
+        let src_i = n + i;
+        prove i < 4096u32 && src_i < 4096u32;
+        // SAFETY:
+        // Validity/Bounds: i < rem <= 4096 and src_i = n + i < cur_len <= 4096 == WLC_RX_BUF.len.
+        // Alignment: 1-byte U8 shift.
+        // Aliasing: Forward shift (i < src_i) in single-threaded buffer.
+        // Context: Ring-3 Wayland RX compaction.
+        // Proof: i < 4096 && src_i < 4096 proved above.
+        unsafe {
+            let b = raw_read::<U8>(addr_of(WLC_RX_BUF) + usize_from_u32(src_i));
+            raw_write::<U8>(addr_of_mut(WLC_RX_BUF) + usize_from_u32(i), b);
+        }
+        i = i + 1u32;
+    }
+    // SAFETY:
+    // Validity/Bounds: Live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded Ring-3 RX buffer.
+    // Context: Ring-3 Wayland RX length update.
+    // Proof: Static scalar.
+    unsafe { raw_write::<U32>(addr_of_mut(WLC_RX_LEN), rem); }
+}
+
+// Non-blocking poll for the next decoded Wayland event from DewWM.
+pub fn wlc_poll_event() -> WlcEvent {
+    returns(_ => true)
+    let sock = wlc_read_sock();
+    if sock < 0i64 { return WlcEvent::{ kind: WLC_EV_CLOSE; a: 0u32; b: 0u32 }; }
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: Live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded Ring-3 RX buffer.
+    // Context: Ring-3 Wayland RX fill.
+    // Proof: Static scalar.
+    var rx_len = unsafe { raw_read::<U32>(addr_of(WLC_RX_LEN)) };
+    if rx_len > 4096u32 { rx_len = 0u32; }
+    if rx_len < 4096u32 {
+        let space = 4096u32 - rx_len;
+        let rd = lsys_recvmsg_fd(sock, addr_of_mut(WLC_RX_BUF) + usize_from_u32(rx_len), u64_from_u32(space));
+        if rd >= 0i64 {
+            // Drain/close any unexpected SCM_RIGHTS fd (e.g. wl_keyboard::keymap) so fds never leak.
+            let rfd = lsys_last_recv_fd();
+            if rfd >= 0i32 {
+                let _ = lsys_close(i64_from_u64_bits(u64_from_u32(u32_from_i32_bits(rfd))));
+            }
+        }
+        if rd == 0i64 {
+            return WlcEvent::{ kind: WLC_EV_CLOSE; a: 0u32; b: 0u32 };
+        }
+        if rd > 0i64 {
+            let got = u32_from_u64_trunc(u64_from_i64_bits(rd));
+            if got <= space {
+                rx_len = rx_len + got;
+                // SAFETY:
+                // Validity/Bounds: Live static U32.
+                // Alignment: 4-byte aligned.
+                // Aliasing: Single-threaded Ring-3 RX buffer.
+                // Context: Ring-3 Wayland RX length update.
+                // Proof: Static scalar.
+                unsafe { raw_write::<U32>(addr_of_mut(WLC_RX_LEN), rx_len); }
+            }
+        }
+    }
+
+    var steps = 0u32;
+    while steps < 16u32 {
+        invariant steps <= 16u32
+        decreases 16u32 - steps
+        // SAFETY:
+        // Validity/Bounds: Live static U32.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Single-threaded Ring-3 RX buffer.
+        // Context: Ring-3 Wayland RX parse.
+        // Proof: Static scalar.
+        let avail = unsafe { raw_read::<U32>(addr_of(WLC_RX_LEN)) };
+        if avail < 8u32 || avail > 4096u32 { break; }
+        let obj_id = wlc_rx_u32(0u32);
+        let size_op = wlc_rx_u32(4u32);
+        if !wl_header_well_formed(obj_id, size_op) {
+            wlc_rx_consume(avail);
+            break;
+        }
+        let sz = wl_unpack_size(size_op);
+        if sz > avail { break; }
+        let op = wl_unpack_opcode(size_op);
+
+        // Handle protocol bookkeeping (xdg_wm_base::ping, xdg_surface::configure) transparently
+        if obj_id == WLC_OBJ_XDG_BASE && op == XDG_WM_BASE_EV_PING && sz >= 12u32 {
+            let serial = wlc_rx_u32(8u32);
+            wlc_rx_consume(sz);
+            let mp: Array<U8> = [];
+            wl_enc_msg1(&mp, WLC_OBJ_XDG_BASE, XDG_WM_BASE_PONG, serial);
+            let _ = wlc_send_array(&mp, -1i32);
+        } else if obj_id == WLC_OBJ_XDG_SURF && op == XDG_SURFACE_EV_CONFIGURE && sz >= 12u32 {
+            let serial = wlc_rx_u32(8u32);
+            wlc_rx_consume(sz);
+            let ma: Array<U8> = [];
+            wl_enc_msg1(&ma, WLC_OBJ_XDG_SURF, XDG_SURFACE_ACK_CONFIGURE, serial);
+            let _ = wlc_send_array(&ma, -1i32);
+        } else if obj_id == WLC_OBJ_TOPLEVEL && op == XDG_TOPLEVEL_EV_CONFIGURE && sz >= 16u32 {
+            let w = wlc_rx_u32(8u32);
+            let h = wlc_rx_u32(12u32);
+            wlc_rx_consume(sz);
+            return WlcEvent::{ kind: WLC_EV_CONFIGURE; a: w; b: h };
+        } else if obj_id == WLC_OBJ_TOPLEVEL && op == XDG_TOPLEVEL_EV_CLOSE {
+            wlc_rx_consume(sz);
+            return WlcEvent::{ kind: WLC_EV_CLOSE; a: 0u32; b: 0u32 };
+        } else if obj_id == WLC_OBJ_KEYBOARD && op == WL_KEYBOARD_EV_LEAVE {
+            wlc_rx_consume(sz);
+            // SAFETY:
+            // Validity/Bounds: Live static modifier bitmasks in .bss.
+            // Alignment: 4-byte aligned U32s.
+            // Aliasing: Single-threaded Ring-3 client.
+            // Context: Ring-3 focus-loss modifier reset.
+            // Proof: Static scalars always valid.
+            unsafe {
+                raw_write::<U32>(addr_of_mut(WLC_SHIFT), 0u32);
+                raw_write::<U32>(addr_of_mut(WLC_CTRL), 0u32);
+            }
+        } else if obj_id == WLC_OBJ_KEYBOARD && op == WL_KEYBOARD_EV_KEY && sz >= 24u32 {
+            let key = wlc_rx_u32(16u32);
+            let state = wlc_rx_u32(20u32);
+            wlc_rx_consume(sz);
+            if key == EVKEY_LSHIFT || key == EVKEY_RSHIFT {
+                let bit = if key == EVKEY_LSHIFT { 1u32 } else { 2u32 };
+                // SAFETY:
+                // Validity/Bounds: Live static U32.
+                // Alignment: 4-byte aligned.
+                // Aliasing: Single-threaded Ring-3 client.
+                // Context: Ring-3 shift modifier L/R bitmask update.
+                // Proof: Static scalar.
+                unsafe {
+                    let cur_m = raw_read::<U32>(addr_of(WLC_SHIFT));
+                    let nxt_m = if state != 0u32 { cur_m | bit } else { cur_m & (3u32 ^ bit) };
+                    raw_write::<U32>(addr_of_mut(WLC_SHIFT), nxt_m);
+                }
+            } else if key == EVKEY_LCTRL || key == EVKEY_RCTRL {
+                let bit = if key == EVKEY_LCTRL { 1u32 } else { 2u32 };
+                // SAFETY:
+                // Validity/Bounds: Live static U32.
+                // Alignment: 4-byte aligned.
+                // Aliasing: Single-threaded Ring-3 client.
+                // Context: Ring-3 ctrl modifier L/R bitmask update.
+                // Proof: Static scalar.
+                unsafe {
+                    let cur_m = raw_read::<U32>(addr_of(WLC_CTRL));
+                    let nxt_m = if state != 0u32 { cur_m | bit } else { cur_m & (3u32 ^ bit) };
+                    raw_write::<U32>(addr_of_mut(WLC_CTRL), nxt_m);
+                }
+            }
+            return WlcEvent::{ kind: WLC_EV_KEY; a: key; b: state };
+        } else if obj_id == WLC_OBJ_POINTER && op == WL_POINTER_EV_MOTION && sz >= 20u32 {
+            let fx = wl_fixed_to_i32(i32_from_u32_bits(wlc_rx_u32(12u32)));
+            let fy = wl_fixed_to_i32(i32_from_u32_bits(wlc_rx_u32(16u32)));
+            let px = if fx < 0i32 { 0u32 } else { u32_from_i32_bits(fx) };
+            let py = if fy < 0i32 { 0u32 } else { u32_from_i32_bits(fy) };
+            wlc_rx_consume(sz);
+            return WlcEvent::{ kind: WLC_EV_POINTER_MOTION; a: px; b: py };
+        } else if obj_id == WLC_OBJ_POINTER && op == WL_POINTER_EV_BUTTON && sz >= 24u32 {
+            let btn = wlc_rx_u32(16u32);
+            let st = wlc_rx_u32(20u32);
+            wlc_rx_consume(sz);
+            return WlcEvent::{ kind: WLC_EV_POINTER_BUTTON; a: btn; b: st };
+        } else {
+            wlc_rx_consume(sz);
+        }
+        steps = steps + 1u32;
+    }
+    WlcEvent::{ kind: WLC_EV_NONE; a: 0u32; b: 0u32 }
+}
+
+pub fn wlc_shift_down() -> Bool {
+    returns(_ => true)
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: Live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 modifier query.
+    // Proof: Static scalar.
+    unsafe { raw_read::<U32>(addr_of(WLC_SHIFT)) != 0u32 }
+}
+
+pub fn wlc_ctrl_down() -> Bool {
+    returns(_ => true)
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: Live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded Ring-3 client.
+    // Context: Ring-3 modifier query.
+    // Proof: Static scalar.
+    unsafe { raw_read::<U32>(addr_of(WLC_CTRL)) != 0u32 }
+}
+
+pub fn wlc_shutdown() -> Unit {
+    returns(_ => true)
+    let sock = wlc_read_sock();
+    if sock >= 0i64 { let _ = lsys_close(sock); }
+    prove sizeof::<USize>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: Live static client scalars.
+    // Alignment: Natural alignments.
+    // Aliasing: Single-threaded Ring-3 shutdown.
+    // Context: Ring-3 client exit.
+    // Proof: Static scalars.
+    let base = unsafe { raw_read::<USize>(addr_of(WLC_MAP_BASE)) };
+    // SAFETY:
+    // Validity/Bounds: Live static U64.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Single-threaded Ring-3 shutdown.
+    // Context: Ring-3 client exit.
+    // Proof: Static scalar.
+    let bytes = unsafe { raw_read::<U64>(addr_of(WLC_MAP_BYTES)) };
+    // SAFETY:
+    // Validity/Bounds: Live static I64.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Single-threaded Ring-3 shutdown.
+    // Context: Ring-3 client exit.
+    // Proof: Static scalar.
+    let mfd = unsafe { raw_read::<I64>(addr_of(WLC_MEMFD)) };
+    if base != 0usize && bytes > 0u64 { let _ = lsys_munmap(base, bytes); }
+    if mfd >= 0i64 { let _ = lsys_close(mfd); }
+    // SAFETY:
+    // Validity/Bounds: Live static client scalars reset on shutdown (prevents double-close/double-munmap).
+    // Alignment: Natural scalar alignments.
+    // Aliasing: Single-threaded Ring-3 shutdown.
+    // Context: Ring-3 client exit.
+    // Proof: Static scalars always valid.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(WLC_READY), 0u32);
+        raw_write::<I64>(addr_of_mut(WLC_SOCK), -1i64);
+        raw_write::<I64>(addr_of_mut(WLC_MEMFD), -1i64);
+        raw_write::<USize>(addr_of_mut(WLC_MAP_BASE), 0usize);
+        raw_write::<U64>(addr_of_mut(WLC_MAP_BYTES), 0u64);
+        raw_write::<U32>(addr_of_mut(WLC_CUR_W), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_CUR_H), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_POOL_ID), 0u32);
+        raw_write::<U32>(addr_of_mut(WLC_BUF_ID), 0u32);
+    }
+}
