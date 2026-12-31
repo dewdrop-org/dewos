@@ -1,6 +1,20 @@
 // Layer 85 — Filesystem, VFS, FD, Pipe, Epoll, Stat, Dirent & IOCTL Syscalls.
 // Zone 2: Audited unsafe syscall boundary shell (0 assume, --prove-strict verified).
 
+local fn sys_task_has_pts(slot: U32, oid: U32) -> Bool {
+    if slot >= 16u32 { return false; }
+    var fd = 0u32;
+    while fd < FD_OBJ_MAX {
+        invariant fd <= FD_OBJ_MAX && slot < 16u32
+        decreases FD_OBJ_MAX - fd
+        if fd_obj_kind(slot, fd) == FD_KIND_PTS && fd_obj_id(slot, fd) == oid {
+            return true;
+        }
+        fd = fd + 1u32;
+    }
+    false
+}
+
 local fn sys_write_pty(cur: U32, kind: U32, oid: U32, n32: U32) -> I64 {
     requires n32 <= 4096u32
     returns(r => r >= -4095i64)
@@ -14,8 +28,19 @@ local fn sys_write_pty(cur: U32, kind: U32, oid: U32, n32: U32) -> I64 {
     if kind == FD_KIND_PTMX {
         let psig = drv_pty_take_pending_sig(oid);
         if psig != 0u32 {
-            let _ = task_send_signal(cur, psig);
-            let _ = sys_deliver_user_signal(cur, psig, if wr > 0i64 { wr } else { 0i64 });
+            var s = 0u32;
+            while s < 16u32 {
+                invariant s <= 16u32
+                decreases 16u32 - s
+                let st = task_state(s);
+                if (st == TASK_STATE_RUNNING || st == TASK_STATE_RUNNABLE || st == TASK_STATE_BLOCKED) && sys_task_has_pts(s, oid) {
+                    let _ = task_send_signal(s, psig);
+                    if s == cur {
+                        let _ = sys_deliver_user_signal(cur, psig, if wr > 0i64 { wr } else { 0i64 });
+                    }
+                }
+                s = s + 1u32;
+            }
         }
     }
     if wr < -4095i64 { return 0i64 - EIO; }
@@ -358,7 +383,7 @@ local fn sys_read_console(a1: U64, n32: U32) -> I64 {
 }
 
 #locality("syscall_hot")
-pub fn sys_handle_read(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
+local fn sys_handle_read_inner(cur: U32, a0: U64, a1: U64, a2: U64, allow_restart: Bool) -> I64 {
     returns(r => r >= -4095i64)
     if a0 > SYS_U32_MAX { return 0i64 - EBADF; }
     let fd = u32_from_u64_trunc(a0);
@@ -474,6 +499,9 @@ pub fn sys_handle_read(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         if got < 0i64 {
             sys_wipe_io_scratch(p_n);
             if got == 0i64 - EAGAIN && (flags & FD_FLAG_NONBLOCK) == 0u32 {
+                if allow_restart {
+                    return sys_restart_blocking_syscall(cur, 0i64);
+                }
                 return sys_yield_for_blocking_io(cur);
             }
             if got < -4095i64 { return 0i64 - EIO; }
@@ -571,6 +599,14 @@ pub fn sys_handle_read(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         sys_wipe_io_scratch(n32);
     }
     got_i64
+}
+
+#locality("syscall_hot")
+pub fn sys_handle_read(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    let r = sys_handle_read_inner(cur, a0, a1, a2, true);
+    if r < -4095i64 { return 0i64 - EIO; }
+    r
 }
 
 local fn sys_openat_fd_flags(accmode: U64, a2: U64) -> U32 {
@@ -934,7 +970,7 @@ pub fn sys_handle_close(cur: U32, a0: U64) -> I64 {
             drv_drm_release_owner(u32_from_u64_trunc(task_pid(cur)));
         } else if kind == FD_KIND_EXT2 && oid >= SYS_EXT2_STREAM_BASE && oid < SYS_EXT2_STREAM_END && !fd_obj_has_any_ref(FD_KIND_EXT2, oid) {
             drv_virtio_blk_ext2_stream_close(oid - SYS_EXT2_STREAM_BASE);
-        } else if kind == FD_KIND_PTMX && !fd_obj_has_any_ref(FD_KIND_PTMX, oid) {
+        } else if (kind == FD_KIND_PTMX || kind == FD_KIND_PTS) && !fd_obj_has_any_ref(FD_KIND_PTMX, oid) && !fd_obj_has_any_ref(FD_KIND_PTS, oid) {
             drv_pty_release(oid);
         }
     }
@@ -3636,9 +3672,8 @@ pub fn sys_handle_writev(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     total
 }
 
-pub fn sys_handle_poll(cur: U32, a0: U64, a1: U64) -> I64 {
+pub fn sys_handle_poll(cur: U32, a0: U64, a1: U64, timeout_u64: U64, is_ppoll: Bool) -> I64 {
     returns(r => r >= -4095i64)
-    returns(r => r <= 16i64)
     if a1 > 16u64 { return 0i64 - EINVAL; }
     if a1 == 0u64 { return 0i64; }
     if a0 == 0u64 { return 0i64 - EFAULT; }
@@ -3737,8 +3772,14 @@ pub fn sys_handle_poll(cur: U32, a0: U64, a1: U64) -> I64 {
         }
         i = i + 1u32;
     }
+    if ready == 0u32 && arch_id_tag() == EM_X86_64 {
+        let infinite_wait = if is_ppoll { timeout_u64 == 0u64 } else { (timeout_u64 & 0x8000_0000u64) != 0u64 };
+        if infinite_wait {
+            let rnr = if is_ppoll { 271i64 } else { 7i64 };
+            return sys_restart_blocking_syscall(cur, rnr);
+        }
+    }
     let res = i64_from_u64_bits(u64_from_u32(ready));
-    // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
     if res < 0i64 || res > 16i64 { return 0i64 - EIO; }
     res
 }
@@ -4097,7 +4138,7 @@ pub fn sys_handle_readv(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         let iov_len = unsafe { raw_read::<U64>(addr_of(SYS_SOCKADDR_SCRATCH) + 8usize) };
         sys_wipe_sockaddr_scratch();
         if iov_len > 0u64 {
-            let rd = sys_handle_read(cur, a0, iov_base, iov_len);
+            let rd = sys_handle_read_inner(cur, a0, iov_base, iov_len, false);
             if rd < 0i64 {
                 if total > 0i64 { return total; }
                 if rd < -4095i64 { return 0i64 - EIO; }
