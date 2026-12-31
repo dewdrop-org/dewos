@@ -344,7 +344,7 @@ def build_disk(kern_files: list[str]) -> None:
     if DISK_IMG.exists():
         DISK_IMG.unlink()
     with open(DISK_IMG, "wb") as f:
-        f.truncate(32 * 1024 * 1024)
+        f.truncate(48 * 1024 * 1024)
     subprocess.run(
         [mke2fs, "-q", "-t", "ext2", "-b", "4096", "-I", "128", "-O", "^resize_inode,^ext_attr", "-d", str(STAGING_DIR), str(DISK_IMG)],
         check=True,
