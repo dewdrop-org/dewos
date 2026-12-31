@@ -332,15 +332,15 @@ local fn vgpu_submit_cmd(cmd_len: U32, sg_len: U32, resp_len: U32) -> U32 {
             // Context: IRQ-off VirtIO-GPU completion advance.
             // Proof: Constant live static address.
             unsafe { raw_write::<U16>(addr_of_mut(VGPU_LAST_USED), cur_used); }
-            if used_id != 0u32 || used_len < 4u32 {
+            if used_id != 0u32 || used_len < 24u32 || used_len > resp_len {
                 return 0u32;
             }
             // SAFETY:
             // Validity/Bounds: VGPU_RESP_BUF[0..4) is hdr_type inside 512-byte buffer.
             // Alignment: 4-byte aligned U32 in #align(64) buffer.
-            // Aliasing: DMA completed; used_len >= 4 verified above.
+            // Aliasing: DMA completed; used_len in [24, resp_len] verified above.
             // Context: IRQ-off VirtIO-GPU response header read.
-            // Proof: used_id == 0 && used_len >= 4 verified above.
+            // Proof: used_id == 0 && used_len >= 24 && used_len <= resp_len verified above.
             let resp_type = unsafe { raw_read_volatile::<U32>(addr_of(VGPU_RESP_BUF) + 0usize) };
             return resp_type;
         }
@@ -353,10 +353,10 @@ local fn vgpu_submit_cmd(cmd_len: U32, sg_len: U32, resp_len: U32) -> U32 {
         unsafe { cpu_pause(); }
         spins = spins + 1u32;
     }
-    // Timeout: reset device & disable transport immediately so in-flight descriptors are NEVER reused!
+    // Timeout: reset device, disable transport, and step active tier down to LFB/None so in-flight descriptors are NEVER reused!
     vgpu_reset_hw_locked();
     // SAFETY:
-    // Validity/Bounds: VGPU_{TRANSPORT,HAS_2D,HAS_3D} are live statics in .bss.
+    // Validity/Bounds: VGPU_{TRANSPORT,HAS_2D,HAS_3D,ACTIVE_TIER} are live statics in .bss.
     // Alignment: 4-byte aligned U32s.
     // Aliasing: Caller holds SYNC_SPIN_GPU.
     // Context: IRQ-off timeout teardown.
@@ -365,6 +365,10 @@ local fn vgpu_submit_cmd(cmd_len: U32, sg_len: U32, resp_len: U32) -> U32 {
         raw_write::<U32>(addr_of_mut(VGPU_TRANSPORT), VGPU_TRANSPORT_NONE);
         raw_write::<U32>(addr_of_mut(VGPU_HAS_2D), 0u32);
         raw_write::<U32>(addr_of_mut(VGPU_HAS_3D), 0u32);
+        let cur_t = raw_read::<U32>(addr_of(VGPU_ACTIVE_TIER));
+        if cur_t == GPU_TIER_VIRTIO_2D || cur_t == GPU_TIER_VIRTIO_3D {
+            raw_write::<U32>(addr_of_mut(VGPU_ACTIVE_TIER), GPU_TIER_FB_CPU);
+        }
     }
     0u32
 }
@@ -763,6 +767,7 @@ local fn vgpu_setup_2d_scanout() -> Bool {
     // Proof: sizeof::<VirtioGpuCtrlHdr>() == 24 proved above.
     unsafe { raw_write::<U32>(addr_of_mut(VGPU_CMD_BUF) + 0usize, VIRTIO_GPU_CMD_GET_DISPLAY_INFO); }
     let r_info = vgpu_submit_cmd(24u32, 0u32, 408u32);
+    if r_info == 0u32 { return false; }
     var disp_w = GPU_DESKTOP_WIDTH;  // default 1280
     var disp_h = GPU_DESKTOP_HEIGHT; // default 720
     if r_info == VIRTIO_GPU_RESP_OK_DISPLAY_INFO {
@@ -894,7 +899,7 @@ local fn vgpu_setup_2d_scanout() -> Bool {
         // Proof: 32 <= 2048 proved above.
         unsafe {
             let cb = addr_of_mut(VGPU_CMD_BUF);
-            raw_write::<U32>(cb + 0usize, 0x0106u32); // VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING
+            raw_write::<U32>(cb + 0usize, VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING);
             raw_write::<U32>(cb + 24usize, VGPU_SCANOUT_RES_ID);
         }
         let _ = vgpu_submit_cmd(32u32, 0u32, 24u32);
@@ -907,7 +912,7 @@ local fn vgpu_setup_2d_scanout() -> Bool {
         // Proof: 32 <= 2048 proved above.
         unsafe {
             let cb = addr_of_mut(VGPU_CMD_BUF);
-            raw_write::<U32>(cb + 0usize, 0x0102u32); // VIRTIO_GPU_CMD_RESOURCE_UNREF
+            raw_write::<U32>(cb + 0usize, VIRTIO_GPU_CMD_RESOURCE_UNREF);
             raw_write::<U32>(cb + 24usize, VGPU_SCANOUT_RES_ID);
         }
         let _ = vgpu_submit_cmd(32u32, 0u32, 24u32);
@@ -1172,6 +1177,16 @@ pub fn drv_gpu_fallback_on_fault() -> U32 {
             raw_write::<U32>(addr_of_mut(VGPU_HAS_2D), 0u32);
         }
     }
+    if next < GPU_TIER_VIRTIO_2D {
+        vgpu_reset_hw_locked();
+        // SAFETY:
+        // Validity/Bounds: VGPU_TRANSPORT is live static U32 in .bss.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Exclusive SYNC_SPIN_GPU.
+        // Context: Teardown transport after fallback below VirtIO-GPU 2D.
+        // Proof: Device reset completed above.
+        unsafe { raw_write::<U32>(addr_of_mut(VGPU_TRANSPORT), VGPU_TRANSPORT_NONE); }
+    }
     sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
     next
 }
@@ -1186,11 +1201,24 @@ pub fn drv_gpu_flush_rect(x: U32, y: U32, w: U32, h: U32) -> I64 {
         return 0i64 - EINVAL;
     }
     if x >= fb_w || y >= fb_h { return 0i64 - EINVAL; }
-    if !drv_gpu_has_2d() {
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{HAS_2D,ACTIVE_TIER,WIDTH,HEIGHT} are live statics in .bss.
+    // Alignment: 4-byte aligned U32s.
+    // Aliasing: Exclusive SYNC_SPIN_GPU (eliminates TOCTOU against drv_gpu_fallback_on_fault).
+    // Context: IRQ-off VirtIO-GPU flush check.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let active_2d = unsafe {
+        let h2 = raw_read::<U32>(addr_of(VGPU_HAS_2D));
+        let at = raw_read::<U32>(addr_of(VGPU_ACTIVE_TIER));
+        h2 != 0u32 && at >= GPU_TIER_VIRTIO_2D
+    };
+    if !active_2d {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
         return 0i64;
     }
     let off = cm_gpu_rect_byte_offset(x, y, fb_w, fb_h);
-    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
     // 1. TRANSFER_TO_HOST_2D (56 bytes: 24B hdr + 16B rect + u64 offset + u32 res_id + u32 pad)
     vgpu_zero_cmd_resp(56u32, 24u32);
     prove 56u32 <= 2048u32;
@@ -1265,10 +1293,24 @@ pub fn drv_gpu_submit_3d_cmd(cmd_type: U32, cmd_src: USize, cmd_len: U32, resp_d
     if cmd_len < 24u32 || cmd_len > 2048u32 || resp_len < 24u32 || resp_len > 512u32 { return 0i64 - EINVAL; }
     if u64_from_usize(cmd_src) > U64_MAX_VAL - u64_from_u32(cmd_len) { return 0i64 - EINVAL; }
     if u64_from_usize(resp_dst) > U64_MAX_VAL - u64_from_u32(resp_len) { return 0i64 - EINVAL; }
-    if !drv_gpu_has_3d() { return 0i64 - ENODEV; }
     let is_blob_cmd = cmd_type == 0x010Cu32 || cmd_type == 0x010Du32 || cmd_type == 0x0208u32 || cmd_type == 0x0209u32;
     let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
     prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{HAS_3D,ACTIVE_TIER,FEATURES_LO} are live static U32s.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive SYNC_SPIN_GPU (eliminates TOCTOU against drv_gpu_fallback_on_fault).
+    // Context: IRQ-off 3D active & feature check.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let active_3d = unsafe {
+        let h3 = raw_read::<U32>(addr_of(VGPU_HAS_3D));
+        let at = raw_read::<U32>(addr_of(VGPU_ACTIVE_TIER));
+        h3 != 0u32 && at >= GPU_TIER_VIRTIO_3D
+    };
+    if !active_3d {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+        return 0i64 - ENODEV;
+    }
     // SAFETY:
     // Validity/Bounds: VGPU_FEATURES_LO is live static U32.
     // Alignment: 4-byte aligned.

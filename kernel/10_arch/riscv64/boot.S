@@ -330,6 +330,10 @@ arch_rv64_fpu_restore:
     fld f24, 192(a0); fld f25, 200(a0); fld f26, 208(a0); fld f27, 216(a0); fld f28, 224(a0); fld f29, 232(a0); fld f30, 240(a0); fld f31, 248(a0)
     lw t1, 256(a0); fscsr t1; csrw sstatus, t2; ret
 
+.globl arch_rv64_mmio_fence_hw
+arch_rv64_mmio_fence_hw:
+    fence iorw, iorw; ret
+
 .section .bss, "aw", @nobits
 .balign 16
 __rv64_per_hart_scratch:

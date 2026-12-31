@@ -61,6 +61,7 @@ static mut PS2_MOUSE_IDX: U32 = zeroed
 static mut PS2_MOUSE_B0: U8 = zeroed
 static mut PS2_MOUSE_B1: U8 = zeroed
 static mut PS2_MOUSE_PREV_BTN: U8 = zeroed
+static mut PS2_MOUSE_EMITTING: U32 = zeroed
 
 // Compact VirtIO-Input eventq DMA rings (for up to 2 devices; ~1.5 KiB total)
 #align(4096)
@@ -720,6 +721,7 @@ pub fn drv_evdev_init() -> I64 {
         raw_write::<U8>(addr_of_mut(PS2_MOUSE_B0), 0u8);
         raw_write::<U8>(addr_of_mut(PS2_MOUSE_B1), 0u8);
         raw_write::<U8>(addr_of_mut(PS2_MOUSE_PREV_BTN), 0u8);
+        raw_write::<U32>(addr_of_mut(PS2_MOUSE_EMITTING), 0u32);
     }
     sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, irq_p);
 
@@ -752,6 +754,7 @@ local fn vinput_poll_slot(slot: U32) -> Unit {
     let abase = vinput_avail_base(slot);
     let ebase = vinput_ev_base(slot);
     var processed = 0u32;
+    var rearmed = 0u32;
     while processed < 16u32 {
         invariant processed <= 16u32
         decreases 16u32 - processed
@@ -837,7 +840,7 @@ local fn vinput_poll_slot(slot: U32) -> Unit {
                     // Proof: slot < 2 proved above.
                     let last_t = unsafe { raw_read::<U32>(addr_of(VINPUT_LAST_TARGET) + usize_from_u32(slot * 4u32)) };
                     target_dev = if last_t < EVDEV_NUM_DEVS { last_t } else { slot };
-                } else {
+                } else if cm_virtio_input_ev_valid(ev_type) {
                     target_dev = 0u32;
                     // SAFETY:
                     // Validity/Bounds: slot < 2 == VINPUT_LAST_TARGET.len.
@@ -847,7 +850,9 @@ local fn vinput_poll_slot(slot: U32) -> Unit {
                     // Proof: slot < 2 proved above.
                     unsafe { raw_write::<U32>(addr_of_mut(VINPUT_LAST_TARGET) + usize_from_u32(slot * 4u32), 0u32); }
                 }
-                let _ = evdev_push_locked(target_dev, ts_ns, ev_type, ev_code, ev_val);
+                if cm_virtio_input_ev_valid(ev_type) {
+                    let _ = evdev_push_locked(target_dev, ts_ns, ev_type, ev_code, ev_val);
+                }
             }
 
             // Re-post validated descriptor back to avail ring
@@ -880,6 +885,7 @@ local fn vinput_poll_slot(slot: U32) -> Unit {
             // Context: VirtIO-Input RX descriptor re-arm.
             // Proof: Byte span [2, 4) inside 64-byte VINPUT_AVAIL.
             unsafe { raw_write_volatile::<U16>(abase + 2usize, aidx + 1u16); }
+            rearmed = rearmed + 1u32;
         } else {
             // Corrupt out-of-range desc_id from device: advance LUSED without duplicating a live descriptor.
             // SAFETY:
@@ -892,7 +898,7 @@ local fn vinput_poll_slot(slot: U32) -> Unit {
         }
         processed = processed + 1u32;
     }
-    if processed > 0u32 {
+    if rearmed > 0u32 {
         arch_mmio_fence();
         prove slot < 2u32;
         // SAFETY:
@@ -915,6 +921,18 @@ local fn vinput_poll_slot(slot: U32) -> Unit {
 // so the PS/2 mouse never wedges behind an unread keystroke and Doom never loses a key.
 local fn ps2_poll_one_byte(kbd_open: Bool) -> Bool {
     let fl = sync_spin_lock_irqsave(SYNC_SPIN_PS2);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: PS2_MOUSE_EMITTING is live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive SYNC_SPIN_PS2; serializes 3-byte mouse packet button-edge emission across SMP CPUs.
+    // Context: IRQ-off PS/2 poll guard.
+    // Proof: Constant live static address.
+    let emitting = unsafe { raw_read::<U32>(addr_of(PS2_MOUSE_EMITTING)) };
+    if emitting != 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
+        return false;
+    }
     let st = arch_ioport_in8(PS2_CMD_PORT);
     if (st & PS2_ST_OBF) == 0u8 {
         sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
@@ -989,6 +1007,7 @@ local fn ps2_poll_one_byte(kbd_open: Bool) -> Bool {
         // Proof: Constant live static addresses.
         let prev_btn = unsafe {
             raw_write::<U32>(addr_of_mut(PS2_MOUSE_IDX), 0u32);
+            raw_write::<U32>(addr_of_mut(PS2_MOUSE_EMITTING), 1u32);
             raw_read::<U8>(addr_of(PS2_MOUSE_PREV_BTN))
         };
         sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl);
@@ -1024,18 +1043,19 @@ local fn ps2_poll_one_byte(kbd_open: Bool) -> Bool {
                 emitted = true;
             }
         }
-        if committed_btn != prev_btn {
-            let fl2 = sync_spin_lock_irqsave(SYNC_SPIN_PS2);
-            prove sizeof::<U8>() == 1usize;
-            // SAFETY:
-            // Validity/Bounds: PS2_MOUSE_PREV_BTN is live static U8.
-            // Alignment: 1-byte U8.
-            // Aliasing: Exclusive SYNC_SPIN_PS2.
-            // Context: Commit only successfully enqueued button transitions.
-            // Proof: Constant live static address.
-            unsafe { raw_write::<U8>(addr_of_mut(PS2_MOUSE_PREV_BTN), committed_btn); }
-            sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl2);
+        let fl2 = sync_spin_lock_irqsave(SYNC_SPIN_PS2);
+        prove sizeof::<U8>() == 1usize;
+        // SAFETY:
+        // Validity/Bounds: PS2_MOUSE_{PREV_BTN,EMITTING} are live statics.
+        // Alignment: Naturally aligned.
+        // Aliasing: Exclusive SYNC_SPIN_PS2; releases PS2_MOUSE_EMITTING after committing button transitions.
+        // Context: Commit only successfully enqueued button transitions.
+        // Proof: Constant live static addresses.
+        unsafe {
+            raw_write::<U8>(addr_of_mut(PS2_MOUSE_PREV_BTN), committed_btn);
+            raw_write::<U32>(addr_of_mut(PS2_MOUSE_EMITTING), 0u32);
         }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_PS2, fl2);
         if emitted {
             let _ = drv_evdev_push_event(1u32, UABI_EV_SYN, UABI_SYN_REPORT, 0i32);
         }
@@ -1225,7 +1245,10 @@ pub fn drv_evdev_peek_events(dev_id: U32, dst_kern: USize, max_bytes: U32) -> I6
     sync_spin_unlock_irqrestore(SYNC_SPIN_EVDEV, irq);
     let bytes = to_read * 24u32;
     let r = i64_from_u64_bits(u64_from_u32(bytes));
-    if r < 24i64 || r > 384i64 { return 0i64 - EIO; }
+    if r < 24i64 || r > 384i64 {
+        drv_evdev_consume_events(dev_id, 0u32);
+        return 0i64 - EIO;
+    }
     r
 }
 
