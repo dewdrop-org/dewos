@@ -478,6 +478,44 @@ def test_check_elf_kernel() -> None:
         errs = mod.check_disassembly("aarch64", "test.o", bad_arm, check_redzone=False)
         assert errs, f"expected aarch64 FP CSR caught: {bad_arm.strip()}"
 
+    # 5b. FPU ctx shim allow-list: allowed ONLY for matching arch in .elf, NEVER in .o, NEVER cross-arch, NEVER arbitrary FP ops, resets on section boundary
+    x86_fpu_ok = (
+        "0000000000000100 <arch_x86_fpu_save>:\n"
+        "     100: 80 3d 00 00 00 00 00 \tcmpb\t$0x0, (%rip)\n"
+        "     107: 74 0a                \tje\t0x113\n"
+        "     109: b8 07 00 00 00       \tmovl\t$0x7, %eax\n"
+        "     10e: 31 d2                \txorl\t%edx, %edx\n"
+        "     110: 48 0f ae 27          \txsave64\t(%rdi)\n"
+        "     114: c3                   \tretq\n"
+        "     115: 48 0f ae 07          \tfxsave64\t(%rdi)\n"
+        "     119: c3                   \tretq\n"
+    )
+    assert not mod.check_disassembly("x86_64", "kernel.elf", x86_fpu_ok, check_redzone=True, allow_fpu_ctx_syms=True)
+    assert mod.check_disassembly("x86_64", "kernel_dew.o", x86_fpu_ok, check_redzone=True, allow_fpu_ctx_syms=False)
+    # Disallowed FP arithmetic inside FPU ctx shim must be caught
+    x86_fpu_rogue = (
+        "0000000000000100 <arch_x86_fpu_save>:\n"
+        "     100: 0f 58 c1             \taddps\t%xmm1, %xmm0\n"
+        "     103: c3                   \tretq\n"
+    )
+    assert mod.check_disassembly("x86_64", "kernel.elf", x86_fpu_rogue, check_redzone=True, allow_fpu_ctx_syms=True)
+    # Cross-arch shim name must NOT bypass check on another arch
+    arm_cross_arch = (
+        "0000000000000100 <arch_x86_fpu_save>:\n"
+        "     100: ad000400 \tstp\tq0, q1, [x0]\n"
+        "     104: d65f03c0 \tret\n"
+    )
+    assert mod.check_disassembly("aarch64", "kernel.elf", arm_cross_arch, check_redzone=False, allow_fpu_ctx_syms=True)
+    # New section boundary resets cur_sym so trailing FP insns in next section are caught
+    rv_section_reset = (
+        "0000000000000100 <arch_rv64_fpu_save>:\n"
+        "     100: 00053027 \tfsd\tf0, 0(a0)\n"
+        "     104: 00008067 \tret\n"
+        "Disassembly of section .text.other:\n"
+        "     200: 00053027 \tfsd\tf0, 0(a0)\n"
+    )
+    assert mod.check_disassembly("riscv64", "kernel.elf", rv_section_reset, check_redzone=False, allow_fpu_ctx_syms=True)
+
     # 6. Round-3 audit-script regression checks: /* */ separator, `extern` in fn name, #attr fn, if/else lock leak, vacuous returns, multi-.global
     with tempfile.TemporaryDirectory() as td:
         root = pathlib.Path(td)

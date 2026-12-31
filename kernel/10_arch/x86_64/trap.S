@@ -449,6 +449,16 @@ arch_x86_enter_userspace:
     swapgs
     iretq
 
+.global arch_x86_fpu_save
+arch_x86_fpu_save:
+    cmpb $0, x86_has_xsave(%rip); jz 1f; movl $7, %eax; xorl %edx, %edx; xsave64 (%rdi); ret
+1:  fxsave64 (%rdi); ret
+
+.global arch_x86_fpu_restore
+arch_x86_fpu_restore:
+    cmpb $0, x86_has_xsave(%rip); jz 1f; movl $7, %eax; xorl %edx, %edx; xrstor64 (%rdi); ret
+1:  fxrstor64 (%rdi); ret
+
 .section .rodata, "a"
 .balign 8
 isr_stub_table:

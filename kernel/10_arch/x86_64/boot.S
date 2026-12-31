@@ -268,20 +268,18 @@ _start64_high:
     andq $-16, %rsp
 
     /* Enable hardware SSE/SSE2 for Ring-3 Linux x86_64 ABI (kernel stays --no-simd) */
-    movq %cr0, %rax
-    andq $~(1 << 2), %rax           /* clear CR0.EM */
-    orq $(1 << 1), %rax             /* set CR0.MP */
-    movq %rax, %cr0
-    movq %cr4, %rax
-    orq $((1 << 9) | (1 << 10)), %rax /* CR4.OSFXSR | CR4.OSXMMEXCPT */
-    movq %rax, %cr4
+    movq %cr0, %rax; andq $~((1 << 2) | (1 << 3)), %rax; orq $(1 << 1), %rax; movq %rax, %cr0
+    movq %cr4, %rax; orq $((1 << 9) | (1 << 10)), %rax; movq %rax, %cr4
 
-    /* Enable AVX/OSXSAVE (CR4.18 + XCR0=7) for Ring-3 x86-64-v3 binaries (e.g. dewdrop) */
+    /* Program IA32_PAT PA1=WC (0x01) & enable AVX/OSXSAVE (CR4.18 + XCR0=7) */
     movl $1, %eax; cpuid
+    testl $(1 << 16), %edx; jz .Lno_pat
+    pushq %rcx; movl $0x277, %ecx; movl $0x00070106, %eax; movl $0x00070406, %edx; wrmsr; popq %rcx
+.Lno_pat:
     testl $(1 << 26), %ecx; jz .Lno_avx
     testl $(1 << 28), %ecx; jz .Lno_avx
     movq %cr4, %rax; orq $(1 << 18), %rax; movq %rax, %cr4
-    xorl %ecx, %ecx; xgetbv; orl $7, %eax; xsetbv
+    xorl %ecx, %ecx; xgetbv; orl $7, %eax; xsetbv; movb $1, x86_has_xsave(%rip)
 .Lno_avx:
 
     /* Detect & enable hardware SMEP (CR4.20) and SMAP (CR4.21) via CPUID leaf 7 */
@@ -330,8 +328,9 @@ arch_x86_halt_loop:
     cli; hlt; jmp arch_x86_halt_loop
 
 .section .bss, "aw", @nobits
-.global x86_has_smap
+.global x86_has_smap, x86_has_xsave
 x86_has_smap: .space 1
+x86_has_xsave: .space 1
 .balign 4
 .global x86_ap_launch_id
 x86_ap_launch_id: .space 4

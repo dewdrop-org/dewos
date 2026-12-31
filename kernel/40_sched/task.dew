@@ -54,6 +54,12 @@ static mut TASK_TLS_BASE: [U64; 16] = zeroed // per-thread FS/TPIDR user TLS bas
 static mut TASK_CLEAR_TID: [U64; 16] = zeroed // user pointer cleared + futex-woken on exit (CLONE_CHILD_CLEARTID)
 #align(16)
 static mut TASK_FUTEX_WAIT_VA: [U64; 16] = zeroed // user futex VA if TASK_STATE_BLOCKED in FUTEX_WAIT
+// Per-task 1024-byte 64-byte-aligned FPU/SSE/AVX/NEON save buffers for TASK_PROC_CTX_SLOTS (16 * 1024 = 16 KiB)
+local const TASK_FPU_SLOT_BYTES: U32 = 1024u32
+#align(64)
+static mut TASK_FPU_STATE: [U8; 16384] = zeroed
+#align(16)
+static mut TASK_FPU_VALID: [U32; 16] = zeroed
 
 #locality("syscall_hot")
 local fn task_read_word(slot: U32, field: U32) -> U64 {
@@ -837,8 +843,23 @@ pub fn task_ctx_reset_all() -> Unit {
             raw_write::<U64>(addr_of_mut(TASK_TLS_BASE) + usize_from_u32(s * 8u32), 0u64);
             raw_write::<U64>(addr_of_mut(TASK_CLEAR_TID) + usize_from_u32(s * 8u32), 0u64);
             raw_write::<U64>(addr_of_mut(TASK_FUTEX_WAIT_VA) + usize_from_u32(s * 8u32), 0u64);
+            raw_write::<U32>(addr_of_mut(TASK_FPU_VALID) + usize_from_u32(s * 4u32), 0u32);
         }
         s = s + 1u32;
+    }
+    var fw = 0u32;
+    while fw < 2048u32 {
+        invariant fw <= 2048u32
+        decreases 2048u32 - fw
+        prove fw < 2048u32;
+        // SAFETY:
+        // Validity/Bounds: fw < 2048 => fw * 8 + 8 <= 16384 == TASK_FPU_STATE.len.
+        // Alignment: 64-byte aligned TASK_FPU_STATE, 8-byte aligned U64 word clear.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+        // Context: Non-sleeping boot/reset scrub with IRQs disabled.
+        // Proof: fw < 2048u32 proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(TASK_FPU_STATE) + usize_from_u32(fw * 8u32), 0u64); }
+        fw = fw + 1u32;
     }
     var b = 0u32;
     while b < 48u32 {
@@ -867,22 +888,60 @@ pub fn task_ctx_has(slot: U32) -> Bool {
     has
 }
 
-// Clear saved user syscall context presence, wait state, and saved return value for `slot`.
+// Clear saved user syscall context, registers, thread metadata, and scrub FPU/SIMD snapshot for `slot`.
 pub fn task_ctx_clear(slot: U32) -> Unit {
     if slot >= TASK_PROC_CTX_SLOTS { return; }
     let irq = arch_irq_save();
     prove slot < TASK_PROC_CTX_SLOTS;
     // SAFETY:
-    // Validity/Bounds: slot < 4 == len of TASK_HAS_USER_CTX, TASK_SAVED_RET, TASK_WAIT_PID, TASK_WAIT_STATUS_UPTR.
+    // Validity/Bounds: slot < 16 == len of TASK_HAS_USER_CTX, TASK_SAVED_RET, TASK_WAIT_PID, TASK_WAIT_STATUS_UPTR, TASK_VM_GROUP, TASK_IS_THREAD, TASK_TLS_BASE, TASK_CLEAR_TID, TASK_FUTEX_WAIT_VA, TASK_FPU_VALID.
     // Alignment: 4-byte aligned U32 and 8-byte aligned I64/U64 in #align(16) static arrays.
     // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
     // Context: Non-sleeping task lifecycle cleanup with IRQs disabled.
-    // Proof: Guard `slot >= TASK_PROC_CTX_SLOTS` ensures slot < 4.
+    // Proof: Guard `slot >= TASK_PROC_CTX_SLOTS` ensures slot < 16.
     unsafe {
         raw_write::<U32>(addr_of_mut(TASK_HAS_USER_CTX) + usize_from_u32(slot * 4u32), 0u32);
         raw_write::<I64>(addr_of_mut(TASK_SAVED_RET) + usize_from_u32(slot * 8u32), 0i64);
         raw_write::<I64>(addr_of_mut(TASK_WAIT_PID) + usize_from_u32(slot * 8u32), 0i64);
         raw_write::<U64>(addr_of_mut(TASK_WAIT_STATUS_UPTR) + usize_from_u32(slot * 8u32), 0u64);
+        raw_write::<U32>(addr_of_mut(TASK_VM_GROUP) + usize_from_u32(slot * 4u32), slot);
+        raw_write::<U32>(addr_of_mut(TASK_IS_THREAD) + usize_from_u32(slot * 4u32), 0u32);
+        raw_write::<U64>(addr_of_mut(TASK_TLS_BASE) + usize_from_u32(slot * 8u32), 0u64);
+        raw_write::<U64>(addr_of_mut(TASK_CLEAR_TID) + usize_from_u32(slot * 8u32), 0u64);
+        raw_write::<U64>(addr_of_mut(TASK_FUTEX_WAIT_VA) + usize_from_u32(slot * 8u32), 0u64);
+        raw_write::<U32>(addr_of_mut(TASK_FPU_VALID) + usize_from_u32(slot * 4u32), 0u32);
+    }
+    let fbase = slot * TASK_FRAME_MAX_WORDS;
+    var r = 0u32;
+    while r < TASK_FRAME_MAX_WORDS {
+        invariant r <= TASK_FRAME_MAX_WORDS && fbase <= 600u32
+        decreases TASK_FRAME_MAX_WORDS - r
+        let ridx = fbase + r;
+        prove ridx < 640u32;
+        // SAFETY:
+        // Validity/Bounds: ridx = slot * 40 + r < 640 == TASK_USER_FRAMES.len.
+        // Alignment: 64-byte aligned array, 8-byte aligned U64 register scrub.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+        // Context: Non-sleeping dead-task register frame scrub with IRQs disabled.
+        // Proof: ridx < 640u32 proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(TASK_USER_FRAMES) + usize_from_u32(ridx * 8u32), 0u64); }
+        r = r + 1u32;
+    }
+    let fpu_off = slot * TASK_FPU_SLOT_BYTES;
+    var fw = 0u32;
+    while fw < 128u32 {
+        invariant fw <= 128u32 && fpu_off <= 15360u32
+        decreases 128u32 - fw
+        let boff = fpu_off + fw * 8u32;
+        prove boff + 8u32 <= 16384u32;
+        // SAFETY:
+        // Validity/Bounds: boff + 8 <= 16384 == TASK_FPU_STATE.len.
+        // Alignment: 64-byte aligned TASK_FPU_STATE, 8-byte aligned U64 FPU state scrub.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+        // Context: Non-sleeping dead-task FPU/SIMD state scrub with IRQs disabled.
+        // Proof: boff + 8 <= 16384u32 proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(TASK_FPU_STATE) + usize_from_u32(boff), 0u64); }
+        fw = fw + 1u32;
     }
     arch_irq_restore(irq);
 }
@@ -1443,4 +1502,75 @@ pub fn task_vm_group_has_other_live(vm_group: U32, exclude_slot: U32) -> Bool {
     }
     arch_irq_restore(irq);
     false
+}
+
+// Initialize slot's 1024-byte FPU/SIMD buffer to canonical reset state and mark valid.
+pub fn task_fpu_init_slot(slot: U32) -> Unit {
+    if slot >= TASK_PROC_CTX_SLOTS { return; }
+    let irq = arch_irq_save();
+    let off = slot * TASK_FPU_SLOT_BYTES;
+    prove off + TASK_FPU_SLOT_BYTES <= 16384u32 && slot < 16u32;
+    let dst = addr_of_mut(TASK_FPU_STATE) + usize_from_u32(off);
+    arch_fpu_init_buffer(dst);
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_FPU_VALID.len.
+    // Alignment: 4-byte aligned U32 in #align(16) array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: IRQ-off FPU slot init.
+    // Proof: slot < 16 proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(TASK_FPU_VALID) + usize_from_u32(slot * 4u32), 1u32); }
+    arch_irq_restore(irq);
+}
+
+// Save live user FPU/SSE/AVX/SIMD registers into `TASK_FPU_STATE[slot]`.
+pub fn task_fpu_save_slot(slot: U32) -> Unit {
+    if slot >= TASK_PROC_CTX_SLOTS { return; }
+    let irq = arch_irq_save();
+    let off = slot * TASK_FPU_SLOT_BYTES;
+    prove off + TASK_FPU_SLOT_BYTES <= 16384u32 && slot < 16u32;
+    let dst = addr_of_mut(TASK_FPU_STATE) + usize_from_u32(off);
+    arch_fpu_save(dst);
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_FPU_VALID.len.
+    // Alignment: 4-byte aligned U32 in #align(16) array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: IRQ-off FPU context save.
+    // Proof: slot < 16 proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(TASK_FPU_VALID) + usize_from_u32(slot * 4u32), 1u32); }
+    arch_irq_restore(irq);
+}
+
+// Restore user FPU/SSE/AVX/SIMD registers from `TASK_FPU_STATE[slot]` (initializing cleanly if virgin).
+pub fn task_fpu_restore_slot(slot: U32) -> Unit {
+    if slot >= TASK_PROC_CTX_SLOTS { return; }
+    let irq = arch_irq_save();
+    let off = slot * TASK_FPU_SLOT_BYTES;
+    prove off + TASK_FPU_SLOT_BYTES <= 16384u32 && slot < 16u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 == TASK_FPU_VALID.len.
+    // Alignment: 4-byte aligned U32 in #align(16) array.
+    // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+    // Context: IRQ-off FPU context restore.
+    // Proof: slot < 16 proved above.
+    let valid = unsafe { raw_read::<U32>(addr_of(TASK_FPU_VALID) + usize_from_u32(slot * 4u32)) };
+    let buf = addr_of_mut(TASK_FPU_STATE) + usize_from_u32(off);
+    if valid == 0u32 {
+        arch_fpu_init_buffer(buf);
+        // SAFETY:
+        // Validity/Bounds: slot < 16 == TASK_FPU_VALID.len.
+        // Alignment: 4-byte aligned U32 in #align(16) array.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_TASK_LOCK).
+        // Context: IRQ-off FPU virgin init.
+        // Proof: slot < 16 proved above.
+        unsafe { raw_write::<U32>(addr_of_mut(TASK_FPU_VALID) + usize_from_u32(slot * 4u32), 1u32); }
+    }
+    arch_fpu_restore(buf);
+    arch_irq_restore(irq);
+}
+
+// Snapshot live parent FPU/SIMD state directly into child_slot (called during fork/clone).
+pub fn task_fpu_clone_live_to_child(child_slot: U32) -> Unit {
+    if child_slot >= TASK_PROC_CTX_SLOTS { return; }
+    prove child_slot < TASK_PROC_CTX_SLOTS;
+    task_fpu_save_slot(child_slot);
 }
