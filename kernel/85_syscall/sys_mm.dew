@@ -99,48 +99,169 @@ pub fn sys_handle_brk(a0: U64) -> I64 {
     res
 }
 
+local fn sys_handle_mmap_gfx(cur: U32, a0: U64, a1: U64, prot: U32, flags: U32, fd_gfx: U32) -> I64 {
+    returns(r => r >= -4095i64)
+    let is_drm_fd = fd_obj_kind(cur, fd_gfx) == FD_KIND_DRM;
+    let foff_gfx = arch_syscall_arg5();
+    if !is_drm_fd && foff_gfx != 0u64 { return 0i64 - EINVAL; }
+    if is_drm_fd && foff_gfx != 0u64 && foff_gfx != 0x1000_0000u64 { return 0i64 - EINVAL; }
+    if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || (prot & PROT_EXEC) != 0u32 {
+        return 0i64 - EINVAL;
+    }
+    if !uabi_mmap_sharing_valid(flags) {
+        return 0i64 - EINVAL;
+    }
+    let sh_mode = flags & 3u32;
+    if sh_mode != MAP_SHARED && sh_mode != MAP_SHARED_VALIDATE {
+        return 0i64 - EINVAL;
+    }
+    let fd_fl = fd_obj_flags(cur, fd_gfx);
+    if (fd_fl & FD_FLAG_READ) == 0u32 { return 0i64 - EACCES; }
+    if (prot & PROT_WRITE) != 0u32 && (fd_fl & FD_FLAG_WRITE) == 0u32 { return 0i64 - EACCES; }
+
+    let min_len = if is_drm_fd { UABI_PAGE_SIZE } else { 256000u64 };
+    if a1 < min_len || a1 > 16777216u64 {
+        return 0i64 - EINVAL;
+    }
+    let alen = cm_page_align_up(a1);
+    if alen == U64_MAX_VAL || alen < min_len || alen > 16777216u64 {
+        return 0i64 - EINVAL;
+    }
+    let wbase_fb = arch_user_window_base();
+    let raw_wend = arch_user_window_end();
+    // On non-PMM ISAs (riscv64/aarch64), stay strictly below VMM_PROC_SNAP_OFFSET (wbase + 2 MiB)!
+    let eff_wend = if !arch_uses_pmm_backing() && raw_wend > wbase_fb + 0x0020_0000u64 {
+        wbase_fb + 0x0020_0000u64
+    } else {
+        raw_wend
+    };
+
+    let irq_b = arch_irq_save();
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[0..1] are live static U64s in .bss.
+    // Alignment: 8-byte aligned static array.
+    // Aliasing: Protected by arch_irq_save() (LOCK_RANK_MM_PTL).
+    // Context: Atomic brk snapshot for overlap check.
+    // Proof: Constant offsets 0 and 8 < 24.
+    let brk_base = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 0usize) };
+    // SAFETY:
+    // Validity/Bounds: SYS_BRK_STATE[1] is live static U64.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Protected by arch_irq_save().
+    // Context: Atomic brk snapshot.
+    // Proof: Constant offset 8 < 24.
+    let brk_cur = unsafe { raw_read::<U64>(addr_of(SYS_BRK_STATE) + 8usize) };
+    arch_irq_restore(irq_b);
+    let brk_end = cm_page_align_up(brk_cur);
+
+    var target_va = 0u64;
+    if a0 != 0u64 {
+        target_va = a0;
+    } else {
+        // Prefer Doom-compatible address for <= 256 KiB when unoccupied
+        if alen <= 262144u64 {
+            let pref = if wbase_fb == 0x0020_0000u64 { 0x0048_0000u64 } else { wbase_fb + 0x0008_0000u64 };
+            if !cm_add_would_overflow_u64(pref, alen) && pref + alen <= eff_wend {
+                let pb = brk_base > 0u64 && brk_end != U64_MAX_VAL && brk_base < brk_end && cm_ranges_overlap_u64(pref, pref + alen, brk_base, brk_end);
+                if !pb && !vmm_overlaps_any(pref, pref + alen) {
+                    target_va = pref;
+                }
+            }
+        }
+        // Dynamic free-range scan across wide user window (avoids colliding with Case 2 anonymous mmaps)
+        if target_va == 0u64 && eff_wend >= wbase_fb + 0x03A0_0000u64 {
+            let hi_start = wbase_fb + 0x0100_0000u64;
+            let hi_limit = wbase_fb + 0x03A0_0000u64;
+            if alen <= hi_limit - hi_start {
+                let hi_max = hi_limit - alen;
+                var step = 0u32;
+                while step < 672u32 {
+                    invariant step <= 672u32
+                    decreases 672u32 - step
+                    let cand = hi_start + (u64_from_u32(step) << 16u64);
+                    if cand > hi_max { break; }
+                    let cand_end = cand + alen;
+                    let hb = brk_base > 0u64 && brk_end != U64_MAX_VAL && brk_base < brk_end && cm_ranges_overlap_u64(cand, cand_end, brk_base, brk_end);
+                    if !hb && !vmm_overlaps_any(cand, cand_end) {
+                        target_va = cand;
+                        break;
+                    }
+                    step = step + 1u32;
+                }
+            }
+        }
+        if target_va == 0u64 { return 0i64 - ENOMEM; }
+    }
+    if !cm_is_page_aligned(target_va) || cm_add_would_overflow_u64(target_va, alen) {
+        return 0i64 - EINVAL;
+    }
+    if target_va < wbase_fb || target_va + alen > eff_wend || target_va > arch_user_va_max() {
+        return 0i64 - EINVAL;
+    }
+    let hits_brk = brk_base > 0u64 && brk_end != U64_MAX_VAL && brk_base < brk_end && cm_ranges_overlap_u64(target_va, target_va + alen, brk_base, brk_end);
+    if hits_brk || vmm_overlaps_any(target_va, target_va + alen) {
+        return 0i64 - EEXIST;
+    }
+    let cg = sec_task_cgroup_get(cur);
+    if cg >= 1u32 {
+        let chc = sec_cgroup_charge_mem(cg, alen);
+        if chc < 0i64 {
+            if chc < -4095i64 { return 0i64 - ENOMEM; }
+            return chc;
+        }
+    }
+    // Ensure active 2 MiB page-table chunks exist across the entire mapped framebuffer span.
+    var pt_off = 0u64;
+    var pt_steps = 0u32;
+    while pt_off < alen && pt_steps < 16u32 {
+        invariant pt_off <= alen && pt_steps <= 16u32
+        decreases 16u32 - pt_steps
+        if vmm_ensure_active_pt_chunk(target_va + pt_off) < 0i64 {
+            if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, alen); }
+            return 0i64 - ENOMEM;
+        }
+        let rem_pt = alen - pt_off;
+        pt_off = pt_off + (if rem_pt > 0x0020_0000u64 { 0x0020_0000u64 } else { rem_pt });
+        pt_steps = pt_steps + 1u32;
+    }
+    if vmm_ensure_active_pt_chunk(target_va + alen - UABI_PAGE_SIZE) < 0i64 {
+        if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, alen); }
+        return 0i64 - ENOMEM;
+    }
+    let mrc = if is_drm_fd {
+        drv_drm_mmap_user(target_va, alen, prot)
+    } else {
+        drv_fb_map_user(target_va, alen, prot)
+    };
+    if mrc < 0i64 {
+        if cg >= 1u32 { let _ = sec_cgroup_uncharge_mem(cg, alen); }
+        if mrc < -4095i64 { return 0i64 - EIO; }
+        return mrc;
+    }
+    let ret = i64_from_u64_bits(target_va);
+    // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
+    if ret < 0i64 { return 0i64 - EINVAL; }
+    ret
+}
+
 #locality("syscall_hot")
 pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) -> I64 {
     returns(r => r >= -4095i64)
     if a2 > SYS_U32_MAX || a3 > SYS_U32_MAX { return 0i64 - EINVAL; }
     let prot = u32_from_u64_trunc(a2);
     let flags = u32_from_u64_trunc(a3);
+    let is_anon = (flags & MAP_ANONYMOUS) != 0u32;
 
-    // Case 1: /dev/fb0 file-backed framebuffer mmap (W^X NX RW, 256000..262144 bytes)
-    if a4 <= 63u64 && fd_obj_kind(cur, u32_from_u64_trunc(a4)) == FD_KIND_FB {
-        if arch_syscall_arg5() != 0u64 { return 0i64 - EINVAL; }
-        if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || (prot & PROT_EXEC) != 0u32 {
-            return 0i64 - EINVAL;
+    // Case 1: Non-anonymous /dev/fb0 linear framebuffer or /dev/dri/card0 DRM dumb-buffer mmap (strict W^X NX, MAP_SHARED, up to 16 MiB)
+    if !is_anon && a4 <= 63u64 {
+        let fd_gfx = u32_from_u64_trunc(a4);
+        let k_gfx = fd_obj_kind(cur, fd_gfx);
+        if k_gfx == FD_KIND_FB || k_gfx == FD_KIND_DRM {
+            return sys_handle_mmap_gfx(cur, a0, a1, prot, flags, fd_gfx);
         }
-        if !uabi_mmap_sharing_valid(flags) {
-            return 0i64 - EINVAL;
-        }
-        if a1 < 256000u64 || a1 > 262144u64 {
-            return 0i64 - EINVAL;
-        }
-        let alen = cm_page_align_up(a1);
-        if alen == U64_MAX_VAL || alen < 256000u64 || alen > 262144u64 {
-            return 0i64 - EINVAL;
-        }
-        let wbase_fb = arch_user_window_base();
-        let target_va = if a0 != 0u64 { a0 } else if wbase_fb == 0x0020_0000u64 { 0x0048_0000u64 } else { wbase_fb + 0x0008_0000u64 };
-        if target_va > arch_user_va_max() {
-            return 0i64 - EINVAL;
-        }
-        if vmm_ensure_active_pt_chunk(target_va) < 0i64 { return 0i64 - ENOMEM; }
-        if vmm_ensure_active_pt_chunk(target_va + alen - UABI_PAGE_SIZE) < 0i64 { return 0i64 - ENOMEM; }
-        let mrc = drv_fb_map_user(target_va, alen);
-        if mrc < 0i64 {
-            if mrc < -4095i64 { return 0i64 - EIO; }
-            return mrc;
-        }
-        let ret = i64_from_u64_bits(target_va);
-        // Retained for K_CORE PF_IMPORT_CALL_FACT export across bitcast.
-        if ret < 0i64 { return 0i64 - EINVAL; }
-        return ret;
     }
 
-    let is_anon = (flags & MAP_ANONYMOUS) != 0u32;
     let sh_mode = flags & 3u32;
     let is_shared_flag = sh_mode == MAP_SHARED || sh_mode == MAP_SHARED_VALIDATE;
     let file_off = arch_syscall_arg5();
@@ -463,17 +584,17 @@ pub fn sys_handle_mmap(cur: U32, a0: U64, a1: U64, a2: U64, a3: U64, a4: U64) ->
 pub fn sys_handle_munmap(a0: U64, a1: U64) -> I64 {
     returns(r => r >= -4095i64)
     returns(r => r <= 0i64)
+    let alen = cm_page_align_up(a1);
+    let valid_span = alen != U64_MAX_VAL && alen > 0u64 && !cm_add_would_overflow_u64(a0, alen);
+    let had_vma = if valid_span { vmm_overlaps_any(a0, a0 + alen) } else { false };
     let r = vmm_unmap_region(a0, a1);
-    if r == 0i64 {
+    if r == 0i64 && valid_span {
         let cur = task_current_slot();
         let vg = task_ctx_vm_group(cur);
-        let alen = cm_page_align_up(a1);
-        if alen != U64_MAX_VAL && alen > 0u64 && !cm_add_would_overflow_u64(a0, alen) {
-            sys_mfd_wr_map_untrack_range(vg, a0, a0 + alen);
-        }
-        let cg = sec_task_cgroup_get(cur);
-        if cg >= 1u32 {
-            if alen != U64_MAX_VAL && alen > 0u64 {
+        sys_mfd_wr_map_untrack_range(vg, a0, a0 + alen);
+        if had_vma {
+            let cg = sec_task_cgroup_get(cur);
+            if cg >= 1u32 {
                 let _ = sec_cgroup_uncharge_mem(cg, alen);
             }
         }

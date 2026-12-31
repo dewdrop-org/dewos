@@ -34,9 +34,14 @@ local const UIO_DEFAULT_DEVICE: U32 = 0x1041u32
 local const UIO_DEFAULT_BAR_PHYS: U64 = 0xFE00_0000u64
 local const UIO_DEFAULT_BAR_SIZE: U64 = 4096u64
 local const UIO_DEFAULT_IRQ: U32 = 11u32
+local const PCI_VENDOR_NVIDIA: U32 = 0x10DEu32
+local const PCI_CLASS_DISPLAY_NV: U32 = 0x03u32
 
 #align(64)
 static mut UIO_SLOTS: [U64; 40] = zeroed // 4 * 10 U64s
+static mut UIO_NVIDIA_PRESENT: U32 = zeroed
+static mut UIO_NVIDIA_DEV_ID: U32 = zeroed
+static mut UIO_NVIDIA_BAR0_PHYS: U64 = zeroed
 
 local fn uio_slot_read(dev_id: U32, field: U32) -> U64 {
     requires dev_id < UIO_MAX_DEVS && field < UIO_SLOT_WORDS
@@ -89,19 +94,19 @@ local fn uio_discover_default_bar() -> U64 {
         }
     }
 
-    // Check PCI bus 0 for a 32-bit MMIO BAR >= 16 MiB (x86_64 QEMU q35)
+    // Check PCI bus 0 for a non-NVIDIA 32-bit MMIO BAR >= 128 MiB (x86_64 QEMU q35)
     var d = 0u32;
     while d < 32u32 {
         invariant d <= 32u32
         decreases 32u32 - d
         let id_reg = arch_pci_cfg_read32(0u32, d, 0u32, 0u32);
         let vendor = id_reg & 0xFFFFu32;
-        if vendor != 0xFFFFu32 && vendor != 0u32 {
+        if vendor != 0xFFFFu32 && vendor != 0u32 && vendor != PCI_VENDOR_NVIDIA {
             let bar0 = arch_pci_cfg_read32(0u32, d, 0u32, 0x10u32);
             // Bit 0 == 0 indicates memory-space BAR; bits 2:1 == 0 indicates 32-bit BAR
             if (bar0 & 0x07u32) == 0u32 {
                 let phys = u64_from_u32(bar0 & 0xFFFF_F000u32);
-                if phys >= UIO_MIN_BAR_PHYS && cm_uio_bar_valid(phys, UABI_PAGE_SIZE) {
+                if phys >= 0x0800_0000u64 && cm_uio_bar_valid(phys, UABI_PAGE_SIZE) {
                     return phys;
                 }
             }
@@ -113,13 +118,35 @@ local fn uio_discover_default_bar() -> U64 {
 }
 
 // Register a verified hardware device descriptor in the first free UIO slot (0..3).
+// Rejects duplicate or overlapping BAR physical ranges across registered slots.
 pub fn drv_uio_register_device(vendor: U32, device: U32, bar_phys: U64, bar_size: U64, irq_num: U32) -> I64 {
     returns(r => r >= -4095i64 && r < 4i64)
-    returns(r => r == 0i64 - EINVAL || r == 0i64 - ENOSPC || (r >= 0i64 && r < 4i64))
+    returns(r => r == 0i64 - EINVAL || r == 0i64 - ENOSPC || r == 0i64 - EEXIST || (r >= 0i64 && r < 4i64))
     if !cm_uio_bar_valid(bar_phys, bar_size) {
         return 0i64 - EINVAL;
     }
-    let irq = arch_irq_save();
+    if cm_add_would_overflow_u64(bar_phys, bar_size) {
+        return 0i64 - EINVAL;
+    }
+    let bar_end = bar_phys + bar_size;
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    var chk = 0u32;
+    while chk < UIO_MAX_DEVS {
+        invariant chk <= UIO_MAX_DEVS
+        decreases UIO_MAX_DEVS - chk
+        if (uio_slot_read(chk, 0u32) & UIO_FLAG_REGISTERED) != 0u64 {
+            let ex_base = uio_slot_read(chk, 4u32);
+            let ex_sz = uio_slot_read(chk, 5u32);
+            if !cm_add_would_overflow_u64(ex_base, ex_sz) {
+                let ex_end = ex_base + ex_sz;
+                if bar_phys < ex_end && ex_base < bar_end {
+                    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+                    return 0i64 - EEXIST;
+                }
+            }
+        }
+        chk = chk + 1u32;
+    }
     var i = 0u32;
     while i < UIO_MAX_DEVS {
         invariant i <= UIO_MAX_DEVS
@@ -135,20 +162,92 @@ pub fn drv_uio_register_device(vendor: U32, device: U32, bar_phys: U64, bar_size
             uio_slot_write(i, 7u32, 0u64);
             uio_slot_write(i, 8u32, 0u64);
             uio_slot_write(i, 9u32, 0u64);
-            arch_irq_restore(irq);
+            sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
             let ret = i64_from_u64_bits(u64_from_u32(i));
             if ret < 0i64 || ret >= 4i64 { return 0i64 - ENOSPC; }
             return ret;
         }
         i = i + 1u32;
     }
-    arch_irq_restore(irq);
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
     0i64 - ENOSPC
+}
+
+local fn uio_probe_nvidia_bdf(bus: U32, d: U32, func: U32) -> U32 {
+    requires bus < 8u32 && d < 32u32 && func < 8u32
+    returns(found => found <= 1u32)
+    prove bus < 8u32 && d < 32u32 && func < 8u32;
+    let vd = arch_pci_cfg_read32(bus, d, func, 0x00u32);
+    let vend = vd & 0xFFFFu32;
+    let did = vd >> 16u32;
+    if vend != PCI_VENDOR_NVIDIA { return 0u32; }
+    let cls = (arch_pci_cfg_read32(bus, d, func, 0x08u32) >> 24u32) & 0xFFu32;
+    if cls != PCI_CLASS_DISPLAY_NV { return 0u32; }
+    let b0 = arch_pci_cfg_read32(bus, d, func, 0x10u32);
+    let btype = (b0 >> 1u32) & 3u32;
+    if (b0 & 1u32) != 0u32 || (btype != 0u32 && btype != 2u32) { return 0u32; }
+    var phys = u64_from_u32(b0 & 0xFFFF_F000u32);
+    if btype == 2u32 {
+        let hi = arch_pci_cfg_read32(bus, d, func, 0x14u32);
+        phys = phys | (u64_from_u32(hi) << 32u64);
+    }
+    if phys < 0x0800_0000u64 || !cm_uio_bar_valid(phys, UABI_PAGE_SIZE) { return 0u32; }
+    let irq_line = arch_pci_cfg_read32(bus, d, func, 0x3Cu32) & 0xFFu32;
+    let reg_rc = drv_uio_register_device(PCI_VENDOR_NVIDIA, did, phys, UABI_PAGE_SIZE, irq_line);
+    if reg_rc < 0i64 { return 0u32; }
+    let irq_nv = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    prove phys >= 0x0800_0000u64;
+    // SAFETY:
+    // Validity/Bounds: UIO_NVIDIA_{DEV_ID,BAR0_PHYS,PRESENT} are live statics in .bss.
+    // Alignment: Naturally aligned U32 and U64 statics.
+    // Aliasing: Exclusive SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO); DEV_ID and BAR0_PHYS published before PRESENT with memory fence.
+    // Context: Boot-time PCI discovery.
+    // Proof: phys >= 128 MiB and drv_uio_register_device succeeded above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(UIO_NVIDIA_DEV_ID), did);
+        raw_write::<U64>(addr_of_mut(UIO_NVIDIA_BAR0_PHYS), phys);
+        memory_fence(2u32);
+        raw_write::<U32>(addr_of_mut(UIO_NVIDIA_PRESENT), 1u32);
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq_nv);
+    1u32
+}
+
+local fn uio_probe_nvidia_pci() -> U32 {
+    returns(found => found <= 1u32)
+    if arch_id_tag() != EM_X86_64 { return 0u32; }
+    var bus = 0u32;
+    while bus < 8u32 {
+        invariant bus <= 8u32
+        decreases 8u32 - bus
+        var d = 0u32;
+        while d < 32u32 {
+            invariant d <= 32u32
+            decreases 32u32 - d
+            let vd0 = arch_pci_cfg_read32(bus, d, 0u32, 0x00u32);
+            if (vd0 & 0xFFFFu32) != 0xFFFFu32 {
+                if uio_probe_nvidia_bdf(bus, d, 0u32) != 0u32 { return 1u32; }
+                let hdr = (arch_pci_cfg_read32(bus, d, 0u32, 0x0Cu32) >> 16u32) & 0xFFu32;
+                if (hdr & 0x80u32) != 0u32 {
+                    var f = 1u32;
+                    while f < 8u32 {
+                        invariant f >= 1u32 && f <= 8u32
+                        decreases 8u32 - f
+                        if uio_probe_nvidia_bdf(bus, d, f) != 0u32 { return 1u32; }
+                        f = f + 1u32;
+                    }
+                }
+            }
+            d = d + 1u32;
+        }
+        bus = bus + 1u32;
+    }
+    0u32
 }
 
 // Reset all UIO slots and register verified default device slot 0 (`/dev/uio0`).
 pub fn drv_uio_init() -> Unit {
-    let irq = arch_irq_save();
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
     var s = 0u32;
     while s < UIO_MAX_DEVS {
         invariant s <= UIO_MAX_DEVS
@@ -162,11 +261,59 @@ pub fn drv_uio_init() -> Unit {
         }
         s = s + 1u32;
     }
-    arch_irq_restore(irq);
+    // SAFETY:
+    // Validity/Bounds: UIO_NVIDIA_{PRESENT,DEV_ID,BAR0_PHYS} are live statics in .bss.
+    // Alignment: Naturally aligned U32 and U64 statics.
+    // Aliasing: Exclusive SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO).
+    // Context: Boot-time UIO reset.
+    // Proof: Constant live static addresses.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(UIO_NVIDIA_PRESENT), 0u32);
+        raw_write::<U32>(addr_of_mut(UIO_NVIDIA_DEV_ID), 0u32);
+        raw_write::<U64>(addr_of_mut(UIO_NVIDIA_BAR0_PHYS), 0u64);
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
 
     let disc_bar = uio_discover_default_bar();
     let use_bar = if cm_uio_bar_valid(disc_bar, UIO_DEFAULT_BAR_SIZE) { disc_bar } else { UIO_DEFAULT_BAR_PHYS };
     let _ = drv_uio_register_device(UIO_DEFAULT_VENDOR, UIO_DEFAULT_DEVICE, use_bar, UIO_DEFAULT_BAR_SIZE, UIO_DEFAULT_IRQ);
+    let _ = uio_probe_nvidia_pci();
+}
+
+pub fn drv_uio_nvidia_present() -> Bool {
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: UIO_NVIDIA_PRESENT is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32 static.
+    // Aliasing: Synchronized via SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO).
+    // Context: Any kernel context (IRQ-safe).
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let p = unsafe { raw_read::<U32>(addr_of(UIO_NVIDIA_PRESENT)) != 0u32 };
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+    p
+}
+
+pub fn drv_uio_nvidia_bar_phys() -> U64 {
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    prove sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: UIO_NVIDIA_BAR0_PHYS is a live static U64 in .bss.
+    // Alignment: 8-byte aligned U64 static.
+    // Aliasing: Synchronized via SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO).
+    // Context: Any kernel context (IRQ-safe).
+    // Proof: sizeof::<U64>() == 8 proved above.
+    let b = unsafe { raw_read::<U64>(addr_of(UIO_NVIDIA_BAR0_PHYS)) };
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+    b
+}
+
+// Validate a Step-3 VFIO/IOMMU DMA mapping range via Zone-1 verified cm_vfio_dma_range_valid.
+pub fn drv_uio_vfio_validate_dma(iova: U64, len: U64) -> Bool {
+    returns(ok => !ok || (len >= UABI_PAGE_SIZE && len <= VFIO_MAX_DMA_LEN))
+    if len < UABI_PAGE_SIZE || len > VFIO_MAX_DMA_LEN { return false; }
+    if !cm_vfio_dma_range_valid(iova, len) { return false; }
+    true
 }
 
 // Capability-gated, exclusive open of UIO device `dev_id` (0..3).

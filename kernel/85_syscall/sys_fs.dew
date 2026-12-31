@@ -365,8 +365,37 @@ pub fn sys_handle_read(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     let kind = fd_obj_kind(cur, fd);
     let flags = fd_obj_flags(cur, fd);
     if (flags & FD_FLAG_READ) == 0u32 { return 0i64 - EBADF; }
-    if kind != FD_KIND_CONSOLE && kind != FD_KIND_PIPE_R && kind != FD_KIND_TMPFS && kind != FD_KIND_EXT2 && kind != FD_KIND_SOCKET && kind != FD_KIND_UIO && kind != FD_KIND_PTMX && kind != FD_KIND_PTS && kind != FD_KIND_EVENTFD && kind != FD_KIND_MEMFD {
+    if kind != FD_KIND_CONSOLE && kind != FD_KIND_PIPE_R && kind != FD_KIND_TMPFS && kind != FD_KIND_EXT2 && kind != FD_KIND_SOCKET && kind != FD_KIND_UIO && kind != FD_KIND_PTMX && kind != FD_KIND_PTS && kind != FD_KIND_EVENTFD && kind != FD_KIND_MEMFD && kind != FD_KIND_EVDEV {
         return 0i64 - EBADF;
+    }
+    if kind == FD_KIND_EVDEV {
+        if a2 < UABI_INPUT_EVENT_SIZE { return 0i64 - EINVAL; }
+        let ev_max = if a2 > 384u64 { 384u64 } else { a2 };
+        if !cm_access_ok_strict_u64(a1, ev_max, arch_user_va_max()) { return 0i64 - EFAULT; }
+        let ev_oid = fd_obj_id(cur, fd);
+        let ev_n = drv_evdev_peek_events(ev_oid, addr_of_mut(SYS_IO_SCRATCH), u32_from_u64_trunc(ev_max));
+        if ev_n < 0i64 {
+            sys_wipe_io_scratch(384u32);
+            if ev_n == 0i64 - EAGAIN && (flags & FD_FLAG_NONBLOCK) == 0u32 {
+                return sys_yield_for_blocking_io(cur);
+            }
+            if ev_n < -4095i64 { return 0i64 - EIO; }
+            return ev_n;
+        }
+        if ev_n < 24i64 || ev_n > 384i64 {
+            drv_evdev_consume_events(ev_oid, 0u32);
+            sys_wipe_io_scratch(384u32);
+            return 0i64 - EIO;
+        }
+        let cp = uaccess_copy_to_user(a1, addr_of(SYS_IO_SCRATCH), u64_from_i64_bits(ev_n));
+        sys_wipe_io_scratch(384u32);
+        if cp < 0i64 {
+            drv_evdev_consume_events(ev_oid, 0u32);
+            return cp;
+        }
+        let n_ev = u32_from_u64_trunc(u64_from_i64_bits(ev_n) / UABI_INPUT_EVENT_SIZE);
+        drv_evdev_consume_events(ev_oid, n_ev);
+        return ev_n;
     }
     if kind == FD_KIND_EVENTFD {
         if a2 < 8u64 { return 0i64 - EINVAL; }
@@ -602,7 +631,7 @@ pub fn sys_handle_openat(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         return fd_obj_alloc_flags(cur, FD_KIND_PTS, pty_id, pflags);
     }
 
-    // Wave 8: /dev/fb0 linear framebuffer device
+    // Wave 8 / M13: /dev/fb0 linear framebuffer, /dev/dri/card0 DRM node, & /dev/input/event{0,1} evdev nodes
     if path_len == 8u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/fb0"), 8u32) {
         let _ = sys_wipe_path_scratch();
         if !drv_fb_is_ready() {
@@ -611,18 +640,51 @@ pub fn sys_handle_openat(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         let fb_flags = FD_FLAG_READ | FD_FLAG_WRITE | (fd_flags & (FD_FLAG_CLOEXEC | FD_FLAG_NONBLOCK));
         return fd_obj_alloc_flags(cur, FD_KIND_FB, 0u32, fb_flags);
     }
-
-    // Milestone 4: /dev/uio0 userspace driver device (capability-gated & exclusive-open)
-    if path_len == 9u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/uio0"), 9u32) {
+    if path_len == 14u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/dri/card0"), 14u32) {
         let _ = sys_wipe_path_scratch();
-        let uio_rc = drv_uio_open(0u32, euid, cap_eff);
+        if !drv_gpu_has_2d() && !drv_fb_is_ready() {
+            return 0i64 - ENODEV;
+        }
+        let drm_flags = FD_FLAG_READ | FD_FLAG_WRITE | (fd_flags & (FD_FLAG_CLOEXEC | FD_FLAG_NONBLOCK));
+        return fd_obj_alloc_flags(cur, FD_KIND_DRM, 0u32, drm_flags);
+    }
+    if path_len == 17u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/input/event"), 16u32) {
+        prove 16u32 < 128u32;
+        // SAFETY:
+        // Validity/Bounds: Offset 16 < 128 == SYS_PATH_SCRATCH.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-CPU syscall path scratch.
+        // Context: Syscall thread context (openat /dev/input/eventN).
+        // Proof: 16 < 128 proved above.
+        let edigit = unsafe { raw_read::<U8>(addr_of(SYS_PATH_SCRATCH) + 16usize) };
+        let _ = sys_wipe_path_scratch();
+        if edigit != 48u8 && edigit != 49u8 { return 0i64 - ENOENT; }
+        let ev_id = u32_from_u8(edigit - 48u8);
+        let ev_flags = FD_FLAG_READ | (fd_flags & (FD_FLAG_CLOEXEC | FD_FLAG_NONBLOCK));
+        return fd_obj_alloc_flags(cur, FD_KIND_EVDEV, ev_id, ev_flags);
+    }
+
+    // Milestone 4 / Step 3: /dev/uio0..3 userspace driver devices (including NVIDIA GPU on /dev/uio1; capability-gated & exclusive-open)
+    if path_len == 9u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/uio"), 8u32) {
+        prove 8u32 < 128u32;
+        // SAFETY:
+        // Validity/Bounds: Offset 8 < 128 == SYS_PATH_SCRATCH.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-CPU syscall path scratch.
+        // Context: Syscall thread context (openat /dev/uioN).
+        // Proof: 8 < 128 proved above.
+        let udigit = unsafe { raw_read::<U8>(addr_of(SYS_PATH_SCRATCH) + 8usize) };
+        let _ = sys_wipe_path_scratch();
+        if udigit < 48u8 || udigit > 51u8 { return 0i64 - ENOENT; }
+        let uio_id = u32_from_u8(udigit - 48u8);
+        let uio_rc = drv_uio_open(uio_id, euid, cap_eff);
         if uio_rc < 0i64 {
             if uio_rc < -4095i64 { return 0i64 - EIO; }
             return uio_rc;
         }
-        let fd = fd_obj_alloc_flags(cur, FD_KIND_UIO, 0u32, fd_flags);
+        let fd = fd_obj_alloc_flags(cur, FD_KIND_UIO, uio_id, fd_flags);
         if fd < 0i64 {
-            let _ = drv_uio_close(0u32);
+            let _ = drv_uio_close(uio_id);
             return fd;
         }
         return fd;
@@ -1085,8 +1147,8 @@ pub fn sys_handle_fstat(cur: U32, a0: U64, a1: U64) -> I64 {
     if kind == FD_KIND_DIR {
         return sys_write_stat_buf(a1, 1u64 + u64_from_u32(oid), 0x41EDu32, 4096i64);
     }
-    if kind == FD_KIND_CONSOLE || kind == FD_KIND_UIO || kind == FD_KIND_FB || kind == FD_KIND_PTMX || kind == FD_KIND_PTS {
-        return sys_write_stat_buf(a1, 10u64 + u64_from_u32(oid), 0x21B6u32, 0i64);
+    if kind == FD_KIND_CONSOLE || kind == FD_KIND_UIO || kind == FD_KIND_FB || kind == FD_KIND_PTMX || kind == FD_KIND_PTS || kind == FD_KIND_EVDEV || kind == FD_KIND_DRM {
+        return sys_write_stat_buf(a1, 10u64 + u64_from_u32(kind) * 64u64 + u64_from_u32(oid), 0x21B6u32, 0i64);
     }
     if kind == FD_KIND_PIPE_R || kind == FD_KIND_PIPE_W {
         return sys_write_stat_buf(a1, 200u64 + u64_from_u32(oid), 0x1180u32, 0i64);
@@ -1510,6 +1572,329 @@ pub fn sys_handle_getdents64(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     0i64
 }
 
+local fn sys_ioctl_gpu_common(cmd: U32, a2: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
+    if cmd == UABI_DEW_GPU_IOC_GET_TIER {
+        if a2 == 0u64 { return 0i64 - EFAULT; }
+        sys_wipe_io_scratch(16u32);
+        let tier = drv_gpu_active_tier();
+        let w = drv_gpu_width();
+        let h = drv_gpu_height();
+        var fl = 0u32;
+        if drv_gpu_has_2d() { fl = fl | 1u32; }
+        if drv_gpu_has_3d() { fl = fl | 2u32; }
+        if drv_uio_nvidia_present() { fl = fl | 4u32; }
+        if drv_fb_is_hw() { fl = fl | 8u32; }
+        prove sizeof::<U32>() == 4usize;
+        // SAFETY:
+        // Validity/Bounds: SYS_IO_SCRATCH[0..16) holds 4 U32 tier info words.
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: Syscall ioctl UABI_DEW_GPU_IOC_GET_TIER.
+        // Proof: sizeof::<U32>() == 4 proved above.
+        unsafe {
+            let base = addr_of_mut(SYS_IO_SCRATCH);
+            raw_write::<U32>(base + 0usize, tier);
+            raw_write::<U32>(base + 4usize, w);
+            raw_write::<U32>(base + 8usize, h);
+            raw_write::<U32>(base + 12usize, fl);
+        }
+        let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), 16u64);
+        sys_wipe_io_scratch(16u32);
+        return cp;
+    }
+    if cmd == UABI_DEW_GPU_IOC_FLUSH_RECT {
+        if a2 == 0u64 { return 0i64 - EFAULT; }
+        let cpin = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a2, 16u64);
+        if cpin < 0i64 {
+            sys_wipe_io_scratch(16u32);
+            return cpin;
+        }
+        prove sizeof::<VirtioGpuRect>() == 16usize;
+        // SAFETY:
+        // Validity/Bounds: SYS_IO_SCRATCH[0..16) holds VirtioGpuRect (x, y, width, height).
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: Syscall ioctl UABI_DEW_GPU_IOC_FLUSH_RECT.
+        // Proof: sizeof::<VirtioGpuRect>() == 16 proved above.
+        let rx = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 0usize) };
+        // SAFETY:
+        // Validity/Bounds: Offset 4 inside 16-byte VirtioGpuRect.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: UABI_DEW_GPU_IOC_FLUSH_RECT.
+        // Proof: sizeof::<VirtioGpuRect>() == 16 proved above.
+        let ry = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 4usize) };
+        // SAFETY:
+        // Validity/Bounds: Offset 8 inside 16-byte VirtioGpuRect.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: UABI_DEW_GPU_IOC_FLUSH_RECT.
+        // Proof: sizeof::<VirtioGpuRect>() == 16 proved above.
+        let rw = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 8usize) };
+        // SAFETY:
+        // Validity/Bounds: Offset 12 inside 16-byte VirtioGpuRect.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: UABI_DEW_GPU_IOC_FLUSH_RECT.
+        // Proof: sizeof::<VirtioGpuRect>() == 16 proved above.
+        let rh = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 12usize) };
+        sys_wipe_io_scratch(16u32);
+        let rc = drv_gpu_flush_rect(rx, ry, rw, rh);
+        if rc < -4095i64 || rc > 0i64 { return 0i64 - EIO; }
+        return rc;
+    }
+    0i64 - ENOTTY
+}
+
+local fn sys_ioctl_drm(cmd: U32, a2: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
+    if cmd == UABI_DEW_GPU_IOC_GET_TIER || cmd == UABI_DEW_GPU_IOC_FLUSH_RECT {
+        return sys_ioctl_gpu_common(cmd, a2);
+    }
+    if cmd == UABI_DRM_IOCTL_VERSION {
+        if a2 == 0u64 { return 0i64 - EFAULT; }
+        let cpin = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a2, 64u64);
+        if cpin < 0i64 { sys_wipe_io_scratch(64u32); return cpin; }
+        prove 64u32 <= 4096u32;
+        // SAFETY:
+        // Validity/Bounds: struct drm_version (64B) in SYS_IO_SCRATCH (+16 name_len U64, +24 name U64).
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: DRM_IOCTL_VERSION.
+        // Proof: 64 <= 4096 proved above.
+        let req_nlen = unsafe { raw_read::<U64>(addr_of(SYS_IO_SCRATCH) + 16usize) };
+        // SAFETY:
+        // Validity/Bounds: Offset 24..32 inside SYS_IO_SCRATCH.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: DRM_IOCTL_VERSION.
+        // Proof: 64 <= 4096 proved above.
+        let name_uptr = unsafe { raw_read::<U64>(addr_of(SYS_IO_SCRATCH) + 24usize) };
+        // SAFETY:
+        // Validity/Bounds: struct drm_version (64B) in SYS_IO_SCRATCH (+0 major, +4 minor, +8 patch, +16 name_len, +32 date_len, +48 desc_len).
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: DRM_IOCTL_VERSION.
+        // Proof: 64 <= 4096 proved above.
+        unsafe {
+            let b = addr_of_mut(SYS_IO_SCRATCH);
+            raw_write::<I32>(b + 0usize, 1i32);
+            raw_write::<I32>(b + 4usize, 0i32);
+            raw_write::<I32>(b + 8usize, 0i32);
+            raw_write::<U64>(b + 16usize, 5u64);
+            raw_write::<U64>(b + 32usize, 0u64);
+            raw_write::<U64>(b + 48usize, 0u64);
+        }
+        if name_uptr != 0u64 && req_nlen > 0u64 {
+            let cp_n = if req_nlen < 5u64 { req_nlen } else { 5u64 };
+            let cpn = uaccess_copy_to_user(name_uptr, bytes_ptr(b"dewos"), cp_n);
+            if cpn < 0i64 {
+                sys_wipe_io_scratch(64u32);
+                return cpn;
+            }
+        }
+        let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), 64u64);
+        sys_wipe_io_scratch(64u32);
+        return cp;
+    }
+    if cmd == UABI_DRM_IOCTL_GET_CAP {
+        if a2 == 0u64 { return 0i64 - EFAULT; }
+        let cpin = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a2, 16u64);
+        if cpin < 0i64 { sys_wipe_io_scratch(16u32); return cpin; }
+        prove 16u32 <= 4096u32;
+        // SAFETY:
+        // Validity/Bounds: struct drm_get_cap (16B: +0 capability U64, +8 value U64) in SYS_IO_SCRATCH.
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: DRM_IOCTL_GET_CAP.
+        // Proof: 16 <= 4096 proved above.
+        let cap_id = unsafe { raw_read::<U64>(addr_of(SYS_IO_SCRATCH) + 0usize) };
+        let cap_val = if cap_id == 1u64 || cap_id == 5u64 { 1u64 } else { 0u64 }; // DUMB_BUFFER(1), PRIME(5)
+        // SAFETY:
+        // Validity/Bounds: Offset 8..16 inside SYS_IO_SCRATCH.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: DRM_IOCTL_GET_CAP.
+        // Proof: 16 <= 4096 proved above.
+        unsafe { raw_write::<U64>(addr_of_mut(SYS_IO_SCRATCH) + 8usize, cap_val); }
+        let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), 16u64);
+        sys_wipe_io_scratch(16u32);
+        return cp;
+    }
+    if cmd == UABI_DRM_IOCTL_MODE_CREATE_DUMB {
+        if a2 == 0u64 { return 0i64 - EFAULT; }
+        let cpin = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a2, 32u64);
+        if cpin < 0i64 { sys_wipe_io_scratch(32u32); return cpin; }
+        prove 32u32 <= 4096u32;
+        // SAFETY:
+        // Validity/Bounds: struct drm_mode_create_dumb (32B: +0 height, +4 width, +8 bpp) in SYS_IO_SCRATCH.
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: DRM_IOCTL_MODE_CREATE_DUMB.
+        // Proof: 32 <= 4096 proved above.
+        let h = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 0usize) };
+        // SAFETY:
+        // Validity/Bounds: Offset 4 inside 32-byte struct.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Single-CPU scratch.
+        // Context: DRM_IOCTL_MODE_CREATE_DUMB.
+        // Proof: 32 <= 4096 proved above.
+        let w = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 4usize) };
+        // SAFETY:
+        // Validity/Bounds: Offset 8 inside 32-byte struct.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Single-CPU scratch.
+        // Context: DRM_IOCTL_MODE_CREATE_DUMB.
+        // Proof: 32 <= 4096 proved above.
+        let bpp = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 8usize) };
+        let rc = drv_drm_create_dumb(w, h, bpp, addr_of_mut(SYS_IO_SCRATCH));
+        if rc < 0i64 {
+            sys_wipe_io_scratch(32u32);
+            if rc < -4095i64 { return 0i64 - EIO; }
+            return rc;
+        }
+        let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), 32u64);
+        sys_wipe_io_scratch(32u32);
+        return cp;
+    }
+    if cmd == UABI_DRM_IOCTL_MODE_MAP_DUMB {
+        if a2 == 0u64 { return 0i64 - EFAULT; }
+        let cpin = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a2, 16u64);
+        if cpin < 0i64 { sys_wipe_io_scratch(16u32); return cpin; }
+        prove 16u32 <= 4096u32;
+        // SAFETY:
+        // Validity/Bounds: struct drm_mode_map_dumb (16B: +0 handle U32) in SYS_IO_SCRATCH.
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU scratch.
+        // Context: DRM_IOCTL_MODE_MAP_DUMB.
+        // Proof: 16 <= 4096 proved above.
+        let handle = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 0usize) };
+        let rc = drv_drm_map_dumb(handle, addr_of_mut(SYS_IO_SCRATCH));
+        if rc < 0i64 {
+            sys_wipe_io_scratch(16u32);
+            if rc < -4095i64 { return 0i64 - EIO; }
+            return rc;
+        }
+        let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), 16u64);
+        sys_wipe_io_scratch(16u32);
+        return cp;
+    }
+    if cmd == UABI_DRM_IOCTL_MODE_DESTROY_DUMB {
+        if a2 == 0u64 { return 0i64 - EFAULT; }
+        let cpin = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a2, 4u64);
+        if cpin < 0i64 { sys_wipe_io_scratch(4u32); return cpin; }
+        prove 4u32 <= 4096u32;
+        // SAFETY:
+        // Validity/Bounds: struct drm_mode_destroy_dumb (4B: handle U32) in SYS_IO_SCRATCH.
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU scratch.
+        // Context: DRM_IOCTL_MODE_DESTROY_DUMB.
+        // Proof: 4 <= 4096 proved above.
+        let handle = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 0usize) };
+        sys_wipe_io_scratch(4u32);
+        let rc = drv_drm_destroy_dumb(handle);
+        if rc < -4095i64 || rc > 0i64 { return 0i64 - EIO; }
+        return rc;
+    }
+    0i64 - ENOTTY
+}
+
+local fn sys_ioctl_evdev(oid: U32, cmd: U32, a2: U64) -> I64 {
+    returns(r => r >= -4095i64)
+    returns(r => r <= 0i64)
+    if a2 == 0u64 { return 0i64 - EFAULT; }
+    if cmd == 0x8004_4501u32 { // EVIOCGVERSION
+        sys_wipe_io_scratch(4u32);
+        prove 4u32 <= 4096u32;
+        // SAFETY:
+        // Validity/Bounds: 4-byte EV_VERSION (0x010001) in SYS_IO_SCRATCH.
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU scratch.
+        // Context: EVIOCGVERSION.
+        // Proof: 4 <= 4096 proved above.
+        unsafe { raw_write::<U32>(addr_of_mut(SYS_IO_SCRATCH), 0x0001_0001u32); }
+        let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), 4u64);
+        sys_wipe_io_scratch(4u32);
+        return cp;
+    }
+    if cmd == 0x8008_4502u32 { // EVIOCGID (struct input_id: bustype, vendor, product, version)
+        sys_wipe_io_scratch(8u32);
+        prove 8u32 <= 4096u32;
+        // SAFETY:
+        // Validity/Bounds: 8-byte struct input_id in SYS_IO_SCRATCH.
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU scratch.
+        // Context: EVIOCGID.
+        // Proof: 8 <= 4096 proved above.
+        unsafe {
+            let b = addr_of_mut(SYS_IO_SCRATCH);
+            raw_write::<U16>(b + 0usize, 0x0006u16); // BUS_VIRTUAL
+            raw_write::<U16>(b + 2usize, 0x1AF4u16);
+            raw_write::<U16>(b + 4usize, if oid == 0u32 { 1u16 } else { 2u16 });
+            raw_write::<U16>(b + 6usize, 1u16);
+        }
+        let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), 8u64);
+        sys_wipe_io_scratch(8u32);
+        return cp;
+    }
+    let io_base = cmd & 0xC000_FFFFu32;
+    let io_sz = (cmd >> 16u32) & 0x3FFFu32;
+    if io_base == 0x8000_4506u32 && io_sz >= 1u32 && io_sz <= 256u32 { // EVIOCGNAME
+        let copy_n = if io_sz < 10u32 { io_sz } else { 10u32 };
+        let name_ptr = if oid == 0u32 { bytes_ptr(b"DewOS-Kbd\0") } else { bytes_ptr(b"DewOS-Ptr\0") };
+        sys_wipe_io_scratch(16u32);
+        var k = 0u32;
+        while k < copy_n {
+            invariant k <= copy_n && copy_n <= 10u32
+            decreases copy_n - k
+            prove k < 10u32;
+            // SAFETY:
+            // Validity/Bounds: k < copy_n <= 10 == static literal length; k < 4096 == SYS_IO_SCRATCH.len.
+            // Alignment: 1-byte U8 load/store.
+            // Aliasing: Single-CPU syscall scratch buffer.
+            // Context: EVIOCGNAME copy & truncation.
+            // Proof: k < 10 proved above.
+            unsafe {
+                let ch = raw_read::<U8>(name_ptr + usize_from_u32(k));
+                raw_write::<U8>(addr_of_mut(SYS_IO_SCRATCH) + usize_from_u32(k), ch);
+            }
+            k = k + 1u32;
+        }
+        // Guarantee NUL termination even on truncated user buffer sizes (< 10)
+        let nul_pos = copy_n - 1u32;
+        prove nul_pos < 10u32;
+        // SAFETY:
+        // Validity/Bounds: nul_pos < 10 <= 4096 == SYS_IO_SCRATCH.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-CPU syscall scratch buffer.
+        // Context: EVIOCGNAME NUL termination.
+        // Proof: nul_pos < 10 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(SYS_IO_SCRATCH) + usize_from_u32(nul_pos), 0u8); }
+        let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), u64_from_u32(copy_n));
+        sys_wipe_io_scratch(16u32);
+        return cp;
+    }
+    if io_base == 0x8000_4520u32 && io_sz >= 1u32 && io_sz <= 64u32 { // EVIOCGBIT(0, ...)
+        sys_wipe_io_scratch(64u32);
+        let bits = if oid == 0u32 { 0x0000_0003u32 } else { 0x0000_0007u32 }; // EV_SYN|EV_KEY or +EV_REL
+        prove 4u32 <= 4096u32;
+        // SAFETY:
+        // Validity/Bounds: 4-byte capability bitmask in SYS_IO_SCRATCH.
+        // Alignment: #align(64) static array.
+        // Aliasing: Single-CPU scratch.
+        // Context: EVIOCGBIT(0).
+        // Proof: 4 <= 4096 proved above.
+        unsafe { raw_write::<U32>(addr_of_mut(SYS_IO_SCRATCH), bits); }
+        let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), u64_from_u32(io_sz));
+        sys_wipe_io_scratch(64u32);
+        return cp;
+    }
+    0i64 - ENOTTY
+}
+
 pub fn sys_handle_ioctl(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     returns(r => r >= -4095i64)
     returns(r => r <= 0i64)
@@ -1656,6 +2041,9 @@ pub fn sys_handle_ioctl(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
         return 0i64 - ENOTTY;
     }
     if kind == FD_KIND_FB {
+        if cmd == UABI_DEW_GPU_IOC_GET_TIER || cmd == UABI_DEW_GPU_IOC_FLUSH_RECT {
+            return sys_ioctl_gpu_common(cmd, a2);
+        }
         if cmd == UABI_FBIOGET_VSCREENINFO {
             if a2 == 0u64 { return 0i64 - EFAULT; }
             let frc = drv_fb_fill_var_screeninfo(addr_of_mut(SYS_IO_SCRATCH));
@@ -1668,38 +2056,64 @@ pub fn sys_handle_ioctl(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
             sys_wipe_io_scratch(160u32);
             return cp;
         }
+        if cmd == UABI_FBIOPUT_VSCREENINFO {
+            if a2 == 0u64 { return 0i64 - EFAULT; }
+            let cpin = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a2, 160u64);
+            if cpin < 0i64 {
+                sys_wipe_io_scratch(160u32);
+                return cpin;
+            }
+            let rc = drv_fb_set_var_screeninfo(addr_of(SYS_IO_SCRATCH));
+            sys_wipe_io_scratch(160u32);
+            if rc < -4095i64 || rc > 0i64 { return 0i64 - EINVAL; }
+            return rc;
+        }
+        if cmd == UABI_FBIOPAN_DISPLAY {
+            if a2 == 0u64 { return 0i64 - EFAULT; }
+            let cpin = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), a2, 160u64);
+            if cpin < 0i64 {
+                sys_wipe_io_scratch(160u32);
+                return cpin;
+            }
+            prove 24u32 <= 4096u32;
+            // SAFETY:
+            // Validity/Bounds: xoffset (+16..20) and yoffset (+20..24) inside 160-byte fb_var_screeninfo in SYS_IO_SCRATCH.
+            // Alignment: 4-byte aligned U32 in #align(64) array.
+            // Aliasing: Single-CPU syscall scratch buffer.
+            // Context: FBIOPAN_DISPLAY ioctl.
+            // Proof: 24 <= 4096 proved above.
+            let xoff = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 16usize) };
+            // SAFETY:
+            // Validity/Bounds: yoffset at offset 20..24 inside 160-byte fb_var_screeninfo in SYS_IO_SCRATCH.
+            // Alignment: 4-byte aligned U32 in #align(64) array.
+            // Aliasing: Single-CPU syscall scratch buffer.
+            // Context: FBIOPAN_DISPLAY ioctl.
+            // Proof: 24 <= 4096 proved above.
+            let yoff = unsafe { raw_read::<U32>(addr_of(SYS_IO_SCRATCH) + 20usize) };
+            sys_wipe_io_scratch(160u32);
+            let rc = drv_fb_pan_display(xoff, yoff);
+            if rc < -4095i64 || rc > 0i64 { return 0i64 - EINVAL; }
+            return rc;
+        }
         if cmd == UABI_FBIOGET_FSCREENINFO {
             if a2 == 0u64 { return 0i64 - EFAULT; }
-            sys_wipe_io_scratch(68u32);
-            let fb_phys = drv_fb_phys_addr();
-            let fb_sz = drv_fb_size();
-            let fb_stride = drv_fb_stride();
-            prove sizeof::<U64>() == 8usize && fb_sz > 0u32 && fb_stride > 0u32;
-            // SAFETY:
-            // Validity/Bounds: SYS_IO_SCRATCH is 256 bytes >= 68 bytes (Linux struct fb_fix_screeninfo); offsets 0..7, 16..23, 24..27, 48..51 lie strictly inside 68 bytes.
-            // Alignment: #align(64) static array satisfies 8-byte U64 alignment at +16 and 4-byte U32 alignment at +24 and +48.
-            // Aliasing: Single-CPU syscall scratch buffer.
-            // Context: Syscall thread context (ioctl FBIOGET_FSCREENINFO).
-            // Proof: sizeof::<U64>() == 8usize, fb_sz > 0, and fb_stride > 0 proved above.
-            unsafe {
-                let base = addr_of_mut(SYS_IO_SCRATCH);
-                raw_write::<U8>(base + 0usize, 68u8);  // 'D'
-                raw_write::<U8>(base + 1usize, 101u8); // 'e'
-                raw_write::<U8>(base + 2usize, 119u8); // 'w'
-                raw_write::<U8>(base + 3usize, 79u8);  // 'O'
-                raw_write::<U8>(base + 4usize, 83u8);  // 'S'
-                raw_write::<U8>(base + 5usize, 45u8);  // '-'
-                raw_write::<U8>(base + 6usize, 70u8);  // 'F'
-                raw_write::<U8>(base + 7usize, 66u8);  // 'B'
-                raw_write::<U64>(base + 16usize, fb_phys);
-                raw_write::<U32>(base + 24usize, fb_sz);
-                raw_write::<U32>(base + 48usize, fb_stride);
+            let frc = drv_fb_fill_fix_screeninfo(addr_of_mut(SYS_IO_SCRATCH));
+            if frc < 0i64 {
+                sys_wipe_io_scratch(80u32);
+                if frc < -4095i64 { return 0i64 - EIO; }
+                return frc;
             }
-            let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), 68u64);
-            sys_wipe_io_scratch(68u32);
+            let cp = uaccess_copy_to_user(a2, addr_of(SYS_IO_SCRATCH), UABI_FB_FIX_INFO_SIZE);
+            sys_wipe_io_scratch(80u32);
             return cp;
         }
         return 0i64 - ENOTTY;
+    }
+    if kind == FD_KIND_DRM {
+        return sys_ioctl_drm(cmd, a2);
+    }
+    if kind == FD_KIND_EVDEV {
+        return sys_ioctl_evdev(fd_obj_id(cur, fd), cmd, a2);
     }
     if kind != FD_KIND_UIO { return 0i64 - ENOTTY; }
     let dev_id = fd_obj_id(cur, fd);
@@ -1928,6 +2342,9 @@ pub fn sys_handle_poll(cur: U32, a0: U64, a1: U64) -> I64 {
             } else if kind == FD_KIND_EVENTFD {
                 let eev = anon_eventfd_poll_events(fd_obj_id(cur, pfd_raw));
                 rev = (ev_u16 & u16_from_u32_trunc(eev)) | u16_from_u32_trunc(eev & 24u32);
+            } else if kind == FD_KIND_EVDEV {
+                let ivev = drv_evdev_poll_events(fd_obj_id(cur, pfd_raw));
+                rev = ev_u16 & u16_from_u32_trunc(ivev);
             } else if kind == FD_KIND_PIDFD {
                 let target_pid = fd_obj_id(cur, pfd_raw);
                 let tslot = task_find_by_pid(target_pid);
@@ -2069,9 +2486,27 @@ pub fn sys_handle_access(pathname_u64: U64, mode_u64: U64) -> I64 {
         if drv_fb_is_ready() { return 0i64; }
         return 0i64 - ENOENT;
     }
-    if path_len == 9u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/uio0"), 9u32) {
+    if path_len == 14u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/dri/card0"), 14u32) {
+        let _ = sys_wipe_path_scratch();
+        if drv_gpu_has_2d() || drv_fb_is_ready() { return 0i64; }
+        return 0i64 - ENOENT;
+    }
+    if path_len == 17u32 && (sys_path_starts_with(path_len, bytes_ptr(b"/dev/input/event0"), 17u32) || sys_path_starts_with(path_len, bytes_ptr(b"/dev/input/event1"), 17u32)) {
         let _ = sys_wipe_path_scratch();
         return 0i64;
+    }
+    if path_len == 9u32 && sys_path_starts_with(path_len, bytes_ptr(b"/dev/uio"), 8u32) {
+        prove 8u32 < 128u32;
+        // SAFETY:
+        // Validity/Bounds: Offset 8 < 128 == SYS_PATH_SCRATCH.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-CPU syscall path scratch.
+        // Context: faccessat /dev/uioN.
+        // Proof: 8 < 128 proved above.
+        let ud = unsafe { raw_read::<U8>(addr_of(SYS_PATH_SCRATCH) + 8usize) };
+        let _ = sys_wipe_path_scratch();
+        if ud >= 48u8 && ud <= 51u8 { return 0i64; }
+        return 0i64 - ENOENT;
     }
     if path_len > SYS_EXT2_PREFIX_LEN && sys_path_starts_with(path_len, bytes_ptr(b"/mnt/ext2/"), SYS_EXT2_PREFIX_LEN) {
         let name_len = path_len - SYS_EXT2_PREFIX_LEN;
@@ -2612,6 +3047,9 @@ local fn sys_fd_raw_epoll_events(cur: U32, fd: U32) -> U32 {
     }
     if kind == FD_KIND_EVENTFD {
         return anon_eventfd_poll_events(oid);
+    }
+    if kind == FD_KIND_EVDEV {
+        return drv_evdev_poll_events(oid);
     }
     if kind == FD_KIND_PIDFD {
         let tslot = task_find_by_pid(oid);

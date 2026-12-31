@@ -1,0 +1,1528 @@
+// Layer 60 — Tri-Arch Verified VirtIO-GPU 1.2 Driver (2D Scanout + 3D/Venus/Blob Command Path)
+// & Unified 3-Tier Runtime Graphics Selector (Raw NVIDIA VFIO -> VirtIO-GPU 3D -> VirtIO-GPU 2D -> CPU LFB).
+// Supports:
+//   - x86_64: VirtIO-PCI Modern (`0x1AF4:0x1050`) via PCI vendor capabilities (COMMON/NOTIFY/DEVICE CFG)
+//     mapped into higher-half UC NX kernel MMIO slots (`arch_hw_map_kern_mmio`).
+//   - riscv64 / aarch64: VirtIO-MMIO v2 (`device_id == 16`).
+//   - Step 1: GET_DISPLAY_INFO, RESOURCE_CREATE_2D, RESOURCE_ATTACH_BACKING (PMM-backed),
+//     SET_SCANOUT, TRANSFER_TO_HOST_2D, RESOURCE_FLUSH, plus `/dev/dri/card0` dumb-buffer ioctls/mmap.
+//   - Step 2: Probes VIRTIO_GPU_F_VIRGL / F_RESOURCE_BLOB / F_CONTEXT_INIT and exposes verified
+//     `drv_gpu_submit_3d_cmd` guarded by `cm_gpu_cmd_is_3d`.
+//   - Step 3: Integrates `drv_uio_nvidia_present()` into Zone-1 `cm_gpu_select_tier` & `cm_gpu_fallback_tier`.
+// Zone 2: Audited unsafe DMA/MMIO shell (0 assume, --prove-strict verified).
+
+local const VGPU_TRANSPORT_NONE: U32 = 0u32
+local const VGPU_TRANSPORT_MMIO_V2: U32 = 1u32
+local const VGPU_TRANSPORT_PCI_MOD: U32 = 2u32
+
+local const VGPU_MMIO_MAGIC: U64 = 0x00u64
+local const VGPU_MMIO_VERSION: U64 = 0x04u64
+local const VGPU_MMIO_DEVICE_ID: U64 = 0x08u64
+local const VGPU_MMIO_DEV_FEAT: U64 = 0x10u64
+local const VGPU_MMIO_DEV_FEAT_SEL: U64 = 0x14u64
+local const VGPU_MMIO_DRV_FEAT: U64 = 0x20u64
+local const VGPU_MMIO_DRV_FEAT_SEL: U64 = 0x24u64
+local const VGPU_MMIO_QUEUE_SEL: U64 = 0x30u64
+local const VGPU_MMIO_QUEUE_NUM_MAX: U64 = 0x34u64
+local const VGPU_MMIO_QUEUE_NUM: U64 = 0x38u64
+local const VGPU_MMIO_QUEUE_READY: U64 = 0x44u64
+local const VGPU_MMIO_QUEUE_NOTIFY: U64 = 0x50u64
+local const VGPU_MMIO_STATUS: U64 = 0x70u64
+local const VGPU_MMIO_QUEUE_DESC_LO: U64 = 0x80u64
+local const VGPU_MMIO_QUEUE_DESC_HI: U64 = 0x84u64
+local const VGPU_MMIO_QUEUE_DRV_LO: U64 = 0x90u64
+local const VGPU_MMIO_QUEUE_DRV_HI: U64 = 0x94u64
+local const VGPU_MMIO_QUEUE_DEV_LO: U64 = 0xA0u64
+local const VGPU_MMIO_QUEUE_DEV_HI: U64 = 0xA4u64
+
+local const VGPU_QSIZE: U32 = 16u32
+local const VGPU_POLL_MAX: U32 = 4000000u32
+local const VGPU_MAX_FB_PAGES: U32 = 1024u32 // Up to 4 MiB (covers 1280x720x32bpp = 900 pages)
+local const VGPU_SCANOUT_RES_ID: U32 = 1u32
+local const VGPU_DRM_DUMB_OFF: U64 = 0x1000_0000u64
+
+// Compact DMA controlq rings & command/response/SG buffers (~23 KiB total .bss)
+#align(4096)
+static mut VGPU_DESC: [U8; 256] = zeroed
+#align(4096)
+static mut VGPU_AVAIL: [U8; 64] = zeroed
+#align(4096)
+static mut VGPU_USED: [U8; 256] = zeroed
+#align(64)
+static mut VGPU_CMD_BUF: [U8; 2048] = zeroed
+#align(64)
+static mut VGPU_RESP_BUF: [U8; 512] = zeroed
+#align(4096)
+static mut VGPU_SG_BUF: [U8; 16384] = zeroed // 1024 * 16B virtio_gpu_mem_entry
+#align(64)
+static mut VGPU_FB_PFNS: [U32; 1024] = zeroed
+
+static mut VGPU_INITIALIZED: U32 = zeroed
+static mut VGPU_TRANSPORT: U32 = zeroed
+static mut VGPU_COMMON_VA: U64 = zeroed
+static mut VGPU_NOTIFY_VA: U64 = zeroed
+static mut VGPU_AVAIL_IDX: U16 = zeroed
+static mut VGPU_LAST_USED: U16 = zeroed
+static mut VGPU_FEATURES_LO: U32 = zeroed
+static mut VGPU_HAS_2D: U32 = zeroed
+static mut VGPU_HAS_3D: U32 = zeroed
+static mut VGPU_ACTIVE_TIER: U32 = zeroed
+static mut VGPU_WIDTH: U32 = zeroed
+static mut VGPU_HEIGHT: U32 = zeroed
+static mut VGPU_NPAGES: U32 = zeroed
+static mut VGPU_DUMB_OPEN: U32 = zeroed
+static mut VGPU_FLUSH_COUNT: U64 = zeroed
+
+// Reset active VirtIO-GPU hardware (PCI Modern or MMIO v2) and poll status == 0 (VirtIO 1.2 §4.1.4.3.1 / §4.2.3.1).
+// Caller MUST hold SYNC_SPIN_GPU.
+local fn vgpu_reset_hw_locked() -> Unit {
+    prove sizeof::<U32>() == 4usize && sizeof::<U64>() == 8usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{TRANSPORT,COMMON_VA} are live statics in .bss.
+    // Alignment: Naturally aligned statics.
+    // Aliasing: Caller holds SYNC_SPIN_GPU (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VirtIO-GPU hardware reset.
+    // Proof: sizeof checks above.
+    let tr = unsafe { raw_read::<U32>(addr_of(VGPU_TRANSPORT)) };
+    // SAFETY:
+    // Validity/Bounds: Live static VGPU_COMMON_VA.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Caller holds SYNC_SPIN_GPU.
+    // Context: IRQ-off VirtIO-GPU hardware reset.
+    // Proof: sizeof checks above.
+    let cva = unsafe { raw_read::<U64>(addr_of(VGPU_COMMON_VA)) };
+    if tr == VGPU_TRANSPORT_PCI_MOD && cva != 0u64 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        arch_mmio_fence();
+        var w = 0u32;
+        while w < 1000u32 {
+            invariant w <= 1000u32
+            decreases 1000u32 - w
+            if arch_mmio_read8(cva + 0x14u64) == 0u8 { break; }
+            // SAFETY:
+            // Validity/Bounds: Register-only CPU pause hint.
+            // Alignment: N/A.
+            // Aliasing: None.
+            // Context: Bounded hardware reset wait.
+            // Proof: w < 1000.
+            unsafe { cpu_pause(); }
+            w = w + 1u32;
+        }
+    } else if tr == VGPU_TRANSPORT_MMIO_V2 && cva != 0u64 {
+        arch_mmio_write32(cva + VGPU_MMIO_STATUS, 0u32);
+        arch_mmio_fence();
+        var w2 = 0u32;
+        while w2 < 1000u32 {
+            invariant w2 <= 1000u32
+            decreases 1000u32 - w2
+            if arch_mmio_read32(cva + VGPU_MMIO_STATUS) == 0u32 { break; }
+            // SAFETY:
+            // Validity/Bounds: Register-only CPU pause hint.
+            // Alignment: N/A.
+            // Aliasing: None.
+            // Context: Bounded hardware reset wait.
+            // Proof: w2 < 1000.
+            unsafe { cpu_pause(); }
+            w2 = w2 + 1u32;
+        }
+    }
+}
+
+local fn vgpu_zero_rings() -> Unit {
+    var i = 0u32;
+    while i < 256u32 {
+        invariant i <= 256u32
+        decreases 256u32 - i
+        prove i < 256u32;
+        // SAFETY:
+        // Validity/Bounds: i < 256 == VGPU_DESC.len == VGPU_USED.len.
+        // Alignment: 1-byte U8 volatile store into #align(4096) static DMA ring.
+        // Aliasing: Exclusive arch_irq_save() during device reset before DRIVER_OK.
+        // Context: IRQ-safe VirtIO-GPU probe/init.
+        // Proof: i < 256 proved above.
+        unsafe {
+            raw_write_volatile::<U8>(addr_of_mut(VGPU_DESC) + usize_from_u32(i), 0u8);
+            raw_write_volatile::<U8>(addr_of_mut(VGPU_USED) + usize_from_u32(i), 0u8);
+        }
+        i = i + 1u32;
+    }
+    var j = 0u32;
+    while j < 64u32 {
+        invariant j <= 64u32
+        decreases 64u32 - j
+        prove j < 64u32;
+        // SAFETY:
+        // Validity/Bounds: j < 64 == VGPU_AVAIL.len.
+        // Alignment: 1-byte U8 volatile store.
+        // Aliasing: Exclusive arch_irq_save() during device reset.
+        // Context: IRQ-safe VirtIO-GPU probe/init.
+        // Proof: j < 64 proved above.
+        unsafe { raw_write_volatile::<U8>(addr_of_mut(VGPU_AVAIL) + usize_from_u32(j), 0u8); }
+        j = j + 1u32;
+    }
+}
+
+local fn vgpu_zero_cmd_resp(cmd_n: U32, resp_n: U32) -> Unit {
+    requires cmd_n <= 2048u32 && resp_n <= 512u32
+    var i = 0u32;
+    while i < cmd_n {
+        invariant i <= cmd_n && cmd_n <= 2048u32
+        decreases cmd_n - i
+        prove i < 2048u32;
+        // SAFETY:
+        // Validity/Bounds: i < cmd_n <= 2048 == VGPU_CMD_BUF.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+        // Context: IRQ-safe VirtIO-GPU command build.
+        // Proof: i < 2048 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(VGPU_CMD_BUF) + usize_from_u32(i), 0u8); }
+        i = i + 1u32;
+    }
+    var j = 0u32;
+    while j < resp_n {
+        invariant j <= resp_n && resp_n <= 512u32
+        decreases resp_n - j
+        prove j < 512u32;
+        // SAFETY:
+        // Validity/Bounds: j < resp_n <= 512 == VGPU_RESP_BUF.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+        // Context: IRQ-safe VirtIO-GPU response buffer clear.
+        // Proof: j < 512 proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(VGPU_RESP_BUF) + usize_from_u32(j), 0u8); }
+        j = j + 1u32;
+    }
+}
+
+local fn vgpu_write_desc(idx: U32, dma_addr: U64, len: U32, flags: U16, next: U16) -> Unit {
+    requires idx < 3u32
+    let off = idx * 16u32;
+    prove off + 16u32 <= 256u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 3 => off in {0, 16, 32}, off + 16 <= 48 <= 256 == VGPU_DESC.len.
+    // Alignment: #align(4096) VGPU_DESC; off is 16-byte aligned.
+    // Aliasing: Exclusive arch_irq_save() before avail.idx publication.
+    // Context: IRQ-safe VirtIO-GPU controlq descriptor write.
+    // Proof: off + 16 <= 256 proved above.
+    unsafe {
+        let base = addr_of_mut(VGPU_DESC) + usize_from_u32(off);
+        raw_write_volatile::<U64>(base + 0usize, dma_addr);
+        raw_write_volatile::<U32>(base + 8usize, len);
+        raw_write_volatile::<U16>(base + 12usize, flags);
+        raw_write_volatile::<U16>(base + 14usize, next);
+    }
+}
+
+// Submit a 2- or 3-descriptor VirtIO-GPU controlq command and poll synchronously for device completion.
+// Returns response hdr_type (> 0) or 0 on timeout/transport inactive.
+local fn vgpu_submit_cmd(cmd_len: U32, sg_len: U32, resp_len: U32) -> U32 {
+    requires cmd_len >= 24u32 && cmd_len <= 2048u32 && sg_len <= 16384u32 && resp_len >= 24u32 && resp_len <= 512u32
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{TRANSPORT,COMMON_VA,NOTIFY_VA,AVAIL_IDX,LAST_USED} are live statics in .bss.
+    // Alignment: Naturally aligned statics.
+    // Aliasing: Caller holds arch_irq_save() (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VirtIO-GPU synchronous controlq submission.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let tr = unsafe { raw_read::<U32>(addr_of(VGPU_TRANSPORT)) };
+    if tr == VGPU_TRANSPORT_NONE { return 0u32; }
+    // SAFETY:
+    // Validity/Bounds: Live static VGPU_NOTIFY_VA.
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Caller holds arch_irq_save().
+    // Context: IRQ-off VirtIO-GPU submission.
+    // Proof: tr != NONE verified above.
+    let notify_va = unsafe { raw_read::<U64>(addr_of(VGPU_NOTIFY_VA)) };
+    if notify_va == 0u64 { return 0u32; }
+
+    let cmd_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VGPU_CMD_BUF)));
+    let resp_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VGPU_RESP_BUF)));
+    if sg_len > 0u32 {
+        let sg_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VGPU_SG_BUF)));
+        vgpu_write_desc(0u32, cmd_pa, cmd_len, 1u16, 1u16);  // VIRTQ_DESC_F_NEXT
+        vgpu_write_desc(1u32, sg_pa, sg_len, 1u16, 2u16);    // VIRTQ_DESC_F_NEXT
+        vgpu_write_desc(2u32, resp_pa, resp_len, 2u16, 0u16); // VIRTQ_DESC_F_WRITE
+    } else {
+        vgpu_write_desc(0u32, cmd_pa, cmd_len, 1u16, 1u16);  // VIRTQ_DESC_F_NEXT
+        vgpu_write_desc(1u32, resp_pa, resp_len, 2u16, 0u16); // VIRTQ_DESC_F_WRITE
+    }
+
+    // SAFETY:
+    // Validity/Bounds: Live statics VGPU_AVAIL_IDX and VGPU_LAST_USED.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Caller holds arch_irq_save().
+    // Context: IRQ-off VirtIO-GPU avail ring update.
+    // Proof: tr != NONE verified above.
+    let aidx = unsafe { raw_read::<U16>(addr_of(VGPU_AVAIL_IDX)) };
+    // SAFETY:
+    // Validity/Bounds: Live static VGPU_LAST_USED.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Caller holds arch_irq_save().
+    // Context: IRQ-off VirtIO-GPU completion check.
+    // Proof: tr != NONE verified above.
+    let lused = unsafe { raw_read::<U16>(addr_of(VGPU_LAST_USED)) };
+    let slot = u32_from_u16(aidx) & 15u32;
+    let ring_off = 4u32 + slot * 2u32;
+    let next_aidx = aidx + 1u16;
+    prove ring_off + 2u32 <= 64u32;
+    // SAFETY:
+    // Validity/Bounds: slot < 16 => ring_off + 2 <= 36 <= 64 == VGPU_AVAIL.len.
+    // Alignment: #align(4096) VGPU_AVAIL; offsets 2 and ring_off are 2-byte aligned.
+    // Aliasing: Caller holds arch_irq_save(); arch_mmio_fence() orders ring write before idx update.
+    // Context: IRQ-off VirtIO-GPU controlq publication.
+    // Proof: ring_off + 2 <= 64 proved above.
+    unsafe {
+        raw_write_volatile::<U16>(addr_of_mut(VGPU_AVAIL) + usize_from_u32(ring_off), 0u16);
+    }
+    arch_mmio_fence();
+    prove ring_off + 2u32 <= 64u32;
+    // SAFETY:
+    // Validity/Bounds: avail.idx at offset 2..4 inside 64-byte VGPU_AVAIL.
+    // Alignment: 2-byte aligned U16.
+    // Aliasing: Caller holds arch_irq_save(); ordered by arch_mmio_fence().
+    // Context: IRQ-off VirtIO-GPU controlq publication.
+    // Proof: Byte span [2, 4) strictly inside 64-byte VGPU_AVAIL.
+    unsafe {
+        raw_write_volatile::<U16>(addr_of_mut(VGPU_AVAIL) + 2usize, next_aidx);
+        raw_write::<U16>(addr_of_mut(VGPU_AVAIL_IDX), next_aidx);
+    }
+    arch_mmio_fence();
+
+    if tr == VGPU_TRANSPORT_MMIO_V2 {
+        arch_mmio_write32(notify_va, 0u32);
+    } else {
+        arch_mmio_write16(notify_va, 0u16);
+    }
+
+    var spins = 0u32;
+    while spins < VGPU_POLL_MAX {
+        invariant spins <= VGPU_POLL_MAX
+        decreases VGPU_POLL_MAX - spins
+        prove sizeof::<U16>() == 2usize;
+        // SAFETY:
+        // Validity/Bounds: used.idx at offset 2..4 inside 256-byte VGPU_USED.
+        // Alignment: #align(4096) VGPU_USED; offset 2 is 2-byte aligned.
+        // Aliasing: Volatile DMA completion observation.
+        // Context: IRQ-off VirtIO-GPU completion poll.
+        // Proof: Byte span [2, 4) inside 256-byte VGPU_USED.
+        let cur_used = unsafe { raw_read_volatile::<U16>(addr_of(VGPU_USED) + 2usize) };
+        if cur_used != lused {
+            arch_mmio_fence();
+            let uslot = u32_from_u16(lused) & 15u32;
+            let uoff = 4u32 + uslot * 8u32;
+            prove uoff + 8u32 <= 256u32;
+            // SAFETY:
+            // Validity/Bounds: uslot < 16 => uoff + 8 <= 132 <= 256 == VGPU_USED.len; VGPU_RESP_BUF[0..4) inside 512B buffer.
+            // Alignment: 4-byte aligned U32s in #align(4096) VGPU_USED and #align(64) VGPU_RESP_BUF.
+            // Aliasing: DMA completed; fence issued above.
+            // Context: IRQ-off VirtIO-GPU used-ring & response validation.
+            // Proof: uoff + 8 <= 256 proved above.
+            let used_id = unsafe { raw_read_volatile::<U32>(addr_of(VGPU_USED) + usize_from_u32(uoff)) };
+            // SAFETY:
+            // Validity/Bounds: uoff + 4..8 inside 256-byte VGPU_USED.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: DMA completed; fence issued above.
+            // Context: IRQ-off VirtIO-GPU used-ring length check.
+            // Proof: uoff + 8 <= 256 proved above.
+            let used_len = unsafe { raw_read_volatile::<U32>(addr_of(VGPU_USED) + usize_from_u32(uoff + 4u32)) };
+            // SAFETY:
+            // Validity/Bounds: VGPU_LAST_USED is live static U16.
+            // Alignment: 2-byte aligned U16.
+            // Aliasing: Caller holds SYNC_SPIN_GPU.
+            // Context: IRQ-off VirtIO-GPU completion advance.
+            // Proof: Constant live static address.
+            unsafe { raw_write::<U16>(addr_of_mut(VGPU_LAST_USED), cur_used); }
+            if used_id != 0u32 || used_len < 4u32 {
+                return 0u32;
+            }
+            // SAFETY:
+            // Validity/Bounds: VGPU_RESP_BUF[0..4) is hdr_type inside 512-byte buffer.
+            // Alignment: 4-byte aligned U32 in #align(64) buffer.
+            // Aliasing: DMA completed; used_len >= 4 verified above.
+            // Context: IRQ-off VirtIO-GPU response header read.
+            // Proof: used_id == 0 && used_len >= 4 verified above.
+            let resp_type = unsafe { raw_read_volatile::<U32>(addr_of(VGPU_RESP_BUF) + 0usize) };
+            return resp_type;
+        }
+        // SAFETY:
+        // Validity/Bounds: Register-only CPU pause hint (no memory access).
+        // Alignment: N/A.
+        // Aliasing: None.
+        // Context: Bounded completion spin loop.
+        // Proof: spins < VGPU_POLL_MAX.
+        unsafe { cpu_pause(); }
+        spins = spins + 1u32;
+    }
+    // Timeout: reset device & disable transport immediately so in-flight descriptors are NEVER reused!
+    vgpu_reset_hw_locked();
+    // SAFETY:
+    // Validity/Bounds: VGPU_{TRANSPORT,HAS_2D,HAS_3D} are live statics in .bss.
+    // Alignment: 4-byte aligned U32s.
+    // Aliasing: Caller holds SYNC_SPIN_GPU.
+    // Context: IRQ-off timeout teardown.
+    // Proof: Device reset completed above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VGPU_TRANSPORT), VGPU_TRANSPORT_NONE);
+        raw_write::<U32>(addr_of_mut(VGPU_HAS_2D), 0u32);
+        raw_write::<U32>(addr_of_mut(VGPU_HAS_3D), 0u32);
+    }
+    0u32
+}
+
+// Read PCI 32-bit or 64-bit memory BAR `bar_idx` (0..5) on bus 0, device `dev`. Returns 0 if invalid/IO/reserved.
+local fn vgpu_pci_read_mem_bar(dev: U32, bar_idx: U32) -> U64 {
+    if dev >= 32u32 || bar_idx >= 6u32 { return 0u64; }
+    let reg = 0x10u32 + bar_idx * 4u32;
+    prove reg >= 0x10u32 && reg <= 0x24u32;
+    let lo = arch_pci_cfg_read32(0u32, dev, 0u32, reg);
+    if (lo & 1u32) != 0u32 { return 0u64; } // I/O BAR rejected
+    let btype = (lo >> 1u32) & 3u32;
+    if btype == 1u32 || btype == 3u32 { return 0u64; } // Reserved PCI BAR types rejected
+    let addr_lo = u64_from_u32(lo & 0xFFFF_FFF0u32);
+    if btype == 2u32 {
+        if bar_idx >= 5u32 { return 0u64; } // 64-bit BAR cannot occupy BAR5
+        let hi = arch_pci_cfg_read32(0u32, dev, 0u32, reg + 4u32);
+        return addr_lo | (u64_from_u32(hi) << 32u64);
+    }
+    addr_lo
+}
+
+local fn vgpu_init_pci_modern(cva: U64, notify_phys: U64, notify_len: U32, notify_mult: U32) -> Bool {
+    if cva == 0u64 || notify_phys < 0x1000_0000u64 || notify_len < 2u32 { return false; }
+    // VirtIO 1.2 PCI Modern init sequence on COMMON_CFG
+    arch_mmio_write8(cva + 0x14u64, 0u8); // reset
+    arch_mmio_fence();
+    var rw = 0u32;
+    while rw < 1000u32 {
+        invariant rw <= 1000u32
+        decreases 1000u32 - rw
+        if arch_mmio_read8(cva + 0x14u64) == 0u8 { break; }
+        // SAFETY:
+        // Validity/Bounds: Register-only CPU pause hint.
+        // Alignment: N/A.
+        // Aliasing: None.
+        // Context: Reset completion wait.
+        // Proof: rw < 1000.
+        unsafe { cpu_pause(); }
+        rw = rw + 1u32;
+    }
+    if arch_mmio_read8(cva + 0x14u64) != 0u8 { return false; }
+    arch_mmio_write8(cva + 0x14u64, 3u8); // ACKNOWLEDGE | DRIVER
+    // Verify device actually offers VIRTIO_F_VERSION_1 (bit 32 -> sel=1, bit 0)
+    arch_mmio_write32(cva + 0x00u64, 1u32);
+    let dev_feat_hi = arch_mmio_read32(cva + 0x04u64);
+    if (dev_feat_hi & 1u32) == 0u32 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    arch_mmio_write32(cva + 0x00u64, 0u32);
+    let dev_feat_lo = arch_mmio_read32(cva + 0x04u64);
+    let want_lo = dev_feat_lo & ((1u32 << VIRTIO_GPU_F_VIRGL) | (1u32 << VIRTIO_GPU_F_RESOURCE_BLOB) | (1u32 << VIRTIO_GPU_F_CONTEXT_INIT));
+    arch_mmio_write32(cva + 0x08u64, 1u32);
+    arch_mmio_write32(cva + 0x0Cu64, 1u32);
+    arch_mmio_write32(cva + 0x08u64, 0u32);
+    arch_mmio_write32(cva + 0x0Cu64, want_lo);
+    arch_mmio_write8(cva + 0x14u64, 11u8); // FEATURES_OK
+    let st_feat = arch_mmio_read8(cva + 0x14u64);
+    if (st_feat & 8u8) == 0u8 || (st_feat & 0xC0u8) != 0u8 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    arch_mmio_write16(cva + 0x16u64, 0u16); // queue 0 = controlq
+    let qmax = u32_from_u16(arch_mmio_read16(cva + 0x18u64));
+    if qmax < VGPU_QSIZE {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    let q_noff = u32_from_u16(arch_mmio_read16(cva + 0x1Eu64));
+    let q_kick_off = u64_from_u32(q_noff) * u64_from_u32(notify_mult);
+    if q_kick_off > u64_from_u32(notify_len) - 2u64 || cm_add_would_overflow_u64(notify_phys, q_kick_off) {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    let kick_phys = notify_phys + q_kick_off;
+    if (kick_phys & 1u64) != 0u64 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    // Map exact 2-byte kick doorbell register in slot 1 (guaranteed never to straddle 2 MiB boundary!).
+    let kick_va = arch_hw_map_kern_mmio(kick_phys, 2u64, 1u32);
+    if kick_va == 0u64 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        return false;
+    }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    vgpu_zero_rings();
+    arch_mmio_write16(cva + 0x18u64, u16_from_u32_trunc(VGPU_QSIZE));
+    let desc_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VGPU_DESC)));
+    let avail_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VGPU_AVAIL)));
+    let used_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VGPU_USED)));
+    arch_mmio_write32(cva + 0x20u64, u32_from_u64_trunc(desc_pa));
+    arch_mmio_write32(cva + 0x24u64, u32_from_u64_trunc(desc_pa >> 32u64));
+    arch_mmio_write32(cva + 0x28u64, u32_from_u64_trunc(avail_pa));
+    arch_mmio_write32(cva + 0x2Cu64, u32_from_u64_trunc(avail_pa >> 32u64));
+    arch_mmio_write32(cva + 0x30u64, u32_from_u64_trunc(used_pa));
+    arch_mmio_write32(cva + 0x34u64, u32_from_u64_trunc(used_pa >> 32u64));
+    arch_mmio_write16(cva + 0x1Cu64, 1u16); // queue_enable = 1
+    arch_mmio_fence();
+    arch_mmio_write8(cva + 0x14u64, 15u8); // DRIVER_OK
+    arch_mmio_fence();
+    let st_ok = arch_mmio_read8(cva + 0x14u64);
+    if (st_ok & 0xC0u8) != 0u8 {
+        arch_mmio_write8(cva + 0x14u64, 0u8);
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+        return false;
+    }
+    prove qmax >= VGPU_QSIZE && cva != 0u64;
+    // SAFETY:
+    // Validity/Bounds: Live static VirtIO-GPU state scalars in .bss.
+    // Alignment: Naturally aligned statics.
+    // Aliasing: Exclusive SYNC_SPIN_GPU (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VirtIO-GPU PCI Modern probe completion.
+    // Proof: qmax >= VGPU_QSIZE && cva != 0 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VGPU_TRANSPORT), VGPU_TRANSPORT_PCI_MOD);
+        raw_write::<U64>(addr_of_mut(VGPU_COMMON_VA), cva);
+        raw_write::<U64>(addr_of_mut(VGPU_NOTIFY_VA), kick_va);
+        raw_write::<U16>(addr_of_mut(VGPU_AVAIL_IDX), 0u16);
+        raw_write::<U16>(addr_of_mut(VGPU_LAST_USED), 0u16);
+        raw_write::<U32>(addr_of_mut(VGPU_FEATURES_LO), want_lo);
+        raw_write::<U32>(addr_of_mut(VGPU_HAS_2D), 1u32);
+        raw_write::<U32>(addr_of_mut(VGPU_HAS_3D), if (want_lo & 1u32) != 0u32 { 1u32 } else { 0u32 });
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    true
+}
+
+local fn vgpu_pci_cap_phys(dev: U32, cap_ptr: U32) -> U64 {
+    requires dev < 32u32 && cap_ptr <= 0xF0u32
+    prove dev < 32u32 && cap_ptr <= 0xF0u32;
+    let w1 = arch_pci_cfg_read32(0u32, dev, 0u32, cap_ptr + 4u32);
+    let bar_idx = w1 & 0xFFu32;
+    if bar_idx >= 6u32 { return 0u64; }
+    let cap_off = arch_pci_cfg_read32(0u32, dev, 0u32, cap_ptr + 8u32);
+    let bar_base = vgpu_pci_read_mem_bar(dev, bar_idx);
+    if bar_base < 0x1000_0000u64 || cm_add_would_overflow_u64(bar_base, u64_from_u32(cap_off)) {
+        return 0u64;
+    }
+    bar_base + u64_from_u32(cap_off)
+}
+
+local fn vgpu_probe_pci_one(dev: U32) -> Bool {
+    requires dev < 32u32
+    prove dev < 32u32;
+    let vd = arch_pci_cfg_read32(0u32, dev, 0u32, 0u32);
+    let vendor = vd & 0xFFFFu32;
+    let dev_id = vd >> 16u32;
+    if vendor != VIRTIO_PCI_VENDOR || dev_id != VIRTIO_PCI_DEV_GPU { return false; }
+    let cmd_st = arch_pci_cfg_read32(0u32, dev, 0u32, 0x04u32);
+    if ((cmd_st >> 16u32) & 0x10u32) == 0u32 { return false; }
+    let orig_cmd = cmd_st & 0xFFFFu32;
+    var cap_ptr = arch_pci_cfg_read32(0u32, dev, 0u32, 0x34u32) & 0xFCu32;
+    var common_phys = 0u64;
+    var notify_phys = 0u64;
+    var notify_len = 0u32;
+    var notify_mult = 0u32;
+    var steps = 0u32;
+    while cap_ptr >= 0x40u32 && cap_ptr <= 0xFCu32 && steps < 32u32 {
+        invariant steps <= 32u32 && dev < 32u32
+        decreases 32u32 - steps
+        let w0 = arch_pci_cfg_read32(0u32, dev, 0u32, cap_ptr);
+        let cid = w0 & 0xFFu32;
+        let next_p = (w0 >> 8u32) & 0xFCu32;
+        let cap_len = (w0 >> 16u32) & 0xFFu32;
+        let cfg_type = (w0 >> 24u32) & 0xFFu32;
+        if cid == 0x09u32 && cap_ptr <= 0xF0u32 && cap_len >= 16u32 {
+            let p = vgpu_pci_cap_phys(dev, cap_ptr);
+            let region_len = arch_pci_cfg_read32(0u32, dev, 0u32, cap_ptr + 12u32);
+            if p >= 0x1000_0000u64 {
+                if cfg_type == 1u32 && common_phys == 0u64 && region_len >= 0x38u32 && (p & 3u64) == 0u64 {
+                    common_phys = p;
+                } else if cfg_type == 2u32 && notify_phys == 0u64 && cap_ptr <= 0xECu32 && cap_len >= 20u32 && region_len >= 2u32 && (p & 1u64) == 0u64 {
+                    let mult = arch_pci_cfg_read32(0u32, dev, 0u32, cap_ptr + 16u32);
+                    if mult != 0xFFFF_FFFFu32 && (mult & 1u32) == 0u32 {
+                        notify_phys = p;
+                        notify_len = region_len;
+                        notify_mult = mult;
+                    }
+                }
+            }
+        }
+        cap_ptr = next_p;
+        steps = steps + 1u32;
+    }
+    if common_phys < 0x1000_0000u64 || notify_phys < 0x1000_0000u64 || notify_len < 2u32 { return false; }
+    // Map COMMON_CFG (0x38 bytes) into slot 0 BEFORE enabling PCI Bus Master/Memory Space or taking SYNC_SPIN_GPU!
+    let cva = arch_hw_map_kern_mmio(common_phys, 0x38u64, 0u32);
+    if cva == 0u64 { return false; }
+    arch_pci_cfg_write32(0u32, dev, 0u32, 0x04u32, orig_cmd | 0x06u32);
+    if !vgpu_init_pci_modern(cva, notify_phys, notify_len, notify_mult) {
+        arch_pci_cfg_write32(0u32, dev, 0u32, 0x04u32, orig_cmd);
+        return false;
+    }
+    true
+}
+
+local fn vgpu_probe_pci_modern() -> Bool {
+    if arch_id_tag() != EM_X86_64 { return false; }
+    var dev = 0u32;
+    while dev < 32u32 {
+        invariant dev <= 32u32
+        decreases 32u32 - dev
+        if vgpu_probe_pci_one(dev) { return true; }
+        dev = dev + 1u32;
+    }
+    false
+}
+
+local fn vgpu_init_mmio_slot(addr: U64) -> Bool {
+    if addr == 0u64 || addr > U64_MAX_VAL - 0x108u64 { return false; }
+    let magic = arch_mmio_read32(addr + VGPU_MMIO_MAGIC);
+    let ver = arch_mmio_read32(addr + VGPU_MMIO_VERSION);
+    let dev_id = arch_mmio_read32(addr + VGPU_MMIO_DEVICE_ID);
+    if magic != VIRTIO_MMIO_MAGIC || ver != VIRTIO_MMIO_VERSION_MODERN || dev_id != VIRTIO_DEV_GPU {
+        return false;
+    }
+    arch_mmio_write32(addr + VGPU_MMIO_STATUS, 0u32);
+    arch_mmio_fence();
+    var rw = 0u32;
+    while rw < 1000u32 {
+        invariant rw <= 1000u32
+        decreases 1000u32 - rw
+        if arch_mmio_read32(addr + VGPU_MMIO_STATUS) == 0u32 { break; }
+        // SAFETY:
+        // Validity/Bounds: Register-only CPU pause hint.
+        // Alignment: N/A.
+        // Aliasing: None.
+        // Context: Reset completion wait.
+        // Proof: rw < 1000.
+        unsafe { cpu_pause(); }
+        rw = rw + 1u32;
+    }
+    if arch_mmio_read32(addr + VGPU_MMIO_STATUS) != 0u32 { return false; }
+    arch_mmio_write32(addr + VGPU_MMIO_STATUS, 3u32);
+    arch_mmio_write32(addr + VGPU_MMIO_DEV_FEAT_SEL, 1u32);
+    if (arch_mmio_read32(addr + VGPU_MMIO_DEV_FEAT) & 1u32) == 0u32 {
+        arch_mmio_write32(addr + VGPU_MMIO_STATUS, 0u32);
+        return false;
+    }
+    arch_mmio_write32(addr + VGPU_MMIO_DEV_FEAT_SEL, 0u32);
+    let dev_feat_lo = arch_mmio_read32(addr + VGPU_MMIO_DEV_FEAT);
+    let want_lo = dev_feat_lo & ((1u32 << VIRTIO_GPU_F_VIRGL) | (1u32 << VIRTIO_GPU_F_RESOURCE_BLOB) | (1u32 << VIRTIO_GPU_F_CONTEXT_INIT));
+    arch_mmio_write32(addr + VGPU_MMIO_DRV_FEAT_SEL, 1u32);
+    arch_mmio_write32(addr + VGPU_MMIO_DRV_FEAT, 1u32);
+    arch_mmio_write32(addr + VGPU_MMIO_DRV_FEAT_SEL, 0u32);
+    arch_mmio_write32(addr + VGPU_MMIO_DRV_FEAT, want_lo);
+    arch_mmio_write32(addr + VGPU_MMIO_STATUS, 11u32);
+    let st_feat = arch_mmio_read32(addr + VGPU_MMIO_STATUS);
+    if (st_feat & 8u32) == 0u32 || (st_feat & 0xC0u32) != 0u32 {
+        arch_mmio_write32(addr + VGPU_MMIO_STATUS, 0u32);
+        return false;
+    }
+    arch_mmio_write32(addr + VGPU_MMIO_QUEUE_SEL, 0u32);
+    let qmax = arch_mmio_read32(addr + VGPU_MMIO_QUEUE_NUM_MAX);
+    if qmax < VGPU_QSIZE {
+        arch_mmio_write32(addr + VGPU_MMIO_STATUS, 0u32);
+        return false;
+    }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    vgpu_zero_rings();
+    arch_mmio_write32(addr + VGPU_MMIO_QUEUE_NUM, VGPU_QSIZE);
+    let desc_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VGPU_DESC)));
+    let avail_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VGPU_AVAIL)));
+    let used_pa = arch_virt_to_phys(u64_from_usize(addr_of_mut(VGPU_USED)));
+    arch_mmio_write32(addr + VGPU_MMIO_QUEUE_DESC_LO, u32_from_u64_trunc(desc_pa));
+    arch_mmio_write32(addr + VGPU_MMIO_QUEUE_DESC_HI, u32_from_u64_trunc(desc_pa >> 32u64));
+    arch_mmio_write32(addr + VGPU_MMIO_QUEUE_DRV_LO, u32_from_u64_trunc(avail_pa));
+    arch_mmio_write32(addr + VGPU_MMIO_QUEUE_DRV_HI, u32_from_u64_trunc(avail_pa >> 32u64));
+    arch_mmio_write32(addr + VGPU_MMIO_QUEUE_DEV_LO, u32_from_u64_trunc(used_pa));
+    arch_mmio_write32(addr + VGPU_MMIO_QUEUE_DEV_HI, u32_from_u64_trunc(used_pa >> 32u64));
+    arch_mmio_write32(addr + VGPU_MMIO_QUEUE_READY, 1u32);
+    arch_mmio_fence();
+    arch_mmio_write32(addr + VGPU_MMIO_STATUS, 15u32);
+    arch_mmio_fence();
+    let st_ok = arch_mmio_read32(addr + VGPU_MMIO_STATUS);
+    if (st_ok & 0xC0u32) != 0u32 {
+        arch_mmio_write32(addr + VGPU_MMIO_STATUS, 0u32);
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+        return false;
+    }
+    prove qmax >= VGPU_QSIZE && addr >= 1u64;
+    // SAFETY:
+    // Validity/Bounds: Live static VirtIO-GPU state scalars in .bss.
+    // Alignment: Naturally aligned statics.
+    // Aliasing: Exclusive SYNC_SPIN_GPU (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VirtIO-GPU MMIO v2 probe completion.
+    // Proof: qmax >= VGPU_QSIZE && addr >= 1 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VGPU_TRANSPORT), VGPU_TRANSPORT_MMIO_V2);
+        raw_write::<U64>(addr_of_mut(VGPU_COMMON_VA), addr);
+        raw_write::<U64>(addr_of_mut(VGPU_NOTIFY_VA), addr + VGPU_MMIO_QUEUE_NOTIFY);
+        raw_write::<U16>(addr_of_mut(VGPU_AVAIL_IDX), 0u16);
+        raw_write::<U16>(addr_of_mut(VGPU_LAST_USED), 0u16);
+        raw_write::<U32>(addr_of_mut(VGPU_FEATURES_LO), want_lo);
+        raw_write::<U32>(addr_of_mut(VGPU_HAS_2D), 1u32);
+        raw_write::<U32>(addr_of_mut(VGPU_HAS_3D), if (want_lo & 1u32) != 0u32 { 1u32 } else { 0u32 });
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    true
+}
+
+local fn vgpu_probe_mmio_v2() -> Bool {
+    let mbase = arch_virtio_mmio_base();
+    let mstride = arch_virtio_mmio_stride();
+    let raw_slots = arch_virtio_mmio_slots();
+    let mslots = if raw_slots > 64u32 { 64u32 } else { raw_slots };
+    if mbase == 0u64 || mstride == 0u64 || mslots == 0u32 { return false; }
+    var s = 0u32;
+    while s < mslots {
+        invariant s <= mslots
+        decreases mslots - s
+        let addr = cm_virtio_mmio_slot_addr(mbase, mstride, s, mslots);
+        if vgpu_init_mmio_slot(addr) { return true; }
+        s = s + 1u32;
+    }
+    false
+}
+
+local fn vgpu_free_scanout_pages(count: U32) -> Unit {
+    requires count <= VGPU_MAX_FB_PAGES
+    var rb = 0u32;
+    while rb < count {
+        invariant rb <= count && count <= VGPU_MAX_FB_PAGES
+        decreases count - rb
+        prove rb < VGPU_MAX_FB_PAGES;
+        // SAFETY:
+        // Validity/Bounds: rb < count <= 1024 == VGPU_FB_PFNS.len.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Exclusive init rollback.
+        // Context: IRQ-off scanout allocation rollback.
+        // Proof: rb < 1024 proved above.
+        let old_pfn = unsafe { raw_read::<U32>(addr_of(VGPU_FB_PFNS) + usize_from_u32(rb * 4u32)) };
+        if old_pfn != 0u32 {
+            let _ = pmm_free_order(u64_from_u32(old_pfn) << UABI_PAGE_SHIFT, 0u32);
+            // SAFETY:
+            // Validity/Bounds: rb < 1024 == VGPU_FB_PFNS.len.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Exclusive init rollback.
+            // Context: IRQ-off rollback.
+            // Proof: rb < 1024 proved above.
+            unsafe { raw_write::<U32>(addr_of_mut(VGPU_FB_PFNS) + usize_from_u32(rb * 4u32), 0u32); }
+        }
+        rb = rb + 1u32;
+    }
+}
+
+local fn vgpu_alloc_scanout_pages(npages: U32) -> Bool {
+    requires npages >= 1u32 && npages <= VGPU_MAX_FB_PAGES
+    var p = 0u32;
+    while p < npages {
+        invariant p <= npages && npages <= VGPU_MAX_FB_PAGES
+        decreases npages - p
+        let phys = pmm_alloc_order(0u32);
+        if phys == PMM_ALLOC_FAIL {
+            vgpu_free_scanout_pages(p);
+            return false;
+        }
+        let _ = arch_hw_zero_phys_page(phys);
+        let pfn32 = u32_from_u64_trunc(phys >> UABI_PAGE_SHIFT);
+        let sg_off = p * 16u32;
+        if sg_off > 16368u32 {
+            let _ = pmm_free_order(phys, 0u32);
+            vgpu_free_scanout_pages(p);
+            return false;
+        }
+        prove p < VGPU_MAX_FB_PAGES && sg_off + 16u32 <= 16384u32;
+        // SAFETY:
+        // Validity/Bounds: p < 1024 == VGPU_FB_PFNS.len; sg_off + 16 <= 16384 == VGPU_SG_BUF.len.
+        // Alignment: #align(64) VGPU_FB_PFNS and #align(4096) VGPU_SG_BUF.
+        // Aliasing: Exclusive init setup.
+        // Context: IRQ-off scanout backing table build.
+        // Proof: p < 1024 and sg_off + 16 <= 16384 proved above.
+        unsafe {
+            raw_write::<U32>(addr_of_mut(VGPU_FB_PFNS) + usize_from_u32(p * 4u32), pfn32);
+            let ebase = addr_of_mut(VGPU_SG_BUF) + usize_from_u32(sg_off);
+            raw_write::<U64>(ebase + 0usize, phys);
+            raw_write::<U32>(ebase + 8usize, 4096u32);
+            raw_write::<U32>(ebase + 12usize, 0u32);
+        }
+        p = p + 1u32;
+    }
+    true
+}
+
+local fn vgpu_setup_2d_scanout() -> Bool {
+    // 1. GET_DISPLAY_INFO (24B cmd -> 408B response: 24B hdr + 16 * 24B display_one)
+    vgpu_zero_cmd_resp(24u32, 408u32);
+    prove sizeof::<VirtioGpuCtrlHdr>() == 24usize;
+    // SAFETY:
+    // Validity/Bounds: Offset 0..4 inside 2048-byte VGPU_CMD_BUF.
+    // Alignment: #align(64) static array.
+    // Aliasing: Caller holds arch_irq_save().
+    // Context: IRQ-off VirtIO-GPU GET_DISPLAY_INFO.
+    // Proof: sizeof::<VirtioGpuCtrlHdr>() == 24 proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(VGPU_CMD_BUF) + 0usize, VIRTIO_GPU_CMD_GET_DISPLAY_INFO); }
+    let r_info = vgpu_submit_cmd(24u32, 0u32, 408u32);
+    var disp_w = GPU_DESKTOP_WIDTH;  // default 1280
+    var disp_h = GPU_DESKTOP_HEIGHT; // default 720
+    if r_info == VIRTIO_GPU_RESP_OK_DISPLAY_INFO {
+        prove 48u32 <= 512u32;
+        // SAFETY:
+        // Validity/Bounds: pmodes[0].r.{width,height} at offsets 32 and 36 inside 408-byte VGPU_RESP_BUF.
+        // Alignment: 4-byte aligned U32 in #align(64) static array.
+        // Aliasing: DMA completed before reading.
+        // Context: IRQ-off display info parse.
+        // Proof: 48 <= 512 proved above.
+        let pw = unsafe { raw_read::<U32>(addr_of(VGPU_RESP_BUF) + 32usize) };
+        // SAFETY:
+        // Validity/Bounds: Offset 36 inside 408-byte VGPU_RESP_BUF.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: DMA completed.
+        // Context: IRQ-off display info parse.
+        // Proof: 48 <= 512 proved above.
+        let ph = unsafe { raw_read::<U32>(addr_of(VGPU_RESP_BUF) + 36usize) };
+        // SAFETY:
+        // Validity/Bounds: pmodes[0].enabled at offset 40 inside 408-byte VGPU_RESP_BUF.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: DMA completed.
+        // Context: IRQ-off display info parse.
+        // Proof: 48 <= 512 proved above.
+        let pen = unsafe { raw_read::<U32>(addr_of(VGPU_RESP_BUF) + 40usize) };
+        if pen != 0u32 && pw >= GPU_MIN_WIDTH && pw <= GPU_MAX_WIDTH && ph >= GPU_MIN_HEIGHT && ph <= GPU_MAX_HEIGHT {
+            let need_bytes = cm_gpu_fb_bytes(pw, ph, 1u32);
+            let need_pages = cm_gpu_fb_pages(need_bytes);
+            if need_pages <= VGPU_MAX_FB_PAGES {
+                disp_w = pw;
+                disp_h = ph;
+            }
+        }
+    }
+    if disp_w < GPU_MIN_WIDTH { return false; }
+    if disp_w > GPU_MAX_WIDTH { return false; }
+    if disp_h < GPU_MIN_HEIGHT { return false; }
+    if disp_h > GPU_MAX_HEIGHT { return false; }
+    let fb_bytes = cm_gpu_fb_bytes(disp_w, disp_h, 1u32);
+    let npages = cm_gpu_fb_pages(fb_bytes);
+    if npages == 0u32 { return false; }
+    if npages > VGPU_MAX_FB_PAGES { return false; }
+
+    // 2. Allocate PMM backing frames & populate VGPU_SG_BUF (16B virtio_gpu_mem_entry per page)
+    if !vgpu_alloc_scanout_pages(npages) { return false; }
+
+    // 3. RESOURCE_CREATE_2D (40 bytes: 24B hdr + res_id + format + width + height)
+    vgpu_zero_cmd_resp(40u32, 24u32);
+    prove 40u32 <= 2048u32;
+    // SAFETY:
+    // Validity/Bounds: Offsets 0..40 inside 2048-byte VGPU_CMD_BUF.
+    // Alignment: #align(64) static array.
+    // Aliasing: Exclusive init setup.
+    // Context: IRQ-off VirtIO-GPU RESOURCE_CREATE_2D.
+    // Proof: 40 <= 2048 proved above.
+    unsafe {
+        let cb = addr_of_mut(VGPU_CMD_BUF);
+        raw_write::<U32>(cb + 0usize, VIRTIO_GPU_CMD_RESOURCE_CREATE_2D);
+        raw_write::<U32>(cb + 24usize, VGPU_SCANOUT_RES_ID);
+        raw_write::<U32>(cb + 28usize, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
+        raw_write::<U32>(cb + 32usize, disp_w);
+        raw_write::<U32>(cb + 36usize, disp_h);
+    }
+    let r_cr = vgpu_submit_cmd(40u32, 0u32, 24u32);
+    if r_cr != VIRTIO_GPU_RESP_OK_NODATA {
+        vgpu_reset_hw_locked();
+        vgpu_free_scanout_pages(npages);
+        return false;
+    }
+
+    // 4. RESOURCE_ATTACH_BACKING (32 bytes hdr + npages * 16B SG descriptor)
+    vgpu_zero_cmd_resp(32u32, 24u32);
+    prove 32u32 <= 2048u32 && npages <= VGPU_MAX_FB_PAGES;
+    // SAFETY:
+    // Validity/Bounds: Offsets 0..32 inside 2048-byte VGPU_CMD_BUF.
+    // Alignment: #align(64) static array.
+    // Aliasing: Exclusive init setup.
+    // Context: IRQ-off VirtIO-GPU RESOURCE_ATTACH_BACKING.
+    // Proof: 32 <= 2048 and npages <= 1024 proved above.
+    unsafe {
+        let cb = addr_of_mut(VGPU_CMD_BUF);
+        raw_write::<U32>(cb + 0usize, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING);
+        raw_write::<U32>(cb + 24usize, VGPU_SCANOUT_RES_ID);
+        raw_write::<U32>(cb + 28usize, npages);
+    }
+    let sg_bytes = npages * 16u32;
+    if sg_bytes > 16384u32 {
+        vgpu_reset_hw_locked();
+        vgpu_free_scanout_pages(npages);
+        return false;
+    }
+    let r_att = vgpu_submit_cmd(32u32, sg_bytes, 24u32);
+    if r_att != VIRTIO_GPU_RESP_OK_NODATA {
+        // Hard-reset host VirtIO-GPU before freeing PMM pages to eliminate any host DMA UAF!
+        vgpu_reset_hw_locked();
+        vgpu_free_scanout_pages(npages);
+        return false;
+    }
+
+    // 5. SET_SCANOUT (48 bytes: 24B hdr + 16B rect + scanout_id + res_id)
+    vgpu_zero_cmd_resp(48u32, 24u32);
+    prove 48u32 <= 2048u32;
+    // SAFETY:
+    // Validity/Bounds: Offsets 0..48 inside 2048-byte VGPU_CMD_BUF.
+    // Alignment: #align(64) static array.
+    // Aliasing: Exclusive init setup.
+    // Context: IRQ-off VirtIO-GPU SET_SCANOUT.
+    // Proof: 48 <= 2048 proved above.
+    unsafe {
+        let cb = addr_of_mut(VGPU_CMD_BUF);
+        raw_write::<U32>(cb + 0usize, VIRTIO_GPU_CMD_SET_SCANOUT);
+        raw_write::<U32>(cb + 24usize, 0u32); // x
+        raw_write::<U32>(cb + 28usize, 0u32); // y
+        raw_write::<U32>(cb + 32usize, disp_w);
+        raw_write::<U32>(cb + 36usize, disp_h);
+        raw_write::<U32>(cb + 40usize, 0u32); // scanout_id = 0
+        raw_write::<U32>(cb + 44usize, VGPU_SCANOUT_RES_ID);
+    }
+    let r_so = vgpu_submit_cmd(48u32, 0u32, 24u32);
+    if r_so != VIRTIO_GPU_RESP_OK_NODATA {
+        // Detach backing + unref resource (and hard-reset device) BEFORE freeing PMM pages so host cannot DMA into freed RAM!
+        vgpu_zero_cmd_resp(32u32, 24u32);
+        prove 32u32 <= 2048u32;
+        // SAFETY:
+        // Validity/Bounds: Offsets 0..32 inside 2048-byte VGPU_CMD_BUF.
+        // Alignment: #align(64) static array.
+        // Aliasing: Exclusive SYNC_SPIN_GPU.
+        // Context: IRQ-off RESOURCE_DETACH_BACKING teardown.
+        // Proof: 32 <= 2048 proved above.
+        unsafe {
+            let cb = addr_of_mut(VGPU_CMD_BUF);
+            raw_write::<U32>(cb + 0usize, 0x0106u32); // VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING
+            raw_write::<U32>(cb + 24usize, VGPU_SCANOUT_RES_ID);
+        }
+        let _ = vgpu_submit_cmd(32u32, 0u32, 24u32);
+        vgpu_zero_cmd_resp(32u32, 24u32);
+        // SAFETY:
+        // Validity/Bounds: Offsets 0..32 inside 2048-byte VGPU_CMD_BUF.
+        // Alignment: #align(64) static array.
+        // Aliasing: Exclusive SYNC_SPIN_GPU.
+        // Context: IRQ-off RESOURCE_UNREF teardown.
+        // Proof: 32 <= 2048 proved above.
+        unsafe {
+            let cb = addr_of_mut(VGPU_CMD_BUF);
+            raw_write::<U32>(cb + 0usize, 0x0102u32); // VIRTIO_GPU_CMD_RESOURCE_UNREF
+            raw_write::<U32>(cb + 24usize, VGPU_SCANOUT_RES_ID);
+        }
+        let _ = vgpu_submit_cmd(32u32, 0u32, 24u32);
+        vgpu_reset_hw_locked();
+        vgpu_free_scanout_pages(npages);
+        return false;
+    }
+
+    prove disp_w >= GPU_MIN_WIDTH && disp_h >= GPU_MIN_HEIGHT && npages <= VGPU_MAX_FB_PAGES;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{WIDTH,HEIGHT,NPAGES} are live statics in .bss.
+    // Alignment: Naturally aligned U32 statics.
+    // Aliasing: Exclusive init commit.
+    // Context: IRQ-off VirtIO-GPU scanout activation.
+    // Proof: disp_w, disp_h, npages validated above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VGPU_WIDTH), disp_w);
+        raw_write::<U32>(addr_of_mut(VGPU_HEIGHT), disp_h);
+        raw_write::<U32>(addr_of_mut(VGPU_NPAGES), npages);
+    }
+    true
+}
+
+// Probe VirtIO-GPU hardware (PCI Modern on x86_64, MMIO v2 on riscv64/aarch64),
+// set up verified 2D scanout if present, and select the highest active tier via Zone-1 `cm_gpu_select_tier`.
+// Idempotent: a second call returns the active tier without leaking allocated scanout PMM frames.
+pub fn drv_gpu_init() -> I64 {
+    returns(r => r >= 0i64 && r <= 4i64)
+    let irq0 = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{INITIALIZED,ACTIVE_TIER} are live statics in .bss.
+    // Alignment: 4-byte aligned U32s.
+    // Aliasing: Exclusive SYNC_SPIN_GPU (LOCK_RANK_DRIVER_MMIO).
+    // Context: Boot-time GPU subsystem init idempotency check.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let already = unsafe { raw_read::<U32>(addr_of(VGPU_INITIALIZED)) };
+    if already != 0u32 {
+        // SAFETY:
+        // Validity/Bounds: VGPU_ACTIVE_TIER is live static U32.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Exclusive SYNC_SPIN_GPU.
+        // Context: Already initialized.
+        // Proof: sizeof::<U32>() == 4 proved above.
+        let cur_t = unsafe { raw_read::<U32>(addr_of(VGPU_ACTIVE_TIER)) };
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq0);
+        let r0 = i64_from_u64_bits(u64_from_u32(if cur_t <= GPU_TIER_NVIDIA_VFIO { cur_t } else { GPU_TIER_NONE }));
+        if r0 < 0i64 || r0 > 4i64 { return 0i64; }
+        return r0;
+    }
+    // SAFETY:
+    // Validity/Bounds: Reset VirtIO-GPU statics in .bss before probing.
+    // Alignment: Naturally aligned statics.
+    // Aliasing: Exclusive SYNC_SPIN_GPU (LOCK_RANK_DRIVER_MMIO).
+    // Context: Boot-time GPU subsystem init.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VGPU_TRANSPORT), VGPU_TRANSPORT_NONE);
+        raw_write::<U64>(addr_of_mut(VGPU_COMMON_VA), 0u64);
+        raw_write::<U64>(addr_of_mut(VGPU_NOTIFY_VA), 0u64);
+        raw_write::<U32>(addr_of_mut(VGPU_HAS_2D), 0u32);
+        raw_write::<U32>(addr_of_mut(VGPU_HAS_3D), 0u32);
+        raw_write::<U32>(addr_of_mut(VGPU_WIDTH), 0u32);
+        raw_write::<U32>(addr_of_mut(VGPU_HEIGHT), 0u32);
+        raw_write::<U32>(addr_of_mut(VGPU_NPAGES), 0u32);
+        raw_write::<U32>(addr_of_mut(VGPU_DUMB_OPEN), 0u32);
+        raw_write::<U64>(addr_of_mut(VGPU_FLUSH_COUNT), 0u64);
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq0);
+
+    // Perform PCI / MMIO probe & kernel MMIO mapping OUTSIDE SYNC_SPIN_GPU (preserves LOCK_RANK_MM_PTL < LOCK_RANK_DRIVER_MMIO!).
+    let probed = if arch_id_tag() == EM_X86_64 { vgpu_probe_pci_modern() } else { vgpu_probe_mmio_v2() };
+    var has_2d = false;
+    var has_3d = false;
+    if probed {
+        let irq1 = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+        if vgpu_setup_2d_scanout() {
+            has_2d = true;
+            // SAFETY:
+            // Validity/Bounds: Live static VGPU_HAS_3D.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Exclusive SYNC_SPIN_GPU.
+            // Context: Boot-time GPU probe.
+            // Proof: probed == true above.
+            has_3d = unsafe { raw_read::<U32>(addr_of(VGPU_HAS_3D)) != 0u32 };
+        } else {
+            vgpu_reset_hw_locked();
+            // SAFETY:
+            // Validity/Bounds: Clear VGPU_HAS_2D/3D/TRANSPORT if scanout setup failed.
+            // Alignment: 4-byte aligned U32.
+            // Aliasing: Exclusive SYNC_SPIN_GPU.
+            // Context: Boot-time GPU fallback.
+            // Proof: Device reset completed above.
+            unsafe {
+                raw_write::<U32>(addr_of_mut(VGPU_HAS_2D), 0u32);
+                raw_write::<U32>(addr_of_mut(VGPU_HAS_3D), 0u32);
+                raw_write::<U32>(addr_of_mut(VGPU_TRANSPORT), VGPU_TRANSPORT_NONE);
+            }
+        }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq1);
+    }
+
+    let has_nv = drv_uio_nvidia_present();
+    let has_lfb = drv_fb_is_ready();
+    let tier = cm_gpu_select_tier(has_nv, has_3d, has_2d, has_lfb);
+    let irq2 = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove tier <= GPU_TIER_NVIDIA_VFIO;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{ACTIVE_TIER,INITIALIZED} are live static U32s in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive SYNC_SPIN_GPU.
+    // Context: Boot-time GPU tier selection commit.
+    // Proof: tier <= 4 proved above by cm_gpu_select_tier.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VGPU_ACTIVE_TIER), tier);
+        raw_write::<U32>(addr_of_mut(VGPU_INITIALIZED), 1u32);
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq2);
+
+    if has_2d {
+        let w = drv_gpu_width();
+        let h = drv_gpu_height();
+        let _ = drv_gpu_flush_rect(0u32, 0u32, w, h);
+    }
+
+    let r = i64_from_u64_bits(u64_from_u32(tier));
+    if r < 0i64 || r > 4i64 { return 0i64; }
+    r
+}
+
+pub fn drv_gpu_active_tier() -> U32 {
+    returns(t => t <= GPU_TIER_NVIDIA_VFIO)
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_ACTIVE_TIER is a live static U32 in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Synchronized via SYNC_SPIN_GPU.
+    // Context: Any kernel context (IRQ-safe).
+    // Proof: Clamped <= GPU_TIER_NVIDIA_VFIO below.
+    let t = unsafe { raw_read::<U32>(addr_of(VGPU_ACTIVE_TIER)) };
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    if t > GPU_TIER_NVIDIA_VFIO { return GPU_TIER_NONE; }
+    t
+}
+
+pub fn drv_gpu_has_2d() -> Bool {
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{HAS_2D,ACTIVE_TIER} are live static U32s in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Synchronized via SYNC_SPIN_GPU.
+    // Context: Any kernel context.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let ok = unsafe {
+        let h2 = raw_read::<U32>(addr_of(VGPU_HAS_2D));
+        let at = raw_read::<U32>(addr_of(VGPU_ACTIVE_TIER));
+        h2 != 0u32 && at >= GPU_TIER_VIRTIO_2D
+    };
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    ok
+}
+
+pub fn drv_gpu_has_3d() -> Bool {
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{HAS_3D,ACTIVE_TIER} are live static U32s in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Synchronized via SYNC_SPIN_GPU.
+    // Context: Any kernel context.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let ok = unsafe {
+        let h3 = raw_read::<U32>(addr_of(VGPU_HAS_3D));
+        let at = raw_read::<U32>(addr_of(VGPU_ACTIVE_TIER));
+        h3 != 0u32 && at >= GPU_TIER_VIRTIO_3D
+    };
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    ok
+}
+
+pub fn drv_gpu_width() -> U32 {
+    returns(w => w >= GPU_MIN_WIDTH && w <= GPU_MAX_WIDTH)
+    if drv_gpu_has_2d() {
+        let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+        prove sizeof::<U32>() == 4usize;
+        // SAFETY:
+        // Validity/Bounds: VGPU_WIDTH is a live static U32 in .bss.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Synchronized via SYNC_SPIN_GPU.
+        // Context: Any kernel context.
+        // Proof: Falls back to drv_fb_width() if VirtIO-GPU not active.
+        let w = unsafe { raw_read::<U32>(addr_of(VGPU_WIDTH)) };
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+        if w >= GPU_MIN_WIDTH && w <= GPU_MAX_WIDTH { return w; }
+    }
+    drv_fb_width()
+}
+
+pub fn drv_gpu_height() -> U32 {
+    returns(h => h >= GPU_MIN_HEIGHT && h <= GPU_MAX_HEIGHT)
+    if drv_gpu_has_2d() {
+        let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+        prove sizeof::<U32>() == 4usize;
+        // SAFETY:
+        // Validity/Bounds: VGPU_HEIGHT is a live static U32 in .bss.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: Synchronized via SYNC_SPIN_GPU.
+        // Context: Any kernel context.
+        // Proof: Falls back to drv_fb_height() if VirtIO-GPU not active.
+        let h = unsafe { raw_read::<U32>(addr_of(VGPU_HEIGHT)) };
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+        if h >= GPU_MIN_HEIGHT && h <= GPU_MAX_HEIGHT { return h; }
+    }
+    drv_fb_height()
+}
+
+// Graceful runtime degradation on higher-tier fault (strictly decreases active tier via Zone-1 `cm_gpu_fallback_tier`
+// and atomically disables the faulted tier's capability flags).
+pub fn drv_gpu_fallback_on_fault() -> U32 {
+    returns(next => next <= GPU_TIER_VIRTIO_3D)
+    let has_lfb = drv_fb_is_ready();
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{ACTIVE_TIER,HAS_3D,HAS_2D} are live statics in .bss.
+    // Alignment: 4-byte aligned U32s.
+    // Aliasing: Single atomic SYNC_SPIN_GPU critical section.
+    // Context: Runtime GPU fallback transition.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let raw_cur = unsafe { raw_read::<U32>(addr_of(VGPU_ACTIVE_TIER)) };
+    let cur = if raw_cur <= GPU_TIER_NVIDIA_VFIO { raw_cur } else { GPU_TIER_NONE };
+    // SAFETY:
+    // Validity/Bounds: VGPU_HAS_3D is live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive SYNC_SPIN_GPU.
+    // Context: Runtime GPU fallback transition.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let has_3d = unsafe { raw_read::<U32>(addr_of(VGPU_HAS_3D)) != 0u32 };
+    // SAFETY:
+    // Validity/Bounds: VGPU_HAS_2D is live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive SYNC_SPIN_GPU.
+    // Context: Runtime GPU fallback transition.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let has_2d = unsafe { raw_read::<U32>(addr_of(VGPU_HAS_2D)) != 0u32 };
+    let next = cm_gpu_fallback_tier(cur, has_3d, has_2d, has_lfb);
+    prove next <= GPU_TIER_VIRTIO_3D;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{ACTIVE_TIER,HAS_3D,HAS_2D} are live static U32s in .bss.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive SYNC_SPIN_GPU.
+    // Context: Runtime GPU fallback transition.
+    // Proof: next <= GPU_TIER_VIRTIO_3D proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(VGPU_ACTIVE_TIER), next);
+        if next < GPU_TIER_VIRTIO_3D {
+            raw_write::<U32>(addr_of_mut(VGPU_HAS_3D), 0u32);
+        }
+        if next < GPU_TIER_VIRTIO_2D {
+            raw_write::<U32>(addr_of_mut(VGPU_HAS_2D), 0u32);
+        }
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    next
+}
+
+// Flush a validated damage rectangle `(x, y, w, h)` to the VirtIO-GPU host scanout
+// via TRANSFER_TO_HOST_2D + RESOURCE_FLUSH (no-ops cleanly on direct LFB tier).
+pub fn drv_gpu_flush_rect(x: U32, y: U32, w: U32, h: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - EIO)
+    let fb_w = drv_gpu_width();
+    let fb_h = drv_gpu_height();
+    if !cm_gpu_rect_valid(x, y, w, h, fb_w, fb_h) {
+        return 0i64 - EINVAL;
+    }
+    if x >= fb_w || y >= fb_h { return 0i64 - EINVAL; }
+    if !drv_gpu_has_2d() {
+        return 0i64;
+    }
+    let off = cm_gpu_rect_byte_offset(x, y, fb_w, fb_h);
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    // 1. TRANSFER_TO_HOST_2D (56 bytes: 24B hdr + 16B rect + u64 offset + u32 res_id + u32 pad)
+    vgpu_zero_cmd_resp(56u32, 24u32);
+    prove 56u32 <= 2048u32;
+    // SAFETY:
+    // Validity/Bounds: Offsets 0..56 inside 2048-byte VGPU_CMD_BUF.
+    // Alignment: #align(64) static array; +40 is 8-byte aligned U64.
+    // Aliasing: Exclusive SYNC_SPIN_GPU (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VirtIO-GPU TRANSFER_TO_HOST_2D.
+    // Proof: 56 <= 2048 and cm_gpu_rect_valid proved above.
+    unsafe {
+        let cb = addr_of_mut(VGPU_CMD_BUF);
+        raw_write::<U32>(cb + 0usize, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D);
+        raw_write::<U32>(cb + 24usize, x);
+        raw_write::<U32>(cb + 28usize, y);
+        raw_write::<U32>(cb + 32usize, w);
+        raw_write::<U32>(cb + 36usize, h);
+        raw_write::<U64>(cb + 40usize, off);
+        raw_write::<U32>(cb + 48usize, VGPU_SCANOUT_RES_ID);
+    }
+    let r1 = vgpu_submit_cmd(56u32, 0u32, 24u32);
+    if r1 != VIRTIO_GPU_RESP_OK_NODATA {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+        return 0i64 - EIO;
+    }
+    // 2. RESOURCE_FLUSH (48 bytes: 24B hdr + 16B rect + u32 res_id + u32 pad)
+    vgpu_zero_cmd_resp(48u32, 24u32);
+    prove 48u32 <= 2048u32;
+    // SAFETY:
+    // Validity/Bounds: Offsets 0..48 inside 2048-byte VGPU_CMD_BUF.
+    // Alignment: #align(64) static array.
+    // Aliasing: Exclusive SYNC_SPIN_GPU (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VirtIO-GPU RESOURCE_FLUSH.
+    // Proof: 48 <= 2048 proved above.
+    unsafe {
+        let cb = addr_of_mut(VGPU_CMD_BUF);
+        raw_write::<U32>(cb + 0usize, VIRTIO_GPU_CMD_RESOURCE_FLUSH);
+        raw_write::<U32>(cb + 24usize, x);
+        raw_write::<U32>(cb + 28usize, y);
+        raw_write::<U32>(cb + 32usize, w);
+        raw_write::<U32>(cb + 36usize, h);
+        raw_write::<U32>(cb + 40usize, VGPU_SCANOUT_RES_ID);
+    }
+    let r2 = vgpu_submit_cmd(48u32, 0u32, 24u32);
+    if r2 == VIRTIO_GPU_RESP_OK_NODATA {
+        // SAFETY:
+        // Validity/Bounds: VGPU_FLUSH_COUNT is a live static U64 in .bss.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Exclusive SYNC_SPIN_GPU.
+        // Context: IRQ-off flush telemetry counter.
+        // Proof: Constant live static address.
+        let prev = unsafe { raw_read::<U64>(addr_of(VGPU_FLUSH_COUNT)) };
+        // SAFETY:
+        // Validity/Bounds: VGPU_FLUSH_COUNT is live static U64.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Exclusive SYNC_SPIN_GPU.
+        // Context: IRQ-off flush telemetry counter.
+        // Proof: Constant live static address.
+        unsafe { raw_write::<U64>(addr_of_mut(VGPU_FLUSH_COUNT), prev + 1u64); }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+        return 0i64;
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    0i64 - EIO
+}
+
+// Step-2 3D/Venus/Blob verified command submission path (guarded by Zone-1 `cm_gpu_cmd_is_3d`,
+// feature-gated for blob opcodes, and enforcing hdr.type == cmd_type after copy-in).
+pub fn drv_gpu_submit_3d_cmd(cmd_type: U32, cmd_src: USize, cmd_len: U32, resp_dst: USize, resp_len: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - ENODEV || r == 0i64 - EIO)
+    if !cm_gpu_cmd_is_3d(cmd_type) { return 0i64 - EINVAL; }
+    if cmd_src == 0usize || resp_dst == 0usize { return 0i64 - EINVAL; }
+    if cmd_len < 24u32 || cmd_len > 2048u32 || resp_len < 24u32 || resp_len > 512u32 { return 0i64 - EINVAL; }
+    if u64_from_usize(cmd_src) > U64_MAX_VAL - u64_from_u32(cmd_len) { return 0i64 - EINVAL; }
+    if u64_from_usize(resp_dst) > U64_MAX_VAL - u64_from_u32(resp_len) { return 0i64 - EINVAL; }
+    if !drv_gpu_has_3d() { return 0i64 - ENODEV; }
+    let is_blob_cmd = cmd_type == 0x010Cu32 || cmd_type == 0x010Du32 || cmd_type == 0x0208u32 || cmd_type == 0x0209u32;
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_FEATURES_LO is live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive SYNC_SPIN_GPU.
+    // Context: IRQ-off 3D feature check.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let feat_lo = unsafe { raw_read::<U32>(addr_of(VGPU_FEATURES_LO)) };
+    if is_blob_cmd && (feat_lo & (1u32 << VIRTIO_GPU_F_RESOURCE_BLOB)) == 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+        return 0i64 - ENODEV;
+    }
+    vgpu_zero_cmd_resp(cmd_len, resp_len);
+    var i = 0u32;
+    while i < cmd_len {
+        invariant i <= cmd_len && cmd_len <= 2048u32
+        decreases cmd_len - i
+        prove i < 2048u32;
+        // SAFETY:
+        // Validity/Bounds: Caller supplies non-wrapping kernel command buffer of length cmd_len; i < cmd_len <= 2048 == VGPU_CMD_BUF.len.
+        // Alignment: 1-byte U8 copy.
+        // Aliasing: Exclusive SYNC_SPIN_GPU.
+        // Context: IRQ-off 3D command staging.
+        // Proof: i < 2048 proved above.
+        unsafe {
+            let b = raw_read::<U8>(cmd_src + usize_from_u32(i));
+            raw_write::<U8>(addr_of_mut(VGPU_CMD_BUF) + usize_from_u32(i), b);
+        }
+        i = i + 1u32;
+    }
+    // Overwrite hdr.type at offset 0..4 with validated `cmd_type` so caller cannot smuggle a non-3D opcode!
+    prove 4u32 <= 2048u32;
+    // SAFETY:
+    // Validity/Bounds: Offsets 0..4 inside 2048-byte #align(64) VGPU_CMD_BUF.
+    // Alignment: 4-byte aligned U32.
+    // Aliasing: Exclusive SYNC_SPIN_GPU.
+    // Context: IRQ-off 3D allowlist enforcement.
+    // Proof: cm_gpu_cmd_is_3d(cmd_type) proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(VGPU_CMD_BUF) + 0usize, cmd_type); }
+    let resp_t = vgpu_submit_cmd(cmd_len, 0u32, resp_len);
+    if resp_t < 0x1100u32 || resp_t > 0x11FFu32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+        return 0i64 - EIO;
+    }
+    var j = 0u32;
+    while j < resp_len {
+        invariant j <= resp_len && resp_len <= 512u32
+        decreases resp_len - j
+        prove j < 512u32;
+        // SAFETY:
+        // Validity/Bounds: j < resp_len <= 512 == VGPU_RESP_BUF.len; caller supplies non-wrapping kernel response buffer of length resp_len.
+        // Alignment: 1-byte U8 copy.
+        // Aliasing: Exclusive SYNC_SPIN_GPU.
+        // Context: IRQ-off 3D response copy-out.
+        // Proof: j < 512 proved above.
+        unsafe {
+            let b = raw_read::<U8>(addr_of(VGPU_RESP_BUF) + usize_from_u32(j));
+            raw_write::<U8>(resp_dst + usize_from_u32(j), b);
+        }
+        j = j + 1u32;
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    0i64
+}
+
+// ============================================================================
+// `/dev/dri/card0` Minimal DRM Dumb-Buffer & Tier-Query Interface
+// ============================================================================
+
+pub fn drv_drm_create_dumb(w: U32, h: U32, bpp: U32, out_buf: USize) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL || r == 0i64 - ENODEV)
+    if out_buf == 0usize || (out_buf & 7usize) != 0usize { return 0i64 - EINVAL; }
+    if !cm_gpu_mode_valid(w, h, bpp, 1u32) { return 0i64 - EINVAL; }
+    let bytes = cm_gpu_fb_bytes(w, h, 1u32);
+    let pages = cm_gpu_fb_pages(bytes);
+    if drv_gpu_has_2d() {
+        let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+        prove sizeof::<U32>() == 4usize;
+        // SAFETY:
+        // Validity/Bounds: VGPU_{WIDTH,HEIGHT,NPAGES} are live static U32s.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Protected by SYNC_SPIN_GPU.
+        // Context: DRM_IOCTL_MODE_CREATE_DUMB.
+        // Proof: sizeof::<U32>() == 4 proved above.
+        let avail_pg = unsafe { raw_read::<U32>(addr_of(VGPU_NPAGES)) };
+        // SAFETY:
+        // Validity/Bounds: VGPU_WIDTH is live static U32.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Protected by SYNC_SPIN_GPU.
+        // Context: DRM_IOCTL_MODE_CREATE_DUMB.
+        // Proof: sizeof::<U32>() == 4 proved above.
+        let cur_w = unsafe { raw_read::<U32>(addr_of(VGPU_WIDTH)) };
+        // SAFETY:
+        // Validity/Bounds: VGPU_HEIGHT is live static U32.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Protected by SYNC_SPIN_GPU.
+        // Context: DRM_IOCTL_MODE_CREATE_DUMB.
+        // Proof: sizeof::<U32>() == 4 proved above.
+        let cur_h = unsafe { raw_read::<U32>(addr_of(VGPU_HEIGHT)) };
+        if w != cur_w || h != cur_h || pages > avail_pg {
+            sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+            return 0i64 - EINVAL;
+        }
+        // SAFETY:
+        // Validity/Bounds: VGPU_DUMB_OPEN is live static U32.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Exclusive SYNC_SPIN_GPU.
+        // Context: DRM_IOCTL_MODE_CREATE_DUMB.
+        // Proof: Geometry & pages validated above.
+        unsafe { raw_write::<U32>(addr_of_mut(VGPU_DUMB_OPEN), 1u32); }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    } else {
+        if !drv_fb_is_ready() { return 0i64 - ENODEV; }
+        if bytes > 16777216u64 { return 0i64 - EINVAL; }
+        let irq_fb = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+        prove sizeof::<U32>() == 4usize;
+        // SAFETY:
+        // Validity/Bounds: VGPU_DUMB_OPEN is live static U32.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Exclusive SYNC_SPIN_GPU.
+        // Context: DRM_IOCTL_MODE_CREATE_DUMB (LFB fallback).
+        // Proof: sizeof::<U32>() == 4 proved above.
+        unsafe { raw_write::<U32>(addr_of_mut(VGPU_DUMB_OPEN), 1u32); }
+        sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq_fb);
+    }
+    let pitch = cm_gpu_stride_bytes(w);
+    prove out_buf != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller supplies 32-byte 8-byte-aligned kernel scratch matching struct drm_mode_create_dumb (+16 handle, +20 pitch, +24 size).
+    // Alignment: (out_buf & 7) == 0 verified above.
+    // Aliasing: Caller-owned kernel scratch buffer.
+    // Context: DRM_IOCTL_MODE_CREATE_DUMB ioctl.
+    // Proof: Non-null & 8-byte aligned verified above.
+    unsafe {
+        raw_write::<U32>(out_buf + 16usize, VGPU_SCANOUT_RES_ID);
+        raw_write::<U32>(out_buf + 20usize, pitch);
+        raw_write::<U64>(out_buf + 24usize, bytes);
+    }
+    0i64
+}
+
+pub fn drv_drm_map_dumb(handle: U32, out_buf: USize) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if handle != VGPU_SCANOUT_RES_ID || out_buf == 0usize || (out_buf & 7usize) != 0usize {
+        return 0i64 - EINVAL;
+    }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_DUMB_OPEN is live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by SYNC_SPIN_GPU.
+    // Context: DRM_IOCTL_MODE_MAP_DUMB handle liveness check.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let is_open = unsafe { raw_read::<U32>(addr_of(VGPU_DUMB_OPEN)) != 0u32 };
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    if !is_open { return 0i64 - EINVAL; }
+    prove out_buf != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller supplies 16-byte 8-byte-aligned kernel scratch matching struct drm_mode_map_dumb (+8 offset U64).
+    // Alignment: (out_buf & 7) == 0 verified above.
+    // Aliasing: Caller-owned kernel scratch buffer.
+    // Context: DRM_IOCTL_MODE_MAP_DUMB ioctl.
+    // Proof: Non-null & 8-byte aligned verified above.
+    unsafe { raw_write::<U64>(out_buf + 8usize, VGPU_DRM_DUMB_OFF); }
+    0i64
+}
+
+pub fn drv_drm_destroy_dumb(handle: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if handle != VGPU_SCANOUT_RES_ID { return 0i64 - EINVAL; }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_DUMB_OPEN is live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive SYNC_SPIN_GPU.
+    // Context: DRM_IOCTL_MODE_DESTROY_DUMB.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(VGPU_DUMB_OPEN), 0u32); }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq);
+    0i64
+}
+
+// Map `/dev/dri/card0` dumb buffer (VirtIO-GPU PMM scanout backing frames when Tier 2 active,
+// or delegating to Write-Combining `/dev/fb0` on Tier 3 LFB fallback) into userspace at `user_va` honoring `prot`.
+pub fn drv_drm_mmap_user(user_va: U64, len: U64, prot: U32) -> I64 {
+    returns(r => r >= -4095i64 && r <= 0i64)
+    if !cm_is_page_aligned(user_va) || !cm_is_page_aligned(len) || len == 0u64 {
+        return 0i64 - EINVAL;
+    }
+    if !uabi_prot_valid(prot) || !uabi_prot_is_wx_safe(prot) || (prot & PROT_EXEC) != 0u32 {
+        return 0i64 - EINVAL;
+    }
+    let irq0 = sync_spin_lock_irqsave(SYNC_SPIN_GPU);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: VGPU_{DUMB_OPEN,NPAGES} are live static U32s.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by SYNC_SPIN_GPU.
+    // Context: DRM dumb buffer mmap liveness check.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let dumb_open = unsafe { raw_read::<U32>(addr_of(VGPU_DUMB_OPEN)) != 0u32 };
+    // SAFETY:
+    // Validity/Bounds: VGPU_NPAGES is live static U32.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Protected by SYNC_SPIN_GPU.
+    // Context: DRM dumb buffer mmap.
+    // Proof: sizeof::<U32>() == 4 proved above.
+    let npages = unsafe { raw_read::<U32>(addr_of(VGPU_NPAGES)) };
+    sync_spin_unlock_irqrestore(SYNC_SPIN_GPU, irq0);
+    if !dumb_open { return 0i64 - EINVAL; }
+    if !drv_gpu_has_2d() {
+        return drv_fb_map_user(user_va, len, prot);
+    }
+    let wbase = arch_user_window_base();
+    let wend = arch_user_window_end();
+    if user_va < wbase || user_va >= wend || len > wend - user_va {
+        return 0i64 - EINVAL;
+    }
+    let req_pages = len >> UABI_PAGE_SHIFT;
+    if npages == 0u32 || npages > VGPU_MAX_FB_PAGES || req_pages == 0u64 || req_pages > u64_from_u32(npages) {
+        return 0i64 - EINVAL;
+    }
+    let reg_rc = vmm_register_shared_vma(user_va, len, prot, MAP_SHARED);
+    if reg_rc < 0i64 {
+        if reg_rc < -4095i64 { return 0i64 - ENOMEM; }
+        return reg_rc;
+    }
+    var pk = 0u32;
+    let lim = u32_from_u64_trunc(req_pages);
+    while pk < lim && pk < VGPU_MAX_FB_PAGES {
+        invariant pk <= lim && pk <= VGPU_MAX_FB_PAGES
+        decreases VGPU_MAX_FB_PAGES - pk
+        prove pk < VGPU_MAX_FB_PAGES;
+        // SAFETY:
+        // Validity/Bounds: pk < 1024 == VGPU_FB_PFNS.len.
+        // Alignment: 4-byte aligned U32.
+        // Aliasing: VGPU_FB_PFNS immutable after drv_gpu_init.
+        // Context: DRM dumb buffer page map.
+        // Proof: pk < 1024 proved above.
+        let pfn = unsafe { raw_read::<U32>(addr_of(VGPU_FB_PFNS) + usize_from_u32(pk * 4u32)) };
+        if pfn == 0u32 {
+            let _ = vmm_unmap_region(user_va, len);
+            return 0i64 - EIO;
+        }
+        let phys = u64_from_u32(pfn) << UABI_PAGE_SHIFT;
+        let page_va = user_va + (u64_from_u32(pk) << UABI_PAGE_SHIFT);
+        let mrc = vmm_map_shared_phys_page(page_va, phys, prot);
+        if mrc < 0i64 {
+            let _ = vmm_unmap_region(user_va, len);
+            if mrc < -4095i64 { return 0i64 - ENOMEM; }
+            return mrc;
+        }
+        pk = pk + 1u32;
+    }
+    0i64
+}
