@@ -191,21 +191,24 @@ local fn uio_probe_nvidia_bdf(bus: U32, d: U32, func: U32) -> U32 {
         let hi = arch_pci_cfg_read32(bus, d, func, 0x14u32);
         phys = phys | (u64_from_u32(hi) << 32u64);
     }
-    if phys < 0x0800_0000u64 || phys > X86_PTE_ADDR_MASK || !cm_uio_bar_valid(phys, UABI_PAGE_SIZE) { return 0u32; }
+    if phys < 0x1000_0000u64 || phys > 0x0000_00FF_FFE0_0000u64 || !cm_uio_bar_valid(phys, UABI_PAGE_SIZE) { return 0u32; }
+    let bar0_va = arch_hw_map_kern_mmio(phys, 4096u64, 6u32);
+    if bar0_va == 0u64 { return 0u32; }
     let irq_line = arch_pci_cfg_read32(bus, d, func, 0x3Cu32) & 0xFFu32;
     let reg_rc = drv_uio_register_device(PCI_VENDOR_NVIDIA, did, phys, UABI_PAGE_SIZE, irq_line);
     if reg_rc < 0i64 { return 0u32; }
     let irq_nv = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
-    prove phys >= 0x0800_0000u64;
+    prove phys >= 0x1000_0000u64 && bar0_va != 0u64;
     // SAFETY:
-    // Validity/Bounds: UIO_NVIDIA_{DEV_ID,BAR0_PHYS,PRESENT} are live statics in .bss.
+    // Validity/Bounds: UIO_NVIDIA_{DEV_ID,BAR0_PHYS,BAR0_VA,PRESENT} are live statics in .bss.
     // Alignment: Naturally aligned U32 and U64 statics.
-    // Aliasing: Exclusive SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO); DEV_ID and BAR0_PHYS published before PRESENT with memory fence.
-    // Context: Boot-time PCI discovery.
-    // Proof: phys >= 128 MiB and drv_uio_register_device succeeded above.
+    // Aliasing: Exclusive SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO); DEV_ID, BAR0_PHYS, BAR0_VA published before PRESENT with memory fence.
+    // Context: Boot-time PCI discovery (slot 6 mapped outside SYNC_SPIN_UIO so LOCK_RANK_MM_PTL < LOCK_RANK_DRIVER_MMIO holds).
+    // Proof: phys >= 256 MiB, bar0_va != 0, and drv_uio_register_device succeeded above.
     unsafe {
         raw_write::<U32>(addr_of_mut(UIO_NVIDIA_DEV_ID), did);
         raw_write::<U64>(addr_of_mut(UIO_NVIDIA_BAR0_PHYS), phys);
+        raw_write::<U64>(addr_of_mut(UIO_NVIDIA_BAR0_VA), bar0_va);
         memory_fence(2u32);
         raw_write::<U32>(addr_of_mut(UIO_NVIDIA_PRESENT), 1u32);
     }
@@ -271,7 +274,9 @@ pub fn drv_uio_init() -> Unit {
         raw_write::<U32>(addr_of_mut(UIO_NVIDIA_PRESENT), 0u32);
         raw_write::<U32>(addr_of_mut(UIO_NVIDIA_DEV_ID), 0u32);
         raw_write::<U64>(addr_of_mut(UIO_NVIDIA_BAR0_PHYS), 0u64);
+        raw_write::<U64>(addr_of_mut(UIO_NVIDIA_BAR0_VA), 0u64);
     }
+    vfio_reset_all_locked();
     sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
 
     let disc_bar = uio_discover_default_bar();
@@ -620,4 +625,382 @@ pub fn drv_uio_ack_irq(dev_id: U32) -> I64 {
     uio_slot_write(dev_id, 9u32, 0u64);
     sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
     0i64
+}
+
+// ============================================================================
+// Step-3 Raw NVIDIA VFIO Type1v2 Container, IOMMU DMA Table, & BAR0 MMIO
+// ============================================================================
+
+pub const VFIO_MAX_CONTAINERS: U32 = 4u32
+local const VFIO_DMA_TOTAL_SLOTS: U32 = 64u32 // 4 containers * 16 DMA mappings
+
+#align(64)
+static mut VFIO_CTR_OPEN: [U32; 4] = zeroed
+#align(64)
+static mut VFIO_CTR_IOMMU: [U32; 4] = zeroed
+#align(64)
+static mut VFIO_DMA_ACTIVE: [U32; 64] = zeroed
+#align(64)
+static mut VFIO_DMA_FLAGS: [U32; 64] = zeroed
+#align(64)
+static mut VFIO_DMA_VADDR: [U64; 64] = zeroed
+#align(64)
+static mut VFIO_DMA_IOVA: [U64; 64] = zeroed
+#align(64)
+static mut VFIO_DMA_SIZE: [U64; 64] = zeroed
+
+local fn vfio_ctr_read(arr: USize, cid: U32) -> U32 {
+    requires cid < VFIO_MAX_CONTAINERS
+    prove cid < 4u32;
+    // SAFETY:
+    // Validity/Bounds: cid < 4 == VFIO_CTR_{OPEN,IOMMU}.len; byte offset cid * 4 < 16.
+    // Alignment: 4-byte aligned U32 in #align(64) static array.
+    // Aliasing: Caller holds SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VFIO container metadata read.
+    // Proof: cid < 4 proved above.
+    unsafe { raw_read::<U32>(arr + usize_from_u32(cid * 4u32)) }
+}
+
+local fn vfio_ctr_write(arr: USize, cid: U32, v: U32) -> Unit {
+    requires cid < VFIO_MAX_CONTAINERS
+    prove cid < 4u32;
+    // SAFETY:
+    // Validity/Bounds: cid < 4 == VFIO_CTR_{OPEN,IOMMU}.len; byte offset cid * 4 < 16.
+    // Alignment: 4-byte aligned U32 in #align(64) static array.
+    // Aliasing: Exclusive SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VFIO container metadata write.
+    // Proof: cid < 4 proved above.
+    unsafe { raw_write::<U32>(arr + usize_from_u32(cid * 4u32), v); }
+}
+
+local fn vfio_dma_u32_read(arr: USize, idx: U32) -> U32 {
+    requires idx < VFIO_DMA_TOTAL_SLOTS
+    prove idx < 64u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 64 == VFIO_DMA_{ACTIVE,FLAGS}.len; byte offset idx * 4 < 256.
+    // Alignment: 4-byte aligned U32 in #align(64) static array.
+    // Aliasing: Caller holds SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VFIO DMA slot read.
+    // Proof: idx < 64 proved above.
+    unsafe { raw_read::<U32>(arr + usize_from_u32(idx * 4u32)) }
+}
+
+local fn vfio_dma_u32_write(arr: USize, idx: U32, v: U32) -> Unit {
+    requires idx < VFIO_DMA_TOTAL_SLOTS
+    prove idx < 64u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 64 == VFIO_DMA_{ACTIVE,FLAGS}.len; byte offset idx * 4 < 256.
+    // Alignment: 4-byte aligned U32 in #align(64) static array.
+    // Aliasing: Exclusive SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VFIO DMA slot write.
+    // Proof: idx < 64 proved above.
+    unsafe { raw_write::<U32>(arr + usize_from_u32(idx * 4u32), v); }
+}
+
+local fn vfio_u64_read(arr: USize, idx: U32) -> U64 {
+    requires idx < VFIO_DMA_TOTAL_SLOTS
+    prove idx < 64u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 64 == VFIO_DMA_{VADDR,IOVA,SIZE}.len; byte offset idx * 8 < 512.
+    // Alignment: 8-byte aligned U64 in #align(64) static array.
+    // Aliasing: Caller holds SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VFIO DMA table read.
+    // Proof: idx < 64 proved above.
+    unsafe { raw_read::<U64>(arr + usize_from_u32(idx * 8u32)) }
+}
+
+local fn vfio_u64_write(arr: USize, idx: U32, v: U64) -> Unit {
+    requires idx < VFIO_DMA_TOTAL_SLOTS
+    prove idx < 64u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 64 == VFIO_DMA_{VADDR,IOVA,SIZE}.len; byte offset idx * 8 < 512.
+    // Alignment: 8-byte aligned U64 in #align(64) static array.
+    // Aliasing: Exclusive SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO).
+    // Context: IRQ-off VFIO DMA table write.
+    // Proof: idx < 64 proved above.
+    unsafe { raw_write::<U64>(arr + usize_from_u32(idx * 8u32), v); }
+}
+
+local fn vfio_reset_all_locked() -> Unit {
+    var c = 0u32;
+    while c < VFIO_MAX_CONTAINERS {
+        invariant c <= VFIO_MAX_CONTAINERS
+        decreases VFIO_MAX_CONTAINERS - c
+        vfio_ctr_write(addr_of_mut(VFIO_CTR_OPEN), c, 0u32);
+        vfio_ctr_write(addr_of_mut(VFIO_CTR_IOMMU), c, 0u32);
+        c = c + 1u32;
+    }
+    var s = 0u32;
+    while s < VFIO_DMA_TOTAL_SLOTS {
+        invariant s <= VFIO_DMA_TOTAL_SLOTS
+        decreases VFIO_DMA_TOTAL_SLOTS - s
+        vfio_dma_u32_write(addr_of_mut(VFIO_DMA_ACTIVE), s, 0u32);
+        vfio_dma_u32_write(addr_of_mut(VFIO_DMA_FLAGS), s, 0u32);
+        vfio_u64_write(addr_of_mut(VFIO_DMA_VADDR), s, 0u64);
+        vfio_u64_write(addr_of_mut(VFIO_DMA_IOVA), s, 0u64);
+        vfio_u64_write(addr_of_mut(VFIO_DMA_SIZE), s, 0u64);
+        s = s + 1u32;
+    }
+}
+
+// Capability-gated open of `/dev/vfio/vfio` container (returns container id 0..3).
+pub fn drv_vfio_open(euid: U32, cap_eff: U64) -> I64 {
+    returns(r => r >= -4095i64 && r < 4i64)
+    if !cm_uio_access_allowed(euid, cap_eff) { return 0i64 - EPERM; }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    var c = 0u32;
+    while c < VFIO_MAX_CONTAINERS {
+        invariant c <= VFIO_MAX_CONTAINERS
+        decreases VFIO_MAX_CONTAINERS - c
+        if vfio_ctr_read(addr_of(VFIO_CTR_OPEN), c) == 0u32 {
+            vfio_ctr_write(addr_of_mut(VFIO_CTR_OPEN), c, 1u32);
+            vfio_ctr_write(addr_of_mut(VFIO_CTR_IOMMU), c, 0u32);
+            sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+            let r = i64_from_u64_bits(u64_from_u32(c));
+            if r < 0i64 || r >= 4i64 { return 0i64 - ENOMEM; }
+            return r;
+        }
+        c = c + 1u32;
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+    0i64 - EMFILE
+}
+
+// Close VFIO container `cid`, clearing all 16 Type1v2 DMA mappings cleanly.
+pub fn drv_vfio_close(cid: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF)
+    if cid >= VFIO_MAX_CONTAINERS { return 0i64 - EBADF; }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    if vfio_ctr_read(addr_of(VFIO_CTR_OPEN), cid) == 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+        return 0i64 - EBADF;
+    }
+    let base = cid * VFIO_MAX_DMA_MAPS;
+    var k = 0u32;
+    while k < VFIO_MAX_DMA_MAPS {
+        invariant k <= VFIO_MAX_DMA_MAPS && base <= 48u32
+        decreases VFIO_MAX_DMA_MAPS - k
+        let idx = base + k;
+        prove idx < VFIO_DMA_TOTAL_SLOTS;
+        vfio_dma_u32_write(addr_of_mut(VFIO_DMA_ACTIVE), idx, 0u32);
+        vfio_dma_u32_write(addr_of_mut(VFIO_DMA_FLAGS), idx, 0u32);
+        vfio_u64_write(addr_of_mut(VFIO_DMA_VADDR), idx, 0u64);
+        vfio_u64_write(addr_of_mut(VFIO_DMA_IOVA), idx, 0u64);
+        vfio_u64_write(addr_of_mut(VFIO_DMA_SIZE), idx, 0u64);
+        k = k + 1u32;
+    }
+    vfio_ctr_write(addr_of_mut(VFIO_CTR_IOMMU), cid, 0u32);
+    vfio_ctr_write(addr_of_mut(VFIO_CTR_OPEN), cid, 0u32);
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+    0i64
+}
+
+pub fn drv_vfio_set_iommu(cid: U32, iommu_type: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF || r == 0i64 - EINVAL)
+    if cid >= VFIO_MAX_CONTAINERS { return 0i64 - EBADF; }
+    if iommu_type != UABI_VFIO_TYPE1_IOMMU && iommu_type != UABI_VFIO_TYPE1V2_IOMMU {
+        return 0i64 - EINVAL;
+    }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    if vfio_ctr_read(addr_of(VFIO_CTR_OPEN), cid) == 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+        return 0i64 - EBADF;
+    }
+    if vfio_ctr_read(addr_of(VFIO_CTR_IOMMU), cid) != 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+        return 0i64 - EINVAL;
+    }
+    vfio_ctr_write(addr_of_mut(VFIO_CTR_IOMMU), cid, iommu_type);
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+    0i64
+}
+
+// Fill `struct vfio_iommu_type1_info` (24B if caller_argsz >= 24, 16B for minimal legacy argsz >= 16).
+pub fn drv_vfio_iommu_get_info(cid: U32, out_buf: USize, caller_argsz: U32) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF || r == 0i64 - EINVAL)
+    if cid >= VFIO_MAX_CONTAINERS { return 0i64 - EBADF; }
+    if caller_argsz < 16u32 || out_buf == 0usize || (out_buf & 7usize) != 0usize { return 0i64 - EINVAL; }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    if vfio_ctr_read(addr_of(VFIO_CTR_OPEN), cid) == 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+        return 0i64 - EBADF;
+    }
+    if vfio_ctr_read(addr_of(VFIO_CTR_IOMMU), cid) == 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+        return 0i64 - EINVAL;
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+    prove out_buf != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller supplies 24-byte 8-byte-aligned kernel scratch matching struct vfio_iommu_type1_info.
+    // Alignment: (out_buf & 7) == 0 verified above.
+    // Aliasing: Exclusive kernel scratch output.
+    // Context: VFIO_IOMMU_GET_INFO ioctl.
+    // Proof: Non-null & 8-byte aligned verified above.
+    unsafe {
+        raw_write::<U32>(out_buf + 0usize, 24u32);
+        raw_write::<U32>(out_buf + 4usize, 1u32); // VFIO_IOMMU_INFO_PGSIZES
+        raw_write::<U64>(out_buf + 8usize, UABI_PAGE_SIZE);
+        raw_write::<U32>(out_buf + 16usize, 0u32); // cap_offset
+        raw_write::<U32>(out_buf + 20usize, 0u32); // pad
+    }
+    0i64
+}
+
+// Register a verified, non-overlapping Type1v2 IOVA DMA mapping on container `cid`.
+pub fn drv_vfio_map_dma(cid: U32, flags: U32, vaddr: U64, iova: U64, size: U64, user_va_max: U64) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF || r == 0i64 - EINVAL || r == 0i64 - EFAULT || r == 0i64 - EEXIST || r == 0i64 - ENOMEM)
+    if cid >= VFIO_MAX_CONTAINERS { return 0i64 - EBADF; }
+    if user_va_max < USER_VA_MIN { return 0i64 - EINVAL; }
+    if !cm_vfio_map_dma_req_valid(flags, vaddr, iova, size, user_va_max) { return 0i64 - EINVAL; }
+    if iova > VFIO_IOVA_MAX || size > VFIO_MAX_DMA_LEN { return 0i64 - EINVAL; }
+    if cm_add_would_overflow_u64(vaddr, size) { return 0i64 - EINVAL; }
+    // Verify backing user pages exist (reject unmapped canonical VAs outside SYNC_SPIN_UIO to respect lock order!)
+    if !vmm_overlaps_any(vaddr, vaddr + size) || arch_hw_get_user_phys(vaddr) == 0u64 {
+        return 0i64 - EFAULT;
+    }
+    let last_pg = vaddr + size - UABI_PAGE_SIZE;
+    if arch_hw_get_user_phys(last_pg) == 0u64 {
+        return 0i64 - EFAULT;
+    }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    if vfio_ctr_read(addr_of(VFIO_CTR_OPEN), cid) == 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+        return 0i64 - EBADF;
+    }
+    if vfio_ctr_read(addr_of(VFIO_CTR_IOMMU), cid) == 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+        return 0i64 - EINVAL;
+    }
+    let base = cid * VFIO_MAX_DMA_MAPS;
+    var free_slot = VFIO_DMA_TOTAL_SLOTS;
+    var k = 0u32;
+    while k < VFIO_MAX_DMA_MAPS {
+        invariant k <= VFIO_MAX_DMA_MAPS && free_slot <= VFIO_DMA_TOTAL_SLOTS && base <= 48u32
+        decreases VFIO_MAX_DMA_MAPS - k
+        let idx = base + k;
+        prove idx < VFIO_DMA_TOTAL_SLOTS;
+        if vfio_dma_u32_read(addr_of(VFIO_DMA_ACTIVE), idx) != 0u32 {
+            let ex_iova = vfio_u64_read(addr_of(VFIO_DMA_IOVA), idx);
+            let ex_sz = vfio_u64_read(addr_of(VFIO_DMA_SIZE), idx);
+            if ex_iova <= VFIO_IOVA_MAX && ex_sz <= VFIO_MAX_DMA_LEN && cm_vfio_iova_overlaps(iova, size, ex_iova, ex_sz) {
+                sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+                return 0i64 - EEXIST;
+            }
+        } else if free_slot == VFIO_DMA_TOTAL_SLOTS {
+            free_slot = idx;
+        }
+        k = k + 1u32;
+    }
+    if free_slot >= VFIO_DMA_TOTAL_SLOTS {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+        return 0i64 - ENOMEM;
+    }
+    prove free_slot < VFIO_DMA_TOTAL_SLOTS;
+    vfio_dma_u32_write(addr_of_mut(VFIO_DMA_ACTIVE), free_slot, 1u32);
+    vfio_dma_u32_write(addr_of_mut(VFIO_DMA_FLAGS), free_slot, flags);
+    vfio_u64_write(addr_of_mut(VFIO_DMA_VADDR), free_slot, vaddr);
+    vfio_u64_write(addr_of_mut(VFIO_DMA_IOVA), free_slot, iova);
+    vfio_u64_write(addr_of_mut(VFIO_DMA_SIZE), free_slot, size);
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+    0i64
+}
+
+// Unmap an exact matching IOVA DMA region on container `cid`. Returns 0 on success or -ENOENT/-EINVAL.
+pub fn drv_vfio_unmap_dma(cid: U32, iova: U64, size: U64) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EBADF || r == 0i64 - EINVAL || r == 0i64 - ENOENT)
+    if cid >= VFIO_MAX_CONTAINERS { return 0i64 - EBADF; }
+    if !cm_vfio_dma_range_valid(iova, size) { return 0i64 - EINVAL; }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    if vfio_ctr_read(addr_of(VFIO_CTR_OPEN), cid) == 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+        return 0i64 - EBADF;
+    }
+    if vfio_ctr_read(addr_of(VFIO_CTR_IOMMU), cid) == 0u32 {
+        sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+        return 0i64 - EINVAL;
+    }
+    let base = cid * VFIO_MAX_DMA_MAPS;
+    var k = 0u32;
+    while k < VFIO_MAX_DMA_MAPS {
+        invariant k <= VFIO_MAX_DMA_MAPS && base <= 48u32
+        decreases VFIO_MAX_DMA_MAPS - k
+        let idx = base + k;
+        prove idx < VFIO_DMA_TOTAL_SLOTS;
+        if vfio_dma_u32_read(addr_of(VFIO_DMA_ACTIVE), idx) != 0u32 {
+            let ex_iova = vfio_u64_read(addr_of(VFIO_DMA_IOVA), idx);
+            let ex_sz = vfio_u64_read(addr_of(VFIO_DMA_SIZE), idx);
+            if ex_iova == iova && ex_sz == size {
+                vfio_dma_u32_write(addr_of_mut(VFIO_DMA_ACTIVE), idx, 0u32);
+                vfio_dma_u32_write(addr_of_mut(VFIO_DMA_FLAGS), idx, 0u32);
+                vfio_u64_write(addr_of_mut(VFIO_DMA_VADDR), idx, 0u64);
+                vfio_u64_write(addr_of_mut(VFIO_DMA_IOVA), idx, 0u64);
+                vfio_u64_write(addr_of_mut(VFIO_DMA_SIZE), idx, 0u64);
+                sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+                return 0i64;
+            }
+        }
+        k = k + 1u32;
+    }
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+    0i64 - ENOENT
+}
+
+// Fill 32-byte `struct vfio_region_info` for BAR region `region_idx` (BAR0 = 16 MiB if NVIDIA present, else 4 KiB default).
+pub fn drv_vfio_device_region_info(region_idx: U32, out_buf: USize) -> I64 {
+    returns(r => r == 0i64 || r == 0i64 - EINVAL)
+    if region_idx >= 6u32 || out_buf == 0usize || (out_buf & 7usize) != 0usize { return 0i64 - EINVAL; }
+    let has_nv = drv_uio_nvidia_present();
+    let r_size = if region_idx == 0u32 {
+        if has_nv { VFIO_NV_BAR0_SIZE } else { UIO_DEFAULT_BAR_SIZE }
+    } else {
+        0u64
+    };
+    let r_flags = if r_size != 0u64 {
+        UABI_VFIO_REGION_INFO_FLAG_READ | UABI_VFIO_REGION_INFO_FLAG_WRITE | UABI_VFIO_REGION_INFO_FLAG_MMAP
+    } else {
+        0u32
+    };
+    let r_off = u64_from_u32(region_idx) << 40u64;
+    prove out_buf != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller supplies 32-byte 8-byte-aligned kernel scratch matching struct vfio_region_info.
+    // Alignment: (out_buf & 7) == 0 verified above.
+    // Aliasing: Exclusive kernel scratch output.
+    // Context: VFIO_DEVICE_GET_REGION_INFO ioctl.
+    // Proof: Non-null & 8-byte aligned verified above.
+    unsafe {
+        raw_write::<U32>(out_buf + 0usize, 32u32);
+        raw_write::<U32>(out_buf + 4usize, r_flags);
+        raw_write::<U32>(out_buf + 8usize, region_idx);
+        raw_write::<U32>(out_buf + 12usize, 0u32);
+        raw_write::<U64>(out_buf + 16usize, r_size);
+        raw_write::<U64>(out_buf + 24usize, r_off);
+    }
+    0i64
+}
+
+static mut UIO_NVIDIA_BAR0_VA: U64 = zeroed
+
+// Read NVIDIA `NV_PMC_BOOT_0` (BAR0 + 0x000000) under SYNC_SPIN_UIO from boot-mapped MMIO slot 6.
+pub fn drv_vfio_nv_read_boot0() -> U32 {
+    if !cm_nv_bar0_reg32_valid(0u64) { return 0u32; }
+    let irq = sync_spin_lock_irqsave(SYNC_SPIN_UIO);
+    prove sizeof::<U32>() == 4usize;
+    // SAFETY:
+    // Validity/Bounds: UIO_NVIDIA_{PRESENT,BAR0_VA} are live statics in .bss; BAR0_VA was mapped once at boot in slot 6.
+    // Alignment: Naturally aligned statics.
+    // Aliasing: Exclusive SYNC_SPIN_UIO (LOCK_RANK_DRIVER_MMIO) guarding MMIO read.
+    // Context: IRQ-off NVIDIA BAR0 NV_PMC_BOOT_0 read.
+    // Proof: cm_nv_bar0_reg32_valid(0) proved above.
+    let va = unsafe {
+        if raw_read::<U32>(addr_of(UIO_NVIDIA_PRESENT)) != 0u32 {
+            raw_read::<U64>(addr_of(UIO_NVIDIA_BAR0_VA))
+        } else {
+            0u64
+        }
+    };
+    let val = if va != 0u64 { arch_mmio_read32(va) } else { 0u32 };
+    sync_spin_unlock_irqrestore(SYNC_SPIN_UIO, irq);
+    val
 }

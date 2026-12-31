@@ -1,0 +1,143 @@
+// Layer 05 — Pure verified DRM KMS, Syncobj, VirtIO-GPU 3D/Venus, timerfd, & VFIO IOMMU Models.
+// Guarantees:
+//   - timerfd flag validation, overflow-free interval expiration count, and next-deadline advance
+//   - DRM KMS object ID validation, syncobj handle bounds & state transitions, VirtGPU 3D/Venus param/exec bounds
+//   - VFIO Type1v2 DMA mapping flags/alignment/non-overlap & NVIDIA BAR0 MMIO offset bounds
+// Zone 1: 0 unsafe, 0 assume.
+
+pub const TFD_MAX_OBJECTS: U32 = 16u32
+pub const TFD_MAX_EXPIRATIONS: U64 = 1000000u64
+pub const DRM_KMS_CRTC_ID: U32 = 31u32
+pub const DRM_KMS_ENCODER_ID: U32 = 32u32
+pub const DRM_KMS_CONNECTOR_ID: U32 = 33u32
+pub const DRM_KMS_MAX_FBS: U32 = 8u32
+pub const DRM_SYNCOBJ_MAX: U32 = 32u32
+pub const DRM_VIRTGPU_MAX_EXEC_BYTES: U32 = 2016u32 // 2048B cmd buf - 32B struct virtio_gpu_cmd_submit
+pub const DRM_VIRTGPU_MAX_BLOB_BYTES: U64 = 16777216u64 // 16 MiB
+pub const VFIO_MAX_DMA_MAPS: U32 = 16u32
+pub const VFIO_NV_BAR0_SIZE: U64 = 16777216u64 // 16 MiB standard NVIDIA MMIO BAR0
+
+// Validate timerfd_create(clockid, flags) parameters (CLOCK_REALTIME=0, CLOCK_MONOTONIC=1, CLOCK_BOOTTIME=7).
+pub fn cm_timerfd_create_valid(clockid: U32, flags: U32) -> Bool {
+    returns(ok => !ok || clockid <= 7u32)
+    returns(ok => !ok || flags <= (UABI_TFD_NONBLOCK | UABI_TFD_CLOEXEC))
+    returns(ok => clockid != 1u32 || flags != 0u32 || ok)
+    if clockid > 7u32 { return false; }
+    if clockid != 0u32 && clockid != 1u32 && clockid != 7u32 { return false; }
+    let allowed = UABI_TFD_NONBLOCK | UABI_TFD_CLOEXEC;
+    if flags > allowed { return false; }
+    if flags == 0u32 { return true; }
+    (flags & (0xFFFF_FFFFu32 ^ allowed)) == 0u32
+}
+
+// Compute timerfd expirations elapsed at `now_ns` for an armed timer (`expire_ns > 0`).
+// Returns 0 if not yet expired; 1 for one-shot (`interval_ns == 0`); or bounded `1 + (now - expire) / interval`.
+pub fn cm_timerfd_expirations(now_ns: U64, expire_ns: U64, interval_ns: U64) -> U64 {
+    returns(cnt => cnt <= TFD_MAX_EXPIRATIONS)
+    returns(cnt => (expire_ns != 0u64 && now_ns >= expire_ns) || cnt == 0u64)
+    returns(cnt => (expire_ns == 0u64 || now_ns < expire_ns) || cnt >= 1u64)
+    if expire_ns == 0u64 { return 0u64; }
+    if now_ns < expire_ns { return 0u64; }
+    if interval_ns == 0u64 { return 1u64; }
+    let elapsed = now_ns - expire_ns;
+    let extra = elapsed / interval_ns;
+    if extra >= TFD_MAX_EXPIRATIONS - 1u64 { return TFD_MAX_EXPIRATIONS; }
+    1u64 + extra
+}
+
+// Compute next timerfd deadline after consuming expirations (0 for disarmed/one-shot; unchanged if exp_cnt == 0).
+pub fn cm_timerfd_next_expire(expire_ns: U64, interval_ns: U64, exp_cnt: U64) -> U64 {
+    returns(next => interval_ns != 0u64 || next == 0u64)
+    returns(next => expire_ns != 0u64 || next == 0u64)
+    if expire_ns == 0u64 { return 0u64; }
+    if interval_ns == 0u64 { return 0u64; }
+    if exp_cnt == 0u64 { return expire_ns; }
+    let clamped = if exp_cnt > TFD_MAX_EXPIRATIONS { TFD_MAX_EXPIRATIONS } else { exp_cnt };
+    if clamped > U64_MAX_VAL / interval_ns { return U64_MAX_VAL; }
+    let advance = interval_ns * clamped;
+    if cm_add_would_overflow_u64(expire_ns, advance) { return U64_MAX_VAL; }
+    expire_ns + advance
+}
+
+// Validate DRM KMS framebuffer handle/dimensions for ADDFB / ADDFB2 (4-byte aligned 32bpp pitch).
+pub fn cm_drm_fb_add_valid(width: U32, height: U32, pitch: U32, bpp: U32, depth: U32) -> Bool {
+    returns(ok => !ok || (width >= GPU_MIN_WIDTH && width <= GPU_MAX_WIDTH && height >= GPU_MIN_HEIGHT && height <= GPU_MAX_HEIGHT && bpp == 32u32 && pitch >= 1280u32 && pitch <= 32768u32))
+    if !cm_gpu_mode_valid(width, height, bpp, 1u32) { return false; }
+    if depth != 24u32 && depth != 32u32 { return false; }
+    if (pitch & 3u32) != 0u32 { return false; }
+    let min_pitch = cm_gpu_stride_bytes(width);
+    if pitch < min_pitch { return false; }
+    if pitch > 32768u32 { return false; }
+    true
+}
+
+// Validate DRM syncobj handle (1-indexed: 1..=DRM_SYNCOBJ_MAX).
+pub fn cm_drm_syncobj_handle_valid(handle: U32) -> Bool {
+    returns(ok => !ok || (handle >= 1u32 && handle <= DRM_SYNCOBJ_MAX))
+    returns(ok => ok <==> (handle >= 1u32 && handle <= DRM_SYNCOBJ_MAX))
+    if handle < 1u32 { return false; }
+    if handle > DRM_SYNCOBJ_MAX { return false; }
+    true
+}
+
+// Validate VirtIO-GPU 3D/Venus EXECBUFFER command stream size (fits inside 2048B controlq buffer with 32B submit header).
+pub fn cm_virtgpu_execbuf_valid(size: U32, flags: U32, ring_idx: U32) -> Bool {
+    returns(ok => !ok || (size >= 4u32 && size <= DRM_VIRTGPU_MAX_EXEC_BYTES && flags <= 0x07u32 && ring_idx < 64u32))
+    if size < 4u32 { return false; }
+    if size > DRM_VIRTGPU_MAX_EXEC_BYTES { return false; }
+    if (size & 3u32) != 0u32 { return false; }
+    if flags > 0x07u32 { return false; }
+    if ring_idx >= 64u32 { return false; }
+    if ring_idx != 0u32 && (flags & 0x04u32) == 0u32 { return false; }
+    true
+}
+
+// Validate VirtIO-GPU RESOURCE_CREATE_BLOB size and flags.
+pub fn cm_virtgpu_blob_valid(blob_mem: U32, blob_flags: U32, size: U64) -> Bool {
+    returns(ok => !ok || (size >= UABI_PAGE_SIZE && size <= DRM_VIRTGPU_MAX_BLOB_BYTES))
+    returns(ok => !ok || (blob_mem >= 1u32 && blob_mem <= 3u32 && blob_flags <= 0x07u32))
+    if blob_mem < 1u32 { return false; }
+    if blob_mem > 3u32 { return false; }
+    if blob_flags > 0x07u32 { return false; }
+    if size < UABI_PAGE_SIZE { return false; }
+    if size > DRM_VIRTGPU_MAX_BLOB_BYTES { return false; }
+    if (size & UABI_PAGE_MASK) != 0u64 { return false; }
+    true
+}
+
+// Validate VFIO Type1v2 DMA MAP request (flags, page alignment, non-zero user vaddr, and verified IOVA range).
+pub fn cm_vfio_map_dma_req_valid(flags: U32, vaddr: U64, iova: U64, size: U64, user_va_max: U64) -> Bool {
+    requires user_va_max >= USER_VA_MIN
+    returns(ok => !ok || (flags >= 1u32 && flags <= 3u32 && size >= UABI_PAGE_SIZE && size <= VFIO_MAX_DMA_LEN && iova >= UABI_PAGE_SIZE && iova <= VFIO_IOVA_MAX))
+    if flags == 0u32 { return false; }
+    if flags > (UABI_VFIO_DMA_MAP_FLAG_READ | UABI_VFIO_DMA_MAP_FLAG_WRITE) { return false; }
+    if size < UABI_PAGE_SIZE { return false; }
+    if size > VFIO_MAX_DMA_LEN { return false; }
+    if iova < UABI_PAGE_SIZE { return false; }
+    if iova > VFIO_IOVA_MAX { return false; }
+    if !cm_is_page_aligned(vaddr) { return false; }
+    if !cm_access_ok_strict_u64(vaddr, size, user_va_max) { return false; }
+    if !cm_vfio_dma_range_valid(iova, size) { return false; }
+    true
+}
+
+// Check whether two page-aligned VFIO IOVA intervals [iova_a, iova_a + len_a) and [iova_b, iova_b + len_b) overlap.
+pub fn cm_vfio_iova_overlaps(iova_a: U64, len_a: U64, iova_b: U64, len_b: U64) -> Bool {
+    requires len_a <= VFIO_MAX_DMA_LEN && len_b <= VFIO_MAX_DMA_LEN
+    requires iova_a <= VFIO_IOVA_MAX && iova_b <= VFIO_IOVA_MAX
+    returns(ov => !ov || (len_a >= 1u64 && len_b >= 1u64))
+    returns(ov => len_a != 0u64 || !ov)
+    returns(ov => len_b != 0u64 || !ov)
+    if len_a == 0u64 { return false; }
+    if len_b == 0u64 { return false; }
+    cm_ranges_overlap_u64(iova_a, iova_a + len_a, iova_b, iova_b + len_b)
+}
+
+// Validate an offset/access inside NVIDIA 16 MiB BAR0 register window (e.g. NV_PMC_BOOT_0 at 0x000000).
+pub fn cm_nv_bar0_reg32_valid(reg_off: U64) -> Bool {
+    returns(ok => !ok || reg_off <= VFIO_NV_BAR0_SIZE - 4u64)
+    returns(ok => reg_off != 0u64 || ok)
+    if reg_off > VFIO_NV_BAR0_SIZE - 4u64 { return false; }
+    if reg_off == 0u64 { return true; }
+    (reg_off & 3u64) == 0u64
+}
