@@ -114,7 +114,7 @@ def main() -> int:
         seen_arith = False
         jcc_after_arith: list[str] = []
         for idx, (mnem, asm) in enumerate(insns):
-            if mnem in {"add", "sub", "mul", "imul", "xor", "and", "or", "shl", "shr", "rol", "ror"}:
+            if mnem in {"add", "sub", "mul", "mulq", "mulx", "imul", "xor", "and", "or", "shl", "shr", "rol", "ror"}:
                 if not (mnem == "sub" and "%rsp" in asm) and not (
                     mnem == "xor" and asm.split()[-1].split(",")[0] == asm.split()[-1].split(",")[-1]
                 ):
@@ -135,7 +135,7 @@ def main() -> int:
                 continue
             errors.append(f"missing hardware-mul function `{fn}`")
             continue
-        if sum(1 for m, _ in funcs[fn] if m in {"mul", "mulx"}) == 0:
+        if sum(1 for m, _ in funcs[fn] if m in {"mul", "mulq", "mulx"}) == 0:
             errors.append(f"{fn}: expected hardware `mul`/`mulx` (OP_U64_MUL_HI), found 0")
 
     # 4. Verify hardware `lfence` (`speculation_barrier()`)
@@ -169,7 +169,7 @@ def main() -> int:
             print(f"  - {e}")
         return 1
 
-    total_muls = sum(sum(1 for m, _ in insns if m in {"mul", "mulx"}) for insns in funcs.values())
+    total_muls = sum(sum(1 for m, _ in insns if m in {"mul", "mulq", "mulx"}) for insns in funcs.values())
     total_lfence = sum(sum(1 for m, _ in insns if m == "lfence") for insns in funcs.values())
     total_cmov = sum(sum(1 for m, _ in insns if m.startswith("cmov")) for insns in funcs.values())
     zeroed_fns = sum(1 for insns in funcs.values() if has_zeroed_epilogue(insns))
