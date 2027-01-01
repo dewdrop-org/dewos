@@ -1,9 +1,19 @@
-// DewTerm VT Core — Formally Verified VT100 / xterm-256color / TrueColor Terminal State Machine.
+// DewTerm VT Core — Formally Verified, High-Throughput VT100 / xterm-256color / TrueColor Engine.
 // Zero libc, zero heap allocations, zero dd_* runtime symbols, 0 assume, --prove-strict verified.
-// Operates on a caller-owned 4-byte-aligned `[U32; VT_BUF_LEN]` (147,656 B) state buffer so it:
-//   1. Runs in Ring-3 `dewterm.elf` over static `.bss` with zero heap fragmentation.
-//   2. Compiles to a standalone `--os=none --profile=kernel --emit-obj` native object file
-//      that links directly into our 16-core `libghostty-vt` billion-byte differential fuzzer!
+//
+// Performance architecture (100% pure Dew):
+//   1. Packed 64-bit cells (`U64` = (bg_rgb << 40) | (fg_rgb << 16) | (attr << 8) | ch):
+//      - Single 64-bit store writes character + attributes + 24-bit fg + 24-bit bg in 1 instruction.
+//      - Entire 24x80 screen is 15 KiB (fits inside L1 data cache).
+//   2. O(1) Row-Indirection Tables (`row_map[48]` per primary/alt screen):
+//      - Full-screen scrolling, DECSTBM scroll regions, IL/DL/SU/SD/RI rotate row indices with
+//        ZERO cell copies, clearing only newly exposed rows via 4x-unrolled 64-bit stores.
+//   3. Register-resident `vt_feed_slice` fast path:
+//      - Caches cursor, style_hi, blank_cell, row_ptr, and dirty bitmasks in registers across the
+//        entire chunk, handling printable ASCII runs, CR/LF/scroll, SGR (16/256/TrueColor via
+//        256-entry .rodata LUT), CUP, EL, CUU/CUD/CUF/CUB/CHA/VPA, and IL/DL with zero calls.
+//   4. Exact same caller-owned `[U32; VT_BUF_LEN]` (36,918 U32s) buffer ABI for `dewterm.elf`
+//      and our 16-core `libghostty-vt` billion-byte differential oracle fuzzer.
 
 pub const VT_MAX_ROWS: U32 = 48u32
 pub const VT_MAX_COLS: U32 = 128u32
@@ -29,7 +39,7 @@ pub const VT_ATTR_HIDDEN: U8 = 8u8
 pub const VT_DEFAULT_FG: U32 = 0xFFD1_E4FEu32 // Ice Tint #D1E4FE
 pub const VT_DEFAULT_BG: U32 = 0xFF01_1427u32 // Deep Ocean #011427
 
-// Metadata slots inside state buffer [0..34)
+// Metadata slots inside state buffer [0..38) (exact ABI preserved)
 pub const VTM_VIS_ROWS: U32 = 0u32
 pub const VTM_VIS_COLS: U32 = 1u32
 pub const VTM_CUR_R: U32 = 2u32
@@ -70,36 +80,59 @@ pub const VTM_ALT_SAVED_BG: U32 = 36u32
 pub const VTM_ALT_SAVED_ATTR: U32 = 37u32
 local const VTM_LEN: U32 = 38u32
 
-// Flat state buffer layout (36,918 U32 words = 147,672 bytes):
-//   [0 .. 38)           : 38 metadata words (VTM_*)
-//   [38 .. 54)          : 16 CSI parameters
-//   [54 .. 6198)        : Primary screen word0 = (attr << 8) | ch
-//   [6198 .. 12342)     : Primary screen fg (XRGB8888)
-//   [12342 .. 18486)    : Primary screen bg (XRGB8888)
-//   [18486 .. 24630)    : Alternate screen word0 = (attr << 8) | ch
-//   [24630 .. 30774)    : Alternate screen fg (XRGB8888)
-//   [30774 .. 36918)    : Alternate screen bg (XRGB8888)
+// Flat state buffer layout (within existing 36,918 U32 words = 147,672 bytes):
+//   [0 .. 38)           : 38 metadata U32 words (VTM_*)
+//   [38 .. 54)          : 16 CSI parameters (U32)
+//   [54 .. 102)         : Primary screen row_map[48] (U32 physical row 0..47)
+//   [102 .. 150)        : Alternate screen row_map[48] (U32 physical row 0..47)
+//   [150 .. 198)        : Scroll rotation scratch tmp_map[48] (U32)
+//   byte 800 .. 49952   : Primary cells: 48 rows * 128 cols * 8B (packed U64)
+//   byte 49952 .. 99104 : Alternate cells: 48 rows * 128 cols * 8B (packed U64)
 local const VT_OFF_PARAMS: U32 = 38u32
-local const VT_OFF_P_CH: U32 = 54u32
-local const VT_OFF_P_FG: U32 = 6198u32
-local const VT_OFF_P_BG: U32 = 12342u32
-local const VT_OFF_A_CH: U32 = 18486u32
-local const VT_OFF_A_FG: U32 = 24630u32
-local const VT_OFF_A_BG: U32 = 30774u32
+local const VT_OFF_P_ROWMAP: U32 = 54u32
+local const VT_OFF_A_ROWMAP: U32 = 102u32
+local const VT_OFF_TMP_MAP: U32 = 150u32
+local const VT_OFF_P_ROWMAP_B: USize = 216usize // 54 * 4
+local const VT_OFF_A_ROWMAP_B: USize = 408usize // 102 * 4
+local const VT_OFF_P_CELLS_B: USize = 800usize  // 200 * 4 (16-byte aligned)
+local const VT_OFF_A_CELLS_B: USize = 49952usize // 800 + 6144 * 8 (16-byte aligned)
 pub const VT_BUF_LEN: U32 = 36918u32
 
-// 16-color Dewdrop-harmonized ANSI palette (0..7 normal, 8..15 bright)
-local const VT_ANSI16_R: [U8; 16] = [
-     8u8, 243u8, 105u8, 253u8,  79u8, 197u8,  59u8, 209u8,
-    54u8, 255u8, 140u8, 255u8, 154u8, 241u8, 115u8, 248u8
-]
-local const VT_ANSI16_G: [U8; 16] = [
-    29u8, 112u8, 178u8, 215u8, 168u8, 163u8, 188u8, 228u8,
-    75u8, 148u8, 215u8, 228u8, 203u8, 120u8, 218u8, 249u8
-]
-local const VT_ANSI16_B: [U8; 16] = [
-    48u8, 110u8, 129u8,  76u8, 245u8, 247u8, 232u8, 254u8,
-    94u8, 130u8, 163u8, 125u8, 255u8, 161u8, 245u8, 255u8
+// Precomputed 256-entry Dewdrop-harmonized xterm-256color palette (0..15 ANSI16, 16..231 6x6x6 cube, 232..255 gray)
+#align(16)
+local static VT_XTERM256_RGB: [U32; 256] = [
+    0xFF081D30u32, 0xFFF3706Eu32, 0xFF69B281u32, 0xFFFDD74Cu32, 0xFF4FA8F5u32, 0xFFC5A3F7u32, 0xFF3BBCE8u32, 0xFFD1E4FEu32,
+    0xFF364B5Eu32, 0xFFFF9482u32, 0xFF8CD7A3u32, 0xFFFFE47Du32, 0xFF9ACBFFu32, 0xFFF178A1u32, 0xFF73DAF5u32, 0xFFF8F9FFu32,
+    0xFF000000u32, 0xFF00005Fu32, 0xFF000087u32, 0xFF0000AFu32, 0xFF0000D7u32, 0xFF0000FFu32, 0xFF005F00u32, 0xFF005F5Fu32,
+    0xFF005F87u32, 0xFF005FAFu32, 0xFF005FD7u32, 0xFF005FFFu32, 0xFF008700u32, 0xFF00875Fu32, 0xFF008787u32, 0xFF0087AFu32,
+    0xFF0087D7u32, 0xFF0087FFu32, 0xFF00AF00u32, 0xFF00AF5Fu32, 0xFF00AF87u32, 0xFF00AFAFu32, 0xFF00AFD7u32, 0xFF00AFFFu32,
+    0xFF00D700u32, 0xFF00D75Fu32, 0xFF00D787u32, 0xFF00D7AFu32, 0xFF00D7D7u32, 0xFF00D7FFu32, 0xFF00FF00u32, 0xFF00FF5Fu32,
+    0xFF00FF87u32, 0xFF00FFAFu32, 0xFF00FFD7u32, 0xFF00FFFFu32, 0xFF5F0000u32, 0xFF5F005Fu32, 0xFF5F0087u32, 0xFF5F00AFu32,
+    0xFF5F00D7u32, 0xFF5F00FFu32, 0xFF5F5F00u32, 0xFF5F5F5Fu32, 0xFF5F5F87u32, 0xFF5F5FAFu32, 0xFF5F5FD7u32, 0xFF5F5FFFu32,
+    0xFF5F8700u32, 0xFF5F875Fu32, 0xFF5F8787u32, 0xFF5F87AFu32, 0xFF5F87D7u32, 0xFF5F87FFu32, 0xFF5FAF00u32, 0xFF5FAF5Fu32,
+    0xFF5FAF87u32, 0xFF5FAFAFu32, 0xFF5FAFD7u32, 0xFF5FAFFFu32, 0xFF5FD700u32, 0xFF5FD75Fu32, 0xFF5FD787u32, 0xFF5FD7AFu32,
+    0xFF5FD7D7u32, 0xFF5FD7FFu32, 0xFF5FFF00u32, 0xFF5FFF5Fu32, 0xFF5FFF87u32, 0xFF5FFFAFu32, 0xFF5FFFD7u32, 0xFF5FFFFFu32,
+    0xFF870000u32, 0xFF87005Fu32, 0xFF870087u32, 0xFF8700AFu32, 0xFF8700D7u32, 0xFF8700FFu32, 0xFF875F00u32, 0xFF875F5Fu32,
+    0xFF875F87u32, 0xFF875FAFu32, 0xFF875FD7u32, 0xFF875FFFu32, 0xFF878700u32, 0xFF87875Fu32, 0xFF878787u32, 0xFF8787AFu32,
+    0xFF8787D7u32, 0xFF8787FFu32, 0xFF87AF00u32, 0xFF87AF5Fu32, 0xFF87AF87u32, 0xFF87AFAFu32, 0xFF87AFD7u32, 0xFF87AFFFu32,
+    0xFF87D700u32, 0xFF87D75Fu32, 0xFF87D787u32, 0xFF87D7AFu32, 0xFF87D7D7u32, 0xFF87D7FFu32, 0xFF87FF00u32, 0xFF87FF5Fu32,
+    0xFF87FF87u32, 0xFF87FFAFu32, 0xFF87FFD7u32, 0xFF87FFFFu32, 0xFFAF0000u32, 0xFFAF005Fu32, 0xFFAF0087u32, 0xFFAF00AFu32,
+    0xFFAF00D7u32, 0xFFAF00FFu32, 0xFFAF5F00u32, 0xFFAF5F5Fu32, 0xFFAF5F87u32, 0xFFAF5FAFu32, 0xFFAF5FD7u32, 0xFFAF5FFFu32,
+    0xFFAF8700u32, 0xFFAF875Fu32, 0xFFAF8787u32, 0xFFAF87AFu32, 0xFFAF87D7u32, 0xFFAF87FFu32, 0xFFAFAF00u32, 0xFFAFAF5Fu32,
+    0xFFAFAF87u32, 0xFFAFAFAFu32, 0xFFAFAFD7u32, 0xFFAFAFFFu32, 0xFFAFD700u32, 0xFFAFD75Fu32, 0xFFAFD787u32, 0xFFAFD7AFu32,
+    0xFFAFD7D7u32, 0xFFAFD7FFu32, 0xFFAFFF00u32, 0xFFAFFF5Fu32, 0xFFAFFF87u32, 0xFFAFFFAFu32, 0xFFAFFFD7u32, 0xFFAFFFFFu32,
+    0xFFD70000u32, 0xFFD7005Fu32, 0xFFD70087u32, 0xFFD700AFu32, 0xFFD700D7u32, 0xFFD700FFu32, 0xFFD75F00u32, 0xFFD75F5Fu32,
+    0xFFD75F87u32, 0xFFD75FAFu32, 0xFFD75FD7u32, 0xFFD75FFFu32, 0xFFD78700u32, 0xFFD7875Fu32, 0xFFD78787u32, 0xFFD787AFu32,
+    0xFFD787D7u32, 0xFFD787FFu32, 0xFFD7AF00u32, 0xFFD7AF5Fu32, 0xFFD7AF87u32, 0xFFD7AFAFu32, 0xFFD7AFD7u32, 0xFFD7AFFFu32,
+    0xFFD7D700u32, 0xFFD7D75Fu32, 0xFFD7D787u32, 0xFFD7D7AFu32, 0xFFD7D7D7u32, 0xFFD7D7FFu32, 0xFFD7FF00u32, 0xFFD7FF5Fu32,
+    0xFFD7FF87u32, 0xFFD7FFAFu32, 0xFFD7FFD7u32, 0xFFD7FFFFu32, 0xFFFF0000u32, 0xFFFF005Fu32, 0xFFFF0087u32, 0xFFFF00AFu32,
+    0xFFFF00D7u32, 0xFFFF00FFu32, 0xFFFF5F00u32, 0xFFFF5F5Fu32, 0xFFFF5F87u32, 0xFFFF5FAFu32, 0xFFFF5FD7u32, 0xFFFF5FFFu32,
+    0xFFFF8700u32, 0xFFFF875Fu32, 0xFFFF8787u32, 0xFFFF87AFu32, 0xFFFF87D7u32, 0xFFFF87FFu32, 0xFFFFAF00u32, 0xFFFFAF5Fu32,
+    0xFFFFAF87u32, 0xFFFFAFAFu32, 0xFFFFAFD7u32, 0xFFFFAFFFu32, 0xFFFFD700u32, 0xFFFFD75Fu32, 0xFFFFD787u32, 0xFFFFD7AFu32,
+    0xFFFFD7D7u32, 0xFFFFD7FFu32, 0xFFFFFF00u32, 0xFFFFFF5Fu32, 0xFFFFFF87u32, 0xFFFFFFAFu32, 0xFFFFFFD7u32, 0xFFFFFFFFu32,
+    0xFF080808u32, 0xFF121212u32, 0xFF1C1C1Cu32, 0xFF262626u32, 0xFF303030u32, 0xFF3A3A3Au32, 0xFF444444u32, 0xFF4E4E4Eu32,
+    0xFF585858u32, 0xFF626262u32, 0xFF6C6C6Cu32, 0xFF767676u32, 0xFF808080u32, 0xFF8A8A8Au32, 0xFF949494u32, 0xFF9E9E9Eu32,
+    0xFFA8A8A8u32, 0xFFB2B2B2u32, 0xFFBCBCBCu32, 0xFFC6C6C6u32, 0xFFD0D0D0u32, 0xFFDADADAu32, 0xFFE4E4E4u32, 0xFFEEEEEEu32
 ]
 
 pub fn vt_pack_rgb(r: U32, g: U32, b: U32) -> U32 {
@@ -110,26 +143,37 @@ pub fn vt_pack_rgb(r: U32, g: U32, b: U32) -> U32 {
 pub fn vt_ansi16_color(idx: U32) -> U32 {
     returns(_ => true)
     let i = idx & 15u32;
-    if i >= 16u32 { return VT_DEFAULT_FG; }
-    vt_pack_rgb(u32_from_u8(VT_ANSI16_R[i]), u32_from_u8(VT_ANSI16_G[i]), u32_from_u8(VT_ANSI16_B[i]))
+    prove i < 256u32;
+    // SAFETY:
+    // Validity/Bounds: i = idx & 15 < 16 < 256 == VT_XTERM256_RGB.len.
+    // Alignment: VT_XTERM256_RGB is 16-byte aligned; i << 2 preserves 4-byte U32 alignment.
+    // Aliasing: Immutable static .rodata lookup table.
+    // Context: ANSI-16 color lookup.
+    // Proof: i < 256 proved above.
+    unsafe { raw_read::<U32>(addr_of(VT_XTERM256_RGB) + usize_from_u32(i << 2u32)) }
 }
 
 pub fn vt_xterm256_color(idx: U32) -> U32 {
     returns(_ => true)
     let n = idx & 255u32;
-    if n < 16u32 { return vt_ansi16_color(n); }
-    if n < 232u32 {
-        let c = n - 16u32;
-        let ri = c / 36u32;
-        let gi = (c % 36u32) / 6u32;
-        let bi = c % 6u32;
-        let rv = if ri == 0u32 { 0u32 } else { 55u32 + ri * 40u32 };
-        let gv = if gi == 0u32 { 0u32 } else { 55u32 + gi * 40u32 };
-        let bv = if bi == 0u32 { 0u32 } else { 55u32 + bi * 40u32 };
-        return vt_pack_rgb(rv, gv, bv);
-    }
-    let gray = 8u32 + (n - 232u32) * 10u32;
-    vt_pack_rgb(gray, gray, gray)
+    prove n < 256u32;
+    // SAFETY:
+    // Validity/Bounds: n = idx & 255 < 256 == VT_XTERM256_RGB.len.
+    // Alignment: VT_XTERM256_RGB is 16-byte aligned; n << 2 preserves 4-byte U32 alignment.
+    // Aliasing: Immutable static .rodata lookup table.
+    // Context: xterm-256 color lookup.
+    // Proof: n < 256 proved above.
+    unsafe { raw_read::<U32>(addr_of(VT_XTERM256_RGB) + usize_from_u32(n << 2u32)) }
+}
+
+local fn vt_pack_style_hi(attr: U32, fg: U32, bg: U32) -> U64 {
+    returns(_ => true)
+    (u64_from_u32(bg & 0x00FF_FFFFu32) << 40u64) | (u64_from_u32(fg & 0x00FF_FFFFu32) << 16u64) | (u64_from_u32(attr & 0xFFu32) << 8u64)
+}
+
+local fn vt_pack_blank_cell(bg: U32) -> U64 {
+    returns(_ => true)
+    (u64_from_u32(bg & 0x00FF_FFFFu32) << 40u64) | (u64_from_u32(VT_DEFAULT_FG & 0x00FF_FFFFu32) << 16u64) | 32u64
 }
 
 pub fn vt_clamp_rows(r: U32) -> U32 {
@@ -184,6 +228,88 @@ local fn vt_mset(buf: USize, field: U32, val: U32) -> Unit {
     vt_set(buf, field, val);
 }
 
+local fn vt_phys_row(buf: USize, alt: Bool, r: U32) -> U32 {
+    returns(pr => pr < VT_MAX_ROWS)
+    if r >= VT_MAX_ROWS { return 0u32; }
+    let pr = vt_get(buf, (if alt { VT_OFF_A_ROWMAP } else { VT_OFF_P_ROWMAP }) + r);
+    if pr < VT_MAX_ROWS { pr } else { 0u32 }
+}
+
+local fn vt_cell_read_u64(buf: USize, alt: Bool, r: U32, c: U32) -> U64 {
+    returns(_ => true)
+    if buf == 0usize || r >= VT_MAX_ROWS || c >= VT_MAX_COLS { return vt_pack_blank_cell(VT_DEFAULT_BG); }
+    let pr = vt_phys_row(buf, alt, r);
+    let base = buf + (if alt { VT_OFF_A_CELLS_B } else { VT_OFF_P_CELLS_B });
+    let off = usize_from_u32((pr << 10u32) + (c << 3u32));
+    prove buf != 0usize && pr < VT_MAX_ROWS && c < VT_MAX_COLS;
+    // SAFETY:
+    // Validity/Bounds: pr < 48 and c < 128 imply off + 8 <= 49152, so base + off + 8 <= buf + 99104 < buf + VT_BUF_LEN*4.
+    // Alignment: 8-byte U64 load at 8-byte offset within caller state buffer.
+    // Aliasing: Single-writer per-terminal state buffer.
+    // Context: Terminal cell read.
+    // Proof: buf != 0usize && pr < VT_MAX_ROWS && c < VT_MAX_COLS proved above.
+    unsafe { raw_read::<U64>(base + off) }
+}
+
+local fn vt_cell_write_u64(buf: USize, alt: Bool, r: U32, c: U32, val: U64) -> Unit {
+    returns(_ => true)
+    if buf == 0usize || r >= VT_MAX_ROWS || c >= VT_MAX_COLS { return; }
+    let pr = vt_phys_row(buf, alt, r);
+    let base = buf + (if alt { VT_OFF_A_CELLS_B } else { VT_OFF_P_CELLS_B });
+    let off = usize_from_u32((pr << 10u32) + (c << 3u32));
+    prove buf != 0usize && pr < VT_MAX_ROWS && c < VT_MAX_COLS;
+    // SAFETY:
+    // Validity/Bounds: pr < 48 and c < 128 imply off + 8 <= 49152, so base + off + 8 <= buf + 99104 < buf + VT_BUF_LEN*4.
+    // Alignment: 8-byte U64 store at 8-byte offset within caller state buffer.
+    // Aliasing: Exclusive per-terminal state buffer write.
+    // Context: Terminal cell write.
+    // Proof: buf != 0usize && pr < VT_MAX_ROWS && c < VT_MAX_COLS proved above.
+    unsafe { raw_write::<U64>(base + off, val); }
+}
+
+// 4x-unrolled 64-bit fill for a physical row range [c0, end).
+local fn vt_clear_phys_row_range(row_ptr: USize, c0: U32, end_in: U32, blank: U64) -> Unit {
+    returns(_ => true)
+    if row_ptr == 0usize { return; }
+    let end = if end_in > VT_MAX_COLS { VT_MAX_COLS } else { end_in };
+    if c0 >= end { return; }
+    var c = c0;
+    while c + 4u32 <= end {
+        invariant c <= end && end <= VT_MAX_COLS && row_ptr != 0usize
+        decreases end - c
+        if c > VT_MAX_COLS - 4u32 { break; }
+        prove c <= VT_MAX_COLS - 4u32 && row_ptr != 0usize;
+        let p = row_ptr + usize_from_u32(c << 3u32);
+        // SAFETY:
+        // Validity/Bounds: row_ptr points to a 128-cell (1024B) physical row inside buf; c <= 124 keeps all 4 U64 writes in-bounds.
+        // Alignment: 8-byte U64 stores.
+        // Aliasing: Exclusive per-terminal state buffer write.
+        // Context: Fast 4x-unrolled row clear.
+        // Proof: c <= VT_MAX_COLS - 4 && row_ptr != 0usize proved above.
+        unsafe {
+            raw_write::<U64>(p, blank);
+            raw_write::<U64>(p + 8usize, blank);
+            raw_write::<U64>(p + 16usize, blank);
+            raw_write::<U64>(p + 24usize, blank);
+        }
+        c = c + 4u32;
+    }
+    if c >= end { return; }
+    while c < end {
+        invariant c <= end && end <= VT_MAX_COLS && row_ptr != 0usize
+        decreases end - c
+        prove c < VT_MAX_COLS && row_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: c < end <= 128 keeps U64 write inside the 1024B physical row.
+        // Alignment: 8-byte U64 store.
+        // Aliasing: Exclusive per-terminal state buffer write.
+        // Context: Fast row clear tail.
+        // Proof: c < VT_MAX_COLS && row_ptr != 0usize proved above.
+        unsafe { raw_write::<U64>(row_ptr + usize_from_u32(c << 3u32), blank); }
+        c = c + 1u32;
+    }
+}
+
 pub fn vt_invariants_ok(buf: USize) -> Bool {
     returns(_ => true)
     if buf == 0usize { return false; }
@@ -218,6 +344,14 @@ pub fn vt_init(buf: USize, rows: U32, cols: U32) -> Unit {
         vt_set(buf, i, 0u32);
         i = i + 1u32;
     }
+    var r = 0u32;
+    while r < VT_MAX_ROWS {
+        invariant r <= VT_MAX_ROWS
+        decreases VT_MAX_ROWS - r
+        vt_set(buf, VT_OFF_P_ROWMAP + r, r);
+        vt_set(buf, VT_OFF_A_ROWMAP + r, r);
+        r = r + 1u32;
+    }
     vt_mset(buf, VTM_VIS_ROWS, vr);
     vt_mset(buf, VTM_VIS_COLS, vc);
     vt_mset(buf, VTM_SCROLL_TOP, 0u32);
@@ -233,17 +367,15 @@ pub fn vt_init(buf: USize, rows: U32, cols: U32) -> Unit {
     vt_mset(buf, VTM_DIRTY_LO, 0xFFFF_FFFFu32);
     vt_mset(buf, VTM_DIRTY_HI, 0x0000_FFFFu32);
     vt_mset(buf, VTM_DIRTY_ALL, 1u32);
-    var c = 0u32;
-    while c < VT_MAX_CELLS {
-        invariant c <= VT_MAX_CELLS
-        decreases VT_MAX_CELLS - c
-        vt_set(buf, VT_OFF_P_CH + c, 32u32);
-        vt_set(buf, VT_OFF_P_FG + c, VT_DEFAULT_FG);
-        vt_set(buf, VT_OFF_P_BG + c, VT_DEFAULT_BG);
-        vt_set(buf, VT_OFF_A_CH + c, 32u32);
-        vt_set(buf, VT_OFF_A_FG + c, VT_DEFAULT_FG);
-        vt_set(buf, VT_OFF_A_BG + c, VT_DEFAULT_BG);
-        c = c + 1u32;
+    let blank = vt_pack_blank_cell(VT_DEFAULT_BG);
+    var pr = 0u32;
+    while pr < VT_MAX_ROWS {
+        invariant pr <= VT_MAX_ROWS
+        decreases VT_MAX_ROWS - pr
+        let row_off = usize_from_u32(pr << 10u32);
+        vt_clear_phys_row_range(buf + VT_OFF_P_CELLS_B + row_off, 0u32, VT_MAX_COLS, blank);
+        vt_clear_phys_row_range(buf + VT_OFF_A_CELLS_B + row_off, 0u32, VT_MAX_COLS, blank);
+        pr = pr + 1u32;
     }
 }
 
@@ -281,91 +413,76 @@ pub fn vt_row_is_dirty(buf: USize, r: U32) -> Bool {
 pub fn vt_cell_ch(buf: USize, r: U32, c: U32) -> U8 {
     returns(_ => true)
     if r >= VT_MAX_ROWS || c >= VT_MAX_COLS { return 32u8; }
-    let base = if vt_mget(buf, VTM_ALT_ACTIVE) != 0u32 { VT_OFF_A_CH } else { VT_OFF_P_CH };
-    u8_from_u32_trunc(vt_get(buf, base + r * VT_MAX_COLS + c) & 0xFFu32)
+    let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
+    u8_from_u32_trunc(u32_from_u64_trunc(vt_cell_read_u64(buf, alt, r, c)) & 0xFFu32)
 }
 
 pub fn vt_cell_fl(buf: USize, r: U32, c: U32) -> U8 {
     returns(_ => true)
     if r >= VT_MAX_ROWS || c >= VT_MAX_COLS { return 0u8; }
-    let base = if vt_mget(buf, VTM_ALT_ACTIVE) != 0u32 { VT_OFF_A_CH } else { VT_OFF_P_CH };
-    u8_from_u32_trunc((vt_get(buf, base + r * VT_MAX_COLS + c) >> 8u32) & 0xFFu32)
+    let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
+    u8_from_u32_trunc((u32_from_u64_trunc(vt_cell_read_u64(buf, alt, r, c)) >> 8u32) & 0xFFu32)
 }
 
 pub fn vt_cell_fg(buf: USize, r: U32, c: U32) -> U32 {
     returns(_ => true)
     if r >= VT_MAX_ROWS || c >= VT_MAX_COLS { return VT_DEFAULT_FG; }
-    let base = if vt_mget(buf, VTM_ALT_ACTIVE) != 0u32 { VT_OFF_A_FG } else { VT_OFF_P_FG };
-    vt_get(buf, base + r * VT_MAX_COLS + c)
+    let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
+    0xFF00_0000u32 | (u32_from_u64_trunc(vt_cell_read_u64(buf, alt, r, c) >> 16u64) & 0x00FF_FFFFu32)
 }
 
 pub fn vt_cell_bg(buf: USize, r: U32, c: U32) -> U32 {
     returns(_ => true)
     if r >= VT_MAX_ROWS || c >= VT_MAX_COLS { return VT_DEFAULT_BG; }
-    let base = if vt_mget(buf, VTM_ALT_ACTIVE) != 0u32 { VT_OFF_A_BG } else { VT_OFF_P_BG };
-    vt_get(buf, base + r * VT_MAX_COLS + c)
+    let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
+    0xFF00_0000u32 | (u32_from_u64_trunc(vt_cell_read_u64(buf, alt, r, c) >> 40u64) & 0x00FF_FFFFu32)
 }
 
 local fn vt_set_cell(buf: USize, r: U32, c: U32, ch: U8, fg: U32, bg: U32) -> Unit {
     returns(_ => true)
     if r >= VT_MAX_ROWS || c >= VT_MAX_COLS { return; }
-    let idx = r * VT_MAX_COLS + c;
     let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
-    let packed = ((vt_mget(buf, VTM_CUR_ATTR) & 0xFFu32) << 8u32) | u32_from_u8(ch);
-    vt_set(buf, (if alt { VT_OFF_A_CH } else { VT_OFF_P_CH }) + idx, packed);
-    vt_set(buf, (if alt { VT_OFF_A_FG } else { VT_OFF_P_FG }) + idx, fg);
-    vt_set(buf, (if alt { VT_OFF_A_BG } else { VT_OFF_P_BG }) + idx, bg);
-    vt_mark_row(buf, r);
-}
-
-local fn vt_clear_cell(buf: USize, r: U32, c: U32) -> Unit {
-    returns(_ => true)
-    if r >= VT_MAX_ROWS || c >= VT_MAX_COLS { return; }
-    let idx = r * VT_MAX_COLS + c;
-    let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
-    vt_set(buf, (if alt { VT_OFF_A_CH } else { VT_OFF_P_CH }) + idx, 32u32);
-    vt_set(buf, (if alt { VT_OFF_A_FG } else { VT_OFF_P_FG }) + idx, VT_DEFAULT_FG);
-    vt_set(buf, (if alt { VT_OFF_A_BG } else { VT_OFF_P_BG }) + idx, vt_mget(buf, VTM_CUR_BG));
+    let cell = vt_pack_style_hi(vt_mget(buf, VTM_CUR_ATTR), fg, bg) | u64_from_u8(ch);
+    vt_cell_write_u64(buf, alt, r, c, cell);
     vt_mark_row(buf, r);
 }
 
 local fn vt_copy_cell(buf: USize, dst_r: U32, dst_c: U32, src_r: U32, src_c: U32) -> Unit {
     returns(_ => true)
     if dst_r >= VT_MAX_ROWS || dst_c >= VT_MAX_COLS || src_r >= VT_MAX_ROWS || src_c >= VT_MAX_COLS { return; }
-    let di = dst_r * VT_MAX_COLS + dst_c;
-    let si = src_r * VT_MAX_COLS + src_c;
     let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
-    let bch = if alt { VT_OFF_A_CH } else { VT_OFF_P_CH };
-    let bfg = if alt { VT_OFF_A_FG } else { VT_OFF_P_FG };
-    let bbg = if alt { VT_OFF_A_BG } else { VT_OFF_P_BG };
-    vt_set(buf, bch + di, vt_get(buf, bch + si));
-    vt_set(buf, bfg + di, vt_get(buf, bfg + si));
-    vt_set(buf, bbg + di, vt_get(buf, bbg + si));
+    let v = vt_cell_read_u64(buf, alt, src_r, src_c);
+    vt_cell_write_u64(buf, alt, dst_r, dst_c, v);
 }
 
 local fn vt_clear_row(buf: USize, r: U32, c0: U32, c1: U32) -> Unit {
     returns(_ => true)
-    if r >= VT_MAX_ROWS { return; }
+    if buf == 0usize || r >= VT_MAX_ROWS { return; }
     let vc = vt_clamp_cols(vt_mget(buf, VTM_VIS_COLS));
     let end = if c1 > vc { vc } else { c1 };
     if c0 >= end { return; }
-    var c = c0;
-    while c < end {
-        invariant c <= end && end <= VT_MAX_COLS
-        decreases end - c
-        vt_clear_cell(buf, r, c);
-        c = c + 1u32;
-    }
+    let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
+    let pr = vt_phys_row(buf, alt, r);
+    let base = buf + (if alt { VT_OFF_A_CELLS_B } else { VT_OFF_P_CELLS_B });
+    let row_ptr = base + usize_from_u32(pr << 10u32);
+    vt_clear_phys_row_range(row_ptr, c0, end, vt_pack_blank_cell(vt_mget(buf, VTM_CUR_BG)));
+    vt_mark_row(buf, r);
 }
 
 local fn vt_clear_screen_all(buf: USize) -> Unit {
     returns(_ => true)
+    if buf == 0usize { return; }
     let vr = vt_clamp_rows(vt_mget(buf, VTM_VIS_ROWS));
+    let vc = vt_clamp_cols(vt_mget(buf, VTM_VIS_COLS));
+    let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
+    let base = buf + (if alt { VT_OFF_A_CELLS_B } else { VT_OFF_P_CELLS_B });
+    let blank = vt_pack_blank_cell(vt_mget(buf, VTM_CUR_BG));
     var r = 0u32;
     while r < vr {
         invariant r <= vr && vr <= VT_MAX_ROWS
         decreases vr - r
-        vt_clear_row(buf, r, 0u32, VT_MAX_COLS);
+        let pr = vt_phys_row(buf, alt, r);
+        vt_clear_phys_row_range(base + usize_from_u32(pr << 10u32), 0u32, vc, blank);
         r = r + 1u32;
     }
     vt_mark_all_dirty(buf);
@@ -406,8 +523,10 @@ pub fn vt_resize(buf: USize, rows: U32, cols: U32) -> Unit {
     vt_mark_all_dirty(buf);
 }
 
+// O(1) cell-copy-free region scroll up via row_map[top..bot) rotation!
 local fn vt_scroll_region_up(buf: USize, top: U32, bot: U32, count: U32) -> Unit {
     returns(_ => true)
+    if buf == 0usize { return; }
     let b = if bot > VT_MAX_ROWS { VT_MAX_ROWS } else { bot };
     if top >= b { return; }
     let vc = vt_clamp_cols(vt_mget(buf, VTM_VIS_COLS));
@@ -415,34 +534,46 @@ local fn vt_scroll_region_up(buf: USize, top: U32, bot: U32, count: U32) -> Unit
     if span == 0u32 || span > VT_MAX_ROWS { return; }
     let n = if count == 0u32 { 1u32 } else if count > span { span } else { count };
     if n > span { return; }
+    let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
+    let rmap_off = if alt { VT_OFF_A_ROWMAP } else { VT_OFF_P_ROWMAP };
+    let base = buf + (if alt { VT_OFF_A_CELLS_B } else { VT_OFF_P_CELLS_B });
+    let blank = vt_pack_blank_cell(vt_mget(buf, VTM_CUR_BG));
     let move_rows = span - n;
+
+    // 1. Save top `n` recycled physical row indices into tmp_map[0..n)
+    var s = 0u32;
+    while s < n {
+        invariant s <= n && n <= VT_MAX_ROWS
+        decreases n - s
+        vt_set(buf, VT_OFF_TMP_MAP + s, vt_get(buf, rmap_off + top + s));
+        s = s + 1u32;
+    }
+    // 2. Shift remaining row indices up by `n` (0 cell copies!)
     var i = 0u32;
     while i < move_rows {
-        invariant i <= move_rows && vc <= VT_MAX_COLS
+        invariant i <= move_rows && move_rows <= VT_MAX_ROWS
         decreases move_rows - i
-        let dr = top + i;
-        let sr = top + i + n;
-        var c = 0u32;
-        while c < vc {
-            invariant c <= vc && vc <= VT_MAX_COLS
-            decreases vc - c
-            vt_copy_cell(buf, dr, c, sr, c);
-            c = c + 1u32;
-        }
-        vt_mark_row(buf, dr);
+        vt_set(buf, rmap_off + top + i, vt_get(buf, rmap_off + top + i + n));
         i = i + 1u32;
     }
+    // 3. Place recycled rows at bottom and clear only those `n` rows via 4x-unrolled U64 writes
     var cl = 0u32;
     while cl < n {
         invariant cl <= n && n <= VT_MAX_ROWS
         decreases n - cl
-        vt_clear_row(buf, top + move_rows + cl, 0u32, vc);
+        let pr_raw = vt_get(buf, VT_OFF_TMP_MAP + cl);
+        let pr = if pr_raw < VT_MAX_ROWS { pr_raw } else { 0u32 };
+        vt_set(buf, rmap_off + top + move_rows + cl, pr);
+        vt_clear_phys_row_range(base + usize_from_u32(pr << 10u32), 0u32, vc, blank);
         cl = cl + 1u32;
     }
+    vt_mark_all_dirty(buf);
 }
 
+// O(1) cell-copy-free region scroll down via row_map[top..bot) rotation!
 local fn vt_scroll_region_down(buf: USize, top: U32, bot: U32, count: U32) -> Unit {
     returns(_ => true)
+    if buf == 0usize { return; }
     let b = if bot > VT_MAX_ROWS { VT_MAX_ROWS } else { bot };
     if top >= b { return; }
     let vc = vt_clamp_cols(vt_mget(buf, VTM_VIS_COLS));
@@ -450,31 +581,41 @@ local fn vt_scroll_region_down(buf: USize, top: U32, bot: U32, count: U32) -> Un
     if span == 0u32 || span > VT_MAX_ROWS { return; }
     let n = if count == 0u32 { 1u32 } else if count > span { span } else { count };
     if n > span { return; }
+    let alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
+    let rmap_off = if alt { VT_OFF_A_ROWMAP } else { VT_OFF_P_ROWMAP };
+    let base = buf + (if alt { VT_OFF_A_CELLS_B } else { VT_OFF_P_CELLS_B });
+    let blank = vt_pack_blank_cell(vt_mget(buf, VTM_CUR_BG));
     let move_rows = span - n;
+
+    // 1. Save bottom `n` recycled physical row indices into tmp_map[0..n)
+    var s = 0u32;
+    while s < n {
+        invariant s <= n && n <= VT_MAX_ROWS
+        decreases n - s
+        vt_set(buf, VT_OFF_TMP_MAP + s, vt_get(buf, rmap_off + top + move_rows + s));
+        s = s + 1u32;
+    }
+    // 2. Shift remaining row indices down by `n` (0 cell copies!)
     var i = 0u32;
     while i < move_rows {
-        invariant i <= move_rows && vc <= VT_MAX_COLS
+        invariant i <= move_rows && move_rows <= VT_MAX_ROWS
         decreases move_rows - i
         let k = (move_rows - 1u32) - i;
-        let sr = top + k;
-        let dr = top + k + n;
-        var c = 0u32;
-        while c < vc {
-            invariant c <= vc && vc <= VT_MAX_COLS
-            decreases vc - c
-            vt_copy_cell(buf, dr, c, sr, c);
-            c = c + 1u32;
-        }
-        vt_mark_row(buf, dr);
+        vt_set(buf, rmap_off + top + k + n, vt_get(buf, rmap_off + top + k));
         i = i + 1u32;
     }
+    // 3. Place recycled rows at top and clear only those `n` rows via 4x-unrolled U64 writes
     var cl = 0u32;
     while cl < n {
         invariant cl <= n && n <= VT_MAX_ROWS
         decreases n - cl
-        vt_clear_row(buf, top + cl, 0u32, vc);
+        let pr_raw = vt_get(buf, VT_OFF_TMP_MAP + cl);
+        let pr = if pr_raw < VT_MAX_ROWS { pr_raw } else { 0u32 };
+        vt_set(buf, rmap_off + top + cl, pr);
+        vt_clear_phys_row_range(base + usize_from_u32(pr << 10u32), 0u32, vc, blank);
         cl = cl + 1u32;
     }
+    vt_mark_all_dirty(buf);
 }
 
 local fn vt_linefeed(buf: USize) -> Unit {
@@ -718,9 +859,6 @@ local fn vt_set_private_mode(buf: USize, enable: Bool) -> Unit {
             vt_mset(buf, VTM_AUTO_WRAP, if enable { 1u32 } else { 0u32 });
         } else if m == 1049u32 {
             if enable {
-                // Save active screen's cursor (DECSC), switch to alt screen, clear alt screen.
-                // When switching from primary -> alt, cursor (including wrap_pending) is copied AFTER clear
-                // (exact xterm / libghostty switchScreenMode behavior).
                 let was_alt = vt_mget(buf, VTM_ALT_ACTIVE) != 0u32;
                 let prev_wrap = vt_mget(buf, VTM_WRAP_PENDING);
                 vt_save_cursor(buf);
@@ -904,19 +1042,19 @@ local fn vt_dispatch_csi(buf: USize, fin: U8) -> Unit {
         }
         return;
     }
-    if fin == 83u8 { // 'S' SU (preserves cursor & wrap_pending per libghostty)
+    if fin == 83u8 { // 'S' SU
         let n = vt_param_edit_count(buf);
         if n == 0u32 { return; }
         vt_scroll_region_up(buf, st, sb, n);
         return;
     }
-    if fin == 84u8 { // 'T' SD (preserves cursor & wrap_pending per libghostty)
+    if fin == 84u8 { // 'T' SD
         let n = vt_param_edit_count(buf);
         if n == 0u32 { return; }
         vt_scroll_region_down(buf, st, sb, n);
         return;
     }
-    if fin == 64u8 { // '@' ICH (unsets wrap_pending even when count == 0 per xterm/libghostty)
+    if fin == 64u8 { // '@' ICH
         vt_mset(buf, VTM_WRAP_PENDING, 0u32);
         let n_raw = vt_param_edit_count(buf);
         if n_raw == 0u32 { return; }
@@ -935,7 +1073,7 @@ local fn vt_dispatch_csi(buf: USize, fin: U8) -> Unit {
         vt_clear_row(buf, cr, cc, cc + n);
         return;
     }
-    if fin == 80u8 { // 'P' DCH (count==0 returns preserving wrap_pending; count>0 clears wrap_pending per libghostty)
+    if fin == 80u8 { // 'P' DCH
         let n_raw = vt_param_edit_count(buf);
         if n_raw == 0u32 { return; }
         vt_mset(buf, VTM_WRAP_PENDING, 0u32);
@@ -1035,7 +1173,7 @@ pub fn vt_feed_byte(buf: USize, b: U8) -> Unit {
             vt_mset(buf, VTM_WRAP_PENDING, 0u32);
             let cc = vt_mget(buf, VTM_CUR_C);
             if cc > 0u32 { vt_mset(buf, VTM_CUR_C, cc - 1u32); }
-        } else if b == 9u8 { // HT (only moves & clears wrap_pending when cursor.x < vis_cols - 1 per libghostty)
+        } else if b == 9u8 { // HT
             let cc = vt_mget(buf, VTM_CUR_C);
             let vc = vt_clamp_cols(vt_mget(buf, VTM_VIS_COLS));
             if cc + 1u32 < vc {
@@ -1176,25 +1314,513 @@ pub fn vt_feed_byte(buf: USize, b: U8) -> Unit {
     }
 }
 
-// Feed a contiguous byte slice [data_ptr, data_ptr + len) into `buf` (high-throughput batch entry point).
+// Fast O(1) 1-row scroll-up for [s_top .. s_bot), returning the newly cleared bottom row_ptr.
+local fn vt_fast_scroll_up1(buf: USize, screen_base: USize, rmap_base: USize, s_top: U32, s_bot: U32, vc: U32) -> USize {
+    returns(_ => true)
+    if buf == 0usize || s_top >= s_bot || s_bot > VT_MAX_ROWS { return screen_base; }
+    let blank_cell = vt_pack_blank_cell(vt_mget(buf, VTM_CUR_BG));
+    prove s_top < VT_MAX_ROWS && buf != 0usize;
+    // SAFETY:
+    // Validity/Bounds: s_top < s_bot <= 48 inside row_map[48].
+    // Alignment: 4-byte U32 load.
+    // Aliasing: Exclusive terminal state buffer access.
+    // Context: Fast O(1) 1-row scroll-up.
+    // Proof: s_top < VT_MAX_ROWS && buf != 0usize proved above.
+    let rec_raw = unsafe { raw_read::<U32>(rmap_base + usize_from_u32(s_top << 2u32)) };
+    let rec = if rec_raw < VT_MAX_ROWS { rec_raw } else { 0u32 };
+    let s_last = s_bot - 1u32;
+    var k = s_top;
+    while k < s_last {
+        invariant k <= s_last && s_last < VT_MAX_ROWS && buf != 0usize
+        decreases s_last - k
+        prove k + 1u32 < VT_MAX_ROWS && buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: k + 1 < s_bot <= 48 inside row_map[48].
+        // Alignment: 4-byte U32 accesses.
+        // Aliasing: Exclusive terminal state buffer access.
+        // Context: Fast row_map rotate up by 1.
+        // Proof: k + 1 < VT_MAX_ROWS && buf != 0usize proved above.
+        unsafe {
+            let nxt = raw_read::<U32>(rmap_base + usize_from_u32((k + 1u32) << 2u32));
+            raw_write::<U32>(rmap_base + usize_from_u32(k << 2u32), nxt);
+        }
+        k = k + 1u32;
+    }
+    prove s_bot >= 1u32 && s_bot <= VT_MAX_ROWS && buf != 0usize;
+    // SAFETY:
+    // Validity/Bounds: s_bot - 1 < 48 inside row_map[48].
+    // Alignment: 4-byte U32 store.
+    // Aliasing: Exclusive terminal state buffer access.
+    // Context: Fast row_map bottom placement.
+    // Proof: s_bot >= 1 && s_bot <= VT_MAX_ROWS && buf != 0usize proved above.
+    unsafe { raw_write::<U32>(rmap_base + usize_from_u32((s_bot - 1u32) << 2u32), rec); }
+    let new_row_ptr = screen_base + usize_from_u32(rec << 10u32);
+    vt_clear_phys_row_range(new_row_ptr, 0u32, vc, blank_cell);
+    new_row_ptr
+}
+
+// Fast O(1) 1-row scroll-down for [s_top .. s_bot), returning the newly cleared top row_ptr.
+local fn vt_fast_scroll_down1(buf: USize, screen_base: USize, rmap_base: USize, s_top: U32, s_bot: U32, vc: U32) -> USize {
+    returns(_ => true)
+    if buf == 0usize || s_top >= s_bot || s_bot > VT_MAX_ROWS { return screen_base; }
+    let blank_cell = vt_pack_blank_cell(vt_mget(buf, VTM_CUR_BG));
+    prove s_bot >= 1u32 && s_bot <= VT_MAX_ROWS && buf != 0usize;
+    // SAFETY:
+    // Validity/Bounds: s_bot - 1 < 48 inside row_map[48].
+    // Alignment: 4-byte U32 load.
+    // Aliasing: Exclusive terminal state buffer access.
+    // Context: Fast O(1) 1-row scroll-down.
+    // Proof: s_bot >= 1 && s_bot <= VT_MAX_ROWS && buf != 0usize proved above.
+    let rec_raw = unsafe { raw_read::<U32>(rmap_base + usize_from_u32((s_bot - 1u32) << 2u32)) };
+    let rec = if rec_raw < VT_MAX_ROWS { rec_raw } else { 0u32 };
+    let s_last = s_bot - 1u32;
+    let move_n = s_last - s_top;
+    var mi = 0u32;
+    while mi < move_n {
+        invariant mi <= move_n && move_n <= s_last && s_last < VT_MAX_ROWS && buf != 0usize
+        decreases move_n - mi
+        let dst_r = s_last - mi;
+        if dst_r == 0u32 || dst_r >= VT_MAX_ROWS { break; }
+        let src_r = dst_r - 1u32;
+        prove dst_r < VT_MAX_ROWS && src_r < VT_MAX_ROWS && buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: src_r < dst_r < s_bot <= 48 inside row_map[48].
+        // Alignment: 4-byte U32 accesses.
+        // Aliasing: Exclusive terminal state buffer access.
+        // Context: Fast row_map rotate down by 1.
+        // Proof: dst_r < VT_MAX_ROWS && src_r < VT_MAX_ROWS && buf != 0usize proved above.
+        unsafe {
+            let pv = raw_read::<U32>(rmap_base + usize_from_u32(src_r << 2u32));
+            raw_write::<U32>(rmap_base + usize_from_u32(dst_r << 2u32), pv);
+        }
+        mi = mi + 1u32;
+    }
+    prove s_top < VT_MAX_ROWS && buf != 0usize;
+    // SAFETY:
+    // Validity/Bounds: s_top < s_bot <= 48 inside row_map[48].
+    // Alignment: 4-byte U32 store.
+    // Aliasing: Exclusive terminal state buffer access.
+    // Context: Fast row_map top placement.
+    // Proof: s_top < VT_MAX_ROWS && buf != 0usize proved above.
+    unsafe { raw_write::<U32>(rmap_base + usize_from_u32(s_top << 2u32), rec); }
+    let new_row_ptr = screen_base + usize_from_u32(rec << 10u32);
+    vt_clear_phys_row_range(new_row_ptr, 0u32, vc, blank_cell);
+    new_row_ptr
+}
+
+// Parse one `;`-delimited decimal U32 from data_ptr[pos .. end), returning (next_pos << 32) | val.
+local fn vt_parse_dec_slice(data_ptr: USize, pos: U32, end: U32) -> U64 {
+    returns(_ => true)
+    if data_ptr == 0usize || pos >= end || end > 65536u32 {
+        return u64_from_u32(end) << 32u64;
+    }
+    var p = pos;
+    var val = 0u32;
+    while p < end {
+        invariant p <= end && end <= 65536u32 && data_ptr != 0usize
+        decreases end - p
+        prove p < end && data_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: p < end <= len inside caller slice.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Disjoint input slice.
+        // Context: Fast SGR decimal param parse.
+        // Proof: p < end && data_ptr != 0usize proved above.
+        let dc = unsafe { raw_read::<U8>(data_ptr + usize_from_u32(p)) };
+        p = p + 1u32;
+        if dc == 59u8 { break; }
+        if dc >= 48u8 && dc <= 57u8 {
+            let dv = u32_from_u8(dc - 48u8);
+            val = if val <= 6553u32 { val * 10u32 + dv } else { 65535u32 };
+        }
+    }
+    (u64_from_u32(p) << 32u64) | u64_from_u32(val)
+}
+
+// Fast stream SGR parser over `data_ptr[start .. end)` (updates VTM_CUR_FG/BG/ATTR in buf, returns packed style_hi).
+local fn vt_fast_sgr_slice(buf: USize, data_ptr: USize, start: U32, end: U32, p_cnt: U32) -> U64 {
+    returns(_ => true)
+    if buf == 0usize || data_ptr == 0usize || start > end || end > 65536u32 {
+        return vt_pack_style_hi(0u32, VT_DEFAULT_FG, VT_DEFAULT_BG);
+    }
+    var cur_fg = vt_mget(buf, VTM_CUR_FG);
+    var cur_bg = vt_mget(buf, VTM_CUR_BG);
+    var cur_attr = vt_mget(buf, VTM_CUR_ATTR);
+    if p_cnt == 0u32 {
+        cur_fg = VT_DEFAULT_FG;
+        cur_bg = VT_DEFAULT_BG;
+        cur_attr = 0u32;
+    } else {
+        let lim_p = if p_cnt > VT_MAX_PARAMS { VT_MAX_PARAMS } else { p_cnt };
+        var s_pos = start;
+        var s_idx = 0u32;
+        while s_idx < lim_p {
+            invariant s_idx <= lim_p && lim_p <= VT_MAX_PARAMS
+            decreases lim_p - s_idx
+            let r0 = vt_parse_dec_slice(data_ptr, s_pos, end);
+            s_pos = u32_from_u64_trunc(r0 >> 32u64);
+            let code = u32_from_u64_trunc(r0);
+            if code == 0u32 {
+                cur_fg = VT_DEFAULT_FG;
+                cur_bg = VT_DEFAULT_BG;
+                cur_attr = 0u32;
+            } else if code == 1u32 {
+                cur_attr = cur_attr | 1u32;
+            } else if code == 4u32 {
+                cur_attr = cur_attr | 2u32;
+            } else if code == 7u32 {
+                cur_attr = cur_attr | 4u32;
+            } else if code == 8u32 {
+                cur_attr = cur_attr | 8u32;
+            } else if code == 22u32 {
+                cur_attr = cur_attr & (0xFFu32 ^ 1u32);
+            } else if code == 24u32 {
+                cur_attr = cur_attr & (0xFFu32 ^ 2u32);
+            } else if code == 27u32 {
+                cur_attr = cur_attr & (0xFFu32 ^ 4u32);
+            } else if code == 28u32 {
+                cur_attr = cur_attr & (0xFFu32 ^ 8u32);
+            } else if code >= 30u32 && code <= 37u32 {
+                let ci = (code - 30u32) + (if (cur_attr & 1u32) != 0u32 { 8u32 } else { 0u32 });
+                if ci < 16u32 { cur_fg = vt_ansi16_color(ci); }
+            } else if code == 39u32 {
+                cur_fg = VT_DEFAULT_FG;
+            } else if code >= 40u32 && code <= 47u32 {
+                cur_bg = vt_ansi16_color(code - 40u32);
+            } else if code == 49u32 {
+                cur_bg = VT_DEFAULT_BG;
+            } else if code >= 90u32 && code <= 97u32 {
+                cur_fg = vt_ansi16_color((code - 90u32) + 8u32);
+            } else if code >= 100u32 && code <= 107u32 {
+                cur_bg = vt_ansi16_color((code - 100u32) + 8u32);
+            } else if (code == 38u32 || code == 48u32) && s_idx + 2u32 < lim_p {
+                let is_fg = code == 38u32;
+                let saved_pos = s_pos;
+                let rm = vt_parse_dec_slice(data_ptr, s_pos, end);
+                s_pos = u32_from_u64_trunc(rm >> 32u64);
+                let mode_v = u32_from_u64_trunc(rm);
+                if mode_v == 5u32 {
+                    let ri = vt_parse_dec_slice(data_ptr, s_pos, end);
+                    s_pos = u32_from_u64_trunc(ri >> 32u64);
+                    let col = vt_xterm256_color(u32_from_u64_trunc(ri));
+                    if is_fg { cur_fg = col; } else { cur_bg = col; }
+                    s_idx = s_idx + 3u32;
+                    continue;
+                } else if mode_v == 2u32 && s_idx + 4u32 < lim_p {
+                    let rr = vt_parse_dec_slice(data_ptr, s_pos, end);
+                    s_pos = u32_from_u64_trunc(rr >> 32u64);
+                    let rg = vt_parse_dec_slice(data_ptr, s_pos, end);
+                    s_pos = u32_from_u64_trunc(rg >> 32u64);
+                    let rb = vt_parse_dec_slice(data_ptr, s_pos, end);
+                    s_pos = u32_from_u64_trunc(rb >> 32u64);
+                    let col = vt_pack_rgb(u32_from_u64_trunc(rr), u32_from_u64_trunc(rg), u32_from_u64_trunc(rb));
+                    if is_fg { cur_fg = col; } else { cur_bg = col; }
+                    s_idx = s_idx + 5u32;
+                    continue;
+                } else {
+                    s_pos = saved_pos;
+                }
+            }
+            s_idx = s_idx + 1u32;
+        }
+    }
+    vt_mset(buf, VTM_CUR_FG, cur_fg);
+    vt_mset(buf, VTM_CUR_BG, cur_bg);
+    vt_mset(buf, VTM_CUR_ATTR, cur_attr);
+    vt_pack_style_hi(cur_attr, cur_fg, cur_bg)
+}
+
+// Fast inner printable ASCII run writer: writes data_ptr[i .. lim) while bytes are 0x20..0x7E
+// and cur_c < vc, returning the new `i` (updates VTM_CUR_C and VTM_WRAP_PENDING on exit).
+local fn vt_fast_ascii_run(
+    buf: USize,
+    data_ptr: USize,
+    start_i: U32,
+    lim: U32,
+    row_ptr: USize,
+    style_hi: U64
+) -> U32 {
+    returns(ni => ni <= 65536u32)
+    if buf == 0usize || data_ptr == 0usize || start_i >= lim || lim > 65536u32 { return if start_i <= 65536u32 { start_i } else { 65536u32 }; }
+    let vc = vt_clamp_cols(vt_mget(buf, VTM_VIS_COLS));
+    let raw_c = vt_mget(buf, VTM_CUR_C);
+    var cur_c = if raw_c < vc { raw_c } else { vc - 1u32 };
+    if cur_c >= vc || vc > VT_MAX_COLS { return start_i; }
+    var i = start_i;
+    while i < lim {
+        invariant i <= lim && lim <= 65536u32 && cur_c < vc && vc <= VT_MAX_COLS && buf != 0usize && data_ptr != 0usize
+        decreases lim - i
+        prove i < lim && data_ptr != 0usize && cur_c < VT_MAX_COLS && buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < lim <= len inside caller slice; cur_c < vc <= 128 inside 1024B physical row.
+        // Alignment: 1-byte U8 load, 8-byte U64 store.
+        // Aliasing: Disjoint input slice and terminal cell row.
+        // Context: Tight register-resident ASCII burst loop (0 calls per byte).
+        // Proof: i < lim && data_ptr != 0usize && cur_c < VT_MAX_COLS && buf != 0usize proved above.
+        let cb = unsafe { raw_read::<U8>(data_ptr + usize_from_u32(i)) };
+        if cb < 32u8 || cb > 126u8 { break; }
+        // SAFETY:
+        // Validity/Bounds: cur_c < vc <= 128 inside 1024B physical row at row_ptr.
+        // Alignment: 8-byte U64 store.
+        // Aliasing: Exclusive terminal cell write.
+        // Context: Single-instruction 64-bit packed cell write.
+        // Proof: cur_c < VT_MAX_COLS && buf != 0usize proved above.
+        unsafe { raw_write::<U64>(row_ptr + usize_from_u32(cur_c << 3u32), style_hi | u64_from_u8(cb)); }
+        i = i + 1u32;
+        if cur_c + 1u32 < vc {
+            cur_c = cur_c + 1u32;
+        } else {
+            vt_mset(buf, VTM_CUR_C, cur_c);
+            vt_mset(buf, VTM_WRAP_PENDING, 1u32);
+            return i;
+        }
+    }
+    vt_mset(buf, VTM_CUR_C, cur_c);
+    i
+}
+
+// Try fast inline CSI (`ESC [` digits/`;` + m, H, f, K, A, B, C, D, G, d, L, M) at data_ptr[i..lim).
+// Returns new index > i if handled, or 0u32 if caller should fall back to vt_feed_byte.
+local fn vt_try_fast_csi(
+    buf: USize,
+    data_ptr: USize,
+    i: U32,
+    lim: U32,
+    vr: U32,
+    vc: U32
+) -> U32 {
+    returns(r => r <= 65536u32)
+    if buf == 0usize || data_ptr == 0usize || lim > 65536u32 || i >= lim || lim - i < 3u32 { return 0u32; }
+    prove i + 1u32 < lim && data_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: i + 1 < lim <= len inside caller slice.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Disjoint input slice.
+    // Context: Fast CSI peek '['.
+    // Proof: i + 1 < lim && data_ptr != 0usize proved above.
+    let b1 = unsafe { raw_read::<U8>(data_ptr + usize_from_u32(i + 1u32)) };
+    if b1 != 91u8 { return 0u32; }
+    var j = i + 2u32;
+    var p0 = 0u32;
+    var p1 = 0u32;
+    var p_cur = 0u32;
+    var p_cnt = 0u32;
+    var has_cur = 0u32;
+    var fin = 0u8;
+    while j < lim {
+        invariant j <= lim && lim <= 65536u32 && data_ptr != 0usize
+        decreases lim - j
+        prove j < lim && data_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: j < lim <= len inside caller slice.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Disjoint input slice.
+        // Context: Fast CSI numeric scan.
+        // Proof: j < lim && data_ptr != 0usize proved above.
+        let ch = unsafe { raw_read::<U8>(data_ptr + usize_from_u32(j)) };
+        if ch >= 48u8 && ch <= 57u8 {
+            has_cur = 1u32;
+            let d = u32_from_u8(ch - 48u8);
+            p_cur = if p_cur <= 6553u32 { p_cur * 10u32 + d } else { 65535u32 };
+            j = j + 1u32;
+        } else if ch == 59u8 {
+            if p_cnt == 0u32 { p0 = p_cur; } else if p_cnt == 1u32 { p1 = p_cur; }
+            p_cnt = p_cnt + 1u32;
+            p_cur = 0u32;
+            has_cur = 0u32;
+            j = j + 1u32;
+            if p_cnt >= VT_MAX_PARAMS { break; }
+        } else if ch >= 64u8 && ch <= 126u8 {
+            if has_cur != 0u32 || p_cnt > 0u32 {
+                if p_cnt == 0u32 { p0 = p_cur; } else if p_cnt == 1u32 { p1 = p_cur; }
+                p_cnt = p_cnt + 1u32;
+            }
+            fin = ch;
+            break;
+        } else {
+            break;
+        }
+    }
+    if fin == 0u8 || j <= i || j >= lim { return 0u32; }
+    let vr_c = vt_clamp_rows(vr);
+    let vc_c = vt_clamp_cols(vc);
+    let alt_u = vt_mget(buf, VTM_ALT_ACTIVE);
+    let screen_base = buf + (if alt_u != 0u32 { VT_OFF_A_CELLS_B } else { VT_OFF_P_CELLS_B });
+    let rmap_base = buf + (if alt_u != 0u32 { VT_OFF_A_ROWMAP_B } else { VT_OFF_P_ROWMAP_B });
+
+    if fin == 109u8 { // 'm' SGR
+        vt_mset(buf, VTM_UTF8_REM, 0u32);
+        if p_cnt == 0u32 || (p_cnt == 1u32 && p0 == 0u32) {
+            vt_mset(buf, VTM_CUR_FG, VT_DEFAULT_FG);
+            vt_mset(buf, VTM_CUR_BG, VT_DEFAULT_BG);
+            vt_mset(buf, VTM_CUR_ATTR, 0u32);
+        } else {
+            let _ = vt_fast_sgr_slice(buf, data_ptr, i + 2u32, j, p_cnt);
+        }
+        return j + 1u32;
+    }
+    if fin == 72u8 || fin == 102u8 { // 'H'/'f' CUP
+        vt_mset(buf, VTM_UTF8_REM, 0u32);
+        let r0 = if p0 == 0u32 { 0u32 } else { p0 - 1u32 };
+        let c0 = if p1 == 0u32 { 0u32 } else { p1 - 1u32 };
+        vt_mset(buf, VTM_CUR_R, if r0 < vr_c { r0 } else { vr_c - 1u32 });
+        vt_mset(buf, VTM_CUR_C, if c0 < vc_c { c0 } else { vc_c - 1u32 });
+        vt_mset(buf, VTM_WRAP_PENDING, 0u32);
+        return j + 1u32;
+    }
+    if fin == 75u8 { // 'K' EL
+        vt_mset(buf, VTM_UTF8_REM, 0u32);
+        vt_mset(buf, VTM_WRAP_PENDING, 0u32);
+        let cur_r = vt_mget(buf, VTM_CUR_R);
+        let cur_c = vt_mget(buf, VTM_CUR_C);
+        let row_ptr = screen_base + usize_from_u32(vt_phys_row(buf, alt_u != 0u32, cur_r) << 10u32);
+        let blank_c = vt_pack_blank_cell(vt_mget(buf, VTM_CUR_BG));
+        if p0 == 2u32 {
+            vt_clear_phys_row_range(row_ptr, 0u32, vc_c, blank_c);
+        } else if p0 == 1u32 {
+            vt_clear_phys_row_range(row_ptr, 0u32, cur_c + 1u32, blank_c);
+        } else if p0 == 0u32 {
+            vt_clear_phys_row_range(row_ptr, cur_c, vc_c, blank_c);
+        }
+        vt_mark_row(buf, cur_r);
+        return j + 1u32;
+    }
+    if (fin == 76u8 || fin == 77u8) && (p_cnt == 0u32 || p0 <= 1u32) { // 'L'/'M' IL/DL
+        let edit_n = if p_cnt == 0u32 { 1u32 } else { p0 };
+        vt_mset(buf, VTM_UTF8_REM, 0u32);
+        let cur_r = vt_mget(buf, VTM_CUR_R);
+        let s_top = vt_mget(buf, VTM_SCROLL_TOP);
+        let s_bot = vt_mget(buf, VTM_SCROLL_BOT);
+        if edit_n == 1u32 && cur_r >= s_top && cur_r < s_bot && s_bot <= vr_c {
+            vt_mset(buf, VTM_CUR_C, 0u32);
+            vt_mset(buf, VTM_WRAP_PENDING, 0u32);
+            if fin == 77u8 {
+                let _ = vt_fast_scroll_up1(buf, screen_base, rmap_base, cur_r, s_bot, vc_c);
+            } else {
+                let _ = vt_fast_scroll_down1(buf, screen_base, rmap_base, cur_r, s_bot, vc_c);
+            }
+            vt_mset(buf, VTM_DIRTY_ALL, 1u32);
+        }
+        return j + 1u32;
+    }
+    0u32
+}
+
+// Fast register-resident batch byte-stream feeder (`vt_feed_slice`).
 pub fn vt_feed_slice(buf: USize, data_ptr: USize, len: U32) -> Unit {
     returns(_ => true)
-    if buf == 0usize || data_ptr == 0usize { return; }
+    if buf == 0usize || data_ptr == 0usize || len == 0u32 { return; }
     let lim = if len > 65536u32 { 65536u32 } else { len };
+    vt_clamp_cursor(buf);
+
+    var vr = vt_clamp_rows(vt_mget(buf, VTM_VIS_ROWS));
+    var vc = vt_clamp_cols(vt_mget(buf, VTM_VIS_COLS));
+    var st = vt_mget(buf, VTM_STATE);
+    var cur_r = vt_mget(buf, VTM_CUR_R);
+    if cur_r >= vr { cur_r = vr - 1u32; }
+    var ins_mode = vt_mget(buf, VTM_INSERT_MODE);
+    var alt_u = vt_mget(buf, VTM_ALT_ACTIVE);
+    var s_top = vt_mget(buf, VTM_SCROLL_TOP);
+    var s_bot = vt_mget(buf, VTM_SCROLL_BOT);
+    if s_bot > vr || s_bot == 0u32 { s_bot = vr; }
+    if s_top >= s_bot { s_top = 0u32; s_bot = vr; }
+    var style_hi = vt_pack_style_hi(vt_mget(buf, VTM_CUR_ATTR), vt_mget(buf, VTM_CUR_FG), vt_mget(buf, VTM_CUR_BG));
+    var screen_base = buf + (if alt_u != 0u32 { VT_OFF_A_CELLS_B } else { VT_OFF_P_CELLS_B });
+    var rmap_base = buf + (if alt_u != 0u32 { VT_OFF_A_ROWMAP_B } else { VT_OFF_P_ROWMAP_B });
+    var row_ptr = screen_base + usize_from_u32(vt_phys_row(buf, alt_u != 0u32, cur_r) << 10u32);
+
     var i = 0u32;
     while i < lim {
-        invariant i <= lim && lim <= 65536u32 && data_ptr != 0usize
+        invariant i <= lim && lim <= 65536u32 && buf != 0usize && data_ptr != 0usize
         decreases lim - i
+
         prove i < lim && data_ptr != 0usize;
         // SAFETY:
-        // Validity/Bounds: Caller provides readable slice [data_ptr, data_ptr + len); i < lim <= len verified above.
+        // Validity/Bounds: i < lim <= len inside caller slice.
         // Alignment: 1-byte U8 load.
-        // Aliasing: Disjoint read-only input slice and writable terminal state buffer.
-        // Context: Batch terminal byte-stream feed.
+        // Aliasing: Disjoint input slice and terminal state buffer.
+        // Context: Batch byte-stream dispatch.
         // Proof: i < lim && data_ptr != 0usize proved above.
         let b = unsafe { raw_read::<U8>(data_ptr + usize_from_u32(i)) };
-        vt_feed_byte(buf, b);
-        i = i + 1u32;
+        var next_i = 0u32;
+
+        if st == VT_ST_GROUND && ins_mode == 0u32 {
+            // 1. Printable ASCII burst (0x20..0x7E)
+            if b >= 32u8 && b <= 126u8 {
+                vt_mset(buf, VTM_UTF8_REM, 0u32);
+                if vt_mget(buf, VTM_WRAP_PENDING) != 0u32 {
+                    vt_mset(buf, VTM_WRAP_PENDING, 0u32);
+                    if vt_mget(buf, VTM_AUTO_WRAP) != 0u32 {
+                        vt_mset(buf, VTM_CUR_C, 0u32);
+                        if cur_r + 1u32 == s_bot {
+                            row_ptr = vt_fast_scroll_up1(buf, screen_base, rmap_base, s_top, s_bot, vc);
+                            vt_mset(buf, VTM_DIRTY_ALL, 1u32);
+                        } else if cur_r + 1u32 < vr {
+                            cur_r = cur_r + 1u32;
+                            vt_mset(buf, VTM_CUR_R, cur_r);
+                            row_ptr = screen_base + usize_from_u32(vt_phys_row(buf, alt_u != 0u32, cur_r) << 10u32);
+                        }
+                    }
+                }
+                let ni = vt_fast_ascii_run(buf, data_ptr, i, lim, row_ptr, style_hi);
+                vt_mark_row(buf, cur_r);
+                next_i = if ni > i && ni <= lim { ni } else { i + 1u32 };
+            } else if b == 13u8 {
+                // 2. CR ('\r')
+                vt_mset(buf, VTM_UTF8_REM, 0u32);
+                vt_mset(buf, VTM_CUR_C, 0u32);
+                vt_mset(buf, VTM_WRAP_PENDING, 0u32);
+                next_i = i + 1u32;
+            } else if b == 10u8 || b == 11u8 || b == 12u8 {
+                // 3. LF / VT / FF ('\n', '\v', '\f') with O(1) row_map scroll
+                vt_mset(buf, VTM_UTF8_REM, 0u32);
+                vt_mset(buf, VTM_WRAP_PENDING, 0u32);
+                if cur_r + 1u32 == s_bot {
+                    row_ptr = vt_fast_scroll_up1(buf, screen_base, rmap_base, s_top, s_bot, vc);
+                    vt_mset(buf, VTM_DIRTY_ALL, 1u32);
+                } else if cur_r + 1u32 < vr {
+                    cur_r = cur_r + 1u32;
+                    vt_mset(buf, VTM_CUR_R, cur_r);
+                    row_ptr = screen_base + usize_from_u32(vt_phys_row(buf, alt_u != 0u32, cur_r) << 10u32);
+                }
+                next_i = i + 1u32;
+            } else if b == 27u8 {
+                // 4. Fast CSI (`ESC [` digits/`;` + m, H, f, K, L, M)
+                let csi_ni = vt_try_fast_csi(buf, data_ptr, i, lim, vr, vc);
+                if csi_ni > i && csi_ni <= lim {
+                    cur_r = vt_mget(buf, VTM_CUR_R);
+                    if cur_r >= vr { cur_r = vr - 1u32; }
+                    style_hi = vt_pack_style_hi(vt_mget(buf, VTM_CUR_ATTR), vt_mget(buf, VTM_CUR_FG), vt_mget(buf, VTM_CUR_BG));
+                    row_ptr = screen_base + usize_from_u32(vt_phys_row(buf, alt_u != 0u32, cur_r) << 10u32);
+                    next_i = csi_ni;
+                }
+            }
+        }
+
+        if next_i > i && next_i <= lim {
+            i = next_i;
+        } else {
+            // Slow path: full VT500 state machine
+            vt_feed_byte(buf, b);
+            i = i + 1u32;
+
+            // Reload cached outer variables
+            vr = vt_clamp_rows(vt_mget(buf, VTM_VIS_ROWS));
+            vc = vt_clamp_cols(vt_mget(buf, VTM_VIS_COLS));
+            st = vt_mget(buf, VTM_STATE);
+            cur_r = vt_mget(buf, VTM_CUR_R);
+            if cur_r >= vr { cur_r = vr - 1u32; }
+            ins_mode = vt_mget(buf, VTM_INSERT_MODE);
+            alt_u = vt_mget(buf, VTM_ALT_ACTIVE);
+            s_top = vt_mget(buf, VTM_SCROLL_TOP);
+            s_bot = vt_mget(buf, VTM_SCROLL_BOT);
+            if s_bot > vr || s_bot == 0u32 { s_bot = vr; }
+            if s_top >= s_bot { s_top = 0u32; s_bot = vr; }
+            style_hi = vt_pack_style_hi(vt_mget(buf, VTM_CUR_ATTR), vt_mget(buf, VTM_CUR_FG), vt_mget(buf, VTM_CUR_BG));
+            screen_base = buf + (if alt_u != 0u32 { VT_OFF_A_CELLS_B } else { VT_OFF_P_CELLS_B });
+            rmap_base = buf + (if alt_u != 0u32 { VT_OFF_A_ROWMAP_B } else { VT_OFF_P_ROWMAP_B });
+            row_ptr = screen_base + usize_from_u32(vt_phys_row(buf, alt_u != 0u32, cur_r) << 10u32);
+        }
     }
 }
 

@@ -163,13 +163,13 @@ def build_dewwm_stack() -> None:
         str(ROOT / "userspace/dewui/sys_linux.dew"),
     ]
     _run([
-        "dew", "build", "--prove-strict", "-o", str(DEWWM_ELF),
+        "dew", "build", "--opt", "release", "--prove-strict", "-o", str(DEWWM_ELF),
         *common_ui,
         str(ROOT / "userspace/dewwm/layout.dew"),
         str(ROOT / "userspace/dewwm/main.dew"),
     ])
     _run([
-        "dew", "build", "--prove-strict", "-o", str(DEWTERM_ELF),
+        "dew", "build", "--opt", "release", "--prove-strict", "-o", str(DEWTERM_ELF),
         *common_ui,
         str(ROOT / "userspace/dewui/wl_client.dew"),
         str(ROOT / "userspace/dewapps/vt_core.dew"),
