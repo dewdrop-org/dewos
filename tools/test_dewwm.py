@@ -19,9 +19,11 @@ import pathlib
 import select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "build" / "dewwm"
@@ -77,6 +79,74 @@ def _find_tool(name: str) -> str | None:
         if cand.is_file():
             return str(cand)
     return None
+
+
+def _png_rgb8_to_xrgb8888(png_path: pathlib.Path, out_path: pathlib.Path, exp_w: int = 640, exp_h: int = 360) -> None:
+    """Pure-stdlib PNG (8-bit RGB, non-interlaced) -> little-endian XRGB8888 raw pixel blob."""
+    data = png_path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError(f"Not a PNG file: {png_path}")
+    pos = 8
+    w = h = 0
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        clen, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+        chunk = data[pos + 8:pos + 8 + clen]
+        pos += 12 + clen
+        if ctype == b"IHDR":
+            w, h, depth, ctype_p, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk)
+            if w != exp_w or h != exp_h or depth != 8 or ctype_p != 2 or comp != 0 or filt != 0 or interlace != 0:
+                raise RuntimeError(f"Unsupported PNG format in {png_path}: {w}x{h} d={depth} ct={ctype_p} il={interlace}")
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    raw = zlib.decompress(bytes(idat))
+    bpp = 3
+    stride = w * bpp
+    if len(raw) != h * (stride + 1):
+        raise RuntimeError(f"Corrupt PNG scanline length in {png_path}")
+    prev = bytearray(stride)
+    out = bytearray(w * h * 4)
+    out_pos = 0
+    for y in range(h):
+        row_start = y * (stride + 1)
+        ftype = raw[row_start]
+        src = raw[row_start + 1:row_start + 1 + stride]
+        cur = bytearray(stride)
+        if ftype == 0:
+            cur[:] = src
+        elif ftype == 1:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + left) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                cur[i] = (src[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                cur[i] = (src[i] + pr) & 0xFF
+        else:
+            raise RuntimeError(f"Unsupported PNG filter {ftype} in {png_path}")
+        # Pack RGB -> little-endian XRGB8888 (B, G, R, 0xFF)
+        for x in range(0, stride, 3):
+            out[out_pos] = cur[x + 2]
+            out[out_pos + 1] = cur[x + 1]
+            out[out_pos + 2] = cur[x]
+            out[out_pos + 3] = 0xFF
+            out_pos += 4
+        prev = cur
+    out_path.write_bytes(out)
 
 
 def _run(cmd: list[str]) -> None:
@@ -148,13 +218,24 @@ def build_dewwm_stack() -> None:
         encoding="utf-8",
     )
 
+    # Stage Dewdrop OS 640x360 pixel-art wallpapers (2x integer-upscaled to 1280x720 by DewWM)
+    wp_dir = ROOT / "assets" / "wallpapers"
+    for src_name, dst_name in (
+        ("sky_meadow.png", "wp_sky.raw"),
+        ("deep_ocean.png", "wp_ocean.raw"),
+        ("compiler_blocks.png", "wp_blocks.raw"),
+    ):
+        src_p = wp_dir / src_name
+        if src_p.is_file():
+            _png_rgb8_to_xrgb8888(src_p, STAGING / dst_name)
+
     mke2fs = _find_tool("mke2fs")
     if not mke2fs:
         raise RuntimeError("mke2fs not found on PATH or /sbin")
     if DISK_IMG.exists():
         DISK_IMG.unlink()
     with open(DISK_IMG, "wb") as f:
-        f.truncate(8 * 1024 * 1024)
+        f.truncate(16 * 1024 * 1024)
     _run([
         mke2fs, "-q", "-t", "ext2", "-b", "4096", "-I", "128",
         "-O", "^resize_inode,^ext_attr", "-d", str(STAGING), str(DISK_IMG),
