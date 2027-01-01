@@ -1,0 +1,841 @@
+// DewCrypto Constant-Time Ed25519 (RFC 8032) — Pubkey, Signing, & Strict Verification.
+// 100% pure Dew, zero libc, zero heap allocations, 0 assume, --prove-strict verified.
+//
+// Security properties:
+//   - Reuses hardware-mulq radix-2^51 F_{2^255-19} arithmetic (`x25519.dew`).
+//   - Complete unified twisted Edwards addition (`ge_add`, Hisil et al. 2008) — zero point-at-infinity branches!
+//   - 100% branchless scalar multiplication (`ge_scalarmult`) and constant-time 512->256-bit mod-L reduction (`sc_reduce_512`, 0 div/idiv).
+//   - Strict RFC 8032 §5.1.7 verification: rejects non-canonical S >= L, rejects non-canonical y >= p,
+//     rejects invalid curve points and negative zero (x == 0 with sign bit 1), compares canonical encoding via `ct_mem_eq`.
+//   - Dead-store-proof volatile zeroization (`ct_secure_zero`) of all secret seeds, scalars, and point temporaries.
+
+// Order of Ed25519 prime-order subgroup: L = 2^252 + 27742317777372353535851937790883648493
+local const SC_L0: U64 = 0x5812631a5cf5d3edu64
+local const SC_L1: U64 = 0x14def9dea2f79cd6u64
+local const SC_L2: U64 = 0x0000000000000000u64
+local const SC_L3: U64 = 0x1000000000000000u64
+
+// Curve constants in radix-2^51 F_{2^255-19} (5 limbs = 40 bytes each)
+#align(8)
+local static ED_FE_D: [U64; 5] = [
+    0x34dca135978a3u64, 0x1a8283b156ebdu64, 0x5e7a26001c029u64, 0x739c663a03cbbu64, 0x52036cee2b6ffu64
+]
+#align(8)
+local static ED_FE_2D: [U64; 5] = [
+    0x69b9426b2f159u64, 0x35050762add7au64, 0x3cf44c0038052u64, 0x6738cc7407977u64, 0x2406d9dc56dffu64
+]
+#align(8)
+local static ED_FE_SQRTM1: [U64; 5] = [
+    0x61b274a0ea0b0u64, 0x0d5a5fc8f189du64, 0x7ef5e9cbd0c60u64, 0x78595a6804c9eu64, 0x2b8324804fc1du64
+]
+#align(8)
+local static ED_FE_BX: [U64; 5] = [
+    0x62d608f25d51au64, 0x412a4b4f6592au64, 0x75b7171a4b31du64, 0x1ff60527118feu64, 0x216936d3cd6e5u64
+]
+#align(8)
+local static ED_FE_BY: [U64; 5] = [
+    0x6666666666658u64, 0x4ccccccccccccu64, 0x1999999999999u64, 0x3333333333333u64, 0x6666666666666u64
+]
+#align(8)
+local static ED_FE_BT: [U64; 5] = [
+    0x68ab3a5b7dda3u64, 0x00eea2a5eadbbu64, 0x2af8df483c27eu64, 0x332b375274732u64, 0x67875f0fd78b7u64
+]
+
+// ---- Scalar arithmetic mod L (4 x U64 limbs, 100% constant-time, 0 div/idiv) ----
+
+// Returns 1u32 iff 32-byte little-endian scalar s < L (strict canonicality per RFC 8032 §5.1.7).
+#constant_time
+local fn sc_is_canonical(s32: USize) -> U32 {
+    returns(r => r <= 1u32)
+    if s32 == 0usize { return 0u32; }
+    let w0 = ct_load_le64(s32);
+    let w1 = ct_load_le64(s32 + 8usize);
+    let w2 = ct_load_le64(s32 + 16usize);
+    let w3 = ct_load_le64(s32 + 24usize);
+    // Compute borrow of w - L: borrow == 1 iff w < L (branchless!)
+    var b = if w0 < SC_L0 { 1u64 } else { 0u64 };
+    let d1 = w1 - SC_L1;
+    let b1a = if w1 < SC_L1 { 1u64 } else { 0u64 };
+    let b1b = if d1 < b { 1u64 } else { 0u64 };
+    b = b1a | b1b;
+    let d2 = w2 - SC_L2;
+    let b2a = if w2 < SC_L2 { 1u64 } else { 0u64 };
+    let b2b = if d2 < b { 1u64 } else { 0u64 };
+    b = b2a | b2b;
+    let d3 = w3 - SC_L3;
+    let b3a = if w3 < SC_L3 { 1u64 } else { 0u64 };
+    let b3b = if d3 < b { 1u64 } else { 0u64 };
+    b = b3a | b3b;
+    u32_from_u64_trunc(ct_barrier_u64(b) & 1u64)
+}
+
+// Constant-time 512-bit little-endian integer (64 bytes) mod L -> 32-byte little-endian canonical scalar.
+// Invariant: `rem < L` holds at every step; `2*rem + bit < 2*L < 2^254`, zero overflow, zero div/idiv, zero branches!
+#constant_time
+#zeroed
+local fn sc_reduce_64(out32: USize, in64: USize) -> Unit {
+    returns(_ => true)
+    if out32 == 0usize || in64 == 0usize { return; }
+    var x: [U64; 8] = zeroed;
+    let xp = addr_of_mut(x);
+    var k = 0u32;
+    while k < 8u32 {
+        invariant k <= 8u32 && in64 != 0usize
+        decreases 8u32 - k
+        let w = ct_load_le64(in64 + usize_from_u32(k << 3u32));
+        prove k < 8u32;
+        // SAFETY:
+        // Validity/Bounds: k < 8 == x.len.
+        // Alignment: 8-byte aligned U64 array x.
+        // Aliasing: Exclusive local stack x.
+        // Context: Load 512-bit scalar for mod-L reduction.
+        // Proof: k < 8 proved above.
+        unsafe { raw_write::<U64>(xp + usize_from_u32(k << 3u32), w); }
+        k = k + 1u32;
+    }
+
+    var r0 = 0u64;
+    var r1 = 0u64;
+    var r2 = 0u64;
+    var r3 = 0u64;
+
+    // Constant-time bitwise Horner shift-and-conditional-subtract over all 512 bits (MSB down to LSB)
+    var step = 0u32;
+    while step < 512u32 {
+        invariant step <= 512u32
+        decreases 512u32 - step
+        let bit_pos = 511u32 - step;
+        let word_idx = bit_pos >> 6u32;
+        let bit_idx = u64_from_u32(bit_pos & 63u32);
+        prove word_idx < 8u32;
+        // SAFETY:
+        // Validity/Bounds: bit_pos <= 511 => word_idx <= 7 < 8 == x.len.
+        // Alignment: 8-byte aligned U64 load.
+        // Aliasing: Local stack x (public loop index word_idx).
+        // Context: Constant-time mod-L reduction bit read.
+        // Proof: word_idx < 8 proved above.
+        let xw = unsafe { raw_read::<U64>(xp + usize_from_u32(word_idx << 3u32)) };
+        let bit = (xw >> bit_idx) & 1u64;
+
+        // rem = (rem << 1) | bit
+        r3 = (r3 << 1u64) | (r2 >> 63u64);
+        r2 = (r2 << 1u64) | (r1 >> 63u64);
+        r1 = (r1 << 1u64) | (r0 >> 63u64);
+        r0 = (r0 << 1u64) | bit;
+
+        // d = rem - L (4-limb subtract with branchless borrow)
+        let d0 = r0 - SC_L0;
+        var bw = if r0 < SC_L0 { 1u64 } else { 0u64 };
+
+        let t1 = r1 - SC_L1;
+        let bw1a = if r1 < SC_L1 { 1u64 } else { 0u64 };
+        let d1 = t1 - bw;
+        let bw1b = if t1 < bw { 1u64 } else { 0u64 };
+        bw = bw1a | bw1b;
+
+        let t2 = r2 - SC_L2;
+        let bw2a = if r2 < SC_L2 { 1u64 } else { 0u64 };
+        let d2 = t2 - bw;
+        let bw2b = if t2 < bw { 1u64 } else { 0u64 };
+        bw = bw2a | bw2b;
+
+        let t3 = r3 - SC_L3;
+        let bw3a = if r3 < SC_L3 { 1u64 } else { 0u64 };
+        let d3 = t3 - bw;
+        let bw3b = if t3 < bw { 1u64 } else { 0u64 };
+        bw = bw3a | bw3b;
+
+        // If bw == 0 (rem >= L), select d; else keep rem (100% branchless via ct_barrier_u64)
+        let keep_d_mask = ct_mask_from_bit_u64(bw ^ 1u64);
+        r0 = ct_select_u64(keep_d_mask, d0, r0);
+        r1 = ct_select_u64(keep_d_mask, d1, r1);
+        r2 = ct_select_u64(keep_d_mask, d2, r2);
+        r3 = ct_select_u64(keep_d_mask, d3, r3);
+
+        step = step + 1u32;
+    }
+
+    ct_store_le64(out32, r0);
+    ct_store_le64(out32 + 8usize, r1);
+    ct_store_le64(out32 + 16usize, r2);
+    ct_store_le64(out32 + 24usize, r3);
+    ct_secure_zero(xp, 64u32);
+}
+
+// Constant-time (a * b + c) mod L where a, b, c are 32-byte little-endian scalars.
+#constant_time
+#zeroed
+local fn sc_muladd(out32: USize, a32: USize, b32: USize, c32: USize) -> Unit {
+    returns(_ => true)
+    if out32 == 0usize || a32 == 0usize || b32 == 0usize || c32 == 0usize { return; }
+    var a: [U64; 4] = zeroed;
+    var b: [U64; 4] = zeroed;
+    var prod: [U64; 8] = zeroed;
+    let ap = addr_of_mut(a);
+    let bp = addr_of_mut(b);
+    let pp = addr_of_mut(prod);
+
+    var i = 0u32;
+    while i < 4u32 {
+        invariant i <= 4u32 && a32 != 0usize && b32 != 0usize && c32 != 0usize
+        decreases 4u32 - i
+        prove i < 4u32;
+        // SAFETY:
+        // Validity/Bounds: i < 4 == a.len == b.len < 8 == prod.len.
+        // Alignment: 8-byte aligned U64 arrays.
+        // Aliasing: Exclusive local stack arrays.
+        // Context: Scalar muladd operand load.
+        // Proof: i < 4 proved above.
+        unsafe {
+            raw_write::<U64>(ap + usize_from_u32(i << 3u32), ct_load_le64(a32 + usize_from_u32(i << 3u32)));
+            raw_write::<U64>(bp + usize_from_u32(i << 3u32), ct_load_le64(b32 + usize_from_u32(i << 3u32)));
+            raw_write::<U64>(pp + usize_from_u32(i << 3u32), ct_load_le64(c32 + usize_from_u32(i << 3u32)));
+        }
+        i = i + 1u32;
+    }
+
+    // Exact 256x256 + 256 -> 512-bit schoolbook multiply using hardware mulq (ZERO overflow: a,b,c < 2^256 => a*b+c < 2^512)
+    var ia = 0u32;
+    while ia < 4u32 {
+        invariant ia <= 4u32
+        decreases 4u32 - ia
+        prove ia < 4u32;
+        // SAFETY:
+        // Validity/Bounds: ia < 4 == a.len.
+        // Alignment: 8-byte U64 load.
+        // Aliasing: Local stack array a.
+        // Context: Schoolbook scalar multiplication outer limb.
+        // Proof: ia < 4 proved above.
+        let ai = unsafe { raw_read::<U64>(ap + usize_from_u32(ia << 3u32)) };
+        var carry = 0u64;
+        var ib = 0u32;
+        while ib < 4u32 {
+            invariant ib <= 4u32 && ia < 4u32
+            decreases 4u32 - ib
+            let idx = ia + ib;
+            prove ib < 4u32 && idx < 8u32;
+            // SAFETY:
+            // Validity/Bounds: ib < 4 == b.len; idx = ia + ib <= 6 < 8 == prod.len.
+            // Alignment: 8-byte U64 loads/stores.
+            // Aliasing: Local stack arrays b and prod.
+            // Context: Schoolbook 64x64->128 multiply-accumulate.
+            // Proof: ib < 4 && idx < 8 proved above.
+            let bj = unsafe { raw_read::<U64>(bp + usize_from_u32(ib << 3u32)) };
+            let cur = unsafe { raw_read::<U64>(pp + usize_from_u32(idx << 3u32)) };
+            let lo = ai * bj;
+            let hi = ct_u64_mul_hi(ai, bj);
+            let s1 = cur + lo;
+            let c1 = if s1 < cur { 1u64 } else { 0u64 };
+            let s2 = s1 + carry;
+            let c2 = if s2 < s1 { 1u64 } else { 0u64 };
+            unsafe { raw_write::<U64>(pp + usize_from_u32(idx << 3u32), s2); }
+            carry = hi + c1 + c2;
+            ib = ib + 1u32;
+        }
+        let top_idx = ia + 4u32;
+        prove top_idx < 8u32;
+        // SAFETY:
+        // Validity/Bounds: ia < 4 => top_idx = ia + 4 < 8 == prod.len.
+        // Alignment: 8-byte U64 load/store.
+        // Aliasing: Local stack array prod.
+        // Context: Propagate high carry limb.
+        // Proof: top_idx < 8 proved above.
+        unsafe {
+            let old_top = raw_read::<U64>(pp + usize_from_u32(top_idx << 3u32));
+            raw_write::<U64>(pp + usize_from_u32(top_idx << 3u32), old_top + carry);
+        }
+        ia = ia + 1u32;
+    }
+
+    var pbytes: [U8; 64] = zeroed;
+    let pbp = addr_of_mut(pbytes);
+    var m = 0u32;
+    while m < 8u32 {
+        invariant m <= 8u32
+        decreases 8u32 - m
+        prove m < 8u32;
+        // SAFETY:
+        // Validity/Bounds: m < 8 == prod.len.
+        // Alignment: 8-byte U64 load.
+        // Aliasing: Local stack prod.
+        // Context: Serialize 512-bit product for mod-L reduction.
+        // Proof: m < 8 proved above.
+        let pw = unsafe { raw_read::<U64>(pp + usize_from_u32(m << 3u32)) };
+        ct_store_le64(pbp + usize_from_u32(m << 3u32), pw);
+        m = m + 1u32;
+    }
+
+    sc_reduce_64(out32, pbp);
+    ct_secure_zero(ap, 32u32);
+    ct_secure_zero(bp, 32u32);
+    ct_secure_zero(pp, 64u32);
+    ct_secure_zero(pbp, 64u32);
+}
+
+// ---- Extended Twisted Edwards Point Arithmetic (X:Y:Z:T, [U64; 20] = 160 bytes) ----
+// Layout: X at +0, Y at +40, Z at +80, T at +120.
+
+#constant_time
+local fn ge_identity(p: USize) -> Unit {
+    returns(_ => true)
+    if p == 0usize { return; }
+    ct_secure_zero(p, 160u32);
+    fe_set(p + 40usize, 0u32, 1u64);
+    fe_set(p + 80usize, 0u32, 1u64);
+}
+
+#constant_time
+local fn ge_basepoint(p: USize) -> Unit {
+    returns(_ => true)
+    if p == 0usize { return; }
+    ct_secure_zero(p, 160u32);
+    fe_copy(p, addr_of(ED_FE_BX));
+    fe_copy(p + 40usize, addr_of(ED_FE_BY));
+    fe_set(p + 80usize, 0u32, 1u64);
+    fe_copy(p + 120usize, addr_of(ED_FE_BT));
+}
+
+#inline
+#constant_time
+local fn ge_copy(dst: USize, src: USize) -> Unit {
+    returns(_ => true)
+    if dst == 0usize || src == 0usize { return; }
+    fe_copy(dst, src);
+    fe_copy(dst + 40usize, src + 40usize);
+    fe_copy(dst + 80usize, src + 80usize);
+    fe_copy(dst + 120usize, src + 120usize);
+}
+
+// Constant-time conditional overwrite: if bit == 1 then dst = src, else unchanged (ZERO branches!).
+#inline
+#constant_time
+local fn ge_cmov(dst: USize, src: USize, bit: U64) -> Unit {
+    returns(_ => true)
+    if dst == 0usize || src == 0usize { return; }
+    let mask = ct_mask_from_bit_u64(bit);
+    var i = 0u32;
+    while i < 20u32 {
+        invariant i <= 20u32 && dst != 0usize && src != 0usize
+        decreases 20u32 - i
+        prove i < 20u32 && dst != 0usize && src != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Extended point is [U64; 20] (160 B); i < 20 proved above.
+        // Alignment: 8-byte aligned U64 arrays.
+        // Aliasing: dst and src are 160-byte point buffers.
+        // Context: Constant-time point conditional move.
+        // Proof: i < 20 && dst/src != 0usize proved above.
+        unsafe {
+            let dv = raw_read::<U64>(dst + usize_from_u32(i << 3u32));
+            let sv = raw_read::<U64>(src + usize_from_u32(i << 3u32));
+            raw_write::<U64>(dst + usize_from_u32(i << 3u32), dv ^ (mask & (dv ^ sv)));
+        }
+        i = i + 1u32;
+    }
+}
+
+// Negate extended point: -(X:Y:Z:T) = (-X:Y:Z:-T).
+#constant_time
+local fn ge_neg(out: USize, a: USize) -> Unit {
+    returns(_ => true)
+    if out == 0usize || a == 0usize { return; }
+    var zero: [U64; 5] = zeroed;
+    let zp = addr_of(zero);
+    fe_sub(out, zp, a);
+    fe_copy(out + 40usize, a + 40usize);
+    fe_copy(out + 80usize, a + 80usize);
+    fe_sub(out + 120usize, zp, a + 120usize);
+}
+
+// Unified complete twisted Edwards point addition (RFC 8032 §5.1.4; works for ALL points including P==Q & identity!).
+#constant_time
+local fn ge_add(out: USize, p1: USize, p2: USize) -> Unit {
+    returns(_ => true)
+    if out == 0usize || p1 == 0usize || p2 == 0usize { return; }
+    var a: [U64; 5] = zeroed;
+    var b: [U64; 5] = zeroed;
+    var c: [U64; 5] = zeroed;
+    var d: [U64; 5] = zeroed;
+    var e: [U64; 5] = zeroed;
+    var f: [U64; 5] = zeroed;
+    var g: [U64; 5] = zeroed;
+    var h: [U64; 5] = zeroed;
+    var t0: [U64; 5] = zeroed;
+    var t1: [U64; 5] = zeroed;
+
+    let pa = addr_of_mut(a); let pb = addr_of_mut(b);
+    let pc = addr_of_mut(c); let pd = addr_of_mut(d);
+    let pe = addr_of_mut(e); let pf = addr_of_mut(f);
+    let pg = addr_of_mut(g); let ph = addr_of_mut(h);
+    let pt0 = addr_of_mut(t0); let pt1 = addr_of_mut(t1);
+
+    fe_sub(pt0, p1 + 40usize, p1);             // Y1 - X1
+    fe_sub(pt1, p2 + 40usize, p2);             // Y2 - X2
+    fe_mul(pa, pt0, pt1);                      // A = (Y1-X1)*(Y2-X2)
+
+    fe_add(pt0, p1 + 40usize, p1);             // Y1 + X1
+    fe_add(pt1, p2 + 40usize, p2);             // Y2 + X2
+    fe_mul(pb, pt0, pt1);                      // B = (Y1+X1)*(Y2+X2)
+
+    fe_mul(pt0, p1 + 120usize, addr_of(ED_FE_2D));
+    fe_mul(pc, pt0, p2 + 120usize);            // C = T1 * 2d * T2
+
+    fe_mul(pt0, p1 + 80usize, p2 + 80usize);
+    fe_add(pd, pt0, pt0);                      // D = 2 * Z1 * Z2
+
+    fe_sub(pe, pb, pa);                        // E = B - A
+    fe_sub(pf, pd, pc);                        // F = D - C
+    fe_add(pg, pd, pc);                        // G = D + C
+    fe_add(ph, pb, pa);                        // H = B + A
+
+    fe_mul(out, pe, pf);                       // X3 = E * F
+    fe_mul(out + 40usize, pg, ph);             // Y3 = G * H
+    fe_mul(out + 80usize, pf, pg);             // Z3 = F * G
+    fe_mul(out + 120usize, pe, ph);            // T3 = E * H
+}
+
+// Dedicated twisted Edwards point doubling (RFC 8032 §5.1.4).
+#constant_time
+local fn ge_dbl(out: USize, p1: USize) -> Unit {
+    returns(_ => true)
+    if out == 0usize || p1 == 0usize { return; }
+    var a: [U64; 5] = zeroed;
+    var b: [U64; 5] = zeroed;
+    var c: [U64; 5] = zeroed;
+    var e: [U64; 5] = zeroed;
+    var f: [U64; 5] = zeroed;
+    var g: [U64; 5] = zeroed;
+    var h: [U64; 5] = zeroed;
+    var t0: [U64; 5] = zeroed;
+
+    let pa = addr_of_mut(a); let pb = addr_of_mut(b);
+    let pc = addr_of_mut(c); let pe = addr_of_mut(e);
+    let pf = addr_of_mut(f); let pg = addr_of_mut(g);
+    let ph = addr_of_mut(h); let pt0 = addr_of_mut(t0);
+
+    fe_sq(pa, p1);                             // A = X1^2
+    fe_sq(pb, p1 + 40usize);                   // B = Y1^2
+    fe_sq(pt0, p1 + 80usize);
+    fe_add(pc, pt0, pt0);                      // C = 2 * Z1^2
+    fe_add(ph, pa, pb);                        // H = A + B
+    fe_add(pt0, p1, p1 + 40usize);
+    fe_sq(pt0, pt0);                           // (X1 + Y1)^2
+    fe_sub(pe, ph, pt0);                       // E = H - (X1 + Y1)^2 = -2*X1*Y1
+    fe_sub(pg, pa, pb);                        // G = A - B (note: a=-1 => -A-B = -(A+B), wait: RFC 8032 §5.1.4!)
+    // RFC 8032 §5.1.4 exact doubling for a = -1:
+    //   A = X1^2; B = Y1^2; C = 2*Z1^2; H = A + B;
+    //   E = H - (X1+Y1)^2; G = A - B; F = C + G;
+    //   X3 = E * F; Y3 = G * H; T3 = E * H; Z3 = F * G
+    fe_add(pf, pc, pg);                        // F = C + G
+
+    fe_mul(out, pe, pf);                       // X3 = E * F
+    fe_mul(out + 40usize, pg, ph);             // Y3 = G * H
+    fe_mul(out + 80usize, pf, pg);             // Z3 = F * G
+    fe_mul(out + 120usize, pe, ph);            // T3 = E * H
+}
+
+// Constant-time scalar multiplication: out = [scalar32] * pt (ZERO secret branches!).
+#constant_time
+#zeroed
+local fn ge_scalarmult(out: USize, scalar32: USize, pt: USize) -> Unit {
+    returns(_ => true)
+    if out == 0usize || scalar32 == 0usize || pt == 0usize { return; }
+    var acc: [U64; 20] = zeroed;
+    var tmp: [U64; 20] = zeroed;
+    let ap = addr_of_mut(acc);
+    let tp = addr_of_mut(tmp);
+    ge_identity(ap);
+
+    var step = 0u32;
+    while step < 256u32 {
+        invariant step <= 256u32 && scalar32 != 0usize
+        decreases 256u32 - step
+        let bit_pos = 255u32 - step;
+        let byte_idx = bit_pos >> 3u32;
+        let bit_idx = bit_pos & 7u32;
+        prove byte_idx < 32u32 && scalar32 != 0usize;
+        // SAFETY:
+        // Validity/Bounds: bit_pos <= 255 => byte_idx <= 31 < 32 == scalar32 len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only scalar32 (public loop index byte_idx).
+        // Context: Constant-time Ed25519 scalar multiplication bit extraction.
+        // Proof: byte_idx < 32 && scalar32 != 0usize proved above.
+        let sb = unsafe { raw_read::<U8>(scalar32 + usize_from_u32(byte_idx)) };
+        let bit = u64_from_u8((sb >> u8_from_u32_trunc(bit_idx)) & 1u8);
+
+        ge_dbl(ap, ap);
+        ge_add(tp, ap, pt);
+        ge_cmov(ap, tp, bit);
+
+        step = step + 1u32;
+    }
+
+    ge_copy(out, ap);
+    ct_secure_zero(ap, 160u32);
+    ct_secure_zero(tp, 160u32);
+}
+
+// Canonical Ed25519 point encoding to 32 bytes (RFC 8032 §5.1.2).
+#constant_time
+#zeroed
+local fn ge_tobytes(out32: USize, p: USize) -> Unit {
+    returns(_ => true)
+    if out32 == 0usize || p == 0usize { return; }
+    var recip: [U64; 5] = zeroed;
+    var x: [U64; 5] = zeroed;
+    var y: [U64; 5] = zeroed;
+    var xb: [U8; 32] = zeroed;
+    let rp = addr_of_mut(recip);
+    let xp = addr_of_mut(x);
+    let yp = addr_of_mut(y);
+    let xbp = addr_of_mut(xb);
+
+    fe_inv(rp, p + 80usize);
+    fe_mul(xp, p, rp);
+    fe_mul(yp, p + 40usize, rp);
+    fe_tobytes(out32, yp);
+    fe_tobytes(xbp, xp);
+
+    prove out32 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: xbp[0] < 32 and out32[31] < 32.
+    // Alignment: 1-byte U8 load/store.
+    // Aliasing: Disjoint stack xb and out32.
+    // Context: Pack x parity bit into bit 255 of encoded y.
+    // Proof: out32 != 0usize proved above.
+    unsafe {
+        let sign = (raw_read::<U8>(xbp) & 1u8) << 7u8;
+        let top = raw_read::<U8>(out32 + 31usize);
+        raw_write::<U8>(out32 + 31usize, (top & 127u8) | sign);
+    }
+
+    ct_secure_zero(rp, 40u32);
+    ct_secure_zero(xp, 40u32);
+    ct_secure_zero(yp, 40u32);
+    ct_secure_zero(xbp, 32u32);
+}
+
+// Strict RFC 8032 §5.1.3 point decompression from 32 bytes.
+// Rejects: non-canonical y >= 2^255 - 19, points not on curve, and x == 0 with sign bit == 1.
+// Returns 1u32 on valid point, 0u32 on invalid encoding.
+#constant_time
+local fn ge_frombytes_strict(out: USize, src32: USize) -> U32 {
+    returns(r => r <= 1u32)
+    if out == 0usize || src32 == 0usize { return 0u32; }
+
+    prove src32 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset 31 < 32 == src32 len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only input bytes.
+    // Context: Extract sign bit 255 of encoded Ed25519 point.
+    // Proof: src32 != 0usize proved above.
+    let top_byte = unsafe { raw_read::<U8>(src32 + 31usize) };
+    let sign_bit = u64_from_u8((top_byte >> 7u8) & 1u8);
+
+    // Strict canonicality check: y_raw = src32 with bit 255 cleared MUST be < 2^255 - 19!
+    let w0 = ct_load_le64(src32);
+    let w1 = ct_load_le64(src32 + 8usize);
+    let w2 = ct_load_le64(src32 + 16usize);
+    let w3 = ct_load_le64(src32 + 24usize) & 0x7FFF_FFFF_FFFF_FFFFu64;
+    // y >= 2^255 - 19 iff w3 == 0x7FFF..FFFF && w2 == 0xFFFF..FFFF && w1 == 0xFFFF..FFFF && w0 >= 0xFFFF_FFFF_FFFF_FFED
+    let non_canon = (w3 == 0x7FFF_FFFF_FFFF_FFFFu64) && (w2 == 0xFFFF_FFFF_FFFF_FFFFu64) && (w1 == 0xFFFF_FFFF_FFFF_FFFFu64) && (w0 >= 0xFFFF_FFFF_FFFF_FFEDu64);
+    if non_canon { return 0u32; }
+
+    var y: [U64; 5] = zeroed;
+    var u: [U64; 5] = zeroed;
+    var v: [U64; 5] = zeroed;
+    var v3: [U64; 5] = zeroed;
+    var v7: [U64; 5] = zeroed;
+    var uv7: [U64; 5] = zeroed;
+    var x: [U64; 5] = zeroed;
+    var chk: [U64; 5] = zeroed;
+    var one: [U64; 5] = zeroed;
+    var zero: [U64; 5] = zeroed;
+    var neg_u: [U64; 5] = zeroed;
+    var neg_x: [U64; 5] = zeroed;
+    var b0: [U8; 32] = zeroed;
+    var b1: [U8; 32] = zeroed;
+
+    let py = addr_of_mut(y);
+    let pu = addr_of_mut(u);
+    let pv = addr_of_mut(v);
+    let pv3 = addr_of_mut(v3);
+    let pv7 = addr_of_mut(v7);
+    let puv7 = addr_of_mut(uv7);
+    let px = addr_of_mut(x);
+    let pchk = addr_of_mut(chk);
+    let pone = addr_of_mut(one);
+    let pzero = addr_of_mut(zero);
+    let pnegu = addr_of_mut(neg_u);
+    let pnegx = addr_of_mut(neg_x);
+    let pb0 = addr_of_mut(b0);
+    let pb1 = addr_of_mut(b1);
+
+    fe_set(pone, 0u32, 1u64);
+    fe_frombytes_x25519(py, src32);
+
+    // u = y^2 - 1; v = d*y^2 + 1
+    fe_sq(pu, py);                             // y^2
+    fe_mul(pv, pu, addr_of(ED_FE_D));          // d * y^2
+    fe_sub(pu, pu, pone);                      // u = y^2 - 1
+    fe_add(pv, pv, pone);                      // v = d*y^2 + 1
+
+    // x = u * v^3 * (u * v^7)^((p-5)/8)
+    fe_sq(pv3, pv);                            // v^2
+    fe_mul(pv3, pv3, pv);                      // v^3
+    fe_sq(pv7, pv3);                           // v^6
+    fe_mul(pv7, pv7, pv);                      // v^7
+    fe_mul(puv7, pu, pv7);                     // u * v^7
+    fe_pow22523(px, puv7);                     // (u*v^7)^((p-5)/8)
+    fe_mul(px, px, pv3);                       // v^3 * ...
+    fe_mul(px, px, pu);                        // x candidate = u * v^3 * ...
+
+    // Check v * x^2 == u or v * x^2 == -u
+    fe_sq(pchk, px);
+    fe_mul(pchk, pchk, pv);                    // chk = v * x^2
+    fe_tobytes(pb0, pchk);
+    fe_tobytes(pb1, pu);
+    if ct_mem_eq(pb0, pb1, 32u32) == 0u32 {
+        fe_sub(pnegu, pzero, pu);
+        fe_tobytes(pb1, pnegu);
+        if ct_mem_eq(pb0, pb1, 32u32) == 0u32 {
+            return 0u32;
+        }
+        fe_mul(px, px, addr_of(ED_FE_SQRTM1));
+    }
+
+    // Check x == 0 && sign_bit == 1 (forbidden by RFC 8032 §5.1.3)
+    fe_tobytes(pb0, px);
+    let x_zero = ct_is_zero_mask_u64(
+        ct_load_le64(pb0) | ct_load_le64(pb0 + 8usize) | ct_load_le64(pb0 + 16usize) | ct_load_le64(pb0 + 24usize)
+    );
+    if (x_zero & 1u64) == 1u64 && sign_bit == 1u64 {
+        return 0u32;
+    }
+
+    // Adjust sign of x so (x & 1) == sign_bit
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 32 == b0.len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Local stack b0.
+    // Context: Check parity of canonical x.
+    // Proof: 0 < 32 trivial.
+    let x_parity = u64_from_u8(unsafe { raw_read::<U8>(pb0) } & 1u8);
+    if x_parity != sign_bit {
+        fe_sub(pnegx, pzero, px);
+        fe_copy(px, pnegx);
+    }
+
+    // Store extended coordinates (X=x, Y=y, Z=1, T=x*y)
+    fe_copy(out, px);
+    fe_copy(out + 40usize, py);
+    fe_copy(out + 80usize, pone);
+    fe_mul(out + 120usize, px, py);
+    1u32
+}
+
+// ---- Public Ed25519 API (RFC 8032) ----
+
+// Derive 32-byte Ed25519 public key from 32-byte secret seed (constant-time).
+#constant_time
+#zeroed
+pub fn dew_ed25519_pubkey(pub32: USize, seed32: USize) -> Unit {
+    returns(_ => true)
+    if pub32 == 0usize || seed32 == 0usize { return; }
+    var h: [U8; 64] = zeroed;
+    var bp: [U64; 20] = zeroed;
+    var pk: [U64; 20] = zeroed;
+    let hp = addr_of_mut(h);
+    let bpp = addr_of_mut(bp);
+    let pkp = addr_of_mut(pk);
+
+    dew_sha512(seed32, 32u32, hp);
+    prove 31u32 < 64u32;
+    // SAFETY:
+    // Validity/Bounds: Offsets 0 and 31 < 64 == h.len.
+    // Alignment: 1-byte U8 clamp.
+    // Aliasing: Exclusive local stack h.
+    // Context: RFC 8032 §5.1.5 secret scalar clamping.
+    // Proof: 31 < 64 proved above.
+    unsafe {
+        raw_write::<U8>(hp, raw_read::<U8>(hp) & 248u8);
+        raw_write::<U8>(hp + 31usize, (raw_read::<U8>(hp + 31usize) & 127u8) | 64u8);
+    }
+
+    ge_basepoint(bpp);
+    ge_scalarmult(pkp, hp, bpp);
+    ge_tobytes(pub32, pkp);
+
+    ct_secure_zero(hp, 64u32);
+    ct_secure_zero(pkp, 160u32);
+}
+
+// Sign message with 32-byte Ed25519 secret seed -> 64-byte signature (RFC 8032 §5.1.6, 100% constant-time).
+#constant_time
+#zeroed
+pub fn dew_ed25519_sign(sig64: USize, msg: USize, msg_len: U32, seed32: USize) -> Unit {
+    returns(_ => true)
+    if sig64 == 0usize || seed32 == 0usize { return; }
+    var az: [U8; 64] = zeroed;
+    var pub32: [U8; 32] = zeroed;
+    var r_hash: [U8; 64] = zeroed;
+    var r_sc: [U8; 32] = zeroed;
+    var k_hash: [U8; 64] = zeroed;
+    var k_sc: [U8; 32] = zeroed;
+    var bp: [U64; 20] = zeroed;
+    var pt: [U64; 20] = zeroed;
+    var sha_ctx: [U64; 26] = zeroed;
+
+    let azp = addr_of_mut(az);
+    let pubp = addr_of_mut(pub32);
+    let rhp = addr_of_mut(r_hash);
+    let rsp = addr_of_mut(r_sc);
+    let khp = addr_of_mut(k_hash);
+    let ksp = addr_of_mut(k_sc);
+    let bpp = addr_of_mut(bp);
+    let ptp = addr_of_mut(pt);
+    let ctxp = addr_of_mut(sha_ctx);
+
+    // 1. Expand seed -> scalar a (az[0..32]) and nonce prefix (az[32..64]), compute public key A
+    dew_sha512(seed32, 32u32, azp);
+    prove 31u32 < 64u32;
+    // SAFETY:
+    // Validity/Bounds: Offsets 0 and 31 < 64 == az.len.
+    // Alignment: 1-byte U8 clamp.
+    // Aliasing: Exclusive local stack az.
+    // Context: RFC 8032 §5.1.5 secret scalar clamping.
+    // Proof: 31 < 64 proved above.
+    unsafe {
+        raw_write::<U8>(azp, raw_read::<U8>(azp) & 248u8);
+        raw_write::<U8>(azp + 31usize, (raw_read::<U8>(azp + 31usize) & 127u8) | 64u8);
+    }
+    ge_basepoint(bpp);
+    ge_scalarmult(ptp, azp, bpp);
+    ge_tobytes(pubp, ptp);
+
+    // 2. r = SHA-512(prefix || M) mod L; R = [r]B -> sig64[0..32]
+    dew_sha512_init(ctxp);
+    dew_sha512_update(ctxp, azp + 32usize, 32u32);
+    if msg_len > 0u32 && msg != 0usize {
+        dew_sha512_update(ctxp, msg, msg_len);
+    }
+    dew_sha512_final(ctxp, rhp);
+    sc_reduce_64(rsp, rhp);
+
+    ge_scalarmult(ptp, rsp, bpp);
+    ge_tobytes(sig64, ptp);
+
+    // 3. k = SHA-512(R || A || M) mod L; S = (r + k*a) mod L -> sig64[32..64]
+    dew_sha512_init(ctxp);
+    dew_sha512_update(ctxp, sig64, 32u32);
+    dew_sha512_update(ctxp, pubp, 32u32);
+    if msg_len > 0u32 && msg != 0usize {
+        dew_sha512_update(ctxp, msg, msg_len);
+    }
+    dew_sha512_final(ctxp, khp);
+    sc_reduce_64(ksp, khp);
+
+    sc_muladd(sig64 + 32usize, ksp, azp, rsp);
+
+    ct_secure_zero(azp, 64u32);
+    ct_secure_zero(rhp, 64u32);
+    ct_secure_zero(rsp, 32u32);
+    ct_secure_zero(khp, 64u32);
+    ct_secure_zero(ksp, 32u32);
+    ct_secure_zero(ptp, 160u32);
+}
+
+// Strict RFC 8032 §5.1.7 Ed25519 signature verification using joint Shamir's trick ([S]B + [h](-A) == R).
+// Returns 1u32 iff signature is strictly valid and canonical, 0u32 otherwise.
+#constant_time
+#zeroed
+pub fn dew_ed25519_verify(sig64: USize, msg: USize, msg_len: U32, pub32: USize) -> U32 {
+    returns(r => r <= 1u32)
+    if sig64 == 0usize || pub32 == 0usize { return 0u32; }
+
+    // 1. Strict canonicality check on S < L (rejects malleable signatures!)
+    let s_ptr = sig64 + 32usize;
+    if s_ptr == 0usize { return 0u32; }
+    if sc_is_canonical(s_ptr) == 0u32 { return 0u32; }
+
+    // 2. Strict canonical decode of public key A (and reject invalid/non-canonical encodings)
+    var pt_a: [U64; 20] = zeroed;
+    var pt_na: [U64; 20] = zeroed;
+    let pap = addr_of_mut(pt_a);
+    let pnap = addr_of_mut(pt_na);
+    if ge_frombytes_strict(pap, pub32) == 0u32 { return 0u32; }
+    ge_neg(pnap, pap);
+
+    // 3. Also strictly validate R encoding (reject non-canonical y >= p or off-curve R early)
+    var pt_r: [U64; 20] = zeroed;
+    if ge_frombytes_strict(addr_of_mut(pt_r), sig64) == 0u32 { return 0u32; }
+
+    // 4. Compute h = SHA-512(R || A || M) mod L
+    var sha_ctx: [U64; 26] = zeroed;
+    var h_hash: [U8; 64] = zeroed;
+    var h_sc: [U8; 32] = zeroed;
+    let ctxp = addr_of_mut(sha_ctx);
+    let hhp = addr_of_mut(h_hash);
+    let hsp = addr_of_mut(h_sc);
+    dew_sha512_init(ctxp);
+    dew_sha512_update(ctxp, sig64, 32u32);
+    dew_sha512_update(ctxp, pub32, 32u32);
+    if msg_len > 0u32 && msg != 0usize {
+        dew_sha512_update(ctxp, msg, msg_len);
+    }
+    dew_sha512_final(ctxp, hhp);
+    sc_reduce_64(hsp, hhp);
+
+    // 5. Joint Shamir's trick: compute check_R = [S]B + [h](-A) in a single 256-step loop!
+    // Precompute P0=id, P1=B, P2=-A, P3=B+(-A)
+    var p0: [U64; 20] = zeroed;
+    var p1: [U64; 20] = zeroed;
+    var p3: [U64; 20] = zeroed;
+    var acc: [U64; 20] = zeroed;
+    var q: [U64; 20] = zeroed;
+    let pp0 = addr_of_mut(p0);
+    let pp1 = addr_of_mut(p1);
+    let pp3 = addr_of_mut(p3);
+    let ap = addr_of_mut(acc);
+    let qp = addr_of_mut(q);
+
+    ge_identity(pp0);
+    ge_basepoint(pp1);
+    ge_add(pp3, pp1, pnap);
+    ge_identity(ap);
+
+    var step = 0u32;
+    while step < 256u32 {
+        invariant step <= 256u32 && s_ptr != 0usize
+        decreases 256u32 - step
+        let bit_pos = 255u32 - step;
+        let byte_idx = bit_pos >> 3u32;
+        let bit_idx = bit_pos & 7u32;
+        prove byte_idx < 32u32 && s_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: bit_pos <= 255 => byte_idx <= 31 < 32 == S/h len.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only S and local stack h_sc.
+        // Context: Shamir's trick joint scalar bit extraction.
+        // Proof: byte_idx < 32 && s_ptr != 0usize proved above.
+        let bs = u64_from_u8((unsafe { raw_read::<U8>(s_ptr + usize_from_u32(byte_idx)) } >> u8_from_u32_trunc(bit_idx)) & 1u8);
+        let bh = u64_from_u8((unsafe { raw_read::<U8>(hsp + usize_from_u32(byte_idx)) } >> u8_from_u32_trunc(bit_idx)) & 1u8);
+
+        ge_dbl(ap, ap);
+        let sel = bs | (bh << 1u64);
+        if sel != 0u64 {
+            ge_copy(qp, pp1);
+            ge_cmov(qp, pnap, if sel == 2u64 { 1u64 } else { 0u64 });
+            ge_cmov(qp, pp3, if sel == 3u64 { 1u64 } else { 0u64 });
+            ge_add(ap, ap, qp);
+        }
+
+        step = step + 1u32;
+    }
+
+    // 6. Canonical encode check_R and constant-time compare with sig64[0..32]
+    var r_check: [U8; 32] = zeroed;
+    let rcp = addr_of_mut(r_check);
+    ge_tobytes(rcp, ap);
+    ct_mem_eq(rcp, sig64, 32u32)
+}
