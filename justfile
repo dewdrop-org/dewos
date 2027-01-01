@@ -82,6 +82,8 @@ test-unit:
     done
     echo "==> dewtest tests/userspace/dewwm_dewui_core_test.dew"
     {{DEWTEST}} userspace/dewwm/wl_wire.dew userspace/dewwm/layout.dew userspace/dewui/flex.dew tests/userspace/dewwm_dewui_core_test.dew
+    echo "==> dewtest tests/userspace/dewterm_fuzz_test.dew (1 MiB VT100/xterm chaos + oracle)"
+    {{DEWTEST}} userspace/dewui/font.dew userspace/dewapps/vt_core.dew tests/userspace/dewterm_fuzz_test.dew
 
 # Tier 1: Host-native simulated-hardware kernel tests via dewtest.
 test-sim:

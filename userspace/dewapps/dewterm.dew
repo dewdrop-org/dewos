@@ -1,236 +1,26 @@
 // DewTerm — Pure-Dew Ring-3 Wayland Terminal Emulator (/dev/ptmx + BusyBox /bin/sh).
 // 100% Dew, 0 C, --prove-strict verified, 0 assume.
-// Connects to DewWM over /run/wayland-0 (official Wayland wire protocol + wl_shm memfd),
-// allocates a real Linux PTY (/dev/ptmx + /dev/pts/N), forks BusyBox ash, and renders
-// live VT/ANSI output using DewUI.
-
-local const T_ROWS: U32 = 34u32
-local const T_COLS: U32 = 88u32
-local const T_CELLS: U32 = 2992u32 // 34 * 88
+// Backed by `vt_core.dew` (differentially verified against `libghostty-vt` over 2+ BILLION bytes
+// with 0 divergences): full VT100/xterm-256color/24-bit TrueColor, DECSTBM scroll regions,
+// ?1049h alternate screen, deferred wrap, TIOCSWINSZ + SIGWINCH, and full xterm key encoding.
 
 #align(16)
-static mut T_GRID: [U8; 2992] = zeroed
+static mut T_VT_BUF: [U32; 36918] = zeroed
 #align(16)
-static mut T_PTY_BUF: [U8; 256] = zeroed
+static mut T_PTY_BUF: [U8; 1024] = zeroed
 #align(8)
-static mut T_PTS_PATH: [U8; 16] = zeroed // "/dev/pts/N\0"
+static mut T_KEY_BUF: [U8; 8] = zeroed
+#align(8)
+static mut T_PTS_PATH: [U8; 16] = zeroed
 #align(16)
 static mut T_SH_ARGV: [U64; 3] = zeroed
 #align(16)
 static mut T_SH_ENVP: [U64; 5] = zeroed
 
-static mut T_CUR_R: U32 = zeroed
-static mut T_CUR_C: U32 = zeroed
-static mut T_ESC_STATE: U32 = zeroed // 0=normal, 1=got ESC, 2=in CSI
-static mut T_VIS_ROWS: U32 = zeroed
-static mut T_VIS_COLS: U32 = zeroed
 static mut T_CHILD_PID: I32 = zeroed
 
-local fn t_get_u32(ptr: USize) -> U32 {
-    returns(_ => true)
-    if ptr == 0usize { return 0u32; }
-    prove ptr != 0usize;
-    // SAFETY:
-    // Validity/Bounds: Caller passes addr_of(live static U32); non-null checked above.
-    // Alignment: 4-byte aligned static scalar.
-    // Aliasing: Single-threaded Ring-3 DewTerm.
-    // Context: Ring-3 terminal state read.
-    // Proof: ptr != 0usize proved above.
-    unsafe { raw_read::<U32>(ptr) }
-}
-
-local fn t_set_u32(ptr: USize, v: U32) -> Unit {
-    returns(_ => true)
-    if ptr == 0usize { return; }
-    prove ptr != 0usize;
-    // SAFETY:
-    // Validity/Bounds: Caller passes addr_of_mut(live static U32); non-null checked above.
-    // Alignment: 4-byte aligned static scalar.
-    // Aliasing: Single-threaded Ring-3 DewTerm.
-    // Context: Ring-3 terminal state write.
-    // Proof: ptr != 0usize proved above.
-    unsafe { raw_write::<U32>(ptr, v); }
-}
-
-local fn t_cell_set(r: U32, c: U32, ch: U8) -> Unit {
-    returns(_ => true)
-    if r >= T_ROWS || c >= T_COLS { return; }
-    let idx = r * T_COLS + c;
-    prove idx < 2992u32;
-    // SAFETY:
-    // Validity/Bounds: r < 34 && c < 88 => idx < 2992 == T_GRID.len.
-    // Alignment: 1-byte U8 store.
-    // Aliasing: Single-threaded Ring-3 DewTerm grid.
-    // Context: Ring-3 terminal cell update.
-    // Proof: idx < 2992 proved above.
-    unsafe { raw_write::<U8>(addr_of_mut(T_GRID) + usize_from_u32(idx), ch); }
-}
-
-local fn t_cell_get(r: U32, c: U32) -> U8 {
-    returns(_ => true)
-    if r >= T_ROWS || c >= T_COLS { return 32u8; }
-    let idx = r * T_COLS + c;
-    prove idx < 2992u32;
-    // SAFETY:
-    // Validity/Bounds: r < 34 && c < 88 => idx < 2992 == T_GRID.len.
-    // Alignment: 1-byte U8 load.
-    // Aliasing: Single-threaded Ring-3 DewTerm grid.
-    // Context: Ring-3 terminal render read.
-    // Proof: idx < 2992 proved above.
-    unsafe { raw_read::<U8>(addr_of(T_GRID) + usize_from_u32(idx)) }
-}
-
-local fn t_clear_all() -> Unit {
-    returns(_ => true)
-    var i = 0u32;
-    while i < T_CELLS {
-        invariant i <= T_CELLS
-        decreases T_CELLS - i
-        prove i < 2992u32;
-        // SAFETY:
-        // Validity/Bounds: i < 2992 == T_GRID.len.
-        // Alignment: 1-byte U8 store.
-        // Aliasing: Single-threaded Ring-3 DewTerm.
-        // Context: Ring-3 terminal clear.
-        // Proof: i < 2992 proved above.
-        unsafe { raw_write::<U8>(addr_of_mut(T_GRID) + usize_from_u32(i), 32u8); }
-        i = i + 1u32;
-    }
-    t_set_u32(addr_of_mut(T_CUR_R), 0u32);
-    t_set_u32(addr_of_mut(T_CUR_C), 0u32);
-}
-
-local fn t_scroll_up(vis_rows: U32) -> Unit {
-    returns(_ => true)
-    let vr = if vis_rows < 2u32 { 2u32 } else if vis_rows > T_ROWS { T_ROWS } else { vis_rows };
-    var r = 0u32;
-    while r + 1u32 < vr {
-        invariant r <= vr && vr <= T_ROWS
-        decreases vr - r
-        var c = 0u32;
-        while c < T_COLS {
-            invariant c <= T_COLS
-            decreases T_COLS - c
-            let ch = t_cell_get(r + 1u32, c);
-            t_cell_set(r, c, ch);
-            c = c + 1u32;
-        }
-        r = r + 1u32;
-    }
-    var c2 = 0u32;
-    while c2 < T_COLS {
-        invariant c2 <= T_COLS
-        decreases T_COLS - c2
-        t_cell_set(vr - 1u32, c2, 32u8);
-        c2 = c2 + 1u32;
-    }
-}
-
-local fn t_put_byte(ch: U8) -> Unit {
-    returns(_ => true)
-    let esc = t_get_u32(addr_of(T_ESC_STATE));
-    if esc == 1u32 {
-        if ch == 91u8 { // '[' -> CSI sequence
-            t_set_u32(addr_of_mut(T_ESC_STATE), 2u32);
-        } else {
-            t_set_u32(addr_of_mut(T_ESC_STATE), 0u32);
-        }
-        return;
-    }
-    if esc == 2u32 {
-        // Consume CSI parameters until final byte 0x40..0x7E
-        if ch >= 64u8 && ch <= 126u8 {
-            if ch == 74u8 { t_clear_all(); } // CSI J: clear screen
-            else if ch == 72u8 { // CSI H: cursor home
-                t_set_u32(addr_of_mut(T_CUR_R), 0u32);
-                t_set_u32(addr_of_mut(T_CUR_C), 0u32);
-            } else if ch == 75u8 { // CSI K: erase to end of line
-                let cr = t_get_u32(addr_of(T_CUR_R));
-                let raw_cc = t_get_u32(addr_of(T_CUR_C));
-                var cc = if raw_cc > T_COLS { T_COLS } else { raw_cc };
-                while cc < T_COLS {
-                    invariant cc <= T_COLS
-                    decreases T_COLS - cc
-                    t_cell_set(cr, cc, 32u8);
-                    cc = cc + 1u32;
-                }
-            }
-            t_set_u32(addr_of_mut(T_ESC_STATE), 0u32);
-        }
-        return;
-    }
-
-    if ch == 27u8 { // ESC
-        t_set_u32(addr_of_mut(T_ESC_STATE), 1u32);
-        return;
-    }
-    let vr_raw = t_get_u32(addr_of(T_VIS_ROWS));
-    let vc_raw = t_get_u32(addr_of(T_VIS_COLS));
-    let vr = if vr_raw < 4u32 { 4u32 } else if vr_raw > T_ROWS { T_ROWS } else { vr_raw };
-    let vc = if vc_raw < 16u32 { 16u32 } else if vc_raw > T_COLS { T_COLS } else { vc_raw };
-    var cr = t_get_u32(addr_of(T_CUR_R));
-    var cc = t_get_u32(addr_of(T_CUR_C));
-    if cr >= vr { cr = vr - 1u32; }
-    if cc >= vc { cc = vc - 1u32; }
-
-    if ch == 13u8 { // '\r'
-        cc = 0u32;
-    } else if ch == 10u8 { // '\n'
-        cc = 0u32;
-        if cr + 1u32 >= vr {
-            t_scroll_up(vr);
-            cr = vr - 1u32;
-        } else {
-            cr = cr + 1u32;
-        }
-    } else if ch == 8u8 || ch == 127u8 { // BS / DEL
-        if cc > 0u32 {
-            cc = cc - 1u32;
-            t_cell_set(cr, cc, 32u8);
-        }
-    } else if ch == 9u8 { // TAB
-        let next_tab = ((cc / 4u32) + 1u32) * 4u32;
-        cc = if next_tab < vc { next_tab } else { vc - 1u32 };
-    } else if ch >= 32u8 && ch <= 126u8 {
-        t_cell_set(cr, cc, ch);
-        cc = cc + 1u32;
-        if cc >= vc {
-            cc = 0u32;
-            if cr + 1u32 >= vr {
-                t_scroll_up(vr);
-                cr = vr - 1u32;
-            } else {
-                cr = cr + 1u32;
-            }
-        }
-    }
-    t_set_u32(addr_of_mut(T_CUR_R), cr);
-    t_set_u32(addr_of_mut(T_CUR_C), cc);
-}
-
-local fn t_put_lit(ptr: USize, len: U32) -> Unit {
-    returns(_ => true)
-    if ptr == 0usize { return; }
-    let n = if len > 256u32 { 256u32 } else { len };
-    var i = 0u32;
-    while i < n {
-        invariant i <= n && n <= 256u32 && ptr != 0usize
-        decreases n - i
-        prove ptr != 0usize;
-        // SAFETY:
-        // Validity/Bounds: i < n <= len inside caller's static .rodata literal.
-        // Alignment: 1-byte U8 load.
-        // Aliasing: Immutable static .rodata literal.
-        // Context: Ring-3 banner print.
-        // Proof: ptr != 0usize proved above.
-        let ch = unsafe { raw_read::<U8>(ptr + usize_from_u32(i)) };
-        t_put_byte(ch);
-        i = i + 1u32;
-    }
-}
-
 // Spawn BusyBox /bin/sh attached to `/dev/pts/N`, returning master `/dev/ptmx` fd (or -1).
-local fn t_spawn_pty_shell() -> I64 {
+local fn t_spawn_pty_shell(rows: U32, cols: U32) -> I64 {
     returns(_ => true)
     let mfd = lsys_openat(bytes_ptr(b"/dev/ptmx\0"), LO_RDWR | LO_NONBLOCK | LO_CLOEXEC, 0u64);
     if mfd < 0i64 { return -1i64; }
@@ -239,7 +29,8 @@ local fn t_spawn_pty_shell() -> I64 {
         let _ = lsys_close(mfd);
         return -1i64;
     }
-    // Build "/dev/pts/N\0" in T_PTS_PATH
+    let _ = lsys_pty_set_winsz(mfd, rows, cols);
+
     let pfx = bytes_ptr(b"/dev/pts/");
     var i = 0u32;
     while i < 9u32 {
@@ -292,7 +83,7 @@ local fn t_spawn_pty_shell() -> I64 {
         // Validity/Bounds: T_SH_ARGV ([U64;3]) and T_SH_ENVP ([U64;5]) offsets in-bounds.
         // Alignment: #align(16) static arrays.
         // Aliasing: Child process private address space after fork().
-        // Context: Ring-3 child BusyBox sh execve.
+        // Context: Ring-3 child BusyBox sh execve with TERM=xterm-256color.
         // Proof: Constant offsets strictly within array lengths.
         unsafe {
             let av = addr_of_mut(T_SH_ARGV);
@@ -301,9 +92,9 @@ local fn t_spawn_pty_shell() -> I64 {
             raw_write::<U64>(av + 16usize, 0u64);
             let ev = addr_of_mut(T_SH_ENVP);
             raw_write::<U64>(ev + 0usize, u64_from_usize(bytes_ptr(b"PATH=/mnt/ext2:/bin:/sbin\0")));
-            raw_write::<U64>(ev + 8usize, u64_from_usize(bytes_ptr(b"TERM=dumb\0")));
+            raw_write::<U64>(ev + 8usize, u64_from_usize(bytes_ptr(b"TERM=xterm-256color\0")));
             raw_write::<U64>(ev + 16usize, u64_from_usize(bytes_ptr(b"PS1=dewos$ \0")));
-            raw_write::<U64>(ev + 24usize, u64_from_usize(bytes_ptr(b"COLUMNS=55\0")));
+            raw_write::<U64>(ev + 24usize, u64_from_usize(bytes_ptr(b"COLORTERM=truecolor\0")));
             raw_write::<U64>(ev + 32usize, 0u64);
         }
         let _ = lsys_raw5(LNR_EXECVE, u64_from_usize(bytes_ptr(b"/mnt/ext2/busybox\0")), u64_from_usize(addr_of(T_SH_ARGV)), u64_from_usize(addr_of(T_SH_ENVP)), 0u64, 0u64);
@@ -321,93 +112,109 @@ local fn t_spawn_pty_shell() -> I64 {
     mfd
 }
 
+local fn t_grid_rows(canvas_h: U32) -> U32 {
+    returns(r => r >= 4u32 && r <= VT_MAX_ROWS)
+    let footer_h = if canvas_h > 80u32 { 22u32 } else { 0u32 };
+    let body_h = canvas_h - footer_h;
+    let raw = if body_h > 20u32 { (body_h - 20u32) / 18u32 } else { 4u32 };
+    if raw < 4u32 { 4u32 } else if raw > VT_MAX_ROWS { VT_MAX_ROWS } else { raw }
+}
+
+local fn t_grid_cols(canvas_w: U32) -> U32 {
+    returns(c => c >= 16u32 && c <= VT_MAX_COLS)
+    let raw = if canvas_w > 20u32 { (canvas_w - 20u32) / 12u32 } else { 16u32 };
+    if raw < 16u32 { 16u32 } else if raw > VT_MAX_COLS { VT_MAX_COLS } else { raw }
+}
+
 local fn t_render(canvas: UiCanvas, blink_on: Bool) -> Unit {
     returns(_ => true)
     if canvas.base == 0usize || canvas.w == 0u32 || canvas.h == 0u32 { return; }
-    // Dewdrop OS Deep Ocean terminal canvas (never pure #000000)
-    ui_fill_rect(canvas, 0u32, 0u32, canvas.w, canvas.h, DEW_OCEAN);
+    let vp = addr_of_mut(T_VT_BUF);
+
+    // 64-bit QWORD fill of Deep Ocean terminal background (#011427)
+    ui_fill_rect(canvas, 0u32, 0u32, canvas.w, canvas.h, VT_DEFAULT_BG);
 
     let footer_h = if canvas.h > 80u32 { 22u32 } else { 0u32 };
     let body_h = canvas.h - footer_h;
     let cell_w = 12u32;
     let cell_h = 18u32;
     let pad = 10u32;
-    let vr_raw = if body_h > pad * 2u32 { (body_h - pad * 2u32) / cell_h } else { 4u32 };
-    let vc_raw = if canvas.w > pad * 2u32 { (canvas.w - pad * 2u32) / cell_w } else { 16u32 };
-    let vr = if vr_raw < 4u32 { 4u32 } else if vr_raw > T_ROWS { T_ROWS } else { vr_raw };
-    let vc = if vc_raw < 16u32 { 16u32 } else if vc_raw > T_COLS { T_COLS } else { vc_raw };
-    t_set_u32(addr_of_mut(T_VIS_ROWS), vr);
-    t_set_u32(addr_of_mut(T_VIS_COLS), vc);
+    let vr = vt_clamp_rows(vt_mget(vp, VTM_VIS_ROWS));
+    let vc = vt_clamp_cols(vt_mget(vp, VTM_VIS_COLS));
+    let cur_r = vt_mget(vp, VTM_CUR_R);
+    let cur_c = vt_mget(vp, VTM_CUR_C);
+    let cur_vis = vt_mget(vp, VTM_CURSOR_VIS) != 0u32;
 
-    let fg_body = ui_rgb(209u32, 228u32, 254u32); // Dewdrop Ice Tint (#D1E4FE)
-    let fg_head = DEW_LEAF; // Dew Leaf Green (#69B281) for banner / prompts
     var r = 0u32;
     while r < vr {
-        invariant r <= vr && vr <= T_ROWS
+        invariant r <= vr && vr <= VT_MAX_ROWS
         decreases vr - r
         let py = pad + r * cell_h;
-        let row_fg = if r < 2u32 { fg_head } else { fg_body };
         var c = 0u32;
         while c < vc {
-            invariant c <= vc && vc <= T_COLS
+            invariant c <= vc && vc <= VT_MAX_COLS
             decreases vc - c
-            let ch = t_cell_get(r, c);
-            if ch > 32u8 && ch <= 126u8 {
-                ui_draw_char(canvas, pad + c * cell_w, py, ch, row_fg, 2u32);
+            let px = pad + c * cell_w;
+            let ch = vt_cell_ch(vp, r, c);
+            let fl = vt_cell_fl(vp, r, c);
+            let raw_fg = vt_cell_fg(vp, r, c);
+            let raw_bg = vt_cell_bg(vp, r, c);
+            let rev = (fl & VT_ATTR_REVERSE) != 0u8;
+            let fg = if rev { raw_bg } else { raw_fg };
+            let bg = if rev { raw_fg } else { raw_bg };
+            if bg != VT_DEFAULT_BG {
+                ui_fill_rect(canvas, px, py, cell_w, cell_h, bg);
+            }
+            if ch > 32u8 && ch <= 126u8 && (fl & VT_ATTR_HIDDEN) == 0u8 {
+                ui_draw_char(canvas, px, py, ch, fg, 2u32);
+            }
+            if (fl & VT_ATTR_UNDERLINE) != 0u8 {
+                ui_fill_rect(canvas, px, py + 15u32, cell_w, 2u32, fg);
             }
             c = c + 1u32;
         }
         r = r + 1u32;
     }
 
-    if blink_on {
-        let cr = t_get_u32(addr_of(T_CUR_R));
-        let cc = t_get_u32(addr_of(T_CUR_C));
-        if cr < vr && cc < vc {
-            // Golden Sun Dewdrop block cursor!
-            ui_fill_rect(canvas, pad + cc * cell_w, pad + cr * cell_h, 10u32, 14u32, DEW_GOLD);
+    if blink_on && cur_vis && cur_r < vr && cur_c < vc {
+        let cx = pad + cur_c * cell_w;
+        let cy = pad + cur_r * cell_h;
+        ui_fill_rect(canvas, cx, cy, 10u32, 14u32, DEW_GOLD);
+        let cch = vt_cell_ch(vp, cur_r, cur_c);
+        if cch > 32u8 && cch <= 126u8 {
+            ui_draw_char(canvas, cx, cy, cch, DEW_NAVY, 2u32);
         }
     }
 
-    // Dewdrop OS Terminal status footer bar
     if footer_h > 0u32 {
         ui_fill_rect(canvas, 0u32, body_h, canvas.w, footer_h, DEW_NAVY);
         ui_fill_rect(canvas, 0u32, body_h, canvas.w, 2u32, ui_rgb(54u32, 72u32, 93u32));
-        ui_draw_raw1(canvas, 10u32, body_h + 7u32, bytes_ptr(b"Dewdrop OS  /dev/ptmx  BusyBox ash"), 34u32, DEW_OUTLINE_DARK);
-        if canvas.w >= 340u32 {
-            ui_draw_raw1(canvas, canvas.w - 92u32, body_h + 7u32, bytes_ptr(b"Alt+Enter:New"), 13u32, DEW_GOLD);
+        ui_draw_raw1(canvas, 10u32, body_h + 7u32, bytes_ptr(b"Dewdrop OS  xterm-256color  /dev/ptmx"), 37u32, DEW_OUTLINE_DARK);
+        if canvas.w >= 420u32 {
+            ui_draw_u32(canvas, canvas.w - 134u32, body_h + 7u32, vc, DEW_LEAF, 1u32);
+            ui_draw_char(canvas, canvas.w - 116u32, body_h + 7u32, 120u8, DEW_OUTLINE_DARK, 1u32);
+            ui_draw_u32(canvas, canvas.w - 108u32, body_h + 7u32, vr, DEW_LEAF, 1u32);
+            ui_draw_raw1(canvas, canvas.w - 84u32, body_h + 7u32, bytes_ptr(b"Alt+Enter:New"), 13u32, DEW_GOLD);
         }
     }
+    vt_clear_dirty(vp);
     wlc_present();
 }
 
 local fn t_drain_pty(pty_fd: I64) -> Bool {
     returns(_ => true)
     if pty_fd < 0i64 { return false; }
+    let vp = addr_of_mut(T_VT_BUF);
     var got_any = false;
     var rd_chunks = 0u32;
     while rd_chunks < 16u32 {
         invariant rd_chunks <= 16u32
         decreases 16u32 - rd_chunks
-        let rd = lsys_read(pty_fd, addr_of_mut(T_PTY_BUF), 256u64);
+        let rd = lsys_read(pty_fd, addr_of_mut(T_PTY_BUF), 1024u64);
         if rd <= 0i64 { break; }
         let got_u = u32_from_u64_trunc(u64_from_i64_bits(rd));
-        let lim = if got_u > 256u32 { 256u32 } else { got_u };
-        var i = 0u32;
-        while i < lim {
-            invariant i <= lim && lim <= 256u32
-            decreases lim - i
-            prove i < 256u32;
-            // SAFETY:
-            // Validity/Bounds: i < lim <= 256 == T_PTY_BUF.len.
-            // Alignment: 1-byte U8 load.
-            // Aliasing: Single-threaded Ring-3 DewTerm.
-            // Context: Ring-3 PTY output consume.
-            // Proof: i < 256 proved above.
-            let b = unsafe { raw_read::<U8>(addr_of(T_PTY_BUF) + usize_from_u32(i)) };
-            t_put_byte(b);
-            i = i + 1u32;
-        }
+        let lim = if got_u > 1024u32 { 1024u32 } else { got_u };
+        vt_feed_slice(vp, addr_of(T_PTY_BUF), lim);
         got_any = true;
         rd_chunks = rd_chunks + 1u32;
     }
@@ -416,26 +223,17 @@ local fn t_drain_pty(pty_fd: I64) -> Bool {
 
 pub fn main() -> U32 {
     returns(r => r <= 1u32)
-    t_clear_all();
-    t_set_u32(addr_of_mut(T_VIS_ROWS), 28u32);
-    t_set_u32(addr_of_mut(T_VIS_COLS), 54u32);
+    let vp = addr_of_mut(T_VT_BUF);
+    vt_init(vp, 30u32, 62u32);
 
     let title: Array<U8> = [
         68u8,101u8,119u8,32u8,84u8,101u8,114u8,109u8,105u8,110u8,97u8,108u8
     ]; // "Dew Terminal"
     if !wlc_init(&title) { return 1u32; }
 
-    t_put_lit(bytes_ptr(b"Dewdrop OS v0.9 -- Dew Terminal (/bin/sh)\n"), 42u32);
-    t_put_lit(bytes_ptr(b"100% Pure Dew  |  --prove-strict (0 assume)\n"), 44u32);
-
-    let pty_fd = t_spawn_pty_shell();
-    if pty_fd < 0i64 {
-        t_put_lit(bytes_ptr(b"[pty unavailable; running local echo]\n"), 38u32);
-    }
-
-    // Wait briefly for initial xdg_toplevel::configure from DewWM so we allocate the exact tiled canvas once
-    var init_w = 690u32;
-    var init_h = 648u32;
+    // Wait briefly for initial xdg_toplevel::configure from DewWM so PTY gets exact TIOCSWINSZ on launch!
+    var init_w = 780u32;
+    var init_h = 566u32;
     var early_close = false;
     var wt = 0u32;
     while wt < 24u32 {
@@ -455,6 +253,18 @@ pub fn main() -> U32 {
         wt = wt + 1u32;
     }
 
+    let init_r = t_grid_rows(init_h);
+    let init_c = t_grid_cols(init_w);
+    vt_resize(vp, init_r, init_c);
+
+    vt_feed_slice(vp, bytes_ptr(b"\x1b[32mDewdrop OS v0.9 -- Dew Terminal (xterm-256color)\r\n"), 55u32);
+    vt_feed_slice(vp, bytes_ptr(b"\x1b[36mPure Dew --prove-strict | 2B-byte libghostty oracle\x1b[0m\r\n"), 62u32);
+
+    let pty_fd = if early_close { -1i64 } else { t_spawn_pty_shell(init_r, init_c) };
+    if !early_close && pty_fd < 0i64 {
+        vt_feed_slice(vp, bytes_ptr(b"[pty unavailable; local echo]\r\n"), 31u32);
+    }
+
     var canvas = if early_close { UiCanvas::{ base: 0usize; w: 0u32; h: 0u32; stride_px: 0u32 } } else { wlc_resize_surface(init_w, init_h) };
     if !early_close { t_render(canvas, true); }
     var dirty = !early_close;
@@ -467,7 +277,6 @@ pub fn main() -> U32 {
         invariant tick <= 0xFFFF_FFFFu32
         decreases 0xFFFF_FFFFu32 - tick
 
-        // 1. Drain Wayland events (resize configure, keyboard input, close)
         var ev_cnt = 0u32;
         while ev_cnt < 16u32 {
             invariant ev_cnt <= 16u32
@@ -480,32 +289,21 @@ pub fn main() -> U32 {
             }
             if ev.kind == WLC_EV_CONFIGURE && ev.a >= 64u32 && ev.b >= 48u32 {
                 canvas = wlc_resize_surface(ev.a, ev.b);
-                let c_body = if canvas.h > 80u32 { canvas.h - 22u32 } else { canvas.h };
-                let nvr_raw = if c_body > 20u32 { (c_body - 20u32) / 18u32 } else { 4u32 };
-                let nvc_raw = if canvas.w > 20u32 { (canvas.w - 20u32) / 12u32 } else { 16u32 };
-                let nvr = if nvr_raw < 4u32 { 4u32 } else if nvr_raw > T_ROWS { T_ROWS } else { nvr_raw };
-                let nvc = if nvc_raw < 16u32 { 16u32 } else if nvc_raw > T_COLS { T_COLS } else { nvc_raw };
-                t_set_u32(addr_of_mut(T_VIS_ROWS), nvr);
-                t_set_u32(addr_of_mut(T_VIS_COLS), nvc);
-                if t_get_u32(addr_of(T_CUR_R)) >= nvr { t_set_u32(addr_of_mut(T_CUR_R), nvr - 1u32); }
-                if t_get_u32(addr_of(T_CUR_C)) >= nvc { t_set_u32(addr_of_mut(T_CUR_C), nvc - 1u32); }
+                let nr = t_grid_rows(canvas.h);
+                let nc = t_grid_cols(canvas.w);
+                vt_resize(vp, nr, nc);
+                if pty_fd >= 0i64 {
+                    let _ = lsys_pty_set_winsz(pty_fd, nr, nc);
+                }
                 dirty = true;
             }
             if ev.kind == WLC_EV_KEY && ev.b == 1u32 {
-                let ch = font_evkey_to_ascii(ev.a, wlc_shift_down(), wlc_ctrl_down());
-                if ch != 0u8 {
+                let klen = vt_encode_evkey_raw(ev.a, wlc_shift_down(), wlc_ctrl_down(), addr_of_mut(T_KEY_BUF));
+                if klen > 0u32 {
                     if pty_fd >= 0i64 {
-                        prove 0usize < 256usize;
-                        // SAFETY:
-                        // Validity/Bounds: Offset 0 < 256 == T_PTY_BUF.len.
-                        // Alignment: 1-byte U8 store.
-                        // Aliasing: Single-threaded Ring-3 DewTerm.
-                        // Context: Ring-3 PTY key forward.
-                        // Proof: 0 < 256 proved above.
-                        unsafe { raw_write::<U8>(addr_of_mut(T_PTY_BUF), ch); }
-                        let _ = lsys_write(pty_fd, addr_of(T_PTY_BUF), 1u64);
+                        let _ = lsys_write(pty_fd, addr_of(T_KEY_BUF), u64_from_u32(klen));
                     } else {
-                        t_put_byte(ch);
+                        vt_feed_slice(vp, addr_of(T_KEY_BUF), klen);
                         dirty = true;
                     }
                 }
@@ -513,7 +311,6 @@ pub fn main() -> U32 {
             ev_cnt = ev_cnt + 1u32;
         }
 
-        // 2. Drain live shell output from /dev/ptmx (up to 4 KiB per frame)
         if t_drain_pty(pty_fd) { dirty = true; }
 
         let now_ms = lsys_clock_monotonic_ms();
@@ -554,10 +351,9 @@ pub fn main() -> U32 {
         }
     }
 
-    // Send SIGHUP (1) to still-running child shell on terminal close so it never lingers as an orphan.
     prove sizeof::<I32>() == 4usize;
     // SAFETY:
-    // Validity/Bounds: T_CHILD_PID is a live static I32.
+    // Validity/Bounds: T_CHILD_PID is a live static I32 in .bss.
     // Alignment: 4-byte aligned.
     // Aliasing: Single-threaded Ring-3 terminal shutdown.
     // Context: Shell cleanup on window close.

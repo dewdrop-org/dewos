@@ -172,34 +172,26 @@ def build_dewwm_stack() -> None:
         "dew", "build", "--prove-strict", "-o", str(DEWTERM_ELF),
         *common_ui,
         str(ROOT / "userspace/dewui/wl_client.dew"),
+        str(ROOT / "userspace/dewapps/vt_core.dew"),
         str(ROOT / "userspace/dewapps/dewterm.dew"),
-    ])
-    _run([
-        "dew", "build", "--prove-strict", "-o", str(DEWMON_ELF),
-        *common_ui,
-        str(ROOT / "userspace/dewui/wl_client.dew"),
-        str(ROOT / "userspace/dewapps/dewmon.dew"),
     ])
     print(
         f"[dewwm] Built 100% pure-Dew (--prove-strict, 0 assume) Ring-3 stack: "
-        f"dewwm={DEWWM_ELF.stat().st_size:,} B, dewterm={DEWTERM_ELF.stat().st_size:,} B, "
-        f"dewmon={DEWMON_ELF.stat().st_size:,} B"
+        f"dewwm={DEWWM_ELF.stat().st_size:,} B, dewterm={DEWTERM_ELF.stat().st_size:,} B"
     )
 
     # Fetch/reuse verified static musl BusyBox for live /bin/sh inside DewTerm PTYs
     test_busybox.fetch_busybox()
 
-    # Stage ext2 rootfs
+    # Stage ext2 rootfs (no placeholder apps; only core DewWM + DewTerm + BusyBox + wallpapers)
     if STAGING.exists():
         shutil.rmtree(STAGING)
     STAGING.mkdir(parents=True)
     shutil.copy2(DEWWM_ELF, STAGING / "dewwm.elf")
     shutil.copy2(DEWTERM_ELF, STAGING / "dewterm.elf")
-    shutil.copy2(DEWMON_ELF, STAGING / "dewmon.elf")
     shutil.copy2(test_busybox.BUSYBOX_BIN, STAGING / "busybox")
     os.chmod(STAGING / "dewwm.elf", 0o755)
     os.chmod(STAGING / "dewterm.elf", 0o755)
-    os.chmod(STAGING / "dewmon.elf", 0o755)
     os.chmod(STAGING / "busybox", 0o755)
     # Hardlink common BusyBox applets into /mnt/ext2 (zero extra disk blocks) so
     # users can run `ls`, `cat`, `uname`, `ps`, `free`, `grep`, `clear`, etc. directly!
@@ -332,7 +324,8 @@ def run_dewwm_test(screenshot_png: pathlib.Path | None) -> None:
         *cpu_args,
         "-m", "256M",
         "-display", "none",
-        "-vga", "std",
+        "-vga", "none",
+        "-device", "virtio-gpu-pci,xres=1280,yres=720",
         "-device", "virtio-keyboard-pci",
         "-device", "virtio-tablet-pci",
         "-drive", f"if=none,file={DISK_IMG},format=raw,id=hd0",
@@ -385,7 +378,7 @@ def run_dewwm_test(screenshot_png: pathlib.Path | None) -> None:
                     break
                 out_chunks.append(chunk)
             text = b"".join(out_chunks).decode("utf-8", errors="replace")
-            if not tested_live and text.count("DEWWM_CLIENT_MAPPED") >= 2 and mon_sock.exists():
+            if not tested_live and text.count("DEWWM_CLIENT_MAPPED") >= 1 and mon_sock.exists():
                 time.sleep(0.35)
                 try:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -440,8 +433,8 @@ def run_dewwm_test(screenshot_png: pathlib.Path | None) -> None:
     for marker in ("DewOS x86_64", "fb0=ok", "evdev=ok", "DEWWM_READY", "DEWWM_EXIT_OK"):
         if marker not in serial_out:
             raise RuntimeError(f"QEMU DewWM missing marker: {marker!r}")
-    if serial_out.count("DEWWM_CLIENT_MAPPED") < 2:
-        raise RuntimeError(f"Expected >= 2 Wayland clients mapped, got {serial_out.count('DEWWM_CLIENT_MAPPED')}")
+    if serial_out.count("DEWWM_CLIENT_MAPPED") < 1:
+        raise RuntimeError(f"Expected >= 1 Wayland client mapped, got {serial_out.count('DEWWM_CLIENT_MAPPED')}")
 
     # Verify DewTerm actually rendered live BusyBox `ls /mnt/ext2` output (pixel delta in left tiled pane!)
     if not ppm_before.exists() or not ppm_path.exists():
@@ -486,7 +479,8 @@ def run_dewwm_interactive() -> None:
         *cpu_args,
         "-m", "256M",
         *disp_args,
-        "-vga", "std",
+        "-vga", "none",
+        "-device", "virtio-gpu-pci,xres=1280,yres=720",
         "-device", "virtio-keyboard-pci",
         "-device", "virtio-tablet-pci",
         "-drive", f"if=none,file={DISK_IMG},format=raw,id=hd0",
