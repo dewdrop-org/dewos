@@ -80,6 +80,10 @@ test-unit:
         echo "==> dewtest $t"
         {{DEWTEST}} "${core_files[@]}" "$t"
     done
+    echo "==> dewtest tests/userspace/dewwm_dewui_core_test.dew"
+    {{DEWTEST}} userspace/dewwm/wl_wire.dew userspace/dewwm/layout.dew userspace/dewui/flex.dew tests/userspace/dewwm_dewui_core_test.dew
+    echo "==> dewtest tests/userspace/dewterm_fuzz_test.dew (1 MiB VT100/xterm chaos + oracle)"
+    {{DEWTEST}} userspace/dewui/font.dew userspace/dewapps/vt_core.dew tests/userspace/dewterm_fuzz_test.dew
 
 # Tier 1: Host-native simulated-hardware kernel tests via dewtest.
 test-sim:
@@ -248,6 +252,14 @@ test-desktop: build-x86_64
 # Launch the live interactive 1280x720 DewOS desktop compositor in a QEMU window!
 play-desktop: build-x86_64
     {{PYTHON}} tools/test_desktop.py --interactive
+
+# Milestone M14: Pure-Dew Ring-3 DewWM (Wayland compositor + dwm WM) + DewUI + DewTerm (PTY /bin/sh) + DewMon!
+test-dewwm: build-x86_64
+    {{PYTHON}} tools/test_dewwm.py
+
+# Launch the live interactive 1280x720 pure-Dew DewWM + DewTerm (/bin/sh) + DewMon desktop in QEMU!
+play-dewwm: build-x86_64
+    {{PYTHON}} tools/test_dewwm.py --interactive
 
 # Tier 2 SMP: Boot multi-core QEMU across x86_64 (-smp 4), riscv64 (-smp 2), and aarch64 (-smp 2).
 test-smp: build-all

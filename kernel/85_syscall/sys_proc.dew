@@ -378,6 +378,59 @@ pub fn sys_yield_for_blocking_io(cur: U32) -> I64 {
     0i64 - EAGAIN
 }
 
+// Linux-exact ERESTARTSYS for blocking syscalls (read/poll/ppoll) when no signal is pending:
+// rewinds saved x86_64 user RIP by 2 bytes (back onto `syscall`) with RAX = `restart_nr`
+// and yields to the next runnable task so interactive shells (BusyBox ash) block cleanly.
+pub fn sys_restart_blocking_syscall(cur: U32, restart_nr: I64) -> I64 {
+    returns(r => r >= -4095i64)
+    if cur < 16u32 && task_next_signal(cur) != 0u32 {
+        return 0i64 - EINTR;
+    }
+    let fptr = arch_syscall_frame_ptr();
+    let fwords = arch_syscall_frame_words();
+    let next_i64 = task_ctx_find_next_runnable(cur);
+    if cur < 16u32 && next_i64 >= 0i64 && next_i64 < 16i64 && fptr != 0usize && (u64_from_usize(fptr) & 7u64) == 0u64 && arch_id_tag() == EM_X86_64 && fwords == 16u32 {
+        let next_slot = u32_from_u64_trunc(u64_from_i64_bits(next_i64));
+        if next_slot < 16u32 && next_slot != cur {
+            prove fptr != 0usize && fwords >= 16u32;
+            // SAFETY:
+            // Validity/Bounds: fptr + 112 (word 14 = saved user RIP) inside 128-byte x86_64 syscall frame (fwords == 16).
+            // Alignment: 8-byte aligned frame pointer verified above.
+            // Aliasing: Exclusive syscall thread context before task_ctx_save_frame.
+            // Context: Blocking syscall ERESTARTSYS rewind.
+            // Proof: fptr != 0usize && fwords >= 16u32 proved above (and guarded by arch_id_tag() == EM_X86_64 && fwords == 16).
+            let old_rip = unsafe { raw_read::<U64>(fptr + 112usize) };
+            if old_rip >= USER_VA_MIN + 2u64 && old_rip <= arch_user_va_max() {
+                // SAFETY:
+                // Validity/Bounds: fptr + 112 inside 128-byte x86_64 syscall frame; old_rip - 2 >= USER_VA_MIN.
+                // Alignment: 8-byte aligned U64 store.
+                // Aliasing: Exclusive syscall thread context.
+                // Context: Blocking syscall ERESTARTSYS rewind onto 2-byte `syscall` opcode.
+                // Proof: fptr != 0usize && fwords == 16u32 proved above.
+                unsafe { raw_write::<U64>(fptr + 112usize, old_rip - 2u64); }
+                let _ = task_set_state(cur, TASK_STATE_RUNNABLE);
+                let _ = task_set_state(next_slot, TASK_STATE_RUNNING);
+                let sw = sys_switch_to_task(cur, next_slot, true, restart_nr);
+                if sw < 0i64 {
+                    // Roll back RIP and task states on defensive switch failure.
+                    // SAFETY:
+                    // Validity/Bounds: fptr + 112 inside 128-byte x86_64 syscall frame.
+                    // Alignment: 8-byte aligned U64 store.
+                    // Aliasing: Exclusive syscall thread context.
+                    // Context: Defensive ERESTARTSYS rollback on switch error.
+                    // Proof: fptr != 0usize && fwords >= 16u32 proved above.
+                    unsafe { raw_write::<U64>(fptr + 112usize, old_rip); }
+                    let _ = task_set_state(next_slot, TASK_STATE_RUNNABLE);
+                    let _ = task_set_state(cur, TASK_STATE_RUNNING);
+                }
+                if sw < -4095i64 { return 0i64 - EINTR; }
+                return sw;
+            }
+        }
+    }
+    sys_yield_for_blocking_io(cur)
+}
+
 pub fn sys_handle_sched_yield(cur: U32) -> I64 {
     returns(r => r >= -4095i64)
     let next_i64 = task_ctx_find_next_runnable(cur);
@@ -814,11 +867,119 @@ local fn sys_exec_seg_overlaps_prev(count: U32, va_start: U64, va_end: U64) -> B
     false
 }
 
-local fn sys_exec_stage_argv(path_len: U32, a1: U64) -> U32 {
+local fn sys_exec_copy_one_env(env_ptr: U64) -> Bool {
+    let umax = arch_user_va_max();
+    if env_ptr < USER_VA_MIN || env_ptr >= umax { return false; }
+    let max_va_rem = umax - env_ptr;
+    let max_read = if max_va_rem < 64u64 { max_va_rem } else { 64u64 };
+    let pg_off = env_ptr & 4095u64;
+    let pg_rem = if pg_off < 4096u64 { 4096u64 - pg_off } else { 1u64 };
+    let first_n = if pg_rem < max_read { pg_rem } else { max_read };
+    sys_wipe_io_scratch(64u32);
+    let rc = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH), env_ptr, first_n);
+    if rc < 0i64 {
+        sys_wipe_io_scratch(64u32);
+        return false;
+    }
+    let first_raw = u32_from_u64_trunc(first_n);
+    let first_u32 = if first_raw > 64u32 { 64u32 } else { first_raw };
+    var elen = 0u32;
+    var found_nul = false;
+    while elen < first_u32 && elen < 64u32 {
+        invariant elen <= 64u32 && first_u32 <= 64u32
+        decreases 64u32 - elen
+        prove elen < 64u32;
+        // SAFETY:
+        // Validity/Bounds: elen < 64 <= 4096 == SYS_IO_SCRATCH.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-CPU syscall scratch buffer scan.
+        // Context: Syscall thread context (execve).
+        // Proof: elen < 64 proved above.
+        let b = unsafe { raw_read::<U8>(addr_of(SYS_IO_SCRATCH) + usize_from_u32(elen)) };
+        if b == 0u8 {
+            found_nul = true;
+            break;
+        }
+        elen = elen + 1u32;
+    }
+    if !found_nul && first_n < max_read {
+        let rem_n = max_read - first_n;
+        let rc2 = uaccess_copy_from_user(addr_of_mut(SYS_IO_SCRATCH) + usize_from_u32(first_u32), env_ptr + first_n, rem_n);
+        if rc2 >= 0i64 {
+            let total_raw = u32_from_u64_trunc(max_read);
+            let total_u32 = if total_raw > 64u32 { 64u32 } else { total_raw };
+            if elen > 64u32 { elen = 64u32; }
+            while elen < total_u32 && elen < 64u32 {
+                invariant elen <= 64u32 && total_u32 <= 64u32
+                decreases 64u32 - elen
+                prove elen < 64u32;
+                // SAFETY:
+                // Validity/Bounds: elen < 64 <= 4096 == SYS_IO_SCRATCH.len.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Single-CPU syscall scratch buffer scan.
+                // Context: Syscall thread context (execve).
+                // Proof: elen < 64 proved above.
+                let b2 = unsafe { raw_read::<U8>(addr_of(SYS_IO_SCRATCH) + usize_from_u32(elen)) };
+                if b2 == 0u8 {
+                    found_nul = true;
+                    break;
+                }
+                elen = elen + 1u32;
+            }
+        }
+    }
+    if found_nul && elen >= 1u32 && elen <= 63u32 {
+        let _ = elf_push_exec_env(addr_of(SYS_IO_SCRATCH), elen);
+    }
+    sys_wipe_io_scratch(64u32);
+    true
+}
+
+local fn sys_exec_stage_envp(a2: U64) -> Unit {
+    elf_clear_exec_env();
+    if a2 == 0u64 { return; }
+    var ei = 0u32;
+    while ei < 16u32 {
+        invariant ei <= 16u32
+        decreases 16u32 - ei
+        let ptr_off = u64_from_u32(ei * 8u32);
+        if a2 > U64_MAX_VAL - ptr_off { break; }
+        let prc = uaccess_copy_from_user(addr_of_mut(SYS_SIG_SCRATCH), a2 + ptr_off, 8u64);
+        if prc < 0i64 {
+            prove sizeof::<U64>() == 8usize;
+            // SAFETY:
+            // Validity/Bounds: SYS_SIG_SCRATCH is a live static U64 in .bss.
+            // Alignment: 8-byte aligned #align(8) static.
+            // Aliasing: Single-CPU syscall scratch buffer wipe on fault.
+            // Context: Syscall thread context (execve).
+            // Proof: sizeof::<U64>() == 8 proved above.
+            unsafe { raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), 0u64); }
+            break;
+        }
+        prove sizeof::<U64>() == 8usize;
+        // SAFETY:
+        // Validity/Bounds: SYS_SIG_SCRATCH is a live static U64 populated by uaccess_copy_from_user.
+        // Alignment: 8-byte aligned #align(8) static.
+        // Aliasing: Single-CPU syscall scratch buffer read and immediate wipe.
+        // Context: Syscall thread context (execve).
+        // Proof: sizeof::<U64>() == 8 proved above.
+        let env_ptr = unsafe {
+            let p = raw_read::<U64>(addr_of(SYS_SIG_SCRATCH));
+            raw_write::<U64>(addr_of_mut(SYS_SIG_SCRATCH), 0u64);
+            p
+        };
+        if env_ptr == 0u64 { break; }
+        if !sys_exec_copy_one_env(env_ptr) { break; }
+        ei = ei + 1u32;
+    }
+}
+
+local fn sys_exec_stage_argv(path_len: U32, a1: U64, a2: U64) -> U32 {
     requires path_len >= 1u32 && path_len <= 127u32
     returns(c => c >= 1u32 && c <= 96u32)
     sys_record_exe_path_from_scratch(path_len);
     sys_wipe_exec_argv();
+    sys_exec_stage_envp(a2);
     let argv0_len = if path_len > 63u32 { 63u32 } else { path_len };
     sys_exec_copy_path_to_argv(0u32, argv0_len);
     let _ = sys_wipe_path_scratch();
@@ -1261,7 +1422,7 @@ local fn sys_exec_stream_map_all(sslot: U32, e_phnum: U32, load_bias: U64) -> I6
 }
 
 #cold
-local fn sys_execve_ext2_stream(cur: U32, path_len: U32, a1: U64) -> I64 {
+local fn sys_execve_ext2_stream(cur: U32, path_len: U32, a1: U64, a2: U64) -> I64 {
     requires path_len > SYS_EXT2_PREFIX_LEN && path_len < TMPFS_MAX_NAME_BYTES
     returns(r => r >= -4095i64)
     returns(r => r <= 0i64)
@@ -1518,7 +1679,7 @@ local fn sys_execve_ext2_stream(cur: U32, path_len: U32, a1: U64) -> I64 {
     }
 
     // Stage argv BEFORE tearing down old user address space.
-    let argc = sys_exec_stage_argv(path_len, a1);
+    let argc = sys_exec_stage_argv(path_len, a1, a2);
     sys_close_cloexec(cur);
 
     // Tear down old process mappings and reset VMM + user PT.
@@ -1563,7 +1724,7 @@ local fn sys_execve_ext2_stream(cur: U32, path_len: U32, a1: U64) -> I64 {
 }
 
 #cold
-pub fn sys_handle_execve(cur: U32, a0: U64, a1: U64) -> I64 {
+pub fn sys_handle_execve(cur: U32, a0: U64, a1: U64, a2: U64) -> I64 {
     returns(r => r >= -4095i64)
     returns(r => r <= 0i64)
     if a0 == 0u64 { return 0i64 - EFAULT; }
@@ -1591,7 +1752,7 @@ pub fn sys_handle_execve(cur: U32, a0: U64, a1: U64) -> I64 {
 
     // Streaming multi-MB ELF64 execution directly from /mnt/ext2/<name> over live virtio-blk.
     if path_len > SYS_EXT2_PREFIX_LEN && sys_path_starts_with(path_len, bytes_ptr(b"/mnt/ext2/"), SYS_EXT2_PREFIX_LEN) && drv_virtio_blk_ext2_stream_is_ready() {
-        return sys_execve_ext2_stream(cur, path_len, a1);
+        return sys_execve_ext2_stream(cur, path_len, a1, a2);
     }
 
     let ino = tmpfs_lookup_name(addr_of(SYS_PATH_SCRATCH), path_len);
@@ -1607,7 +1768,7 @@ pub fn sys_handle_execve(cur: U32, a0: U64, a1: U64) -> I64 {
         return 0i64 - ENOEXEC;
     }
 
-    let argc = sys_exec_stage_argv(path_len, a1);
+    let argc = sys_exec_stage_argv(path_len, a1, a2);
 
     // Close FD_FLAG_CLOEXEC descriptors on execve image replacement.
     sys_close_cloexec(cur);
