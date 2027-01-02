@@ -1,0 +1,274 @@
+// DewSSH User Authentication Layer (RFC 4252): `ssh-userauth` Service Request,
+// `publickey` (`ssh-ed25519`), `password`, and `none` (`userspace/dewssh/auth.dew`).
+// 100% pure Dew, zero libc, zero heap allocations, --prove-strict verified, 0 assume.
+
+#align(16)
+static mut AUTH_KEY_FILE_BUF: [U8; 65536] = zeroed
+#align(16)
+static mut AUTH_PKT_BUF: [U8; 8192] = zeroed
+#align(16)
+static mut AUTH_SIG_DATA: [U8; 4096] = zeroed
+#align(16)
+static mut AUTH_PASS_BUF: [U8; 1024] = zeroed
+
+// Request "ssh-userauth" service (RFC 4252 §5).
+local fn auth_request_service() -> Bool {
+    returns(_ => true)
+    let buf = addr_of_mut(AUTH_PKT_BUF);
+    var pos = 0u32;
+    let pp = addr_of_mut(pos);
+    if !ssh_put_u8(buf, 8192u32, pp, SSH_MSG_SERVICE_REQUEST) ||
+       !ssh_put_str(buf, 8192u32, pp, bytes_ptr(b"ssh-userauth"), 12u32) {
+        return false;
+    }
+    if !ssh_tr_send_packet_blocking(buf, pos) { return false; }
+    if !ssh_tr_recv_packet_blocking() { return false; }
+    let rp = ssh_tr_rx_pkt_ptr();
+    let rl = ssh_tr_rx_pkt_len();
+    if rl < 5u32 {
+        dssh_err_bytes(bytes_ptr(b"dewssh: server rejected ssh-userauth service\n"), 45usize);
+        return false;
+    }
+    prove 0u32 < rl;
+    // SAFETY:
+    // Validity/Bounds: rl >= 5 so offset 0 is strictly within TR_RX_PKT.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded RX packet buffer.
+    // Context: Checking SSH_MSG_SERVICE_ACCEPT message type.
+    // Proof: 0 < rl proved above.
+    if unsafe { raw_read::<U8>(rp) } != SSH_MSG_SERVICE_ACCEPT {
+        dssh_err_bytes(bytes_ptr(b"dewssh: server rejected ssh-userauth service\n"), 45usize);
+        return false;
+    }
+    var rpos = 1u32;
+    var svc_p = 0usize; var svc_l = 0u32;
+    if !ssh_get_str(rp, rl, addr_of_mut(rpos), addr_of_mut(svc_p), addr_of_mut(svc_l)) {
+        return false;
+    }
+    if !ssh_bytes_eq(svc_p, svc_l, bytes_ptr(b"ssh-userauth"), 12u32) {
+        return false;
+    }
+    dssh_verbose_bytes(bytes_ptr(b"debug1: SSH_MSG_SERVICE_ACCEPT ssh-userauth\n"), 44usize);
+    true
+}
+
+// Wait for SSH_MSG_USERAUTH_SUCCESS (returns 1), SSH_MSG_USERAUTH_FAILURE (returns 0), or error (returns -1).
+local fn auth_wait_response() -> I32 {
+    returns(_ => true)
+    var guard_n = 0u32;
+    while guard_n < 32u32 {
+        invariant guard_n <= 32u32
+        decreases 32u32 - guard_n
+        guard_n = guard_n + 1u32;
+        if !ssh_tr_recv_packet_blocking() { return -1i32; }
+        let rp = ssh_tr_rx_pkt_ptr();
+        let rl = ssh_tr_rx_pkt_len();
+        if rl == 0u32 { return -1i32; }
+        prove 0u32 < 262208u32;
+        let mt = ssh_rd_u8(rp, 0usize);
+        if mt == SSH_MSG_USERAUTH_BANNER {
+            var pos = 1u32;
+            var msg_p = 0usize; var msg_l = 0u32;
+            if ssh_get_str(rp, rl, addr_of_mut(pos), addr_of_mut(msg_p), addr_of_mut(msg_l)) {
+                if msg_l > 0u32 && msg_l <= 4096u32 {
+                    dssh_err_bytes(msg_p, usize_from_u32(msg_l));
+                }
+            }
+            continue;
+        }
+        if mt == SSH_MSG_USERAUTH_SUCCESS {
+            return 1i32;
+        }
+        if mt == SSH_MSG_USERAUTH_FAILURE {
+            return 0i32;
+        }
+        return -1i32;
+    }
+    -1i32
+}
+
+// Attempt RFC 4252 §7 `publickey` authentication using an `openssh-key-v1` Ed25519 private key file.
+// Returns 1 on success, 0 on rejection, -1 on fatal/unreadable key error.
+#zeroed
+local fn auth_try_ed25519_key(user: USize, user_len: U32, key_path_cstr: USize, explicit_key: Bool) -> I32 {
+    returns(_ => true)
+    if user == 0usize || user_len == 0u32 || user_len > 512u32 || key_path_cstr == 0usize {
+        return -1i32;
+    }
+    let kbuf = addr_of_mut(AUTH_KEY_FILE_BUF);
+    let nread = dssh_read_file_all(key_path_cstr, kbuf, 65536usize);
+    if nread < 0i64 {
+        ct_secure_zero(kbuf, 65536u32);
+        if explicit_key {
+            dssh_err_bytes(bytes_ptr(b"dewssh: unable to read identity file\n"), 37usize);
+            return -1i32;
+        }
+        return 0i32;
+    }
+    let klen = u32_from_u64_trunc(u64_from_i64_bits(nread));
+    var seed32: [U8; 32] = zeroed;
+    var pub32: [U8; 32] = zeroed;
+    let seed_p = addr_of_mut(seed32);
+    let pub_p = addr_of_mut(pub32);
+    let parse_rc = ssh_parse_openssh_ed25519_key(kbuf, klen, seed_p, pub_p);
+    ct_secure_zero(kbuf, 65536u32);
+    if parse_rc != SSH_KEY_OK {
+        ct_secure_zero(seed_p, 32u32);
+        if explicit_key {
+            if parse_rc == SSH_KEY_ERR_ENCRYPTED {
+                dssh_err_bytes(bytes_ptr(b"dewssh: encrypted private keys are not supported\n"), 49usize);
+            } else if parse_rc == SSH_KEY_ERR_TYPE {
+                dssh_err_bytes(bytes_ptr(b"dewssh: unsupported identity key type (require ssh-ed25519)\n"), 60usize);
+            } else {
+                dssh_err_bytes(bytes_ptr(b"dewssh: invalid openssh-key-v1 private key file\n"), 48usize);
+            }
+            return -1i32;
+        }
+        return 0i32;
+    }
+
+    // Build pubkey_blob = string("ssh-ed25519") || string(pub32)
+    var pub_blob: [U8; 64] = zeroed;
+    var pb_len = 0u32;
+    let pbp = addr_of_mut(pub_blob);
+    if !ssh_put_str(pbp, 64u32, addr_of_mut(pb_len), bytes_ptr(b"ssh-ed25519"), 11u32) ||
+       !ssh_put_str(pbp, 64u32, addr_of_mut(pb_len), pub_p, 32u32) {
+        ct_secure_zero(seed_p, 32u32);
+        return -1i32;
+    }
+
+    // Build RFC 4252 §7 payload to sign:
+    //   string(session_id) || byte(50) || string(user) || string("ssh-connection") ||
+    //   string("publickey") || bool(true) || string("ssh-ed25519") || string(pubkey_blob)
+    let sd = addr_of_mut(AUTH_SIG_DATA);
+    var sd_len = 0u32;
+    let sdp = addr_of_mut(sd_len);
+    if !ssh_put_str(sd, 4096u32, sdp, ssh_tr_session_id_ptr(), 32u32) ||
+       !ssh_put_u8(sd, 4096u32, sdp, SSH_MSG_USERAUTH_REQUEST) ||
+       !ssh_put_str(sd, 4096u32, sdp, user, user_len) ||
+       !ssh_put_str(sd, 4096u32, sdp, bytes_ptr(b"ssh-connection"), 14u32) ||
+       !ssh_put_str(sd, 4096u32, sdp, bytes_ptr(b"publickey"), 9u32) ||
+       !ssh_put_u8(sd, 4096u32, sdp, 1u8) ||
+       !ssh_put_str(sd, 4096u32, sdp, bytes_ptr(b"ssh-ed25519"), 11u32) ||
+       !ssh_put_str(sd, 4096u32, sdp, pbp, pb_len) {
+        ct_secure_zero(seed_p, 32u32);
+        ct_secure_zero(sd, 4096u32);
+        return -1i32;
+    }
+
+    // Sign with DewCrypto formally verified constant-time Ed25519, then wipe seed immediately!
+    var sig64: [U8; 64] = zeroed;
+    dew_ed25519_sign(addr_of_mut(sig64), sd, sd_len, seed_p);
+    ct_secure_zero(seed_p, 32u32);
+    ct_secure_zero(sd, 4096u32);
+
+    // Encode sig_blob = string("ssh-ed25519") || string(sig64)
+    var sig_blob: [U8; 96] = zeroed;
+    var sb_len = 0u32;
+    let sbp = addr_of_mut(sig_blob);
+    if !ssh_put_str(sbp, 96u32, addr_of_mut(sb_len), bytes_ptr(b"ssh-ed25519"), 11u32) ||
+       !ssh_put_str(sbp, 96u32, addr_of_mut(sb_len), addr_of(sig64), 64u32) {
+        return -1i32;
+    }
+
+    // Build SSH_MSG_USERAUTH_REQUEST (50)
+    let pkt = addr_of_mut(AUTH_PKT_BUF);
+    var plen = 0u32;
+    let pp = addr_of_mut(plen);
+    if !ssh_put_u8(pkt, 8192u32, pp, SSH_MSG_USERAUTH_REQUEST) ||
+       !ssh_put_str(pkt, 8192u32, pp, user, user_len) ||
+       !ssh_put_str(pkt, 8192u32, pp, bytes_ptr(b"ssh-connection"), 14u32) ||
+       !ssh_put_str(pkt, 8192u32, pp, bytes_ptr(b"publickey"), 9u32) ||
+       !ssh_put_u8(pkt, 8192u32, pp, 1u8) ||
+       !ssh_put_str(pkt, 8192u32, pp, bytes_ptr(b"ssh-ed25519"), 11u32) ||
+       !ssh_put_str(pkt, 8192u32, pp, pbp, pb_len) ||
+       !ssh_put_str(pkt, 8192u32, pp, sbp, sb_len) {
+        return -1i32;
+    }
+
+    dssh_verbose_bytes(bytes_ptr(b"debug1: Authenticating with publickey (ssh-ed25519)\n"), 52usize);
+    if !ssh_tr_send_packet_blocking(pkt, plen) { return -1i32; }
+    let r = auth_wait_response();
+    if r == 1i32 {
+        dssh_verbose_bytes(bytes_ptr(b"debug1: Authentication succeeded (publickey).\n"), 46usize);
+    }
+    r
+}
+
+// Attempt `password` auth using password from `SSH_PASSWORD` env var (if set).
+#zeroed
+local fn auth_try_password_env(user: USize, user_len: U32) -> I32 {
+    returns(_ => true)
+    let pbuf = addr_of_mut(AUTH_PASS_BUF);
+    let plen = dssh_env_get(bytes_ptr(b"SSH_PASSWORD"), 12usize, pbuf, 1024usize);
+    if plen == 0usize || plen >= 1024usize {
+        ct_secure_zero(pbuf, 1024u32);
+        return 0i32;
+    }
+    let pkt = addr_of_mut(AUTH_PKT_BUF);
+    var pos = 0u32;
+    let pp = addr_of_mut(pos);
+    let ok = ssh_put_u8(pkt, 8192u32, pp, SSH_MSG_USERAUTH_REQUEST) &&
+             ssh_put_str(pkt, 8192u32, pp, user, user_len) &&
+             ssh_put_str(pkt, 8192u32, pp, bytes_ptr(b"ssh-connection"), 14u32) &&
+             ssh_put_str(pkt, 8192u32, pp, bytes_ptr(b"password"), 8u32) &&
+             ssh_put_u8(pkt, 8192u32, pp, 0u8) &&
+             ssh_put_str(pkt, 8192u32, pp, pbuf, u32_from_usize_trunc(plen));
+    ct_secure_zero(pbuf, 1024u32);
+    if !ok {
+        ct_secure_zero(pkt, 8192u32);
+        return -1i32;
+    }
+    let sent = ssh_tr_send_packet_blocking(pkt, pos);
+    ct_secure_zero(pkt, 8192u32);
+    if !sent { return -1i32; }
+    auth_wait_response()
+}
+
+// Attempt `none` authentication (RFC 4252 §5.2).
+local fn auth_try_none(user: USize, user_len: U32) -> I32 {
+    returns(_ => true)
+    let pkt = addr_of_mut(AUTH_PKT_BUF);
+    var pos = 0u32;
+    let pp = addr_of_mut(pos);
+    if !ssh_put_u8(pkt, 8192u32, pp, SSH_MSG_USERAUTH_REQUEST) ||
+       !ssh_put_str(pkt, 8192u32, pp, user, user_len) ||
+       !ssh_put_str(pkt, 8192u32, pp, bytes_ptr(b"ssh-connection"), 14u32) ||
+       !ssh_put_str(pkt, 8192u32, pp, bytes_ptr(b"none"), 4u32) {
+        return -1i32;
+    }
+    if !ssh_tr_send_packet_blocking(pkt, pos) { return -1i32; }
+    auth_wait_response()
+}
+
+// Run SSH-2 authentication flow: service request -> Ed25519 publickey -> optional password/none.
+pub fn ssh_auth_authenticate(
+    user: USize,
+    user_len: U32,
+    key_path_cstr: USize,
+    explicit_key: Bool,
+    allow_password: Bool
+) -> Bool {
+    returns(_ => true)
+    if !auth_request_service() { return false; }
+
+    if key_path_cstr != 0usize {
+        let rc = auth_try_ed25519_key(user, user_len, key_path_cstr, explicit_key);
+        if rc == 1i32 { return true; }
+        if rc < 0i32 && explicit_key { return false; }
+    }
+
+    if allow_password {
+        let pr = auth_try_password_env(user, user_len);
+        if pr == 1i32 { return true; }
+        if pr < 0i32 { return false; }
+    }
+
+    if !explicit_key {
+        let nr = auth_try_none(user, user_len);
+        if nr == 1i32 { return true; }
+    }
+
+    dssh_err_always(bytes_ptr(b"dewssh: Permission denied (publickey).\n"), 39usize);
+    false
+}
