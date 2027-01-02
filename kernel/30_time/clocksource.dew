@@ -6,6 +6,7 @@ pub const HRTIMER_MAX_SLOTS: U32 = 32u32
 local const HRTIMER_WORDS: U32 = 3u32 // [deadline_ns, task_slot, active_flag]
 
 static mut TIME_MONO_NS: U64 = zeroed
+static mut TIME_LAST_TICK: U64 = zeroed
 static mut TIME_REAL_OFFSET_NS: U64 = zeroed
 #align(64)
 static mut HRTIMER_SLOTS: [U64; 96] = zeroed // 32 * 3 U64s
@@ -48,14 +49,16 @@ pub fn time_init(realtime_epoch_ns: U64) -> Unit {
         hrtimer_write(i, 2u32, 0u64);
         i = i + 1u32;
     }
+    let ticks = arch_timer_ticks();
     // SAFETY:
-    // Validity/Bounds: TIME_MONO_NS and TIME_REAL_OFFSET_NS are live static U64s in .bss.
+    // Validity/Bounds: TIME_MONO_NS, TIME_LAST_TICK and TIME_REAL_OFFSET_NS are live static U64s in .bss.
     // Alignment: 8-byte aligned.
     // Aliasing: Exclusive arch_irq_save() timer lock during init/reset.
     // Context: IRQ-safe clocksource init.
     // Proof: Initializes clocksource state cleanly.
     unsafe {
         raw_write::<U64>(addr_of_mut(TIME_MONO_NS), 0u64);
+        raw_write::<U64>(addr_of_mut(TIME_LAST_TICK), ticks);
         raw_write::<U64>(addr_of_mut(TIME_REAL_OFFSET_NS), realtime_epoch_ns);
     }
     arch_irq_restore(irq_flags);
@@ -65,24 +68,33 @@ pub fn time_advance_ns(delta_ns: U64) -> U64 {
     returns(next => next >= delta_ns)
     prove NS_PER_SEC >= 1u64 && CLOCK_MONOTONIC < CLOCK_TAI;
     let irq_flags = arch_irq_save();
+    // Synchronize once per observed hardware tick. Explicit advances (sleep)
+    // are additional elapsed time, even when the hardware clock is ahead.
+    let ticks = if arch_timer_ticks() == 0u64 { 0u64 } else { arch_timer_poll_tick() };
     // SAFETY:
-    // Validity/Bounds: TIME_MONO_NS is a live static U64 in .bss.
-    // Alignment: 8-byte aligned.
-    // Aliasing: Protected by arch_irq_save().
-    // Context: IRQ-off timer tick.
-    // Proof: cm_time_add_sat_u64 guarantees monotonic non-decreasing next >= cur && next >= delta_ns.
-    let cur = unsafe { raw_read::<U64>(addr_of(TIME_MONO_NS)) };
-    let raw_next = cm_time_add_sat_u64(cur, delta_ns);
-    let next = if raw_next < delta_ns { delta_ns } else { raw_next };
-    // SAFETY:
-    // Validity/Bounds: Same live static TIME_MONO_NS.
-    // Alignment: 8-byte aligned.
-    // Aliasing: Protected by arch_irq_save().
-    // Context: IRQ-off.
-    // Proof: cm_time_add_sat_u64 postcondition guarantees monotonic non-decreasing next >= cur && next >= delta_ns.
-    unsafe { raw_write::<U64>(addr_of_mut(TIME_MONO_NS), next); }
+    // Validity/Bounds: TIME_MONO_NS and TIME_LAST_TICK are live static U64s.
+    // Alignment: Both statics have natural U64 alignment.
+    // Aliasing: The IRQ mask protects the entire read/modify/write pair.
+    // Context: IRQ-off clock read or software time advance.
+    // Proof: Guarded subtraction and multiplication, both additions saturate.
+    let next = unsafe {
+        let last = raw_read::<U64>(addr_of(TIME_LAST_TICK));
+        let cur = raw_read::<U64>(addr_of(TIME_MONO_NS));
+        let elapsed = if ticks > last { ticks - last } else { 0u64 };
+        let ns = if elapsed > U64_MAX_VAL / 1_000_000u64 { U64_MAX_VAL } else { elapsed * 1_000_000u64 };
+        let updated = cm_time_add_sat_u64(cm_time_add_sat_u64(cur, ns), delta_ns);
+        raw_write::<U64>(addr_of_mut(TIME_LAST_TICK), ticks);
+        raw_write::<U64>(addr_of_mut(TIME_MONO_NS), updated);
+        updated
+    };
     arch_irq_restore(irq_flags);
+    if next < delta_ns { return delta_ns; }
     next
+}
+
+pub fn time_monotonic_ns() -> U64 {
+    prove cm_clockid_valid(CLOCK_MONOTONIC) && NS_PER_SEC == 1000000000u64;
+    time_advance_ns(0u64)
 }
 
 #locality("syscall_hot")
@@ -93,13 +105,7 @@ pub fn time_get_ns(clk_id: U32) -> I64 {
         return 0i64 - EINVAL;
     }
     let irq_flags = arch_irq_save();
-    // SAFETY:
-    // Validity/Bounds: Live static clocksource U64s in .bss.
-    // Alignment: 8-byte aligned.
-    // Aliasing: Protected by arch_irq_save() for consistent mono+offset snapshot.
-    // Context: Any context (IRQ-safe).
-    // Proof: clk_id validated by cm_clockid_valid.
-    let mono = unsafe { raw_read::<U64>(addr_of(TIME_MONO_NS)) };
+    let mono = time_monotonic_ns();
     // SAFETY:
     // Validity/Bounds: TIME_REAL_OFFSET_NS is a live static U64 in .bss.
     // Alignment: 8-byte aligned.
@@ -108,16 +114,10 @@ pub fn time_get_ns(clk_id: U32) -> I64 {
     // Proof: clk_id validated by cm_clockid_valid.
     let real_off = unsafe { raw_read::<U64>(addr_of(TIME_REAL_OFFSET_NS)) };
     arch_irq_restore(irq_flags);
-    var eff_mono = mono;
-    if arch_id_tag() == EM_X86_64 && arch_timer_ticks() > 0u64 {
-        let ticks = arch_timer_poll_tick();
-        let tick_ns = if ticks <= 9_000_000_000_000u64 { ticks * 1_000_000u64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 };
-        if tick_ns > eff_mono { eff_mono = tick_ns; }
-    }
     let val = if clk_id == CLOCK_REALTIME || clk_id == CLOCK_REALTIME_COARSE {
-        cm_time_add_sat_u64(eff_mono, real_off)
+        cm_time_add_sat_u64(mono, real_off)
     } else {
-        eff_mono
+        mono
     };
     let r = i64_from_u64_bits(val);
     if r < 0i64 { return 0x7FFF_FFFF_FFFF_FFFFi64; }
@@ -167,13 +167,7 @@ pub fn hrtimer_cancel(timer_id: U32) -> Bool {
 pub fn hrtimer_poll_expired() -> U32 {
     returns(fired => fired <= HRTIMER_MAX_SLOTS)
     let irq_flags = arch_irq_save();
-    // SAFETY:
-    // Validity/Bounds: TIME_MONO_NS is a live static U64 in .bss.
-    // Alignment: 8-byte aligned.
-    // Aliasing: Protected by arch_irq_save().
-    // Context: IRQ-off.
-    // Proof: Static U64 read.
-    let now = unsafe { raw_read::<U64>(addr_of(TIME_MONO_NS)) };
+    let now = time_monotonic_ns();
     var fired = 0u32;
     var i = 0u32;
     while i < HRTIMER_MAX_SLOTS {
@@ -195,7 +189,8 @@ pub fn hrtimer_poll_expired() -> U32 {
 // Advance monotonic clock on hardware timer tick, poll expired hrtimers, and return monotonic ns.
 pub fn time_on_timer_tick(delta_ns: U64) -> U64 {
     returns(now => now >= delta_ns)
-    let raw = time_advance_ns(delta_ns);
+    // A live timer already charged this interval through its hardware ticks.
+    let raw = if arch_timer_ticks() == 0u64 { time_advance_ns(delta_ns) } else { time_monotonic_ns() };
     let _ = hrtimer_poll_expired();
     if raw < delta_ns { return delta_ns; }
     raw

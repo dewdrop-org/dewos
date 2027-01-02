@@ -63,10 +63,16 @@ pub const FD_FLAG_WRITE: U32 = 2u32
 pub const FD_FLAG_CLOEXEC: U32 = 4u32
 pub const FD_FLAG_NONBLOCK: U32 = 8u32
 
-// Packed per-(task, fd) metadata word:
+// FD_HANDLES is indexed by (task, fd). The remaining three arrays share
+// a zero-based index obtained by subtracting one from the description ID.
+// Packed open description metadata word:
 //   bits  0..7 : kind (FD_KIND_*)
 //   bits  8..15: flags (FD_FLAG_*)
 //   bits 16..31: obj_id (0..65535)
+#align(64)
+static mut FD_HANDLES: [U32; 4096] = zeroed // one-based open description ID plus CLOEXEC
+#align(64)
+static mut FD_OPEN_REFS: [U32; 4096] = zeroed
 #align(64)
 static mut FD_OBJ_META: [U32; 4096] = zeroed
 #align(64)
@@ -179,6 +185,103 @@ local fn fd_pack_meta(kind: U32, flags: U32, obj_id: U32) -> U32 {
     k | (f << 8u32) | (id << 16u32)
 }
 
+// Only CLOEXEC belongs to a descriptor. The file position and status flags
+// belong to the open description shared by dup, fork and SCM_RIGHTS.
+local const FD_EXEC_BIT: U32 = 0x8000_0000u32
+
+local fn fd_handle(id: U32, flags: U32) -> U32 {
+    prove FD_TOTAL_ENTRIES < FD_EXEC_BIT;
+    if (flags & FD_FLAG_CLOEXEC) != 0u32 { return id | FD_EXEC_BIT; }
+    id
+}
+
+local fn fd_entry_id(idx: U32) -> U32 {
+    requires idx < FD_TOTAL_ENTRIES
+    prove idx < 4096u32;
+    fd_slot_read(addr_of(FD_HANDLES), idx) & 0x7FFF_FFFFu32
+}
+
+pub fn fd_obj_description(cur: U32, fd: U32) -> U32 {
+    if cur >= TASK_MAX_SLOTS || fd >= FD_OBJ_MAX || !task_fd_is_open(cur, fd) { return 0u32; }
+    let irq = arch_irq_save();
+    let idx = cur * FD_OBJ_MAX + fd;
+    prove idx < FD_TOTAL_ENTRIES;
+    let id = fd_entry_id(idx);
+    arch_irq_restore(irq);
+    id
+}
+
+pub fn fd_description_meta(id: U32) -> U32 {
+    if id < 1u32 || id > FD_TOTAL_ENTRIES { return 0u32; }
+    let irq = arch_irq_save();
+    prove id - 1u32 < FD_TOTAL_ENTRIES;
+    let meta = fd_slot_read(addr_of(FD_OBJ_META), id - 1u32);
+    arch_irq_restore(irq);
+    meta
+}
+
+local fn fd_entry_meta(idx: U32) -> U32 {
+    requires idx < FD_TOTAL_ENTRIES
+    prove idx < 4096u32;
+    let h = fd_slot_read(addr_of(FD_HANDLES), idx);
+    let meta = fd_description_meta(h & 0x7FFF_FFFFu32);
+    if (h & FD_EXEC_BIT) != 0u32 { return meta | (FD_FLAG_CLOEXEC << 8u32); }
+    meta
+}
+
+local fn fd_retain(id: U32) -> Unit {
+    if id < 1u32 || id > FD_TOTAL_ENTRIES { return; }
+    let i = id - 1u32;
+    prove i < FD_TOTAL_ENTRIES;
+    let n = fd_slot_read(addr_of(FD_OPEN_REFS), i);
+    if n < 0xFFFF_FFFFu32 { fd_slot_write(addr_of_mut(FD_OPEN_REFS), i, n + 1u32); }
+}
+
+local fn fd_release(id: U32) -> Unit {
+    if id < 1u32 || id > FD_TOTAL_ENTRIES { return; }
+    let i = id - 1u32;
+    prove i < FD_TOTAL_ENTRIES;
+    let n = fd_slot_read(addr_of(FD_OPEN_REFS), i);
+    if n == 0u32 { return; }
+    fd_slot_write(addr_of_mut(FD_OPEN_REFS), i, n - 1u32);
+    if n == 1u32 {
+        epoll_forget_description(id);
+        fd_slot_write(addr_of_mut(FD_OBJ_META), i, 0u32);
+        fd_slot_write(addr_of_mut(FD_OBJ_OFF), i, 0u32);
+    }
+}
+
+local fn fd_detach(idx: U32) -> Unit {
+    requires idx < FD_TOTAL_ENTRIES
+    prove idx < 4096u32;
+    fd_release(fd_entry_id(idx));
+    fd_slot_write(addr_of_mut(FD_HANDLES), idx, 0u32);
+}
+
+local fn fd_open_new(idx: U32, meta: U32) -> Bool {
+    requires idx < FD_TOTAL_ENTRIES
+    prove idx < 4096u32;
+    fd_detach(idx);
+    if meta == 0u32 { return true; }
+    // Prefer the descriptor's own slot. It may still be retained by an alias.
+    var k = 0u32;
+    while k < FD_TOTAL_ENTRIES {
+        invariant k <= FD_TOTAL_ENTRIES
+        decreases FD_TOTAL_ENTRIES - k
+        let i = (idx + k) & (FD_TOTAL_ENTRIES - 1u32);
+        prove i < FD_TOTAL_ENTRIES;
+        if fd_slot_read(addr_of(FD_OPEN_REFS), i) == 0u32 {
+            fd_slot_write(addr_of_mut(FD_OPEN_REFS), i, 1u32);
+            fd_slot_write(addr_of_mut(FD_OBJ_META), i, meta & (0xFFFF_FFFFu32 ^ (FD_FLAG_CLOEXEC << 8u32)));
+            fd_slot_write(addr_of_mut(FD_OBJ_OFF), i, 0u32);
+            fd_slot_write(addr_of_mut(FD_HANDLES), idx, fd_handle(i + 1u32, meta >> 8u32));
+            return true;
+        }
+        k = k + 1u32;
+    }
+    false
+}
+
 local fn fd_default_flags_for_kind(kind: U32) -> U32 {
     returns(f => f <= 15u32)
     if kind == FD_KIND_PIPE_R { return FD_FLAG_READ; }
@@ -222,6 +325,9 @@ pub fn fd_obj_init() -> Unit {
             } else {
                 0u32
             };
+            let refs = if meta == 0u32 { 0u32 } else { 1u32 };
+            fd_slot_write(addr_of_mut(FD_OPEN_REFS), idx, refs);
+            fd_slot_write(addr_of_mut(FD_HANDLES), idx, if refs == 0u32 { 0u32 } else { idx + 1u32 });
             fd_slot_write(addr_of_mut(FD_OBJ_META), idx, meta);
             fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, 0u32);
             f = f + 1u32;
@@ -316,8 +422,12 @@ pub fn fd_obj_alloc_flags(cur: U32, kind: U32, obj_id: U32, flags: U32) -> I64 {
     let idx = cur * FD_OBJ_MAX + fd;
     prove idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    fd_slot_write(addr_of_mut(FD_OBJ_META), idx, fd_pack_meta(kind, flags, obj_id));
-    fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, 0u32);
+    if !fd_open_new(idx, fd_pack_meta(kind, flags, obj_id)) {
+        arch_irq_restore(irq);
+        let _ = task_close_fd(cur, fd);
+        if kind == FD_KIND_TMPFS { tmpfs_inode_dec_ref(obj_id); }
+        return 0i64 - EMFILE;
+    }
     fd_ref_inc_locked(kind, obj_id);
     arch_irq_restore(irq);
     fd_i64
@@ -338,7 +448,7 @@ pub fn fd_obj_kind(cur: U32, fd: U32) -> U32 {
     let idx = cur * FD_OBJ_MAX + fd;
     prove idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    let k = fd_slot_read(addr_of(FD_OBJ_META), idx) & 0xFFu32;
+    let k = fd_entry_meta(idx) & 0xFFu32;
     arch_irq_restore(irq);
     if k > FD_KIND_MAX { return FD_KIND_NONE; }
     k
@@ -352,7 +462,7 @@ pub fn fd_obj_flags(cur: U32, fd: U32) -> U32 {
     let idx = cur * FD_OBJ_MAX + fd;
     prove idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    let f = (fd_slot_read(addr_of(FD_OBJ_META), idx) >> 8u32) & 0xFFu32;
+    let f = (fd_entry_meta(idx) >> 8u32) & 0xFFu32;
     arch_irq_restore(irq);
     f
 }
@@ -366,15 +476,18 @@ pub fn fd_obj_set_flags(cur: U32, fd: U32, new_flags: U32) -> I64 {
     let idx = cur * FD_OBJ_MAX + fd;
     prove idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    let meta = fd_slot_read(addr_of(FD_OBJ_META), idx);
+    let meta = fd_entry_meta(idx);
     let kind = meta & 0xFFu32;
     if kind == FD_KIND_NONE {
         arch_irq_restore(irq);
         return 0i64 - EBADF;
     }
     let oid = meta >> 16u32;
-    let updated = fd_pack_meta(kind, new_flags & 0xFFu32, oid);
-    fd_slot_write(addr_of_mut(FD_OBJ_META), idx, updated);
+    let id = fd_entry_id(idx);
+    if id < 1u32 || id > FD_TOTAL_ENTRIES { arch_irq_restore(irq); return 0i64 - EBADF; }
+    let updated = fd_pack_meta(kind, new_flags & (0xFFu32 ^ FD_FLAG_CLOEXEC), oid);
+    fd_slot_write(addr_of_mut(FD_OBJ_META), id - 1u32, updated);
+    fd_slot_write(addr_of_mut(FD_HANDLES), idx, fd_handle(id, new_flags));
     arch_irq_restore(irq);
     0i64
 }
@@ -387,7 +500,7 @@ pub fn fd_obj_id(cur: U32, fd: U32) -> U32 {
     let idx = cur * FD_OBJ_MAX + fd;
     prove idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    let id = fd_slot_read(addr_of(FD_OBJ_META), idx) >> 16u32;
+    let id = fd_entry_meta(idx) >> 16u32;
     arch_irq_restore(irq);
     id
 }
@@ -400,7 +513,9 @@ pub fn fd_obj_off(cur: U32, fd: U32) -> U32 {
     let idx = cur * FD_OBJ_MAX + fd;
     prove idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    let off = fd_slot_read(addr_of(FD_OBJ_OFF), idx);
+    let id = fd_entry_id(idx);
+    if id < 1u32 || id > FD_TOTAL_ENTRIES { arch_irq_restore(irq); return 0u32; }
+    let off = fd_slot_read(addr_of(FD_OBJ_OFF), id - 1u32);
     arch_irq_restore(irq);
     off
 }
@@ -412,8 +527,9 @@ pub fn fd_obj_set_off(cur: U32, fd: U32, off: U32) -> Unit {
     let idx = cur * FD_OBJ_MAX + fd;
     prove idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    if fd_slot_read(addr_of(FD_OBJ_META), idx) != 0u32 {
-        fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, off);
+    let id = fd_entry_id(idx);
+    if id >= 1u32 && id <= FD_TOTAL_ENTRIES {
+        fd_slot_write(addr_of_mut(FD_OBJ_OFF), id - 1u32, off);
     }
     arch_irq_restore(irq);
 }
@@ -427,11 +543,12 @@ pub fn fd_obj_seek(cur: U32, fd: U32, new_off: U32) -> I64 {
     let idx = cur * FD_OBJ_MAX + fd;
     prove idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    if fd_slot_read(addr_of(FD_OBJ_META), idx) == 0u32 {
+    let id = fd_entry_id(idx);
+    if id < 1u32 || id > FD_TOTAL_ENTRIES {
         arch_irq_restore(irq);
         return 0i64 - EBADF;
     }
-    fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, new_off);
+    fd_slot_write(addr_of_mut(FD_OBJ_OFF), id - 1u32, new_off);
     arch_irq_restore(irq);
     0i64
 }
@@ -486,7 +603,7 @@ local fn fd_obj_has_ref_in_task(cur: U32, kind: U32, oid: U32) -> Bool {
             let idx = tbase + f;
             prove idx < FD_TOTAL_ENTRIES;
             let irq = arch_irq_save();
-            let meta = fd_slot_read(addr_of(FD_OBJ_META), idx);
+            let meta = fd_entry_meta(idx);
             arch_irq_restore(irq);
             if (meta & 0xFFu32) == kind && (meta >> 16u32) == oid {
                 return true;
@@ -543,7 +660,7 @@ pub fn fd_obj_dup2(cur: U32, oldfd: U32, newfd: U32, flags: U32) -> I64 {
     }
     let old_flags = fd_obj_flags(cur, oldfd);
     let old_id = fd_obj_id(cur, oldfd);
-    let old_off = fd_obj_off(cur, oldfd);
+    let desc = fd_obj_description(cur, oldfd);
     if !fd_obj_id_valid(old_kind, old_id) {
         return 0i64 - EBADF;
     }
@@ -567,9 +684,10 @@ pub fn fd_obj_dup2(cur: U32, oldfd: U32, newfd: U32, flags: U32) -> I64 {
     let new_idx = cur * FD_OBJ_MAX + newfd;
     prove new_idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    let prev_meta = fd_slot_read(addr_of(FD_OBJ_META), new_idx);
-    fd_slot_write(addr_of_mut(FD_OBJ_META), new_idx, fd_pack_meta(old_kind, new_flags, old_id));
-    fd_slot_write(addr_of_mut(FD_OBJ_OFF), new_idx, old_off);
+    let prev_meta = fd_entry_meta(new_idx);
+    fd_retain(desc);
+    fd_detach(new_idx);
+    fd_slot_write(addr_of_mut(FD_HANDLES), new_idx, fd_handle(desc, new_flags));
     fd_ref_inc_locked(old_kind, old_id);
     let prev_kind = prev_meta & 0xFFu32;
     let prev_oid = prev_meta >> 16u32;
@@ -626,9 +744,8 @@ pub fn fd_obj_close(cur: U32, fd: U32) -> I64 {
     let idx = cur * FD_OBJ_MAX + fd;
     prove idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    let meta = fd_slot_read(addr_of(FD_OBJ_META), idx);
-    fd_slot_write(addr_of_mut(FD_OBJ_META), idx, 0u32);
-    fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, 0u32);
+    let meta = fd_entry_meta(idx);
+    fd_detach(idx);
     let kind = meta & 0xFFu32;
     let oid = meta >> 16u32;
     var should_release = false;
@@ -674,8 +791,8 @@ pub fn fd_obj_close_cloexec(cur: U32) -> Unit {
 }
 
 // Clone all open FDs from `parent` to `child` on `fork`/`clone`.
-// Resets `child`'s FD table first, then copies all open `(meta, off)` bindings from `parent`
-// to `child`, synchronizes `child`'s FD bitmap, and increments tmpfs and cross-task refcounts.
+// Retain each open description and copy the per-descriptor CLOEXEC bit.
+// The parent's file position and status flags remain shared with the child.
 pub fn fd_obj_fork_clone(parent: U32, child: U32) -> I64 {
     returns(r => r >= -4095i64 && r <= 0i64)
     returns(r => r == 0i64 || r == 0i64 - EINVAL)
@@ -697,8 +814,8 @@ pub fn fd_obj_fork_clone(parent: U32, child: U32) -> I64 {
         prove pidx < FD_TOTAL_ENTRIES && cidx < FD_TOTAL_ENTRIES;
         if task_fd_is_open(parent, fd) {
             let irq0 = arch_irq_save();
-            let meta = fd_slot_read(addr_of(FD_OBJ_META), pidx);
-            let off = fd_slot_read(addr_of(FD_OBJ_OFF), pidx);
+            let meta = fd_entry_meta(pidx);
+            let desc = fd_entry_id(pidx);
             arch_irq_restore(irq0);
             let kind = meta & 0xFFu32;
             let oid = meta >> 16u32;
@@ -711,8 +828,9 @@ pub fn fd_obj_fork_clone(parent: U32, child: U32) -> I64 {
                 if ref_ok {
                     if fd_task_ensure_open(child, fd) {
                         let irq1 = arch_irq_save();
-                        fd_slot_write(addr_of_mut(FD_OBJ_META), cidx, meta);
-                        fd_slot_write(addr_of_mut(FD_OBJ_OFF), cidx, off);
+                        fd_retain(desc);
+                        fd_detach(cidx);
+                        fd_slot_write(addr_of_mut(FD_HANDLES), cidx, fd_handle(desc, meta >> 8u32));
                         fd_ref_inc_locked(kind, oid);
                         arch_irq_restore(irq1);
                         copied = true;
@@ -723,15 +841,13 @@ pub fn fd_obj_fork_clone(parent: U32, child: U32) -> I64 {
             }
             if !copied {
                 let irq2 = arch_irq_save();
-                fd_slot_write(addr_of_mut(FD_OBJ_META), cidx, 0u32);
-                fd_slot_write(addr_of_mut(FD_OBJ_OFF), cidx, 0u32);
+                fd_detach(cidx);
                 arch_irq_restore(irq2);
             }
         } else {
             let irq3 = arch_irq_save();
-            let old_meta = fd_slot_read(addr_of(FD_OBJ_META), cidx);
-            fd_slot_write(addr_of_mut(FD_OBJ_META), cidx, 0u32);
-            fd_slot_write(addr_of_mut(FD_OBJ_OFF), cidx, 0u32);
+            let old_meta = fd_entry_meta(cidx);
+            fd_detach(cidx);
             let old_kind = old_meta & 0xFFu32;
             let old_oid = old_meta >> 16u32;
             var should_rel = false;
@@ -771,9 +887,8 @@ pub fn fd_obj_reset_task(slot: U32) -> Unit {
             0u32
         };
         let irq = arch_irq_save();
-        let old_meta = fd_slot_read(addr_of(FD_OBJ_META), idx);
-        fd_slot_write(addr_of_mut(FD_OBJ_META), idx, fresh_meta);
-        fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, 0u32);
+        let old_meta = fd_entry_meta(idx);
+        let _ = fd_open_new(idx, fresh_meta);
         let old_kind = old_meta & 0xFFu32;
         let old_oid = old_meta >> 16u32;
         var should_release = false;
@@ -793,16 +908,23 @@ pub fn fd_obj_reset_task(slot: U32) -> Unit {
 
 // Export an open FD from `slot` for SCM_RIGHTS transit, retaining a reference so the
 // underlying object stays live even if the sender closes its FD before `recvmsg()`.
-// Returns packed `(kind | (flags_nocloexec << 8) | (oid << 16))` or 0 on invalid/closed FD.
+// The queue owns a reference to the description ID, without sender CLOEXEC.
 pub fn fd_obj_scm_export(slot: U32, fd: U32) -> U32 {
     if slot >= TASK_MAX_SLOTS || fd >= FD_OBJ_MAX { return 0u32; }
     if !task_fd_is_open(slot, fd) { return 0u32; }
-    let idx = slot * FD_OBJ_MAX + fd;
-    prove idx < FD_TOTAL_ENTRIES;
+    let desc = fd_obj_description(slot, fd);
+    prove slot < TASK_MAX_SLOTS && fd < FD_OBJ_MAX;
+    fd_obj_scm_retain(desc)
+}
+
+// Sending and peeking both need a new reference. A consuming receive
+// transfers the existing queued reference directly to the new descriptor.
+pub fn fd_obj_scm_retain(desc: U32) -> U32 {
+    if desc == 0u32 || desc > FD_TOTAL_ENTRIES { return 0u32; }
+    prove desc - 1u32 < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    let meta = fd_slot_read(addr_of(FD_OBJ_META), idx);
+    let meta = fd_slot_read(addr_of(FD_OBJ_META), desc - 1u32);
     let kind = meta & 0xFFu32;
-    let flags = (meta >> 8u32) & (0xFFu32 ^ FD_FLAG_CLOEXEC);
     let oid = meta >> 16u32;
     if kind == FD_KIND_NONE || kind > FD_KIND_MAX || !fd_obj_id_valid(kind, oid) {
         arch_irq_restore(irq);
@@ -817,13 +939,15 @@ pub fn fd_obj_scm_export(slot: U32, fd: U32) -> U32 {
         arch_irq_restore(irq);
         if !tmpfs_inode_inc_ref(oid) { return 0u32; }
         let irq2 = arch_irq_save();
+        fd_retain(desc);
         fd_ref_inc_locked(kind, oid);
         arch_irq_restore(irq2);
-        return fd_pack_meta(kind, flags, oid);
+        return desc;
     }
+    fd_retain(desc);
     fd_ref_inc_locked(kind, oid);
     arch_irq_restore(irq);
-    fd_pack_meta(kind, flags, oid)
+    desc
 }
 
 // Return true iff task `slot` still has at least one open FD of `kind`.
@@ -837,7 +961,7 @@ pub fn fd_obj_task_has_kind(slot: U32, kind: U32) -> Bool {
         decreases FD_OBJ_MAX - fd
         let idx = base + fd;
         prove idx < FD_TOTAL_ENTRIES;
-        let meta = fd_slot_read(addr_of(FD_OBJ_META), idx);
+        let meta = fd_entry_meta(idx);
         if (meta & 0xFFu32) == kind {
             arch_irq_restore(irq);
             return true;
@@ -848,14 +972,15 @@ pub fn fd_obj_task_has_kind(slot: U32, kind: U32) -> Bool {
     false
 }
 
-// Import an in-flight SCM_RIGHTS packed descriptor into `slot`, consuming its retained reference.
-// Caller must release `packed` via `fd_obj_scm_release(packed)` if this function returns `< 0`.
-pub fn fd_obj_scm_import(slot: U32, packed: U32, cloexec: Bool) -> I64 {
+// Import an in-flight SCM_RIGHTS description into `slot`, consuming its retained reference.
+// Caller must release `desc` via `fd_obj_scm_release(desc)` if this function returns `< 0`.
+pub fn fd_obj_scm_import(slot: U32, desc: U32, cloexec: Bool) -> I64 {
     returns(r => r >= -4095i64 && r < 64i64)
-    if slot >= TASK_MAX_SLOTS || packed == 0u32 { return 0i64 - EINVAL; }
-    let kind = packed & 0xFFu32;
-    var flags = (packed >> 8u32) & 0xFFu32;
-    let oid = packed >> 16u32;
+    if slot >= TASK_MAX_SLOTS || desc == 0u32 { return 0i64 - EINVAL; }
+    let meta = fd_description_meta(desc);
+    let kind = meta & 0xFFu32;
+    var flags = 0u32;
+    let oid = meta >> 16u32;
     if kind == FD_KIND_NONE || kind > FD_KIND_MAX || !fd_obj_id_valid(kind, oid) { return 0i64 - EINVAL; }
     if cloexec { flags = flags | FD_FLAG_CLOEXEC; }
     let rslot = fd_ref_slot(kind, oid);
@@ -871,20 +996,22 @@ pub fn fd_obj_scm_import(slot: U32, packed: U32, cloexec: Bool) -> I64 {
     let idx = slot * FD_OBJ_MAX + fd;
     prove idx < FD_TOTAL_ENTRIES;
     let irq = arch_irq_save();
-    fd_slot_write(addr_of_mut(FD_OBJ_META), idx, fd_pack_meta(kind, flags, oid));
-    fd_slot_write(addr_of_mut(FD_OBJ_OFF), idx, 0u32);
+    fd_detach(idx);
+    fd_slot_write(addr_of_mut(FD_HANDLES), idx, fd_handle(desc, flags));
     arch_irq_restore(irq);
     fd_i64
 }
 
-// Release an unconsumed in-flight SCM_RIGHTS packed descriptor (e.g. on sendmsg failure or unread socket close).
-pub fn fd_obj_scm_release(packed: U32) -> Unit {
-    if packed == 0u32 { return; }
-    let kind = packed & 0xFFu32;
-    let oid = packed >> 16u32;
+// Release an unconsumed in-flight SCM_RIGHTS description (e.g. on sendmsg failure or unread socket close).
+pub fn fd_obj_scm_release(desc: U32) -> Unit {
+    if desc == 0u32 { return; }
+    let meta = fd_description_meta(desc);
+    let kind = meta & 0xFFu32;
+    let oid = meta >> 16u32;
     if kind == FD_KIND_NONE || kind > FD_KIND_MAX { return; }
     prove kind >= 1u32 && kind <= FD_KIND_MAX;
     let irq = arch_irq_save();
+    fd_release(desc);
     let is_last = fd_ref_dec_is_last_locked(kind, oid);
     arch_irq_restore(irq);
     if kind == FD_KIND_TMPFS || is_last {

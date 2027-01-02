@@ -150,6 +150,10 @@ build-all: build-x86_64 build-riscv64 build-aarch64
 test-qemu arch="all": build-all
     {{PYTHON}} tools/run_qemu.py --arch {{arch}}
 
+# Exercise real syscalls and check persisted data on both ext2 geometries.
+test-regressions: build-all
+    {{PYTHON}} tools/test_regressions.py
+
 # Run upstream Linux UABI conformance suite natively on host Linux AND inside DewOS x86_64 QEMU.
 test-upstream: build-x86_64
     #!/usr/bin/env bash
@@ -351,5 +355,5 @@ check-all: check-uabi check-layers prove-strict audit-proofs audit-unsafe audit-
     @echo "ALL DEWOS CHECKS PASSED"
 
 # Run everything including Tier-2 live multi-arch QEMU Ring-3/U-mode/EL0 boot & syscall tests.
-check-full: check-all test-qemu
+check-full: check-all test-qemu test-regressions
     @echo "ALL DEWOS CHECKS + TRI-ARCH QEMU USERSPACE BOOT PASSED"
