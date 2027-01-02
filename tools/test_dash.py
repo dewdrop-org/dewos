@@ -359,7 +359,8 @@ def stage_image(interactive: bool) -> None:
 
 def run_qemu(interactive: bool) -> int:
     stage_image(interactive)
-    kvm_args = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.R_OK | os.W_OK) else ["-cpu", "qemu64,+smap,+smep"]
+    use_kvm = os.access("/dev/kvm", os.R_OK | os.W_OK) and os.environ.get("DEWOS_NO_KVM") != "1"
+    kvm_args = ["-enable-kvm", "-cpu", "host"] if use_kvm else ["-cpu", "max"]
     base_cmd = [
         "qemu-system-x86_64",
         "-machine", "q35",
