@@ -1,0 +1,900 @@
+// DewBase64 Fused SIMD (`U8x16` `vpshufb`) + 64-bit SWAR Base64 Encoder & Decoder
+// (`userspace/dewbase64/codec.dew`).
+// Pure Dew, zero libc, zero syscalls (testable standalone in `dew test`), --prove-strict, 0 assume.
+
+// 16-byte SIMD tables + 4096-entry 2-char SWAR encode LUT + 256-entry decode LUT
+#align(16)
+static mut B64_SHUF_ENC: [U8; 16] = zeroed
+#align(16)
+static mut B64_LUT_ENC_OFF: [U8; 16] = zeroed
+#align(16)
+static mut B64_ENC_MUL: [U16; 8] = zeroed
+#align(16)
+static mut B64_DEC_LUT_HI: [U8; 16] = zeroed
+#align(16)
+static mut B64_DEC_LUT_LO: [U8; 16] = zeroed
+#align(16)
+static mut B64_DEC_LUT_SHIFT: [U8; 16] = zeroed
+#align(16)
+static mut B64_DEC_PACK_SHUF: [U8; 16] = zeroed
+#align(64)
+static mut B64_ENC_PAIR: [U16; 4096] = zeroed
+#align(64)
+static mut B64_DEC_LUT: [U8; 256] = zeroed
+#align(8)
+static mut B64_INIT_FLAG: [U32; 1] = zeroed
+
+// Base64 alphabet byte helper (pure, verified)
+pub fn b64_alpha_byte(idx: U32) -> U8 {
+    returns(r => r >= 43u8 && r <= 122u8)
+    if idx < 26u32 { return 65u8 + u8_from_u32_trunc(idx); }
+    if idx < 52u32 { return 97u8 + u8_from_u32_trunc(idx - 26u32); }
+    if idx < 62u32 { return 48u8 + u8_from_u32_trunc(idx - 52u32); }
+    if idx == 62u32 { return b'+'; }
+    b'/'
+}
+
+// Pure Base64 decode value: 0..63 for valid Base64 char, 255 for invalid
+pub fn b64_dec_val_pure(ch: U8) -> U8 {
+    returns(r => r <= 63u8 || r == 255u8)
+    if ch >= b'A' && ch <= b'Z' { return ch - b'A'; }
+    if ch >= b'a' && ch <= b'z' { return (ch - b'a') + 26u8; }
+    if ch >= b'0' && ch <= b'9' { return (ch - b'0') + 52u8; }
+    if ch == b'+' { return 62u8; }
+    if ch == b'/' { return 63u8; }
+    255u8
+}
+
+// Initialize all SIMD vpshufb vectors & SWAR lookup tables once.
+pub fn b64_init_tables() -> Unit {
+    returns(_ => true)
+    prove 0usize < 4usize;
+    // SAFETY:
+    // Validity/Bounds: B64_INIT_FLAG is [U32; 1] (4 bytes); offset 0 in bounds.
+    // Alignment: #align(8) satisfies 4-byte U32 alignment.
+    // Aliasing: Single-threaded initialization.
+    // Context: Checking one-time table init flag.
+    // Proof: 0 < 4 proved above.
+    if unsafe { raw_read::<U32>(addr_of(B64_INIT_FLAG)) } != 0u32 { return; }
+
+    // B64_SHUF_ENC = [1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10]
+    let shuf_p = addr_of_mut(B64_SHUF_ENC);
+    var g = 0usize;
+    while g < 4usize {
+        invariant g <= 4usize
+        decreases 4usize - g
+        let b = u8_from_u32_trunc(u32_from_usize_trunc(g * 3usize));
+        let off = g * 4usize;
+        prove off + 3usize < 16usize;
+        // SAFETY:
+        // Validity/Bounds: g < 4 => off <= 12 => off + 3 <= 15 < 16 == B64_SHUF_ENC.len.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Single-threaded init.
+        // Context: Populating 12->16 input shuffle mask.
+        // Proof: off + 3 < 16 proved above.
+        unsafe {
+            raw_write::<U8>(shuf_p + off, b + 1u8);
+            raw_write::<U8>(shuf_p + off + 1usize, b);
+            raw_write::<U8>(shuf_p + off + 2usize, b + 2u8);
+            raw_write::<U8>(shuf_p + off + 3usize, b + 1u8);
+        }
+        g = g + 1usize;
+    }
+
+    // B64_LUT_ENC_OFF = [65, 71, 252x10, 237, 240, 0, 0]
+    let loff_p = addr_of_mut(B64_LUT_ENC_OFF);
+    prove 15usize < 16usize;
+    // SAFETY:
+    // Validity/Bounds: Indices 0..15 < 16 == B64_LUT_ENC_OFF.len.
+    // Alignment: 1-byte U8 stores.
+    // Aliasing: Single-threaded init.
+    // Context: Populating vpshufb ASCII offset LUT for Base64 encode.
+    // Proof: 15 < 16 proved above.
+    unsafe {
+        raw_write::<U8>(loff_p + 0usize, 65u8);
+        raw_write::<U8>(loff_p + 1usize, 71u8);
+        var ki = 2usize;
+        while ki < 12usize {
+            invariant ki <= 12usize
+            decreases 12usize - ki
+            raw_write::<U8>(loff_p + ki, 252u8);
+            ki = ki + 1usize;
+        }
+        raw_write::<U8>(loff_p + 12usize, 237u8);
+        raw_write::<U8>(loff_p + 13usize, 240u8);
+        raw_write::<U8>(loff_p + 14usize, 0u8);
+        raw_write::<U8>(loff_p + 15usize, 0u8);
+    }
+
+    // B64_ENC_MUL = [16, 256, 16, 256, 16, 256, 16, 256]
+    let mul_p = addr_of_mut(B64_ENC_MUL);
+    var mi = 0usize;
+    while mi < 8usize {
+        invariant mi <= 8usize
+        decreases 8usize - mi
+        let v: U16 = if (mi & 1usize) == 0usize { 16u16 } else { 256u16 };
+        prove mi < 8usize;
+        // SAFETY:
+        // Validity/Bounds: mi < 8 == B64_ENC_MUL.len.
+        // Alignment: #align(16) [U16; 8] guarantees 2-byte alignment.
+        // Aliasing: Single-threaded init.
+        // Context: Populating vpmullw shift multiplier vector.
+        // Proof: mi < 8 proved above.
+        unsafe { raw_write::<U16>(mul_p + (mi << 1usize), v); }
+        mi = mi + 1usize;
+    }
+
+    // B64_DEC_LUT_HI = [0, 0, 1, 2, 4, 8, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0]
+    let dhi_p = addr_of_mut(B64_DEC_LUT_HI);
+    let dlo_p = addr_of_mut(B64_DEC_LUT_LO);
+    let dsh_p = addr_of_mut(B64_DEC_LUT_SHIFT);
+    let dpk_p = addr_of_mut(B64_DEC_PACK_SHUF);
+    prove 15usize < 16usize;
+    // SAFETY:
+    // Validity/Bounds: All four arrays have length 16; indices 0..15 are strictly in bounds.
+    // Alignment: 1-byte U8 stores into #align(16) static arrays.
+    // Aliasing: Single-threaded init.
+    // Context: Populating vpshufb validation, shift, and 16->12 pack tables for Base64 decode.
+    // Proof: 15 < 16 proved above.
+    unsafe {
+        var zi = 0usize;
+        while zi < 16usize {
+            invariant zi <= 16usize
+            decreases 16usize - zi
+            raw_write::<U8>(dhi_p + zi, 0u8);
+            raw_write::<U8>(dsh_p + zi, 0u8);
+            zi = zi + 1usize;
+        }
+        raw_write::<U8>(dhi_p + 2usize, 1u8);
+        raw_write::<U8>(dhi_p + 3usize, 2u8);
+        raw_write::<U8>(dhi_p + 4usize, 4u8);
+        raw_write::<U8>(dhi_p + 5usize, 8u8);
+        raw_write::<U8>(dhi_p + 6usize, 4u8);
+        raw_write::<U8>(dhi_p + 7usize, 8u8);
+
+        // lut_lo: 0->0x0A, 1..9->0x0E, 10->0x0C, 11->0x05, 12..14->0x04, 15->0x05
+        raw_write::<U8>(dlo_p + 0usize, 0x0Au8);
+        var li = 1usize;
+        while li <= 9usize {
+            invariant li <= 10usize
+            decreases 10usize - li
+            raw_write::<U8>(dlo_p + li, 0x0Eu8);
+            li = li + 1usize;
+        }
+        raw_write::<U8>(dlo_p + 10usize, 0x0Cu8);
+        raw_write::<U8>(dlo_p + 11usize, 0x05u8);
+        raw_write::<U8>(dlo_p + 12usize, 0x04u8);
+        raw_write::<U8>(dlo_p + 13usize, 0x04u8);
+        raw_write::<U8>(dlo_p + 14usize, 0x04u8);
+        raw_write::<U8>(dlo_p + 15usize, 0x05u8);
+
+        // lut_shift: hi=2->19 ('+' +19=62; '/' adjusts -3), hi=3->4, hi=4,5->191, hi=6,7->185
+        raw_write::<U8>(dsh_p + 2usize, 19u8);
+        raw_write::<U8>(dsh_p + 3usize, 4u8);
+        raw_write::<U8>(dsh_p + 4usize, 191u8);
+        raw_write::<U8>(dsh_p + 5usize, 191u8);
+        raw_write::<U8>(dsh_p + 6usize, 185u8);
+        raw_write::<U8>(dsh_p + 7usize, 185u8);
+
+        // pack_shuf: [2,1,0, 6,5,4, 10,9,8, 14,13,12, 0x80,0x80,0x80,0x80]
+        raw_write::<U8>(dpk_p + 0usize, 2u8);
+        raw_write::<U8>(dpk_p + 1usize, 1u8);
+        raw_write::<U8>(dpk_p + 2usize, 0u8);
+        raw_write::<U8>(dpk_p + 3usize, 6u8);
+        raw_write::<U8>(dpk_p + 4usize, 5u8);
+        raw_write::<U8>(dpk_p + 5usize, 4u8);
+        raw_write::<U8>(dpk_p + 6usize, 10u8);
+        raw_write::<U8>(dpk_p + 7usize, 9u8);
+        raw_write::<U8>(dpk_p + 8usize, 8u8);
+        raw_write::<U8>(dpk_p + 9usize, 14u8);
+        raw_write::<U8>(dpk_p + 10usize, 13u8);
+        raw_write::<U8>(dpk_p + 11usize, 12u8);
+        raw_write::<U8>(dpk_p + 12usize, 0x80u8);
+        raw_write::<U8>(dpk_p + 13usize, 0x80u8);
+        raw_write::<U8>(dpk_p + 14usize, 0x80u8);
+        raw_write::<U8>(dpk_p + 15usize, 0x80u8);
+    }
+
+    // 4096-entry 2-char encode LUT for 64-bit SWAR encode
+    let pair_p = addr_of_mut(B64_ENC_PAIR);
+    var pi = 0u32;
+    while pi < 4096u32 {
+        invariant pi <= 4096u32
+        decreases 4096u32 - pi
+        let c0 = u16_from_u32_trunc(u32_from_u8(b64_alpha_byte(pi >> 6u32)));
+        let c1 = u16_from_u32_trunc(u32_from_u8(b64_alpha_byte(pi & 63u32)));
+        let packed = c0 | (c1 << 8u16);
+        prove pi < 4096u32;
+        // SAFETY:
+        // Validity/Bounds: pi < 4096 == B64_ENC_PAIR.len.
+        // Alignment: #align(64) [U16; 4096] guarantees 2-byte alignment.
+        // Aliasing: Single-threaded init.
+        // Context: Populating 12-bit -> 2 ASCII byte LUT.
+        // Proof: pi < 4096 proved above.
+        unsafe { raw_write::<U16>(pair_p + (usize_from_u32(pi) << 1usize), packed); }
+        pi = pi + 1u32;
+    }
+
+    // 256-entry decode LUT
+    let dlut_p = addr_of_mut(B64_DEC_LUT);
+    var di = 0u32;
+    while di < 256u32 {
+        invariant di <= 256u32
+        decreases 256u32 - di
+        let v = b64_dec_val_pure(u8_from_u32_trunc(di));
+        prove di < 256u32;
+        // SAFETY:
+        // Validity/Bounds: di < 256 == B64_DEC_LUT.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded init.
+        // Context: Populating 256-entry Base64 decode LUT.
+        // Proof: di < 256 proved above.
+        unsafe { raw_write::<U8>(dlut_p + usize_from_u32(di), v); }
+        di = di + 1u32;
+    }
+
+    prove 0usize < 4usize;
+    // SAFETY:
+    // Validity/Bounds: Offset 0 inside [U32; 1] B64_INIT_FLAG.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded init.
+    // Context: Marking tables initialized.
+    // Proof: 0 < 4 proved above.
+    unsafe { raw_write::<U32>(addr_of_mut(B64_INIT_FLAG), 1u32); }
+}
+
+// ============================================================================
+// Core SIMD 12->16 Base64 Encoder (`vpshufb` + `vpmullw` + `simd_select`)
+// ============================================================================
+#inline
+local fn b64_encode_12_vec(
+    v_in: U8x16,
+    shuf_in: U8x16,
+    lut_off: U8x16,
+    mul_v: U16x8,
+) -> U8x16 {
+    returns(_ => true)
+    let w = reinterpret::<U32x4>(simd_swizzle(v_in, shuf_in));
+    let p0 = simd_shr(simd_and(w, simd_splat::<U32x4>(0x0000_FC00u32)), 10);
+    let p2 = simd_shr(simd_and(w, simd_splat::<U32x4>(0x0FC0_0000u32)), 6);
+    let p13 = reinterpret::<U32x4>(simd_mul(
+        reinterpret::<U16x8>(simd_and(w, simd_splat::<U32x4>(0x003F_03F0u32))),
+        mul_v
+    ));
+    let idx = reinterpret::<U8x16>(simd_or(simd_or(p0, p2), p13));
+    let lt52 = simd_lt(idx, simd_splat::<U8x16>(52u8));
+    let lt26 = simd_lt(idx, simd_splat::<U8x16>(26u8));
+    let lo_key = simd_add(simd_splat::<U8x16>(1u8), lt26);
+    let hi_key = simd_sub(idx, simd_splat::<U8x16>(50u8));
+    let key = simd_select(lt52, lo_key, hi_key);
+    simd_add(idx, simd_swizzle(lut_off, key))
+}
+
+// 64-bit SWAR 6->8 Base64 encode using 4096-entry 2-char L1 LUT (reads U64 at in_p, writes U64 at out_p)
+#inline
+local fn b64_encode_6_swar(in_p: USize, out_p: USize, pair_p: USize) -> Unit {
+    returns(_ => true)
+    if in_p == 0usize || out_p == 0usize || pair_p == 0usize { return; }
+    prove in_p != 0usize && out_p != 0usize && pair_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees [in_p, in_p+8) readable, [out_p, out_p+8) writable,
+    //   and pair_p points to 4096-entry [U16; 4096] (indices masked with 0xFFF < 4096).
+    // Alignment: Unaligned U64 load/store; 2-byte aligned U16 LUT loads.
+    // Aliasing: Disjoint input, output, and read-only LUT buffers.
+    // Context: Fused 64-bit SWAR 6-byte -> 8-byte Base64 encode.
+    // Proof: Non-null pointers proved above; all LUT indices <= 0xFFF < 4096.
+    unsafe {
+        let w = raw_read_unaligned::<U64>(in_p);
+        let g0 = ((w & 0xFFu64) << 16u64) | (w & 0xFF00u64) | ((w >> 16u64) & 0xFFu64);
+        let g1 = (((w >> 24u64) & 0xFFu64) << 16u64) | (((w >> 32u64) & 0xFFu64) << 8u64) | ((w >> 40u64) & 0xFFu64);
+        let c01 = u64_from_u32(u32_from_u16(raw_read::<U16>(pair_p + (usize_from_u64((g0 >> 12u64) & 0xFFFu64) << 1usize))));
+        let c23 = u64_from_u32(u32_from_u16(raw_read::<U16>(pair_p + (usize_from_u64(g0 & 0xFFFu64) << 1usize))));
+        let c45 = u64_from_u32(u32_from_u16(raw_read::<U16>(pair_p + (usize_from_u64((g1 >> 12u64) & 0xFFFu64) << 1usize))));
+        let c67 = u64_from_u32(u32_from_u16(raw_read::<U16>(pair_p + (usize_from_u64(g1 & 0xFFFu64) << 1usize))));
+        let out64 = c01 | (c23 << 16u64) | (c45 << 32u64) | (c67 << 48u64);
+        raw_write_unaligned::<U64>(out_p, out64);
+    }
+}
+
+// 32-bit SWAR 3->4 Base64 encode (reads 3 bytes at in_p, writes U32 at out_p)
+#inline
+local fn b64_encode_3_swar(in_p: USize, out_p: USize, pair_p: USize) -> Unit {
+    returns(_ => true)
+    if in_p == 0usize || out_p == 0usize || pair_p == 0usize { return; }
+    prove in_p != 0usize && out_p != 0usize && pair_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees [in_p, in_p+3) readable, [out_p, out_p+4) writable,
+    //   and pair_p points to 4096-entry [U16; 4096] (indices <= 0xFFF < 4096).
+    // Alignment: 1-byte input loads, unaligned U32 store, 2-byte LUT loads.
+    // Aliasing: Disjoint input, output, and read-only LUT buffers.
+    // Context: 3-byte -> 4-byte SWAR Base64 encode.
+    // Proof: Non-null pointers proved above; LUT indices <= 0xFFF < 4096.
+    unsafe {
+        let b0 = u32_from_u8(raw_read::<U8>(in_p));
+        let b1 = u32_from_u8(raw_read::<U8>(in_p + 1usize));
+        let b2 = u32_from_u8(raw_read::<U8>(in_p + 2usize));
+        let g = (b0 << 16u32) | (b1 << 8u32) | b2;
+        let c01 = u32_from_u16(raw_read::<U16>(pair_p + (usize_from_u32((g >> 12u32) & 0xFFFu32) << 1usize)));
+        let c23 = u32_from_u16(raw_read::<U16>(pair_p + (usize_from_u32(g & 0xFFFu32) << 1usize)));
+        raw_write_unaligned::<U32>(out_p, c01 | (c23 << 16u32));
+    }
+}
+
+// ============================================================================
+// Fused SIMD + SWAR Raw Base64 Encode (no line wrapping, multiple-of-3 prefix + optional tail)
+// Encodes `in_len` bytes from `in_p` into `out_p` (caller must provide >= ((in_len+2)/3)*4 bytes).
+// Returns exact output byte count.
+// ============================================================================
+#noinline
+pub fn b64_encode_raw_simd_swar(in_p: USize, in_len: USize, out_p: USize, finalize: Bool) -> USize {
+    returns(_ => true)
+    if in_p == 0usize || out_p == 0usize || in_len == 0usize { return 0usize; }
+    b64_init_tables();
+
+    prove in_p != 0usize && out_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Static 16-byte SIMD tables are initialized above.
+    // Alignment: #align(16) static arrays.
+    // Aliasing: Read-only constant SIMD tables.
+    // Context: Hoisting SIMD encode tables into XMM registers before hot loop.
+    // Proof: Static addresses non-null and length == 16.
+    let shuf_in = unsafe { raw_read_unaligned::<U8x16>(addr_of(B64_SHUF_ENC)) };
+    let lut_off = unsafe { raw_read_unaligned::<U8x16>(addr_of(B64_LUT_ENC_OFF)) };
+    let mul_v = unsafe { raw_read_unaligned::<U16x8>(addr_of(B64_ENC_MUL)) };
+    let pair_p = addr_of(B64_ENC_PAIR);
+
+    var ip = in_p;
+    var op = out_p;
+    var rem = in_len;
+
+    // Hot dual-pipe loop: 4x 12B U8x16 vpshufb (48B->64B) + 6B SWAR U64 (6B->8B) = 54B->72B per iter!
+    // Requires rem >= 56 so the U64 load at ip+48 reads [ip+48..ip+56) safely within [in_p, in_p+in_len).
+    while rem >= 56usize {
+        invariant rem <= in_len && in_p != 0usize && out_p != 0usize
+        decreases rem
+        prove rem >= 56usize && in_p != 0usize && out_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 56 guarantees [ip..ip+56) readable (max 16B load at ip+36..ip+52
+        //   and U64 load at ip+48..ip+56) and caller out_p has >= ((in_len+2)/3)*4 capacity (>= 72B).
+        // Alignment: Unaligned 16B/8B loads & stores.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: Fused 4x12B SIMD vpshufb + 6B SWAR Base64 encode hot loop.
+        // Proof: rem >= 56 proved above.
+        let e0 = b64_encode_12_vec(unsafe { raw_read_unaligned::<U8x16>(ip) }, shuf_in, lut_off, mul_v);
+        let e1 = b64_encode_12_vec(unsafe { raw_read_unaligned::<U8x16>(ip + 12usize) }, shuf_in, lut_off, mul_v);
+        let e2 = b64_encode_12_vec(unsafe { raw_read_unaligned::<U8x16>(ip + 24usize) }, shuf_in, lut_off, mul_v);
+        let e3 = b64_encode_12_vec(unsafe { raw_read_unaligned::<U8x16>(ip + 36usize) }, shuf_in, lut_off, mul_v);
+        unsafe {
+            raw_write_unaligned::<U8x16>(op, e0);
+            raw_write_unaligned::<U8x16>(op + 16usize, e1);
+            raw_write_unaligned::<U8x16>(op + 32usize, e2);
+            raw_write_unaligned::<U8x16>(op + 48usize, e3);
+        }
+        b64_encode_6_swar(ip + 48usize, op + 64usize, pair_p);
+        ip = ip + 54usize;
+        op = op + 72usize;
+        rem = rem - 54usize;
+    }
+
+    // 12B SIMD tail (needs rem >= 16 for safe 16B load)
+    while rem >= 16usize {
+        invariant rem < 56usize && in_p != 0usize && out_p != 0usize
+        decreases rem
+        prove rem >= 16usize && in_p != 0usize && out_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 16 guarantees [ip..ip+16) readable and 16B output writable.
+        // Alignment: Unaligned 16B load/store.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: 12B->16B SIMD Base64 encode tail.
+        // Proof: rem >= 16 proved above.
+        let e = b64_encode_12_vec(unsafe { raw_read_unaligned::<U8x16>(ip) }, shuf_in, lut_off, mul_v);
+        unsafe { raw_write_unaligned::<U8x16>(op, e); }
+        ip = ip + 12usize;
+        op = op + 16usize;
+        rem = rem - 12usize;
+    }
+
+    // 6B SWAR tail (needs rem >= 8 for safe U64 load)
+    while rem >= 8usize {
+        invariant rem < 16usize && in_p != 0usize && out_p != 0usize
+        decreases rem
+        b64_encode_6_swar(ip, op, pair_p);
+        ip = ip + 6usize;
+        op = op + 8usize;
+        rem = rem - 6usize;
+    }
+
+    // 3B SWAR tail
+    while rem >= 3usize {
+        invariant rem < 8usize && in_p != 0usize && out_p != 0usize
+        decreases rem
+        b64_encode_3_swar(ip, op, pair_p);
+        ip = ip + 3usize;
+        op = op + 4usize;
+        rem = rem - 3usize;
+    }
+
+    // Final 1 or 2 byte quantum with '=' padding
+    if finalize && rem > 0usize {
+        prove rem > 0usize && rem < 3usize && in_p != 0usize && out_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem is 1 or 2; [ip..ip+rem) readable and [op..op+4) writable.
+        // Alignment: 1-byte U8 loads/stores.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: Encoding final 1- or 2-byte Base64 padded quantum.
+        // Proof: rem in {1, 2} proved above.
+        unsafe {
+            let b0 = u32_from_u8(raw_read::<U8>(ip));
+            raw_write::<U8>(op, b64_alpha_byte(b0 >> 2u32));
+            if rem == 1usize {
+                raw_write::<U8>(op + 1usize, b64_alpha_byte((b0 & 3u32) << 4u32));
+                raw_write::<U8>(op + 2usize, b'=');
+                raw_write::<U8>(op + 3usize, b'=');
+            } else {
+                let b1 = u32_from_u8(raw_read::<U8>(ip + 1usize));
+                raw_write::<U8>(op + 1usize, b64_alpha_byte(((b0 & 3u32) << 4u32) | (b1 >> 4u32)));
+                raw_write::<U8>(op + 2usize, b64_alpha_byte((b1 & 15u32) << 2u32));
+                raw_write::<U8>(op + 3usize, b'=');
+            }
+        }
+        op = op + 4usize;
+    }
+    op - out_p
+}
+
+// ============================================================================
+// Dedicated Fused SIMD + SWAR Wrap-76 Fast Path!
+// Encodes complete 57-byte lines -> 76 ASCII Base64 chars + '\n' (77 bytes/line) directly
+// into `out_p` using 4x 12B U8x16 vpshufb + 6B SWAR + 3B SWAR + '\n' store!
+// Stops when `rem < 58` (to keep 16B/8B reads strictly in bounds) or output buffer full.
+// Writes consumed input bytes to `out_consumed` and returns written output bytes.
+// ============================================================================
+#noinline
+pub fn b64_encode_lines76_simd_swar(
+    in_p: USize,
+    in_len: USize,
+    out_p: USize,
+    out_cap: USize,
+    out_consumed: USize,
+) -> USize {
+    returns(_ => true)
+    if in_p == 0usize || out_p == 0usize || out_consumed == 0usize { return 0usize; }
+    b64_init_tables();
+
+    prove in_p != 0usize && out_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Static 16-byte SIMD tables initialized above.
+    // Alignment: #align(16) static arrays.
+    // Aliasing: Read-only constant SIMD tables.
+    // Context: Hoisting SIMD encode vectors for wrap-76 fast path.
+    // Proof: Static addresses non-null and length == 16.
+    let shuf_in = unsafe { raw_read_unaligned::<U8x16>(addr_of(B64_SHUF_ENC)) };
+    let lut_off = unsafe { raw_read_unaligned::<U8x16>(addr_of(B64_LUT_ENC_OFF)) };
+    let mul_v = unsafe { raw_read_unaligned::<U16x8>(addr_of(B64_ENC_MUL)) };
+    let pair_p = addr_of(B64_ENC_PAIR);
+
+    var ip = in_p;
+    var op = out_p;
+    var rem = in_len;
+    var orem = out_cap;
+
+    // 57 input bytes -> 77 output bytes (76 chars + '\n'); need rem >= 58 for safe U64 at ip+48
+    while rem >= 58usize && orem >= 77usize {
+        invariant rem <= in_len && orem <= out_cap && in_p != 0usize && out_p != 0usize
+        decreases rem
+        prove rem >= 58usize && orem >= 77usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 58 guarantees [ip..ip+57) readable (max load ip+48..ip+56 and
+        //   3 scalar reads ip+54..ip+57); orem >= 77 guarantees [op..op+77) writable.
+        // Alignment: Unaligned 16B/8B/4B loads and stores.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: Fused 4x12B SIMD vpshufb + 6B SWAR + 3B SWAR + newline wrap-76 encoder.
+        // Proof: rem >= 58 && orem >= 77 proved above.
+        let e0 = b64_encode_12_vec(unsafe { raw_read_unaligned::<U8x16>(ip) }, shuf_in, lut_off, mul_v);
+        let e1 = b64_encode_12_vec(unsafe { raw_read_unaligned::<U8x16>(ip + 12usize) }, shuf_in, lut_off, mul_v);
+        let e2 = b64_encode_12_vec(unsafe { raw_read_unaligned::<U8x16>(ip + 24usize) }, shuf_in, lut_off, mul_v);
+        let e3 = b64_encode_12_vec(unsafe { raw_read_unaligned::<U8x16>(ip + 36usize) }, shuf_in, lut_off, mul_v);
+        unsafe {
+            raw_write_unaligned::<U8x16>(op, e0);
+            raw_write_unaligned::<U8x16>(op + 16usize, e1);
+            raw_write_unaligned::<U8x16>(op + 32usize, e2);
+            raw_write_unaligned::<U8x16>(op + 48usize, e3);
+        }
+        b64_encode_6_swar(ip + 48usize, op + 64usize, pair_p);
+        b64_encode_3_swar(ip + 54usize, op + 72usize, pair_p);
+        unsafe { raw_write::<U8>(op + 76usize, b'\n'); }
+        ip = ip + 57usize;
+        op = op + 77usize;
+        rem = rem - 57usize;
+        orem = orem - 77usize;
+    }
+
+    prove out_consumed != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller-supplied USize out parameter.
+    // Alignment: Natural USize alignment.
+    // Aliasing: Exclusive out pointer.
+    // Context: Returning number of input bytes consumed.
+    // Proof: out_consumed != 0usize proved above.
+    unsafe { raw_write::<USize>(out_consumed, ip - in_p); }
+    op - out_p
+}
+
+// ============================================================================
+// Core SIMD 16->12 Base64 Decoder (`vpshufb` validation + shift + 24-bit pack)
+// Returns true if all 16 bytes are valid Base64 alphabet chars (writes 16B at out_p, 12B valid).
+// ============================================================================
+#inline
+local fn b64_decode_16_simd(
+    in_p: USize,
+    out_p: USize,
+    lut_hi: U8x16,
+    lut_lo: U8x16,
+    lut_shift: U8x16,
+    pack_shuf: U8x16,
+) -> Bool {
+    returns(_ => true)
+    if in_p == 0usize || out_p == 0usize { return false; }
+    prove in_p != 0usize && out_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees [in_p..in_p+16) readable and [out_p..out_p+16) writable.
+    // Alignment: Unaligned 16B load/store.
+    // Aliasing: Disjoint input and output buffers.
+    // Context: 16->12 SIMD vpshufb Base64 validate & decode.
+    // Proof: Non-null pointers proved above.
+    let v = unsafe { raw_read_unaligned::<U8x16>(in_p) };
+    let m0f = simd_splat::<U8x16>(0x0Fu8);
+    let lo = simd_and(v, m0f);
+    let hi = simd_and(reinterpret::<U8x16>(simd_shr(reinterpret::<U32x4>(v), 4)), m0f);
+    let valid = simd_and(simd_swizzle(lut_hi, hi), simd_swizzle(lut_lo, lo));
+    if simd_movemask(simd_cmpeq(valid, simd_splat::<U8x16>(0u8))) != 0u32 {
+        return false;
+    }
+    let is_slash = simd_cmpeq(v, simd_splat::<U8x16>(b'/'));
+    let shift = simd_add(simd_swizzle(lut_shift, hi), simd_and(is_slash, simd_splat::<U8x16>(253u8)));
+    let w = reinterpret::<U32x4>(simd_add(v, shift));
+    let q0 = simd_shl(simd_and(w, simd_splat::<U32x4>(0x0000_003Fu32)), 18);
+    let q1 = simd_shl(simd_and(w, simd_splat::<U32x4>(0x0000_3F00u32)), 4);
+    let q2 = simd_shr(simd_and(w, simd_splat::<U32x4>(0x003F_0000u32)), 10);
+    let q3 = simd_shr(w, 24);
+    let packed = simd_swizzle(reinterpret::<U8x16>(simd_or(simd_or(q0, q1), simd_or(q2, q3))), pack_shuf);
+    unsafe { raw_write_unaligned::<U8x16>(out_p, packed); }
+    true
+}
+
+// 64-bit SWAR 8->6 Base64 decode (reads U64 at in_p, writes 8B at out_p with 6 valid bytes)
+#inline
+local fn b64_decode_8_swar(in_p: USize, out_p: USize, dlut_p: USize) -> Bool {
+    returns(_ => true)
+    if in_p == 0usize || out_p == 0usize || dlut_p == 0usize { return false; }
+    prove in_p != 0usize && out_p != 0usize && dlut_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees [in_p..in_p+8) readable, [out_p..out_p+8) writable,
+    //   and dlut_p points to [U8; 256] (indices masked with 0xFF < 256).
+    // Alignment: Unaligned U64 load/store, 1-byte LUT loads.
+    // Aliasing: Disjoint input, output, and LUT buffers.
+    // Context: Fused 64-bit SWAR 8-char -> 6-byte Base64 validate & decode.
+    // Proof: Non-null pointers proved above; LUT indices <= 0xFF < 256.
+    unsafe {
+        let w = raw_read_unaligned::<U64>(in_p);
+        let v0 = u64_from_u32(u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u64(w & 0xFFu64))));
+        let v1 = u64_from_u32(u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u64((w >> 8u64) & 0xFFu64))));
+        let v2 = u64_from_u32(u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u64((w >> 16u64) & 0xFFu64))));
+        let v3 = u64_from_u32(u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u64((w >> 24u64) & 0xFFu64))));
+        let v4 = u64_from_u32(u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u64((w >> 32u64) & 0xFFu64))));
+        let v5 = u64_from_u32(u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u64((w >> 40u64) & 0xFFu64))));
+        let v6 = u64_from_u32(u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u64((w >> 48u64) & 0xFFu64))));
+        let v7 = u64_from_u32(u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u64((w >> 56u64) & 0xFFu64))));
+        if ((v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7) & 0xC0u64) != 0u64 { return false; }
+        let b0 = ((v0 << 2u64) | (v1 >> 4u64)) & 0xFFu64;
+        let b1 = (((v1 & 0xFu64) << 4u64) | (v2 >> 2u64)) & 0xFFu64;
+        let b2 = (((v2 & 0x3u64) << 6u64) | v3) & 0xFFu64;
+        let b3 = ((v4 << 2u64) | (v5 >> 4u64)) & 0xFFu64;
+        let b4 = (((v5 & 0xFu64) << 4u64) | (v6 >> 2u64)) & 0xFFu64;
+        let b5 = (((v6 & 0x3u64) << 6u64) | v7) & 0xFFu64;
+        let out64 = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) | (b4 << 32u64) | (b5 << 40u64);
+        raw_write_unaligned::<U64>(out_p, out64);
+    }
+    true
+}
+
+// 32-bit SWAR 4->3 Base64 decode (reads U32 at in_p, writes 3 bytes at out_p)
+#inline
+local fn b64_decode_4_swar(in_p: USize, out_p: USize, dlut_p: USize) -> Bool {
+    returns(_ => true)
+    if in_p == 0usize || out_p == 0usize || dlut_p == 0usize { return false; }
+    prove in_p != 0usize && out_p != 0usize && dlut_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees [in_p..in_p+4) readable, [out_p..out_p+3) writable,
+    //   and dlut_p points to [U8; 256].
+    // Alignment: Unaligned U32 load, 1-byte LUT loads and output stores.
+    // Aliasing: Disjoint input, output, and LUT buffers.
+    // Context: 4-char -> 3-byte SWAR Base64 decode.
+    // Proof: Non-null pointers proved above; LUT indices <= 0xFF < 256.
+    unsafe {
+        let w = raw_read_unaligned::<U32>(in_p);
+        let v0 = u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u32(w & 0xFFu32)));
+        let v1 = u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u32((w >> 8u32) & 0xFFu32)));
+        let v2 = u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u32((w >> 16u32) & 0xFFu32)));
+        let v3 = u32_from_u8(raw_read::<U8>(dlut_p + usize_from_u32((w >> 24u32) & 0xFFu32)));
+        if ((v0 | v1 | v2 | v3) & 0xC0u32) != 0u32 { return false; }
+        raw_write::<U8>(out_p, u8_from_u32_trunc((v0 << 2u32) | (v1 >> 4u32)));
+        raw_write::<U8>(out_p + 1usize, u8_from_u32_trunc(((v1 & 0xFu32) << 4u32) | (v2 >> 2u32)));
+        raw_write::<U8>(out_p + 2usize, u8_from_u32_trunc(((v2 & 0x3u32) << 6u32) | v3));
+    }
+    true
+}
+
+// Leaf fused SIMD + SWAR decode runner (called when qlen == 0 && in_pad == 0).
+// Decodes contiguous valid Base64 (both 76-char '\n'-wrapped and unwrapped) into out_p.
+// Writes input bytes consumed into out_consumed and returns output bytes written.
+#noinline
+local fn b64_decode_fast_run(
+    in_p: USize,
+    in_len: USize,
+    out_p: USize,
+    out_cap: USize,
+    out_consumed: USize,
+) -> USize {
+    returns(_ => true)
+    if in_p == 0usize || out_p == 0usize || out_consumed == 0usize { return 0usize; }
+    prove in_p != 0usize && out_p != 0usize && out_consumed != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Static 16B SIMD decode tables initialized by caller b64_init_tables().
+    // Alignment: #align(16) static arrays.
+    // Aliasing: Read-only LUTs.
+    // Context: Hoisting SIMD decode vectors for leaf hot loop.
+    // Proof: Non-null pointers proved above.
+    let lut_hi = unsafe { raw_read_unaligned::<U8x16>(addr_of(B64_DEC_LUT_HI)) };
+    let lut_lo = unsafe { raw_read_unaligned::<U8x16>(addr_of(B64_DEC_LUT_LO)) };
+    let lut_shift = unsafe { raw_read_unaligned::<U8x16>(addr_of(B64_DEC_LUT_SHIFT)) };
+    let pack_shuf = unsafe { raw_read_unaligned::<U8x16>(addr_of(B64_DEC_PACK_SHUF)) };
+    let dlut_p = addr_of(B64_DEC_LUT);
+
+    var ip = in_p;
+    var op = out_p;
+    var rem = in_len;
+    var orem = out_cap;
+
+    // Fast 76-char wrapped line loop: 4x16B SIMD (48B) + 8B SWAR (6B) + 4B SWAR (3B) + '\n'!
+    while rem >= 77usize && orem >= 64usize {
+        invariant rem <= in_len && orem <= out_cap && in_p != 0usize && out_p != 0usize
+        decreases rem
+        prove rem >= 77usize && orem >= 64usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 77 guarantees ip + 76 is readable.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only input.
+        // Context: Peeking for standard 76-char Base64 line terminator.
+        // Proof: rem >= 77 proved above.
+        if unsafe { raw_read::<U8>(ip + 76usize) } != b'\n' { break; }
+        if !b64_decode_16_simd(ip, op, lut_hi, lut_lo, lut_shift, pack_shuf) { break; }
+        if !b64_decode_16_simd(ip + 16usize, op + 12usize, lut_hi, lut_lo, lut_shift, pack_shuf) { break; }
+        if !b64_decode_16_simd(ip + 32usize, op + 24usize, lut_hi, lut_lo, lut_shift, pack_shuf) { break; }
+        if !b64_decode_16_simd(ip + 48usize, op + 36usize, lut_hi, lut_lo, lut_shift, pack_shuf) { break; }
+        if !b64_decode_8_swar(ip + 64usize, op + 48usize, dlut_p) { break; }
+        if !b64_decode_4_swar(ip + 72usize, op + 54usize, dlut_p) { break; }
+        ip = ip + 77usize;
+        op = op + 57usize;
+        rem = rem - 77usize;
+        orem = orem - 57usize;
+    }
+
+    // Fast unwrapped fused 72-char loop: 4x16B SIMD (48B) + 8B SWAR (6B) = 72B->54B!
+    let rem_72 = rem;
+    let orem_72 = orem;
+    while rem >= 72usize && orem >= 64usize {
+        invariant rem <= rem_72 && orem <= orem_72
+        decreases rem
+        if !b64_decode_16_simd(ip, op, lut_hi, lut_lo, lut_shift, pack_shuf) { break; }
+        if !b64_decode_16_simd(ip + 16usize, op + 12usize, lut_hi, lut_lo, lut_shift, pack_shuf) { break; }
+        if !b64_decode_16_simd(ip + 32usize, op + 24usize, lut_hi, lut_lo, lut_shift, pack_shuf) { break; }
+        if !b64_decode_16_simd(ip + 48usize, op + 36usize, lut_hi, lut_lo, lut_shift, pack_shuf) { break; }
+        if !b64_decode_8_swar(ip + 64usize, op + 48usize, dlut_p) { break; }
+        ip = ip + 72usize;
+        op = op + 54usize;
+        rem = rem - 72usize;
+        orem = orem - 54usize;
+    }
+
+    // 16B SIMD loop
+    let rem_16 = rem;
+    let orem_16 = orem;
+    while rem >= 16usize && orem >= 16usize {
+        invariant rem <= rem_16 && orem <= orem_16
+        decreases rem
+        if !b64_decode_16_simd(ip, op, lut_hi, lut_lo, lut_shift, pack_shuf) { break; }
+        ip = ip + 16usize;
+        op = op + 12usize;
+        rem = rem - 16usize;
+        orem = orem - 12usize;
+    }
+
+    // 8B SWAR loop
+    let rem_8 = rem;
+    let orem_8 = orem;
+    while rem >= 8usize && orem >= 8usize {
+        invariant rem <= rem_8 && orem <= orem_8
+        decreases rem
+        if !b64_decode_8_swar(ip, op, dlut_p) { break; }
+        ip = ip + 8usize;
+        op = op + 6usize;
+        rem = rem - 8usize;
+        orem = orem - 6usize;
+    }
+
+    prove out_consumed != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller-provided USize out parameter.
+    // Alignment: Natural USize alignment.
+    // Aliasing: Exclusive out pointer.
+    // Context: Returning fast-path consumed input bytes.
+    // Proof: out_consumed != 0usize proved above.
+    unsafe { raw_write::<USize>(out_consumed, ip - in_p); }
+    op - out_p
+}
+
+// ============================================================================
+// Streaming GNU-compatible Base64 Decoder State
+// `state[0]`: qlen (0..3)
+// `state[1]`: prev_val (0..63)
+// `state[2]`: in_pad (0 or 1, expecting second '=')
+// `state[3]`: had_err (0 or 1)
+// ============================================================================
+#noinline
+pub fn b64_decode_stream_chunk(
+    in_p: USize,
+    in_len: USize,
+    out_p: USize,
+    out_cap: USize,
+    state_p: USize,
+    flags: U32,
+) -> USize {
+    returns(_ => true)
+    // flags: bit 0 = ignore_garbage, out_consumed is stored at state_p[4]
+    if in_p == 0usize || out_p == 0usize || state_p == 0usize || out_cap < 4usize { return 0usize; }
+    b64_init_tables();
+
+    let ignore_garbage = (flags & 1u32) != 0u32;
+    prove state_p != 0usize && in_p != 0usize && out_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: state_p points to [U64; 5] (40 bytes).
+    // Alignment: Natural U64 loads.
+    // Aliasing: Exclusive decoder state.
+    // Context: Loading decoder state before streaming loop.
+    // Proof: state_p != 0usize proved above.
+    var qlen = u32_from_u64_trunc(unsafe { raw_read::<U64>(state_p) });
+    var prev = u32_from_u64_trunc(unsafe { raw_read::<U64>(state_p + 8usize) });
+    var in_pad = u32_from_u64_trunc(unsafe { raw_read::<U64>(state_p + 16usize) });
+    var had_err = u32_from_u64_trunc(unsafe { raw_read::<U64>(state_p + 24usize) });
+
+    let dlut_p = addr_of(B64_DEC_LUT);
+
+    var ip = in_p;
+    var op = out_p;
+    var rem = in_len;
+    var orem = out_cap;
+
+    while rem > 0usize && orem >= 4usize && had_err == 0u32 {
+        invariant rem <= in_len && orem <= out_cap && in_p != 0usize && out_p != 0usize
+        decreases rem
+        // Fast fused SIMD + SWAR leaf call whenever aligned to quantum boundary!
+        if qlen == 0u32 && in_pad == 0u32 && rem >= 8usize && orem >= 8usize {
+            var fcons = 0usize;
+            let fwrote = b64_decode_fast_run(ip, rem, op, orem, addr_of_mut(fcons));
+            let fc = fcons;
+            if fc > 0usize && fc <= rem && fwrote <= orem {
+                ip = ip + fc;
+                op = op + fwrote;
+                rem = rem - fc;
+                orem = orem - fwrote;
+                continue;
+            }
+        }
+
+        // Exact GNU coreutils byte-by-byte fallback (newlines, '=', garbage, partial tails)
+        prove rem > 0usize && orem >= 4usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees ip readable; orem >= 4 guarantees op writable.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint input, output, and LUT buffers.
+        // Context: Exact GNU Base64 streaming state-machine step.
+        // Proof: rem > 0 && orem >= 4 proved above.
+        let ch = unsafe { raw_read::<U8>(ip) };
+        ip = ip + 1usize;
+        rem = rem - 1usize;
+
+        if ch == b'\n' {
+            // Skip newline
+        } else if ch == b'=' {
+            if in_pad == 1u32 {
+                in_pad = 0u32;
+                qlen = 0u32;
+            } else if qlen == 2u32 {
+                if (prev & 0xFu32) != 0u32 {
+                    had_err = 1u32;
+                } else {
+                    in_pad = 1u32;
+                }
+            } else if qlen == 3u32 {
+                if (prev & 0x3u32) != 0u32 {
+                    had_err = 1u32;
+                } else {
+                    qlen = 0u32;
+                }
+            } else {
+                had_err = 1u32;
+            }
+        } else {
+            let v = u32_from_u8(unsafe { raw_read::<U8>(dlut_p + usize_from_u32(u32_from_u8(ch))) });
+            if v >= 64u32 {
+                if !ignore_garbage {
+                    had_err = 1u32;
+                }
+            } else if in_pad != 0u32 {
+                // Valid Base64 character while waiting for second '=' is invalid!
+                had_err = 1u32;
+            } else if qlen == 0u32 {
+                prev = v;
+                qlen = 1u32;
+            } else if qlen == 1u32 {
+                unsafe { raw_write::<U8>(op, u8_from_u32_trunc((prev << 2u32) | (v >> 4u32))); }
+                op = op + 1usize;
+                orem = orem - 1usize;
+                prev = v;
+                qlen = 2u32;
+            } else if qlen == 2u32 {
+                unsafe { raw_write::<U8>(op, u8_from_u32_trunc(((prev & 0xFu32) << 4u32) | (v >> 2u32))); }
+                op = op + 1usize;
+                orem = orem - 1usize;
+                prev = v;
+                qlen = 3u32;
+            } else {
+                unsafe { raw_write::<U8>(op, u8_from_u32_trunc(((prev & 0x3u32) << 6u32) | v)); }
+                op = op + 1usize;
+                orem = orem - 1usize;
+                prev = 0u32;
+                qlen = 0u32;
+            }
+        }
+    }
+
+    prove state_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: state_p points to [U64; 5] (40 bytes); offsets 0..32 strictly in bounds.
+    // Alignment: Natural U64 stores.
+    // Aliasing: Exclusive decoder state.
+    // Context: Persisting decoder state and input bytes consumed.
+    // Proof: state_p != 0usize proved above.
+    unsafe {
+        raw_write::<U64>(state_p, u64_from_u32(qlen));
+        raw_write::<U64>(state_p + 8usize, u64_from_u32(prev));
+        raw_write::<U64>(state_p + 16usize, u64_from_u32(in_pad));
+        raw_write::<U64>(state_p + 24usize, u64_from_u32(had_err));
+        raw_write::<U64>(state_p + 32usize, u64_from_usize(ip - in_p));
+    }
+    op - out_p
+}
+
+// Finalize streaming decoder at EOF: returns true iff stream ended validly.
+pub fn b64_decode_finalize(state_p: USize) -> Bool {
+    returns(_ => true)
+    if state_p == 0usize { return false; }
+    prove state_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: state_p points to [U64; 5].
+    // Alignment: Natural U64 loads.
+    // Aliasing: Exclusive decoder state.
+    // Context: Checking EOF padding and trailing-bit validity.
+    // Proof: state_p != 0usize proved above.
+    let qlen = u32_from_u64_trunc(unsafe { raw_read::<U64>(state_p) });
+    let prev = u32_from_u64_trunc(unsafe { raw_read::<U64>(state_p + 8usize) });
+    let in_pad = u32_from_u64_trunc(unsafe { raw_read::<U64>(state_p + 16usize) });
+    let had_err = u32_from_u64_trunc(unsafe { raw_read::<U64>(state_p + 24usize) });
+    if had_err != 0u32 { return false; }
+    if in_pad != 0u32 { return false; }
+    if qlen == 1u32 { return false; }
+    if qlen == 2u32 && (prev & 0xFu32) != 0u32 { return false; }
+    if qlen == 3u32 && (prev & 0x3u32) != 0u32 { return false; }
+    true
+}

@@ -1,0 +1,659 @@
+// DewBase64 CLI Driver — GNU `base64` compatible, zero libc, zero heap allocs in hot path
+// (`userspace/dewbase64/main.dew`).
+// Supports: -d/--decode, -w COLS/--wrap=COLS (default 76, 0 disables), -i/--ignore-garbage, --, -/stdin, FILE.
+// --prove-strict verified, 0 assume.
+
+#align(64)
+static mut B64_IN_BUF: [U8; 262144] = zeroed
+// Intermediate raw encode buffer for arbitrary wrap columns (192 KiB -> 256 KiB encoded)
+#align(64)
+static mut B64_RAW_BUF: [U8; 262144] = zeroed
+#align(16)
+static mut B64_ARG_TMP: [U8; 4096] = zeroed
+#align(16)
+static mut B64_FILE_TMP: [U8; 4096] = zeroed
+// Decoder state [qlen, prev, in_pad, had_err, consumed]
+#align(16)
+static mut B64_DEC_STATE: [U64; 5] = zeroed
+// Encoder wrap state [col, any_out]
+#align(16)
+static mut B64_ENC_STATE: [U64; 2] = zeroed
+
+local fn b64_streq(a: USize, alen: USize, b: USize, blen: USize) -> Bool {
+    returns(_ => true)
+    if alen != blen { return false; }
+    if alen == 0usize { return true; }
+    if a == 0usize || b == 0usize { return false; }
+    var i = 0usize;
+    while i < alen {
+        invariant i <= alen && a != 0usize && b != 0usize
+        decreases alen - i
+        prove i < alen && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < alen == blen inside live strings.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only comparison.
+        // Context: CLI option name matching.
+        // Proof: i < alen proved above.
+        if unsafe { raw_read::<U8>(a + i) != raw_read::<U8>(b + i) } { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+local fn b64_starts_with(a: USize, alen: USize, prefix: USize, plen: USize) -> Bool {
+    returns(_ => true)
+    if alen < plen { return false; }
+    b64_streq(a, plen, prefix, plen)
+}
+
+// Strict decimal integer parser for -w / --wrap=COLS (matches GNU base64:
+// skips leading ASCII whitespace including \n/\v/\f/\r, accepts optional '+' or '-0*',
+// disables wrap (0) on > I64_MAX overflow).
+local fn b64_parse_wrap(ptr: USize, len: USize, out_val: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || out_val == 0usize || len == 0usize { return false; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside CLI arg string.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only argument string.
+        // Context: Skipping optional leading ASCII whitespace in wrap count.
+        // Proof: i < len proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch != b' ' && ch != b'\t' && ch != b'\n' && ch != b'\r' && ch != 11u8 && ch != 12u8 { break; }
+        i = i + 1usize;
+    }
+    if i >= len { return false; }
+    var is_neg = false;
+    prove i < len && ptr != 0usize;
+    let first_ch = unsafe { raw_read::<U8>(ptr + i) };
+    if first_ch == b'+' {
+        i = i + 1usize;
+    } else if first_ch == b'-' {
+        is_neg = true;
+        i = i + 1usize;
+    }
+    if i >= len { return false; }
+    var val = 0u64;
+    var overflowed = false;
+    var digits = 0u32;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside CLI arg string.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only argument string.
+        // Context: Parsing decimal wrap width with overflow detection.
+        // Proof: i < len proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch < b'0' || ch > b'9' { return false; }
+        let d = u64_from_u32(u32_from_u8(ch - b'0'));
+        if is_neg && d != 0u64 { return false; }
+        if !overflowed {
+            // Check against I64_MAX (9223372036854775807) matching GNU base64 xstrtoimax
+            if val > 922337203685477580u64 || (val == 922337203685477580u64 && d > 7u64) {
+                overflowed = true;
+                val = 0u64;
+            } else {
+                val = val * 10u64 + d;
+            }
+        }
+        digits = digits + 1u32;
+        i = i + 1usize;
+    }
+    if digits == 0u32 { return false; }
+    prove out_val != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller-provided U64 out parameter.
+    // Alignment: Natural U64 alignment.
+    // Aliasing: Exclusive out pointer.
+    // Context: Storing parsed wrap column count (0 if overflowed, matching GNU base64).
+    // Proof: out_val != 0usize proved above.
+    unsafe { raw_write::<U64>(out_val, if overflowed { 0u64 } else { val }); }
+    true
+}
+
+// Emit raw Base64 output bytes with arbitrary wrap column `wrap` (maintaining column in B64_ENC_STATE).
+local fn b64_emit_wrapped(raw_p: USize, raw_len: USize, wrap: U64) -> Unit {
+    returns(_ => true)
+    if raw_p == 0usize || raw_len == 0usize { return; }
+    let st_p = addr_of_mut(B64_ENC_STATE);
+    prove 8usize < 16usize;
+    // SAFETY:
+    // Validity/Bounds: B64_ENC_STATE is [U64; 2] (16 bytes).
+    // Alignment: #align(16) static array.
+    // Aliasing: Single-threaded encoder state.
+    // Context: Updating encoder output flag.
+    // Proof: 8 < 16 proved above.
+    unsafe { raw_write::<U64>(st_p + 8usize, 1u64); }
+
+    if wrap == 0u64 {
+        b64_out_bytes(raw_p, raw_len);
+        return;
+    }
+
+    var col = unsafe { raw_read::<U64>(st_p) };
+    var off = 0usize;
+    while off < raw_len && b64_out_get_err() == 0u32 {
+        invariant off <= raw_len && wrap > 0u64
+        decreases raw_len - off
+        if col >= wrap {
+            b64_out_byte(b'\n');
+            col = 0u64;
+        }
+        let room64 = wrap - col;
+        let rem = raw_len - off;
+        let take_raw = if room64 < u64_from_usize(rem) { usize_from_u64(room64) } else { rem };
+        if take_raw == 0usize || take_raw > rem { break; }
+        let take = take_raw;
+        b64_out_bytes(raw_p + off, take);
+        off = off + take;
+        col = col + u64_from_usize(take);
+        if col >= wrap {
+            b64_out_byte(b'\n');
+            col = 0u64;
+        }
+    }
+    unsafe { raw_write::<U64>(st_p, col); }
+}
+
+// Encode a contiguous memory buffer (used for both mmap files and streaming chunks).
+// When `is_final` is false, `len` MUST be a multiple of 3.
+local fn b64_encode_slice(src: USize, len: USize, wrap: U64, is_final: Bool) -> Unit {
+    returns(_ => true)
+    if src == 0usize || len == 0usize { return; }
+
+    let out_buf = b64_out_buf_ptr();
+    let st_p = addr_of_mut(B64_ENC_STATE);
+
+    // Ultra-fast zero-copy path for wrap == 0 (writes straight from mmap -> B64_OUT_BUF!)
+    if wrap == 0u64 {
+        var off = 0usize;
+        while off < len && b64_out_get_err() == 0u32 {
+            invariant off <= len
+            decreases len - off
+            let cur_out = b64_out_get_len();
+            if cur_out > B64_OUT_CAP - 1024usize {
+                b64_out_flush();
+                if b64_out_get_err() != 0u32 { return; }
+            }
+            let c0 = b64_out_get_len();
+            let avail_out = if c0 < B64_OUT_CAP { B64_OUT_CAP - c0 } else { 0usize };
+            // Max input bytes that fit in avail_out (multiple of 3: (avail_out / 4) * 3)
+            let max_in = (avail_out >> 2usize) * 3usize;
+            if max_in < 3usize { break; }
+            let rem = len - off;
+            let take = if rem <= max_in {
+                rem
+            } else {
+                // Keep chunk a multiple of 3 when not final
+                max_in
+            };
+            let chunk_final = is_final && (off + take == len);
+            let wrote = b64_encode_raw_simd_swar(src + off, take, out_buf + c0, chunk_final);
+            b64_out_set_len(c0 + wrote);
+            off = off + take;
+        }
+        prove 8usize < 16usize;
+        // SAFETY:
+        // Validity/Bounds: B64_ENC_STATE is [U64; 2].
+        // Alignment: #align(16) static array.
+        // Aliasing: Single-threaded encoder state.
+        // Context: Recording non-empty output.
+        // Proof: 8 < 16 proved above.
+        unsafe { raw_write::<U64>(st_p + 8usize, 1u64); }
+        return;
+    }
+
+    // Ultra-fast direct path for default wrap == 76 when currently at column 0!
+    var off = 0usize;
+    let cur_col = unsafe { raw_read::<U64>(st_p) };
+    if wrap == 76u64 && cur_col == 0u64 && len >= 58usize {
+        while len - off >= 58usize && b64_out_get_err() == 0u32 {
+            invariant off <= len
+            decreases len - off
+            let c0 = b64_out_get_len();
+            if c0 > B64_OUT_CAP - 77usize {
+                b64_out_flush();
+                if b64_out_get_err() != 0u32 { return; }
+            }
+            let c1 = b64_out_get_len();
+            let avail_out = if c1 < B64_OUT_CAP { B64_OUT_CAP - c1 } else { 0usize };
+            var consumed = 0usize;
+            let wrote = b64_encode_lines76_simd_swar(
+                src + off,
+                len - off,
+                out_buf + c1,
+                avail_out,
+                addr_of_mut(consumed),
+            );
+            let cons = consumed;
+            if cons == 0usize || cons > len - off { break; }
+            b64_out_set_len(c1 + wrote);
+            off = off + cons;
+            unsafe { raw_write::<U64>(st_p + 8usize, 1u64); }
+            if b64_out_get_len() > B64_OUT_CAP - 77usize {
+                b64_out_flush();
+            }
+        }
+    }
+
+    // Remaining bytes (or arbitrary wrap column): encode in chunks <= 192 KiB -> wrap into stdout!
+    let raw_p = addr_of_mut(B64_RAW_BUF);
+    if off > len { return; }
+    while off < len && b64_out_get_err() == 0u32 {
+        invariant off <= len
+        decreases len - off
+        let rem = len - off;
+        let take = if rem <= 196605usize { rem } else { 196605usize }; // 196605 = 65535 * 3 -> 262140 bytes
+        let chunk_final = is_final && (off + take == len);
+        let wrote = b64_encode_raw_simd_swar(src + off, take, raw_p, chunk_final);
+        b64_emit_wrapped(raw_p, wrote, wrap);
+        off = off + take;
+    }
+}
+
+local fn b64_encode_finish_newline(wrap: U64) -> Unit {
+    returns(_ => true)
+    if wrap == 0u64 { return; }
+    let st_p = addr_of(B64_ENC_STATE);
+    prove 8usize < 16usize;
+    // SAFETY:
+    // Validity/Bounds: B64_ENC_STATE is [U64; 2].
+    // Alignment: #align(16) static array.
+    // Aliasing: Single-threaded encoder state.
+    // Context: Emitting trailing newline on final partial wrapped line.
+    // Proof: 8 < 16 proved above.
+    let col = unsafe { raw_read::<U64>(st_p) };
+    if col > 0u64 {
+        b64_out_byte(b'\n');
+    }
+}
+
+local fn b64_encode_fd(fd: I64, wrap: U64) -> Bool {
+    returns(_ => true)
+    let buf = addr_of_mut(B64_IN_BUF);
+    var carry = 0usize;
+    var rounds = 0u64;
+    while rounds < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant carry < 3usize && rounds <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        if b64_out_get_err() != 0u32 { return false; }
+        let avail = B64_IO_CAP - carry;
+        let rc = b64_read(fd, buf + carry, u64_from_usize(avail));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { return false; }
+        if rc == 0i64 {
+            if carry > 0usize {
+                b64_encode_slice(buf, carry, wrap, true);
+            }
+            break;
+        }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got > avail { return false; }
+        let filled = carry + got;
+        if filled > B64_IO_CAP { return false; }
+        let rem3 = filled % 3usize;
+        if rem3 > filled || rem3 >= 3usize { return false; }
+        let proc_len = filled - rem3;
+        if proc_len > B64_IO_CAP - rem3 { return false; }
+        if proc_len > 0usize {
+            b64_encode_slice(buf, proc_len, wrap, false);
+            if b64_out_get_err() != 0u32 { return false; }
+        }
+        if rem3 == 1usize && proc_len < B64_IO_CAP {
+            prove proc_len < B64_IO_CAP;
+            // SAFETY:
+            // Validity/Bounds: proc_len < B64_IO_CAP; offset 0 < B64_IO_CAP.
+            // Alignment: 1-byte U8 load/store.
+            // Aliasing: Single static input buffer; proc_len == 0 or >= 3.
+            // Context: Carrying 1 residual byte across streaming read boundary.
+            // Proof: proc_len < B64_IO_CAP proved above.
+            let b0 = unsafe { raw_read::<U8>(buf + proc_len) };
+            unsafe { raw_write::<U8>(buf, b0); }
+        } else if rem3 == 2usize && proc_len <= B64_IO_CAP - 2usize {
+            prove proc_len <= B64_IO_CAP - 2usize;
+            // SAFETY:
+            // Validity/Bounds: proc_len + 1 < B64_IO_CAP; offsets 0, 1 < B64_IO_CAP.
+            // Alignment: 1-byte U8 loads/stores.
+            // Aliasing: Single static input buffer; proc_len == 0 or >= 3.
+            // Context: Carrying 2 residual bytes across streaming read boundary.
+            // Proof: proc_len <= B64_IO_CAP - 2 proved above.
+            let b0 = unsafe { raw_read::<U8>(buf + proc_len) };
+            let b1 = unsafe { raw_read::<U8>(buf + proc_len + 1usize) };
+            unsafe {
+                raw_write::<U8>(buf, b0);
+                raw_write::<U8>(buf + 1usize, b1);
+            }
+        }
+        carry = rem3;
+    }
+    b64_encode_finish_newline(wrap);
+    true
+}
+
+local fn b64_decode_slice(src: USize, len: USize, flags: U32) -> Bool {
+    returns(_ => true)
+    if src == 0usize || len == 0usize { return true; }
+    let out_buf = b64_out_buf_ptr();
+    let st_p = addr_of_mut(B64_DEC_STATE);
+    var off = 0usize;
+    while off < len && b64_out_get_err() == 0u32 {
+        invariant off <= len
+        decreases len - off
+        let c0 = b64_out_get_len();
+        if c0 > B64_OUT_CAP - 128usize {
+            b64_out_flush();
+            if b64_out_get_err() != 0u32 { return false; }
+        }
+        let c1 = b64_out_get_len();
+        let avail_out = if c1 < B64_OUT_CAP { B64_OUT_CAP - c1 } else { 0usize };
+        let wrote = b64_decode_stream_chunk(src + off, len - off, out_buf + c1, avail_out, st_p, flags);
+        b64_out_set_len(c1 + wrote);
+        prove 32usize < 40usize;
+        // SAFETY:
+        // Validity/Bounds: B64_DEC_STATE is [U64; 5] (40 bytes); offsets 24 and 32 in bounds.
+        // Alignment: #align(16) static array.
+        // Aliasing: Single-threaded decoder state.
+        // Context: Checking decoder error status and bytes consumed.
+        // Proof: 32 < 40 proved above.
+        let had_err = unsafe { raw_read::<U64>(st_p + 24usize) };
+        let consumed = usize_from_u64(unsafe { raw_read::<U64>(st_p + 32usize) });
+        if had_err != 0u64 { return false; }
+        if consumed == 0usize {
+            b64_out_flush();
+            if b64_out_get_len() >= B64_OUT_CAP - 128usize { return false; }
+            break;
+        } else if consumed <= len - off {
+            off = off + consumed;
+        } else {
+            break;
+        }
+    }
+    true
+}
+
+local fn b64_decode_fd(fd: I64, flags: U32) -> Bool {
+    returns(_ => true)
+    let buf = addr_of_mut(B64_IN_BUF);
+    var rounds = 0u64;
+    while rounds < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant rounds <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        if b64_out_get_err() != 0u32 { return false; }
+        let rc = b64_read(fd, buf, u64_from_usize(B64_IO_CAP));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { return false; }
+        if rc == 0i64 { break; }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got > B64_IO_CAP { return false; }
+        if !b64_decode_slice(buf, got, flags) { return false; }
+    }
+    b64_decode_finalize(addr_of(B64_DEC_STATE))
+}
+
+local fn b64_process_file(path_cstr: USize, decode: Bool, wrap: U64, ignore_garbage: Bool) -> U32 {
+    returns(_ => true)
+    let fd = b64_openat(path_cstr, B64_O_RDONLY | B64_O_CLOEXEC);
+    if fd < 0i64 {
+        b64_err_lit(bytes_ptr(b"dewbase64: cannot open file\n"), 28usize);
+        return 1u32;
+    }
+    var mode = 0u32;
+    var fsize = 0u64;
+    let st_rc = b64_fstat_info(fd, addr_of_mut(mode), addr_of_mut(fsize));
+    let dec_flags: U32 = if ignore_garbage { 1u32 } else { 0u32 };
+
+    if st_rc >= 0i64 {
+        let ftype = mode & B64_S_IFMT;
+        if ftype == B64_S_IFDIR {
+            let _ = b64_close(fd);
+            b64_err_lit(bytes_ptr(b"dewbase64: read error: Is a directory\n"), 38usize);
+            return 1u32;
+        }
+        if ftype == B64_S_IFREG {
+            // Only mmap large regular files (> 256 KiB). Zero-size pseudo-files (/proc/version)
+            // and small files route through read() so pseudo-files are never skipped as empty!
+            if fsize > u64_from_usize(B64_IO_CAP) {
+                let use_pop = fsize <= 536870912u64;
+                let mptr = b64_mmap_ro(fd, fsize, use_pop);
+                let _ = b64_close(fd);
+                if mptr > 0i64 {
+                    let base = usize_from_u64(u64_from_i64_bits(mptr));
+                    let fsz = usize_from_u64(fsize);
+                    if !use_pop {
+                        let _ = b64_madvise(base, fsize, B64_MADV_SEQUENTIAL);
+                    }
+                    if decode {
+                        let ok = b64_decode_slice(base, fsz, dec_flags) &&
+                                 b64_decode_finalize(addr_of(B64_DEC_STATE));
+                        if !ok {
+                            b64_out_flush();
+                            if b64_out_get_err() != 0u32 {
+                                b64_err_lit(bytes_ptr(b"dewbase64: write error\n"), 23usize);
+                            } else {
+                                b64_err_lit(bytes_ptr(b"dewbase64: invalid input\n"), 25usize);
+                            }
+                            return 1u32;
+                        }
+                    } else {
+                        b64_encode_slice(base, fsz, wrap, true);
+                        b64_encode_finish_newline(wrap);
+                    }
+                    return 0u32;
+                }
+                let fd2 = b64_openat(path_cstr, B64_O_RDONLY | B64_O_CLOEXEC);
+                if fd2 < 0i64 {
+                    b64_err_lit(bytes_ptr(b"dewbase64: cannot open file\n"), 28usize);
+                    return 1u32;
+                }
+                let ok2 = if decode { b64_decode_fd(fd2, dec_flags) } else { b64_encode_fd(fd2, wrap) };
+                let _ = b64_close(fd2);
+                if !ok2 {
+                    b64_out_flush();
+                    if b64_out_get_err() != 0u32 {
+                        b64_err_lit(bytes_ptr(b"dewbase64: write error\n"), 23usize);
+                    } else if decode {
+                        b64_err_lit(bytes_ptr(b"dewbase64: invalid input\n"), 25usize);
+                    } else {
+                        b64_err_lit(bytes_ptr(b"dewbase64: read error\n"), 22usize);
+                    }
+                    return 1u32;
+                }
+                return 0u32;
+            }
+        }
+    }
+
+    let ok = if decode { b64_decode_fd(fd, dec_flags) } else { b64_encode_fd(fd, wrap) };
+    let _ = b64_close(fd);
+    if !ok {
+        b64_out_flush();
+        if b64_out_get_err() != 0u32 {
+            b64_err_lit(bytes_ptr(b"dewbase64: write error\n"), 23usize);
+        } else if decode {
+            b64_err_lit(bytes_ptr(b"dewbase64: invalid input\n"), 25usize);
+        } else {
+            b64_err_lit(bytes_ptr(b"dewbase64: read error\n"), 22usize);
+        }
+        return 1u32;
+    }
+    0u32
+}
+
+pub fn main() -> U32 {
+    returns(_ => true)
+    let argc = b64_args_count();
+    let arg_p = addr_of_mut(B64_ARG_TMP);
+    let file_p = addr_of_mut(B64_FILE_TMP);
+
+    var decode = false;
+    var ignore_garbage = false;
+    var wrap = 76u64;
+    var end_opts = false;
+    var expect_wrap = false;
+    var has_file = false;
+    var use_stdin = false;
+    var file_len = 0usize;
+
+    if argc > 1u32 {
+    var ai = 1u32;
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        var alen_raw = 0usize;
+        if !b64_args_copy_exact(ai, arg_p, 4096usize, addr_of_mut(alen_raw)) {
+            b64_err_lit(bytes_ptr(b"dewbase64: File name too long\n"), 30usize);
+            return 1u32;
+        }
+        let ar = alen_raw;
+        let alen = if ar < 4096usize { ar } else { 4095usize };
+
+        if expect_wrap {
+            var wv = 0u64;
+            if !b64_parse_wrap(arg_p, alen, addr_of_mut(wv)) {
+                b64_err_lit(bytes_ptr(b"dewbase64: invalid wrap size\n"), 29usize);
+                return 1u32;
+            }
+            wrap = wv;
+            expect_wrap = false;
+        } else if !end_opts && alen >= 2usize && unsafe { raw_read::<U8>(arg_p) } == b'-' {
+            prove alen >= 2usize && alen < 4096usize;
+            // SAFETY:
+            // Validity/Bounds: alen >= 2 < 4096 == B64_ARG_TMP.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only argument string.
+            // Context: Checking long vs short CLI option.
+            // Proof: alen >= 2 && alen < 4096 proved above.
+            let c1 = unsafe { raw_read::<U8>(arg_p + 1usize) };
+            if alen == 2usize && c1 == b'-' {
+                end_opts = true;
+            } else if c1 == b'-' {
+                if b64_streq(arg_p, alen, bytes_ptr(b"--decode"), 8usize) {
+                    decode = true;
+                } else if b64_streq(arg_p, alen, bytes_ptr(b"--ignore-garbage"), 16usize) {
+                    ignore_garbage = true;
+                } else if b64_streq(arg_p, alen, bytes_ptr(b"--wrap"), 6usize) {
+                    expect_wrap = true;
+                } else if b64_starts_with(arg_p, alen, bytes_ptr(b"--wrap="), 7usize) {
+                    var wv = 0u64;
+                    if !b64_parse_wrap(arg_p + 7usize, alen - 7usize, addr_of_mut(wv)) {
+                        b64_err_lit(bytes_ptr(b"dewbase64: invalid wrap size\n"), 29usize);
+                        return 1u32;
+                    }
+                    wrap = wv;
+                } else if b64_streq(arg_p, alen, bytes_ptr(b"--help"), 6usize) {
+                    b64_out_bytes(bytes_ptr(b"Usage: dewbase64 [-di] [-w COLS] [FILE]\n"), 40usize);
+                    b64_out_flush();
+                    return 0u32;
+                } else {
+                    b64_err_lit(bytes_ptr(b"dewbase64: unrecognized option\n"), 31usize);
+                    return 1u32;
+                }
+            } else {
+                var fi = 1usize;
+                while fi < alen {
+                    invariant fi <= alen && alen < 4096usize
+                    decreases alen - fi
+                    prove fi < alen && fi < 4096usize;
+                    // SAFETY:
+                    // Validity/Bounds: fi < alen < 4096 == B64_ARG_TMP.len.
+                    // Alignment: 1-byte U8 load.
+                    // Aliasing: Read-only argument string.
+                    // Context: Parsing short option flags.
+                    // Proof: fi < 4096 proved above.
+                    let fl = unsafe { raw_read::<U8>(arg_p + fi) };
+                    if fl == b'd' {
+                        decode = true;
+                    } else if fl == b'i' {
+                        ignore_garbage = true;
+                    } else if fl == b'w' {
+                        if fi + 1usize < alen {
+                            var wv = 0u64;
+                            if !b64_parse_wrap(arg_p + fi + 1usize, alen - (fi + 1usize), addr_of_mut(wv)) {
+                                b64_err_lit(bytes_ptr(b"dewbase64: invalid wrap size\n"), 29usize);
+                                return 1u32;
+                            }
+                            wrap = wv;
+                            break;
+                        } else {
+                            expect_wrap = true;
+                            break;
+                        }
+                    } else {
+                        b64_err_lit(bytes_ptr(b"dewbase64: invalid option\n"), 26usize);
+                        return 1u32;
+                    }
+                    fi = fi + 1usize;
+                }
+            }
+        } else {
+            if has_file {
+                b64_err_lit(bytes_ptr(b"dewbase64: extra operand\n"), 25usize);
+                return 1u32;
+            }
+            has_file = true;
+            if alen == 1usize && unsafe { raw_read::<U8>(arg_p) } == b'-' {
+                use_stdin = true;
+            } else {
+                prove alen < 4096usize;
+                // SAFETY:
+                // Validity/Bounds: alen + 1 <= 4096 == B64_FILE_TMP.len.
+                // Alignment: Byte copy.
+                // Aliasing: Disjoint B64_ARG_TMP and B64_FILE_TMP.
+                // Context: Capturing input filename.
+                // Proof: alen < 4096 proved above.
+                unsafe {
+                    raw_mem_copy(file_p, arg_p, alen);
+                    raw_write::<U8>(file_p + alen, 0u8);
+                }
+                file_len = alen;
+            }
+        }
+        ai = ai + 1u32;
+    }
+    }
+
+    if expect_wrap {
+        b64_err_lit(bytes_ptr(b"dewbase64: option requires an argument -- 'w'\n"), 46usize);
+        return 1u32;
+    }
+
+    var rc = 0u32;
+    if !has_file || use_stdin {
+        let dec_flags: U32 = if ignore_garbage { 1u32 } else { 0u32 };
+        let ok = if decode { b64_decode_fd(0i64, dec_flags) } else { b64_encode_fd(0i64, wrap) };
+        if !ok {
+            b64_out_flush();
+            if b64_out_get_err() != 0u32 {
+                b64_err_lit(bytes_ptr(b"dewbase64: write error\n"), 23usize);
+            } else if decode {
+                b64_err_lit(bytes_ptr(b"dewbase64: invalid input\n"), 25usize);
+            } else {
+                b64_err_lit(bytes_ptr(b"dewbase64: read error\n"), 22usize);
+            }
+            rc = 1u32;
+        }
+    } else {
+        let _ = file_len;
+        rc = b64_process_file(file_p, decode, wrap, ignore_garbage);
+    }
+
+    b64_out_flush();
+    if b64_out_get_err() != 0u32 {
+        if rc == 0u32 {
+            b64_err_lit(bytes_ptr(b"dewbase64: write error\n"), 23usize);
+        }
+        return 1u32;
+    }
+    rc
+}
