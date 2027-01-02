@@ -1,0 +1,2187 @@
+// DewBox Text & Stream Applets: `cat`, `head`, `tail`, `cut`, `tee` (`userspace/dewbox/app_text.dew`).
+// Pure Dew, zero libc, AVX2+SWAR accelerated, --prove-strict verified, 0 assume, 0 warnings.
+
+#align(16)
+static mut DB_TXT_PATH: [U8; 4128] = zeroed
+#align(16)
+static mut DB_CUT_STARTS: [U64; 2048] = zeroed
+#align(16)
+static mut DB_CUT_ENDS: [U64; 2048] = zeroed
+#align(16)
+static mut DB_CUT_TMP_S: [U64; 2048] = zeroed
+#align(16)
+static mut DB_CUT_TMP_E: [U64; 2048] = zeroed
+// Persistent state for `cat`: [0]=line_no, [1]=at_bol (0/1), [2]=prev_blank (0/1), [3]=prev_cr (0/1)
+#align(8)
+static mut DB_CAT_STATE: [U64; 4] = zeroed
+
+pub fn db_u32_vec_push(b: USize, val: U32) -> Bool {
+    returns(_ => true)
+    var v = val;
+    db_buf_push_bytes(b, addr_of(v), 4usize)
+}
+
+pub fn db_u32_vec_get(b: USize, idx: USize) -> U32 {
+    returns(_ => true)
+    let p = db_buf_ptr(b);
+    let n = db_buf_len(b) >> 2usize;
+    if p == 0usize || idx >= n { return 0u32; }
+    db_rd_u32(p + (idx << 2usize))
+}
+
+pub fn db_u32_vec_len(b: USize) -> USize {
+    returns(_ => true)
+    db_buf_len(b) >> 2usize
+}
+
+// Overlap-safe left shift: moves [base + src_off .. base + src_off + n) down to [base .. base + n).
+local fn db_memmove_left(base: USize, src_off: USize, n: USize) -> Unit {
+    returns(_ => true)
+    if base == 0usize || src_off == 0usize || n == 0usize { return; }
+    if src_off >= 8usize {
+        var i = 0usize;
+        while i < n && n - i >= 8usize {
+            invariant i <= n
+            decreases n - i
+            let v = db_rd_u64(base + src_off + i);
+            db_wr_u64(base + i, v);
+            i = i + 8usize;
+        }
+        if i > n { i = n; }
+        while i < n {
+            invariant i <= n
+            decreases n - i
+            let b = db_rd_u8(base + src_off + i);
+            db_wr_u8(base + i, b);
+            i = i + 1usize;
+        }
+    } else {
+        var i = 0usize;
+        if i > n { i = n; }
+        while i < n {
+            invariant i <= n
+            decreases n - i
+            let b = db_rd_u8(base + src_off + i);
+            db_wr_u8(base + i, b);
+            i = i + 1usize;
+        }
+    }
+}
+
+// Bounded O(count) streaming byte ring buffer for piped `head -c -count` (is_head=true)
+// and piped `tail -c count` (is_head=false). Allocates lazily up to `count` bytes.
+local fn db_pipe_byte_window(
+    fd: I64,
+    is_head: Bool,
+    count: U64,
+    fname: USize,
+    flen: USize,
+) -> Bool {
+    returns(_ => true)
+    let app = if is_head { bytes_ptr(b"head") } else { bytes_ptr(b"tail") };
+    let alen = 4usize;
+    if count == 0u64 {
+        if is_head {
+            if !db_out_flush() { return false; }
+            return db_stream_fd_raw(fd, app, alen, fname, flen);
+        }
+        return true;
+    }
+    var buf: [U64; 3] = zeroed;
+    let bp = addr_of_mut(buf);
+    db_buf_init(bp);
+    var full = false;
+    var rcap = 0usize;
+    var pos = 0usize;
+    let io_p = addr_of_mut(DB_IO_BUF);
+
+    var iters = 0u32;
+    while iters < 0x7FFF_FFFFu32 {
+        invariant iters <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - iters
+        iters = iters + 1u32;
+        let rc = db_read(fd, io_p, u64_from_usize(DB_IO_CAP));
+        if rc == 0i64 { break; }
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            db_err_errno(app, alen, fname, flen, rc);
+            db_buf_free(bp);
+            return false;
+        }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        if !full {
+            let cur_len = db_buf_len(bp);
+            let sum64 = u64_from_usize(cur_len) + u64_from_usize(n);
+            if sum64 <= count {
+                if !db_buf_push_bytes(bp, io_p, n) {
+                    db_err_msg(app, alen, fname, flen, bytes_ptr(b"Cannot allocate memory"), 22usize);
+                    db_buf_free(bp);
+                    return false;
+                }
+                if sum64 == count {
+                    rcap = usize_from_u64(count);
+                    full = true;
+                    pos = 0usize;
+                }
+            } else {
+                // Transition from grow-mode to fixed-cap ring mode (happens at most once!)
+                rcap = usize_from_u64(count);
+                if !db_buf_reserve(bp, rcap) {
+                    db_err_msg(app, alen, fname, flen, bytes_ptr(b"Cannot allocate memory"), 22usize);
+                    db_buf_free(bp);
+                    return false;
+                }
+                let ptr = db_buf_ptr(bp);
+                if n >= rcap {
+                    if is_head {
+                        if cur_len > 0usize && ptr != 0usize { db_out_bytes(ptr, cur_len); }
+                        if n > rcap { db_out_bytes(io_p, n - rcap); }
+                    }
+                    if ptr != 0usize {
+                        db_memcpy_fast(ptr, io_p + (n - rcap), rcap);
+                    }
+                    db_buf_set_len(bp, rcap);
+                    full = true;
+                    pos = 0usize;
+                } else {
+                    let emit = (cur_len + n) - rcap;
+                    if is_head && emit > 0usize && ptr != 0usize {
+                        db_out_bytes(ptr, emit);
+                    }
+                    let keep = cur_len - emit;
+                    if ptr != 0usize {
+                        db_memmove_left(ptr, emit, keep);
+                        db_memcpy_fast(ptr + keep, io_p, n);
+                    }
+                    db_buf_set_len(bp, rcap);
+                    full = true;
+                    pos = 0usize;
+                }
+            }
+        } else {
+            let ptr = db_buf_ptr(bp);
+            if ptr == 0usize || rcap == 0usize {
+                db_buf_free(bp);
+                return false;
+            }
+            if n >= rcap {
+                if is_head {
+                    if pos < rcap { db_out_bytes(ptr + pos, rcap - pos); }
+                    if pos > 0usize { db_out_bytes(ptr, pos); }
+                    if n > rcap { db_out_bytes(io_p, n - rcap); }
+                }
+                db_memcpy_fast(ptr, io_p + (n - rcap), rcap);
+                pos = 0usize;
+            } else {
+                let tail_room = if pos < rcap { rcap - pos } else { 0usize };
+                let k1 = if n < tail_room { n } else { tail_room };
+                let k2 = n - k1;
+                if is_head {
+                    if k1 > 0usize { db_out_bytes(ptr + pos, k1); }
+                    if k2 > 0usize { db_out_bytes(ptr, k2); }
+                }
+                if k1 > 0usize { db_memcpy_fast(ptr + pos, io_p, k1); }
+                if k2 > 0usize { db_memcpy_fast(ptr, io_p + k1, k2); }
+                pos = if k2 > 0usize { k2 } else if pos + k1 >= rcap { 0usize } else { pos + k1 };
+            }
+        }
+        if db_out_get_err() != 0u32 {
+            db_buf_free(bp);
+            return false;
+        }
+    }
+
+    if !is_head {
+        let ptr = db_buf_ptr(bp);
+        if ptr != 0usize {
+            if !full {
+                let len = db_buf_len(bp);
+                if len > 0usize { db_out_bytes(ptr, len); }
+            } else if rcap > 0usize {
+                if pos < rcap { db_out_bytes(ptr + pos, rcap - pos); }
+                if pos > 0usize { db_out_bytes(ptr, pos); }
+            }
+        }
+    }
+    db_buf_free(bp);
+    db_out_get_err() == 0u32
+}
+
+// Bounded streaming line window for piped `head -n -count` (is_head=true) and `tail -n count` (is_head=false).
+// Keeps at most `count` delimiters in the active window, compacting/evicting on every chunk.
+local fn db_pipe_line_window(
+    fd: I64,
+    is_head: Bool,
+    count: U64,
+    delim: U8,
+    fname: USize,
+    flen: USize,
+) -> Bool {
+    returns(_ => true)
+    let app = if is_head { bytes_ptr(b"head") } else { bytes_ptr(b"tail") };
+    let alen = 4usize;
+    if count == 0u64 {
+        if is_head {
+            if !db_out_flush() { return false; }
+            return db_stream_fd_raw(fd, app, alen, fname, flen);
+        }
+        return true;
+    }
+    var buf: [U64; 3] = zeroed;
+    let bp = addr_of_mut(buf);
+    db_buf_init(bp);
+    var start_off = 0usize;
+    var delim_cnt = 0u64;
+    let io_p = addr_of_mut(DB_IO_BUF);
+
+    var iters = 0u32;
+    while iters < 0x7FFF_FFFFu32 {
+        invariant iters <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - iters
+        iters = iters + 1u32;
+        let rc = db_read(fd, io_p, u64_from_usize(DB_IO_CAP));
+        if rc == 0i64 { break; }
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            db_err_errno(app, alen, fname, flen, rc);
+            db_buf_free(bp);
+            return false;
+        }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        let end = io_p + n;
+        if end < io_p { break; }
+        let c = db_count_byte_avx2(io_p, end, delim);
+        if c > count {
+            // Fast path: the entire previous buffer PLUS prefix of `io` before the last `count` delims can be evicted!
+            let evict_n = c - count;
+            var rem_e = evict_n;
+            var p = io_p;
+            var steps = 0usize;
+            while rem_e > 0u64 && p < end && steps < DB_IO_CAP + 1usize {
+                invariant p <= end && steps <= DB_IO_CAP + 1usize
+                decreases (DB_IO_CAP + 1usize) - steps
+                steps = steps + 1usize;
+                let hit = db_memchr_avx2(p, end, delim);
+                if hit >= end { p = end; break; }
+                p = hit + 1usize;
+                rem_e = rem_e - 1u64;
+            }
+            let cut = if p >= io_p && p <= end { p - io_p } else { n };
+            if is_head {
+                let bptr = db_buf_ptr(bp);
+                let blen = db_buf_len(bp);
+                if bptr != 0usize && blen > start_off {
+                    db_out_bytes(bptr + start_off, blen - start_off);
+                }
+                if cut > 0usize { db_out_bytes(io_p, cut); }
+            }
+            db_buf_clear(bp);
+            start_off = 0usize;
+            if cut < n {
+                if !db_buf_push_bytes(bp, io_p + cut, n - cut) {
+                    db_err_msg(app, alen, fname, flen, bytes_ptr(b"Cannot allocate memory"), 22usize);
+                    db_buf_free(bp);
+                    return false;
+                }
+            }
+            delim_cnt = count;
+        } else {
+            if !db_buf_push_bytes(bp, io_p, n) {
+                db_err_msg(app, alen, fname, flen, bytes_ptr(b"Cannot allocate memory"), 22usize);
+                db_buf_free(bp);
+                return false;
+            }
+            delim_cnt = delim_cnt + c;
+            if delim_cnt > count {
+                let bptr = db_buf_ptr(bp);
+                let blen = db_buf_len(bp);
+                let bend = bptr + blen;
+                if bptr != 0usize && bend >= bptr && start_off <= blen {
+                    var rem_e = delim_cnt - count;
+                    var p = bptr + start_off;
+                    var steps = 0usize;
+                    let max_s = (blen - start_off) + 1usize;
+                    while rem_e > 0u64 && p < bend && steps < max_s {
+                        invariant steps <= max_s
+                        decreases max_s - steps
+                        steps = steps + 1usize;
+                        let hit = db_memchr_avx2(p, bend, delim);
+                        if hit >= bend { p = bend; break; }
+                        p = hit + 1usize;
+                        rem_e = rem_e - 1u64;
+                    }
+                    let new_start = if p >= bptr && p <= bend { p - bptr } else { blen };
+                    if is_head && new_start > start_off {
+                        db_out_bytes(bptr + start_off, new_start - start_off);
+                    }
+                    start_off = new_start;
+                    delim_cnt = count;
+                }
+            }
+            // Compact active window down to offset 0 when prefix grows large
+            let blen2 = db_buf_len(bp);
+            if start_off > 0usize && start_off <= blen2 && (start_off >= 65536usize || start_off >= (blen2 >> 1usize)) {
+                let keep = blen2 - start_off;
+                let bptr2 = db_buf_ptr(bp);
+                if bptr2 != 0usize && keep > 0usize {
+                    db_memmove_left(bptr2, start_off, keep);
+                }
+                db_buf_set_len(bp, keep);
+                start_off = 0usize;
+            }
+        }
+        if db_out_get_err() != 0u32 {
+            db_buf_free(bp);
+            return false;
+        }
+    }
+
+    let fptr = db_buf_ptr(bp);
+    let flen_b = db_buf_len(bp);
+    if fptr != 0usize && flen_b > start_off {
+        let win_p = fptr + start_off;
+        let win_l = flen_b - start_off;
+        let cut = db_find_last_n_lines_start(win_p, win_l, count, delim);
+        if is_head {
+            if cut > 0usize && cut <= win_l { db_out_bytes(win_p, cut); }
+        } else {
+            if cut < win_l { db_out_bytes(win_p + cut, win_l - cut); }
+        }
+    }
+    db_buf_free(bp);
+    db_out_get_err() == 0u32
+}
+
+// ============================================================================
+// Shared Stream Helpers
+// ============================================================================
+local fn db_stream_fd_raw(fd: I64, app: USize, alen: USize, fname: USize, flen: USize) -> Bool {
+    returns(_ => true)
+    let io_p = addr_of_mut(DB_IO_BUF);
+    var use_cfr = true;
+    var use_splice = true;
+    var iters = 0u32;
+    while iters < 0x7FFF_FFFFu32 {
+        invariant iters <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - iters
+        iters = iters + 1u32;
+        if use_cfr {
+            let cfr = db_copy_file_range(fd, 1i64, 1048576u64);
+            if cfr > 0i64 { continue; }
+            if cfr == 0i64 { return true; }
+            if cfr == -4i64 { continue; }
+            if cfr == -28i64 || cfr == -32i64 || cfr == -5i64 {
+                db_out_set_err();
+                db_err_errno(app, alen, bytes_ptr(b"write error"), 11usize, cfr);
+                return false;
+            }
+            use_cfr = false;
+        }
+        if use_splice {
+            let sp = db_splice(fd, 1i64, 1048576u64);
+            if sp > 0i64 { continue; }
+            if sp == 0i64 { return true; }
+            if sp == -4i64 { continue; }
+            if sp == -28i64 || sp == -32i64 || sp == -5i64 {
+                db_out_set_err();
+                db_err_errno(app, alen, bytes_ptr(b"write error"), 11usize, sp);
+                return false;
+            }
+            use_splice = false;
+        }
+        let rc = db_read(fd, io_p, u64_from_usize(DB_IO_CAP));
+        if rc == 0i64 { return true; }
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            db_err_errno(app, alen, fname, flen, rc);
+            return false;
+        }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        if !db_write_all_fd(1i64, io_p, n) {
+            db_out_set_err();
+            db_err_msg(app, alen, bytes_ptr(b"write error"), 11usize, bytes_ptr(b"No space left on device"), 23usize);
+            return false;
+        }
+    }
+    true
+}
+
+// ============================================================================
+// 1. APPLET: `cat`
+// ============================================================================
+local fn db_cat_emit_nonprint(ch: U8) -> Unit {
+    returns(_ => true)
+    if ch < 32u8 {
+        db_out_byte(b'^');
+        db_out_byte(ch + 64u8);
+    } else if ch == 127u8 {
+        db_out_byte(b'^');
+        db_out_byte(b'?');
+    } else if ch >= 128u8 && ch < 160u8 {
+        db_out_bytes(bytes_ptr(b"M-^"), 3usize);
+        db_out_byte((ch - 128u8) + 64u8);
+    } else if ch >= 160u8 && ch < 255u8 {
+        db_out_bytes(bytes_ptr(b"M-"), 2usize);
+        db_out_byte(ch - 128u8);
+    } else if ch == 255u8 {
+        db_out_bytes(bytes_ptr(b"M-^?"), 4usize);
+    } else {
+        db_out_byte(ch);
+    }
+}
+
+local fn db_cat_emit_lineno(n: U64) -> Unit {
+    returns(_ => true)
+    db_out_u64_pad(n, 6usize, b' ');
+    db_out_byte(b'\t');
+}
+
+local fn db_cat_stream_cooked(
+    fd: I64,
+    flags: U32,
+    fname: USize,
+    flen: USize,
+) -> Bool {
+    returns(_ => true)
+    // flags bits: 0=-n, 1=-b, 2=-s, 3=-E, 4=-T, 5=-v
+    let fl_n = (flags & 1u32) != 0u32;
+    let fl_b = (flags & 2u32) != 0u32;
+    let fl_s = (flags & 4u32) != 0u32;
+    let fl_e = (flags & 8u32) != 0u32;
+    let fl_t = (flags & 16u32) != 0u32;
+    let fl_v = (flags & 32u32) != 0u32;
+    let st_p = addr_of_mut(DB_CAT_STATE);
+    var line_no = db_rd_u64(st_p);
+    var at_bol = db_rd_u64(st_p + 8usize) != 0u64;
+    var prev_blank = db_rd_u64(st_p + 16usize) != 0u64;
+    var prev_cr = db_rd_u64(st_p + 24usize) != 0u64;
+
+    let io_p = addr_of_mut(DB_IO_BUF);
+    var outer = 0u32;
+    while outer < 0x7FFF_FFFFu32 {
+        invariant outer <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - outer
+        outer = outer + 1u32;
+        let rc = db_read(fd, io_p, u64_from_usize(DB_IO_CAP));
+        if rc == 0i64 { break; }
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            db_err_errno(bytes_ptr(b"cat"), 3usize, fname, flen, rc);
+            db_wr_u64(st_p, line_no);
+            db_wr_u64(st_p + 8usize, if at_bol { 1u64 } else { 0u64 });
+            db_wr_u64(st_p + 16usize, if prev_blank { 1u64 } else { 0u64 });
+            db_wr_u64(st_p + 24usize, if prev_cr { 1u64 } else { 0u64 });
+            return false;
+        }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        let end = io_p + n;
+        if end < io_p { break; }
+        var p = io_p;
+        var steps = 0usize;
+        while p < end && steps < DB_IO_CAP + 1usize {
+            invariant p <= end && steps <= DB_IO_CAP + 1usize
+            decreases (DB_IO_CAP + 1usize) - steps
+            steps = steps + 1usize;
+            if db_out_get_err() != 0u32 {
+                db_err_msg(bytes_ptr(b"cat"), 3usize, bytes_ptr(b"write error"), 11usize, bytes_ptr(b"write failed"), 12usize);
+                return false;
+            }
+            prove p < end;
+            let ch = db_rd_u8(p);
+            if at_bol {
+                if ch == b'\n' {
+                    if fl_s && prev_blank {
+                        p = p + 1usize;
+                        continue;
+                    }
+                    prev_blank = true;
+                    if fl_n && !fl_b {
+                        db_cat_emit_lineno(line_no);
+                        line_no = line_no + 1u64;
+                    }
+                    if fl_e { db_out_byte(b'$'); }
+                    db_out_byte(b'\n');
+                    p = p + 1usize;
+                    continue;
+                }
+                prev_blank = false;
+                if fl_b || fl_n {
+                    db_cat_emit_lineno(line_no);
+                    line_no = line_no + 1u64;
+                }
+                at_bol = false;
+            }
+            // Scan forward over a plain run using AVX2+SWAR!
+            let stop = db_cat_scan_plain_avx2(p, end, fl_t, fl_v);
+            if fl_e && !fl_v {
+                if stop < end && db_rd_u8(stop) == b'\n' {
+                    if stop > p {
+                        if prev_cr { db_out_byte(b'\r'); prev_cr = false; }
+                        if db_rd_u8(stop - 1usize) == b'\r' {
+                            if stop - 1usize > p { db_out_bytes(p, (stop - 1usize) - p); }
+                            db_out_bytes(bytes_ptr(b"^M$\n"), 4usize);
+                        } else {
+                            db_out_bytes(p, stop - p);
+                            db_out_bytes(bytes_ptr(b"$\n"), 2usize);
+                        }
+                    } else if prev_cr {
+                        prev_cr = false;
+                        db_out_bytes(bytes_ptr(b"^M$\n"), 4usize);
+                    } else {
+                        db_out_bytes(bytes_ptr(b"$\n"), 2usize);
+                    }
+                    at_bol = true;
+                    p = stop + 1usize;
+                    continue;
+                }
+                if prev_cr { db_out_byte(b'\r'); prev_cr = false; }
+                if stop == end && stop > p && db_rd_u8(stop - 1usize) == b'\r' {
+                    if stop - 1usize > p { db_out_bytes(p, (stop - 1usize) - p); }
+                    prev_cr = true;
+                    p = end;
+                    continue;
+                }
+            }
+            if stop > p && stop <= end {
+                db_out_bytes(p, stop - p);
+                p = stop;
+            }
+            if p < end {
+                prove p < end;
+                let c2 = db_rd_u8(p);
+                if c2 == b'\n' {
+                    if fl_e { db_out_byte(b'$'); }
+                    db_out_byte(b'\n');
+                    at_bol = true;
+                } else if c2 == b'\t' {
+                    if fl_t {
+                        db_out_bytes(bytes_ptr(b"^I"), 2usize);
+                    } else {
+                        db_out_byte(b'\t');
+                    }
+                } else if fl_v {
+                    db_cat_emit_nonprint(c2);
+                } else {
+                    db_out_byte(c2);
+                }
+                p = p + 1usize;
+            }
+        }
+    }
+    db_wr_u64(st_p, line_no);
+    db_wr_u64(st_p + 8usize, if at_bol { 1u64 } else { 0u64 });
+    db_wr_u64(st_p + 16usize, if prev_blank { 1u64 } else { 0u64 });
+    db_wr_u64(st_p + 24usize, if prev_cr { 1u64 } else { 0u64 });
+    db_out_get_err() == 0u32
+}
+
+local fn db_cat_is_same_as_stdout(fd: I64, out_is_reg: Bool, out_dev: U64, out_ino: U64) -> Bool {
+    returns(_ => true)
+    if !out_is_reg { return false; }
+    var ist: [U8; 144] = zeroed;
+    let istp = addr_of_mut(ist);
+    if db_fstat(fd, istp) != 0i64 { return false; }
+    if (db_st_mode(istp) & DB_S_IFMT) != DB_S_IFREG { return false; }
+    db_st_dev(istp) == out_dev && db_st_ino(istp) == out_ino
+}
+
+pub fn app_cat(arg_start: U32, argc: U32) -> U32 {
+    returns(_ => true)
+    var flags = 0u32; // 1=n, 2=b, 4=s, 8=E, 16=T, 32=v
+    var end_opts = false;
+    let ap = addr_of_mut(DB_TXT_PATH);
+    var fvec: [U64; 3] = zeroed;
+    let fvp = addr_of_mut(fvec);
+    db_buf_init(fvp);
+
+    var ai = if arg_start <= argc { arg_start } else { argc };
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        let alen = db_args_copy(ai, ap, 4128usize);
+        if !end_opts && alen >= 2usize && db_rd_u8(ap) == b'-' {
+            if alen == 2usize && db_rd_u8(ap + 1usize) == b'-' {
+                end_opts = true;
+                ai = ai + 1u32;
+                continue;
+            }
+            if db_rd_u8(ap + 1usize) == b'-' {
+                if db_streq_lit(ap, alen, bytes_ptr(b"--show-all"), 10usize) { flags = flags | 56u32; }
+                else if db_streq_lit(ap, alen, bytes_ptr(b"--number-nonblank"), 17usize) { flags = flags | 2u32; }
+                else if db_streq_lit(ap, alen, bytes_ptr(b"--show-ends"), 11usize) { flags = flags | 8u32; }
+                else if db_streq_lit(ap, alen, bytes_ptr(b"--number"), 8usize) { flags = flags | 1u32; }
+                else if db_streq_lit(ap, alen, bytes_ptr(b"--squeeze-blank"), 15usize) { flags = flags | 4u32; }
+                else if db_streq_lit(ap, alen, bytes_ptr(b"--show-tabs"), 11usize) { flags = flags | 16u32; }
+                else if db_streq_lit(ap, alen, bytes_ptr(b"--show-nonprinting"), 18usize) { flags = flags | 32u32; }
+                else {
+                    db_err_msg(bytes_ptr(b"cat"), 3usize, ap, if alen < 4128usize { alen } else { 4127usize }, bytes_ptr(b"unrecognized option"), 19usize);
+                    db_buf_free(fvp);
+                    return 1u32;
+                }
+                ai = ai + 1u32;
+                continue;
+            }
+            var j = 1usize;
+            let eff_len = if alen < 4128usize { alen } else { 4127usize };
+            while j < eff_len {
+                invariant j <= eff_len
+                decreases eff_len - j
+                prove j < 4128usize;
+                let c = db_rd_u8(ap + j);
+                if c == b'n' { flags = flags | 1u32; }
+                else if c == b'b' { flags = flags | 2u32; }
+                else if c == b's' { flags = flags | 4u32; }
+                else if c == b'E' { flags = flags | 8u32; }
+                else if c == b'T' { flags = flags | 16u32; }
+                else if c == b'v' { flags = flags | 32u32; }
+                else if c == b'A' { flags = flags | 56u32; }
+                else if c == b'e' { flags = flags | 40u32; }
+                else if c == b't' { flags = flags | 48u32; }
+                else if c == b'u' { }
+                else {
+                    db_err_msg(bytes_ptr(b"cat"), 3usize, bytes_ptr(b"invalid option"), 14usize, bytes_ptr(b""), 0usize);
+                    db_buf_free(fvp);
+                    return 1u32;
+                }
+                j = j + 1usize;
+            }
+            ai = ai + 1u32;
+            continue;
+        }
+        if !db_u32_vec_push(fvp, ai) {
+            db_err_msg(bytes_ptr(b"cat"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+            db_buf_free(fvp);
+            return 1u32;
+        }
+        ai = ai + 1u32;
+    }
+
+    var ost: [U8; 144] = zeroed;
+    let ostp = addr_of_mut(ost);
+    var out_is_reg = false;
+    var out_dev = 0u64;
+    var out_ino = 0u64;
+    if db_fstat(1i64, ostp) == 0i64 && (db_st_mode(ostp) & DB_S_IFMT) == DB_S_IFREG {
+        out_is_reg = true;
+        out_dev = db_st_dev(ostp);
+        out_ino = db_st_ino(ostp);
+    }
+
+    let st_p = addr_of_mut(DB_CAT_STATE);
+    db_wr_u64(st_p, 1u64);
+    db_wr_u64(st_p + 8usize, 1u64);
+    db_wr_u64(st_p + 16usize, 0u64);
+    db_wr_u64(st_p + 24usize, 0u64);
+
+    let fcnt = db_u32_vec_len(fvp);
+    var had_err = false;
+    if fcnt == 0usize {
+        if db_cat_is_same_as_stdout(0i64, out_is_reg, out_dev, out_ino) {
+            db_err_msg(bytes_ptr(b"cat"), 3usize, bytes_ptr(b"-"), 1usize, bytes_ptr(b"input file is output file"), 25usize);
+            had_err = true;
+        } else {
+            let ok = if flags == 0u32 {
+                db_stream_fd_raw(0i64, bytes_ptr(b"cat"), 3usize, bytes_ptr(b"-"), 1usize)
+            } else {
+                db_cat_stream_cooked(0i64, flags, bytes_ptr(b"-"), 1usize)
+            };
+            if !ok { had_err = true; }
+        }
+    } else {
+        var fi = 0usize;
+        while fi < fcnt {
+            invariant fi <= fcnt
+            decreases fcnt - fi
+            let idx = db_u32_vec_get(fvp, fi);
+            var plen = 0usize;
+            if !db_load_path_checked(idx, ap, 4128usize, addr_of_mut(plen), bytes_ptr(b"cat"), 3usize) {
+                had_err = true;
+                fi = fi + 1usize;
+                continue;
+            }
+            if plen == 1usize && db_rd_u8(ap) == b'-' {
+                if db_cat_is_same_as_stdout(0i64, out_is_reg, out_dev, out_ino) {
+                    db_err_msg(bytes_ptr(b"cat"), 3usize, ap, plen, bytes_ptr(b"input file is output file"), 25usize);
+                    had_err = true;
+                } else {
+                    let ok = if flags == 0u32 {
+                        db_stream_fd_raw(0i64, bytes_ptr(b"cat"), 3usize, ap, plen)
+                    } else {
+                        db_cat_stream_cooked(0i64, flags, ap, plen)
+                    };
+                    if !ok {
+                        had_err = true;
+                        if db_out_get_err() != 0u32 { break; }
+                    }
+                }
+            } else {
+                let fd = db_open(ap, DB_O_RDONLY | DB_O_CLOEXEC, 0u64);
+                if fd < 0i64 {
+                    db_err_errno(bytes_ptr(b"cat"), 3usize, ap, plen, fd);
+                    had_err = true;
+                } else if db_cat_is_same_as_stdout(fd, out_is_reg, out_dev, out_ino) {
+                    let _ = db_close(fd);
+                    db_err_msg(bytes_ptr(b"cat"), 3usize, ap, plen, bytes_ptr(b"input file is output file"), 25usize);
+                    had_err = true;
+                } else {
+                    let ok = if flags == 0u32 {
+                        db_stream_fd_raw(fd, bytes_ptr(b"cat"), 3usize, ap, plen)
+                    } else {
+                        db_cat_stream_cooked(fd, flags, ap, plen)
+                    };
+                    let _ = db_close(fd);
+                    if !ok {
+                        had_err = true;
+                        if db_out_get_err() != 0u32 { break; }
+                    }
+                }
+            }
+            fi = fi + 1usize;
+        }
+    }
+
+    db_buf_free(fvp);
+    if db_rd_u64(addr_of(DB_CAT_STATE) + 24usize) != 0u64 {
+        db_out_byte(b'\r');
+        db_wr_u64(addr_of_mut(DB_CAT_STATE) + 24usize, 0u64);
+    }
+    if !db_out_flush() {
+        db_err_msg(bytes_ptr(b"cat"), 3usize, bytes_ptr(b"write error"), 11usize, bytes_ptr(b"write failed"), 12usize);
+        had_err = true;
+    }
+    if had_err { 1u32 } else { 0u32 }
+}
+
+// ============================================================================
+// 2. APPLET: `head`
+// ============================================================================
+local fn db_emit_header(first: Bool, fname: USize, flen: USize) -> Unit {
+    returns(_ => true)
+    if !first { db_out_byte(b'\n'); }
+    db_out_bytes(bytes_ptr(b"==> "), 4usize);
+    db_out_bytes(fname, flen);
+    db_out_bytes(bytes_ptr(b" <==\n"), 5usize);
+}
+
+// Find byte offset of cutoff for "all but last `n_lines` lines" (equivalently start of "last `n_lines` lines")
+// in buffer [base, base + len).
+local fn db_find_last_n_lines_start(base: USize, len: USize, n_lines: U64, delim: U8) -> USize {
+    returns(_ => true)
+    if base == 0usize || len == 0usize { return 0usize; }
+    if n_lines == 0u64 { return len; }
+    let end = base + len;
+    if end < base { return 0usize; }
+    var search_end = end;
+    if db_rd_u8(end - 1usize) == delim {
+        search_end = end - 1usize;
+    }
+    var rem_lines = n_lines;
+    var guard_n = 0u64;
+    while rem_lines > 0u64 && search_end > base && guard_n < 0x7FFF_FFFFu64 {
+        invariant guard_n <= 0x7FFF_FFFFu64
+        decreases 0x7FFF_FFFFu64 - guard_n
+        guard_n = guard_n + 1u64;
+        let hit = db_memrchr_avx2(base, search_end, delim);
+        if hit >= search_end {
+            // Fewer than n_lines delimiters exist -> start is 0!
+            return 0usize;
+        }
+        rem_lines = rem_lines - 1u64;
+        if rem_lines == 0u64 {
+            return (hit - base) + 1usize;
+        }
+        search_end = hit;
+    }
+    0usize
+}
+
+local fn db_head_pos_lines(fd: I64, n_lines: U64, delim: U8, fname: USize, flen: USize) -> Bool {
+    returns(_ => true)
+    if n_lines == 0u64 { return true; }
+    let io_p = addr_of_mut(DB_IO_BUF);
+    var rem = n_lines;
+    var iters = 0u32;
+    while rem > 0u64 && iters < 0x7FFF_FFFFu32 {
+        invariant iters <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - iters
+        iters = iters + 1u32;
+        let rc = db_read(fd, io_p, u64_from_usize(DB_IO_CAP));
+        if rc == 0i64 { break; }
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            db_err_errno(bytes_ptr(b"head"), 4usize, fname, flen, rc);
+            return false;
+        }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        let end = io_p + n;
+        if end < io_p { break; }
+        let cnt = db_count_byte_avx2(io_p, end, delim);
+        if cnt < rem {
+            db_out_bytes(io_p, n);
+            rem = rem - cnt;
+            if db_out_get_err() != 0u32 { return false; }
+        } else {
+            // Exact stopping point is inside this chunk!
+            var p = io_p;
+            var steps = 0usize;
+            while rem > 0u64 && p < end && steps < DB_IO_CAP + 1usize {
+                invariant p <= end && steps <= DB_IO_CAP + 1usize
+                decreases (DB_IO_CAP + 1usize) - steps
+                steps = steps + 1usize;
+                let hit = db_memchr_avx2(p, end, delim);
+                if hit >= end {
+                    p = end;
+                    break;
+                }
+                p = hit + 1usize;
+                rem = rem - 1u64;
+            }
+            let emit = if p >= io_p && p <= end { p - io_p } else { n };
+            if emit > 0usize { db_out_bytes(io_p, emit); }
+            let unconsumed = n - emit;
+            if unconsumed > 0usize {
+                // Restore seekable stdin/file offset!
+                let back = 0i64 - i64_from_u64_bits(u64_from_usize(unconsumed));
+                let _ = db_lseek(fd, back, DB_SEEK_CUR);
+            }
+            break;
+        }
+    }
+    db_out_get_err() == 0u32
+}
+
+local fn db_head_pos_bytes(fd: I64, n_bytes: U64, fname: USize, flen: USize) -> Bool {
+    returns(_ => true)
+    if n_bytes == 0u64 { return true; }
+    let io_p = addr_of_mut(DB_IO_BUF);
+    var rem = n_bytes;
+    var iters = 0u32;
+    while rem > 0u64 && iters < 0x7FFF_FFFFu32 {
+        invariant iters <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - iters
+        iters = iters + 1u32;
+        let want = if rem < u64_from_usize(DB_IO_CAP) { rem } else { u64_from_usize(DB_IO_CAP) };
+        let rc = db_read(fd, io_p, want);
+        if rc == 0i64 { break; }
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            db_err_errno(bytes_ptr(b"head"), 4usize, fname, flen, rc);
+            return false;
+        }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        db_out_bytes(io_p, n);
+        let n64 = u64_from_usize(n);
+        if n64 >= rem { rem = 0u64; } else { rem = rem - n64; }
+        if db_out_get_err() != 0u32 { return false; }
+    }
+    db_out_get_err() == 0u32
+}
+
+local fn db_read_fd_all(fd: I64, buf: USize, app: USize, alen: USize, fname: USize, flen: USize) -> Bool {
+    returns(_ => true)
+    db_buf_clear(buf);
+    let io_p = addr_of_mut(DB_IO_BUF);
+    var iters = 0u32;
+    while iters < 0x7FFF_FFFFu32 {
+        invariant iters <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - iters
+        iters = iters + 1u32;
+        let rc = db_read(fd, io_p, u64_from_usize(DB_IO_CAP));
+        if rc == 0i64 { return true; }
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            db_err_errno(app, alen, fname, flen, rc);
+            return false;
+        }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        if !db_buf_push_bytes(buf, io_p, n) {
+            db_err_msg(app, alen, fname, flen, bytes_ptr(b"Cannot allocate memory"), 22usize);
+            return false;
+        }
+    }
+    true
+}
+
+local fn db_head_neg(fd: I64, is_bytes: Bool, count: U64, delim: U8, fname: USize, flen: USize) -> Bool {
+    returns(_ => true)
+    // Fast seekable path for regular files with st_size > 0!
+    var st: [U8; 144] = zeroed;
+    let st_p = addr_of_mut(st);
+    let fsrc = db_fstat(fd, st_p);
+    let cur_pos = db_lseek(fd, 0i64, DB_SEEK_CUR);
+    if fsrc == 0i64 && cur_pos >= 0i64 && (db_st_mode(st_p) & DB_S_IFMT) == DB_S_IFREG {
+        let sz_i = db_st_size(st_p);
+        if sz_i > cur_pos {
+            let rem_sz = u64_from_i64_bits(sz_i - cur_pos);
+            if is_bytes {
+                if count >= rem_sz { return true; }
+                return db_head_pos_bytes(fd, rem_sz - count, fname, flen);
+            }
+            if count == 0u64 {
+                return db_head_pos_bytes(fd, rem_sz, fname, flen);
+            }
+            // Scan backward from EOF in 256 KiB blocks to find exact cutoff!
+            let io_p = addr_of_mut(DB_IO_BUF);
+            var end_off = rem_sz;
+            // Check last byte for trailing delimiter
+            let last_seek = db_lseek(fd, cur_pos + i64_from_u64_bits(end_off - 1u64), DB_SEEK_SET);
+            if last_seek >= 0i64 {
+                let r1 = db_read(fd, io_p, 1u64);
+                if r1 == 1i64 && db_rd_u8(io_p) == delim {
+                    end_off = end_off - 1u64;
+                }
+            }
+            var need = count;
+            var cut_off = 0u64;
+            var found = false;
+            var b_iters = 0u32;
+            while end_off > 0u64 && need > 0u64 && b_iters < 0x7FFF_FFFFu32 {
+                invariant b_iters <= 0x7FFF_FFFFu32
+                decreases 0x7FFF_FFFFu32 - b_iters
+                b_iters = b_iters + 1u32;
+                let chunk = if end_off < u64_from_usize(DB_IO_CAP) { end_off } else { u64_from_usize(DB_IO_CAP) };
+                let blk_start = end_off - chunk;
+                if db_lseek(fd, cur_pos + i64_from_u64_bits(blk_start), DB_SEEK_SET) < 0i64 { break; }
+                let rr = db_read(fd, io_p, chunk);
+                if rr <= 0i64 { break; }
+                let got = usize_from_u64(u64_from_i64_bits(rr));
+                let bend = io_p + got;
+                if bend < io_p { break; }
+                let c = db_count_byte_avx2(io_p, bend, delim);
+                if c < need {
+                    need = need - c;
+                    end_off = blk_start;
+                } else {
+                    var se = bend;
+                    var steps = 0usize;
+                    while need > 0u64 && se > io_p && steps < DB_IO_CAP + 1usize {
+                        invariant steps <= DB_IO_CAP + 1usize
+                        decreases (DB_IO_CAP + 1usize) - steps
+                        steps = steps + 1usize;
+                        let hit = db_memrchr_avx2(io_p, se, delim);
+                        if hit >= se { break; }
+                        need = need - 1u64;
+                        if need == 0u64 {
+                            cut_off = blk_start + u64_from_usize(hit - io_p) + 1u64;
+                            found = true;
+                            break;
+                        }
+                        se = hit;
+                    }
+                    break;
+                }
+            }
+            let _ = db_lseek(fd, cur_pos, DB_SEEK_SET);
+            if !found { return true; }
+            return db_head_pos_bytes(fd, cut_off, fname, flen);
+        }
+    }
+    // Pipe / /proc / non-seekable path: bounded sliding window (O(count) memory!)
+    if is_bytes {
+        return db_pipe_byte_window(fd, true, count, fname, flen);
+    }
+    db_pipe_line_window(fd, true, count, delim, fname, flen)
+}
+
+local fn db_parse_head_num(p: USize, len: USize, out_neg: USize, out_val: USize) -> Bool {
+    returns(_ => true)
+    if p == 0usize || len == 0usize || out_neg == 0usize || out_val == 0usize { return false; }
+    var off = 0usize;
+    var neg = false;
+    let c0 = db_rd_u8(p);
+    if c0 == b'-' { neg = true; off = 1usize; }
+    else if c0 == b'+' { off = 1usize; }
+    if off >= len { return false; }
+    var v = 0u64;
+    if !db_parse_size_suffix(p + off, len - off, false, addr_of_mut(v)) { return false; }
+    prove out_neg != 0usize && out_val != 0usize;
+    db_wr_u32(out_neg, if neg { 1u32 } else { 0u32 });
+    db_wr_u64(out_val, v);
+    true
+}
+
+pub fn app_head(arg_start: U32, argc: U32) -> U32 {
+    returns(_ => true)
+    var is_bytes = false;
+    var is_neg = false;
+    var count = 10u64;
+    var header_mode = 0u32; // 0=auto, 1=quiet, 2=verbose
+    var delim = b'\n';
+    var end_opts = false;
+    let ap = addr_of_mut(DB_TXT_PATH);
+    var fvec: [U64; 3] = zeroed;
+    let fvp = addr_of_mut(fvec);
+    db_buf_init(fvp);
+
+    var ai = if arg_start <= argc { arg_start } else { argc };
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        let ai_start = ai;
+        let alen = db_args_copy(ai, ap, 4128usize);
+        if !end_opts && alen >= 2usize && db_rd_u8(ap) == b'-' {
+            if alen == 2usize && db_rd_u8(ap + 1usize) == b'-' {
+                end_opts = true;
+                ai = ai + 1u32;
+                continue;
+            }
+            if db_rd_u8(ap + 1usize) == b'-' {
+                if db_streq_lit(ap, alen, bytes_ptr(b"--quiet"), 7usize) || db_streq_lit(ap, alen, bytes_ptr(b"--silent"), 8usize) {
+                    header_mode = 1u32;
+                } else if db_streq_lit(ap, alen, bytes_ptr(b"--verbose"), 9usize) {
+                    header_mode = 2u32;
+                } else if db_streq_lit(ap, alen, bytes_ptr(b"--zero-terminated"), 17usize) {
+                    delim = 0u8;
+                } else if db_starts_with(ap, alen, bytes_ptr(b"--lines="), 8usize) {
+                    var neg32 = 0u32;
+                    if !db_parse_head_num(ap + 8usize, alen - 8usize, addr_of_mut(neg32), addr_of_mut(count)) {
+                        db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"invalid number of lines"), 23usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(fvp);
+                        return 1u32;
+                    }
+                    is_bytes = false;
+                    is_neg = neg32 != 0u32;
+                } else if db_starts_with(ap, alen, bytes_ptr(b"--bytes="), 8usize) {
+                    var neg32 = 0u32;
+                    if !db_parse_head_num(ap + 8usize, alen - 8usize, addr_of_mut(neg32), addr_of_mut(count)) {
+                        db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"invalid number of bytes"), 23usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(fvp);
+                        return 1u32;
+                    }
+                    is_bytes = true;
+                    is_neg = neg32 != 0u32;
+                } else if db_streq_lit(ap, alen, bytes_ptr(b"--lines"), 7usize) || db_streq_lit(ap, alen, bytes_ptr(b"--bytes"), 7usize) {
+                    let b_mode = db_rd_u8(ap + 2usize) == b'b';
+                    ai = ai + 1u32;
+                    if ai >= argc {
+                        db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"option requires an argument"), 27usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(fvp);
+                        return 1u32;
+                    }
+                    let vlen = db_args_copy(ai, ap, 4128usize);
+                    var neg32 = 0u32;
+                    if vlen >= 4128usize || !db_parse_head_num(ap, vlen, addr_of_mut(neg32), addr_of_mut(count)) {
+                        db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"invalid count"), 13usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(fvp);
+                        return 1u32;
+                    }
+                    is_bytes = b_mode;
+                    is_neg = neg32 != 0u32;
+                } else {
+                    db_err_msg(bytes_ptr(b"head"), 4usize, ap, if alen < 4128usize { alen } else { 4127usize }, bytes_ptr(b"unrecognized option"), 19usize);
+                    db_buf_free(fvp);
+                    return 1u32;
+                }
+                if ai < ai_start || ai >= argc { break; }
+                ai = ai + 1u32;
+                continue;
+            }
+            // Legacy `-NUM` shorthand (e.g. `-5`)
+            let c1 = db_rd_u8(ap + 1usize);
+            if c1 >= b'0' && c1 <= b'9' {
+                var neg32 = 0u32;
+                if alen >= 4128usize || !db_parse_head_num(ap + 1usize, alen - 1usize, addr_of_mut(neg32), addr_of_mut(count)) {
+                    db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"invalid number of lines"), 23usize, bytes_ptr(b""), 0usize);
+                    db_buf_free(fvp);
+                    return 1u32;
+                }
+                is_bytes = false;
+                is_neg = false;
+                ai = ai + 1u32;
+                continue;
+            }
+            var j = 1usize;
+            let eff_len = if alen < 4128usize { alen } else { 4127usize };
+            while j < eff_len {
+                invariant j <= eff_len
+                decreases eff_len - j
+                prove j < 4128usize;
+                let c = db_rd_u8(ap + j);
+                if c == b'q' { header_mode = 1u32; }
+                else if c == b'v' { header_mode = 2u32; }
+                else if c == b'z' { delim = 0u8; }
+                else if c == b'n' || c == b'c' {
+                    let b_mode = c == b'c';
+                    var neg32 = 0u32;
+                    if j + 1usize < eff_len {
+                        if !db_parse_head_num(ap + j + 1usize, eff_len - (j + 1usize), addr_of_mut(neg32), addr_of_mut(count)) {
+                            db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"invalid count"), 13usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(fvp);
+                            return 1u32;
+                        }
+                    } else {
+                        ai = ai + 1u32;
+                        if ai >= argc {
+                            db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"option requires an argument"), 27usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(fvp);
+                            return 1u32;
+                        }
+                        let vlen = db_args_copy(ai, ap, 4128usize);
+                        if vlen >= 4128usize || !db_parse_head_num(ap, vlen, addr_of_mut(neg32), addr_of_mut(count)) {
+                            db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"invalid count"), 13usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(fvp);
+                            return 1u32;
+                        }
+                    }
+                    is_bytes = b_mode;
+                    is_neg = neg32 != 0u32;
+                    break;
+                } else {
+                    db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"invalid option"), 14usize, bytes_ptr(b""), 0usize);
+                    db_buf_free(fvp);
+                    return 1u32;
+                }
+                j = j + 1usize;
+            }
+            if ai < ai_start || ai >= argc { break; }
+            ai = ai + 1u32;
+            continue;
+        }
+        if !db_u32_vec_push(fvp, ai) {
+            db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+            db_buf_free(fvp);
+            return 1u32;
+        }
+        ai = ai + 1u32;
+    }
+
+    let fcnt = db_u32_vec_len(fvp);
+    let show_hdr = if header_mode == 1u32 { false } else if header_mode == 2u32 { true } else { fcnt > 1usize };
+    var had_err = false;
+    var first_hdr = true;
+    if fcnt == 0usize {
+        if show_hdr { db_emit_header(true, bytes_ptr(b"'standard input'"), 16usize); }
+        let ok = if is_neg {
+            db_head_neg(0i64, is_bytes, count, delim, bytes_ptr(b"standard input"), 14usize)
+        } else if is_bytes {
+            db_head_pos_bytes(0i64, count, bytes_ptr(b"standard input"), 14usize)
+        } else {
+            db_head_pos_lines(0i64, count, delim, bytes_ptr(b"standard input"), 14usize)
+        };
+        if !ok { had_err = true; }
+    } else {
+        var fi = 0usize;
+        while fi < fcnt {
+            invariant fi <= fcnt
+            decreases fcnt - fi
+            let idx = db_u32_vec_get(fvp, fi);
+            var plen = 0usize;
+            if !db_load_path_checked(idx, ap, 4128usize, addr_of_mut(plen), bytes_ptr(b"head"), 4usize) {
+                had_err = true;
+                fi = fi + 1usize;
+                continue;
+            }
+            let is_stdin = plen == 1usize && db_rd_u8(ap) == b'-';
+            let fd = if is_stdin { 0i64 } else { db_open(ap, DB_O_RDONLY | DB_O_CLOEXEC, 0u64) };
+            if fd < 0i64 {
+                db_err_errno(bytes_ptr(b"head"), 4usize, ap, plen, fd);
+                had_err = true;
+                fi = fi + 1usize;
+                continue;
+            }
+            let dname = if is_stdin { bytes_ptr(b"'standard input'") } else { ap };
+            let dlen = if is_stdin { 16usize } else { plen };
+            if show_hdr {
+                db_emit_header(first_hdr, dname, dlen);
+                first_hdr = false;
+            }
+            let ok = if is_neg {
+                db_head_neg(fd, is_bytes, count, delim, dname, dlen)
+            } else if is_bytes {
+                db_head_pos_bytes(fd, count, dname, dlen)
+            } else {
+                db_head_pos_lines(fd, count, delim, dname, dlen)
+            };
+            if !is_stdin { let _ = db_close(fd); }
+            if !ok {
+                had_err = true;
+                if db_out_get_err() != 0u32 { break; }
+            }
+            fi = fi + 1usize;
+        }
+    }
+    db_buf_free(fvp);
+    if !db_out_flush() {
+        db_err_msg(bytes_ptr(b"head"), 4usize, bytes_ptr(b"write error"), 11usize, bytes_ptr(b"write failed"), 12usize);
+        had_err = true;
+    }
+    if had_err { 1u32 } else { 0u32 }
+}
+
+// ============================================================================
+// 3. APPLET: `tail`
+// ============================================================================
+local fn db_tail_from_start(fd: I64, is_bytes: Bool, start_one: U64, delim: U8, fname: USize, flen: USize) -> Bool {
+    returns(_ => true)
+    let skip = if start_one > 1u64 { start_one - 1u64 } else { 0u64 };
+    let io_p = addr_of_mut(DB_IO_BUF);
+    if is_bytes {
+        if skip > 0u64 {
+            // Fast seek if regular file with st_size > 0
+            var st: [U8; 144] = zeroed;
+            let st_p = addr_of_mut(st);
+            let cur = db_lseek(fd, 0i64, DB_SEEK_CUR);
+            if cur >= 0i64 && db_fstat(fd, st_p) == 0i64 && (db_st_mode(st_p) & DB_S_IFMT) == DB_S_IFREG && db_st_size(st_p) > 0i64 {
+                let sz = u64_from_i64_bits(db_st_size(st_p));
+                let cur_u = u64_from_i64_bits(cur);
+                if skip >= sz - cur_u { return true; }
+                let _ = db_lseek(fd, i64_from_u64_bits(cur_u + skip), DB_SEEK_SET);
+            } else {
+                var rem = skip;
+                var iters = 0u32;
+                while rem > 0u64 && iters < 0x7FFF_FFFFu32 {
+                    invariant iters <= 0x7FFF_FFFFu32
+                    decreases 0x7FFF_FFFFu32 - iters
+                    iters = iters + 1u32;
+                    let want = if rem < u64_from_usize(DB_IO_CAP) { rem } else { u64_from_usize(DB_IO_CAP) };
+                    let rc = db_read(fd, io_p, want);
+                    if rc == 0i64 { return true; }
+                    if rc == -4i64 { continue; }
+                    if rc < 0i64 { db_err_errno(bytes_ptr(b"tail"), 4usize, fname, flen, rc); return false; }
+                    let n = u64_from_i64_bits(rc);
+                    if n >= rem { rem = 0u64; } else { rem = rem - n; }
+                }
+            }
+        }
+        if !db_out_flush() { return false; }
+        return db_stream_fd_raw(fd, bytes_ptr(b"tail"), 4usize, fname, flen);
+    }
+    // Skip `skip` delimiters
+    var rem = skip;
+    var iters = 0u32;
+    while rem > 0u64 && iters < 0x7FFF_FFFFu32 {
+        invariant iters <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - iters
+        iters = iters + 1u32;
+        let rc = db_read(fd, io_p, u64_from_usize(DB_IO_CAP));
+        if rc == 0i64 { return true; }
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { db_err_errno(bytes_ptr(b"tail"), 4usize, fname, flen, rc); return false; }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        let end = io_p + n;
+        if end < io_p { break; }
+        let c = db_count_byte_avx2(io_p, end, delim);
+        if c < rem {
+            rem = rem - c;
+        } else {
+            var p = io_p;
+            var steps = 0usize;
+            while rem > 0u64 && p < end && steps < DB_IO_CAP + 1usize {
+                invariant p <= end && steps <= DB_IO_CAP + 1usize
+                decreases (DB_IO_CAP + 1usize) - steps
+                steps = steps + 1usize;
+                let hit = db_memchr_avx2(p, end, delim);
+                if hit >= end { p = end; break; }
+                p = hit + 1usize;
+                rem = rem - 1u64;
+            }
+            if p < end { db_out_bytes(p, end - p); }
+            break;
+        }
+    }
+    if db_out_get_err() != 0u32 { return false; }
+    // Flush buffered bytes before raw stream so order is exact!
+    if !db_out_flush() { return false; }
+    db_stream_fd_raw(fd, bytes_ptr(b"tail"), 4usize, fname, flen)
+}
+
+local fn db_tail_from_end(fd: I64, is_bytes: Bool, count: U64, delim: U8, fname: USize, flen: USize) -> Bool {
+    returns(_ => true)
+    if count == 0u64 { return true; }
+    var st: [U8; 144] = zeroed;
+    let st_p = addr_of_mut(st);
+    let fsrc = db_fstat(fd, st_p);
+    let cur_pos = db_lseek(fd, 0i64, DB_SEEK_CUR);
+    if fsrc == 0i64 && cur_pos >= 0i64 && (db_st_mode(st_p) & DB_S_IFMT) == DB_S_IFREG {
+        let sz_i = db_st_size(st_p);
+        if sz_i > cur_pos {
+            let rem_sz = u64_from_i64_bits(sz_i - cur_pos);
+            if is_bytes {
+                let start_off = if count >= rem_sz { 0u64 } else { rem_sz - count };
+                let _ = db_lseek(fd, cur_pos + i64_from_u64_bits(start_off), DB_SEEK_SET);
+                if !db_out_flush() { return false; }
+                return db_stream_fd_raw(fd, bytes_ptr(b"tail"), 4usize, fname, flen);
+            }
+            // Fast backward seek + AVX2+SWAR reverse newline scan!
+            let io_p = addr_of_mut(DB_IO_BUF);
+            var end_off = rem_sz;
+            if db_lseek(fd, cur_pos + i64_from_u64_bits(end_off - 1u64), DB_SEEK_SET) >= 0i64 {
+                let r1 = db_read(fd, io_p, 1u64);
+                if r1 == 1i64 && db_rd_u8(io_p) == delim {
+                    end_off = end_off - 1u64;
+                }
+            }
+            var need = count;
+            var start_off = 0u64;
+            var b_iters = 0u32;
+            while end_off > 0u64 && need > 0u64 && b_iters < 0x7FFF_FFFFu32 {
+                invariant b_iters <= 0x7FFF_FFFFu32
+                decreases 0x7FFF_FFFFu32 - b_iters
+                b_iters = b_iters + 1u32;
+                let chunk = if end_off < u64_from_usize(DB_IO_CAP) { end_off } else { u64_from_usize(DB_IO_CAP) };
+                let blk_start = end_off - chunk;
+                if db_lseek(fd, cur_pos + i64_from_u64_bits(blk_start), DB_SEEK_SET) < 0i64 { break; }
+                let rr = db_read(fd, io_p, chunk);
+                if rr <= 0i64 { break; }
+                let got = usize_from_u64(u64_from_i64_bits(rr));
+                let bend = io_p + got;
+                if bend < io_p { break; }
+                let c = db_count_byte_avx2(io_p, bend, delim);
+                if c < need {
+                    need = need - c;
+                    end_off = blk_start;
+                } else {
+                    var se = bend;
+                    var steps = 0usize;
+                    while need > 0u64 && se > io_p && steps < DB_IO_CAP + 1usize {
+                        invariant steps <= DB_IO_CAP + 1usize
+                        decreases (DB_IO_CAP + 1usize) - steps
+                        steps = steps + 1usize;
+                        let hit = db_memrchr_avx2(io_p, se, delim);
+                        if hit >= se { break; }
+                        need = need - 1u64;
+                        if need == 0u64 {
+                            start_off = blk_start + u64_from_usize(hit - io_p) + 1u64;
+                            break;
+                        }
+                        se = hit;
+                    }
+                    break;
+                }
+            }
+            let _ = db_lseek(fd, cur_pos + i64_from_u64_bits(start_off), DB_SEEK_SET);
+            if !db_out_flush() { return false; }
+            return db_stream_fd_raw(fd, bytes_ptr(b"tail"), 4usize, fname, flen);
+        }
+    }
+    // Non-seekable pipe / /proc / empty-stat path: bounded sliding window (O(count) memory!)
+    if is_bytes {
+        return db_pipe_byte_window(fd, false, count, fname, flen);
+    }
+    db_pipe_line_window(fd, false, count, delim, fname, flen)
+}
+
+local fn db_parse_tail_num(p: USize, len: USize, out_plus: USize, out_val: USize) -> Bool {
+    returns(_ => true)
+    if p == 0usize || len == 0usize || out_plus == 0usize || out_val == 0usize { return false; }
+    var off = 0usize;
+    var plus = false;
+    let c0 = db_rd_u8(p);
+    if c0 == b'+' { plus = true; off = 1usize; }
+    else if c0 == b'-' { off = 1usize; }
+    if off >= len { return false; }
+    var v = 0u64;
+    if !db_parse_size_suffix(p + off, len - off, false, addr_of_mut(v)) { return false; }
+    prove out_plus != 0usize && out_val != 0usize;
+    db_wr_u32(out_plus, if plus { 1u32 } else { 0u32 });
+    db_wr_u64(out_val, v);
+    true
+}
+
+pub fn app_tail(arg_start: U32, argc: U32) -> U32 {
+    returns(_ => true)
+    var is_bytes = false;
+    var from_start = false;
+    var count = 10u64;
+    var header_mode = 0u32;
+    var delim = b'\n';
+    var end_opts = false;
+    let ap = addr_of_mut(DB_TXT_PATH);
+    var fvec: [U64; 3] = zeroed;
+    let fvp = addr_of_mut(fvec);
+    db_buf_init(fvp);
+
+    var ai = if arg_start <= argc { arg_start } else { argc };
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        let ai_start = ai;
+        let alen = db_args_copy(ai, ap, 4128usize);
+        if !end_opts && alen >= 2usize && db_rd_u8(ap) == b'-' {
+            if alen == 2usize && db_rd_u8(ap + 1usize) == b'-' {
+                end_opts = true;
+                ai = ai + 1u32;
+                continue;
+            }
+            if db_rd_u8(ap + 1usize) == b'-' {
+                if db_streq_lit(ap, alen, bytes_ptr(b"--quiet"), 7usize) || db_streq_lit(ap, alen, bytes_ptr(b"--silent"), 8usize) {
+                    header_mode = 1u32;
+                } else if db_streq_lit(ap, alen, bytes_ptr(b"--verbose"), 9usize) {
+                    header_mode = 2u32;
+                } else if db_streq_lit(ap, alen, bytes_ptr(b"--zero-terminated"), 17usize) {
+                    delim = 0u8;
+                } else if db_starts_with(ap, alen, bytes_ptr(b"--lines="), 8usize) {
+                    var pl = 0u32;
+                    if !db_parse_tail_num(ap + 8usize, alen - 8usize, addr_of_mut(pl), addr_of_mut(count)) {
+                        db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"invalid number of lines"), 23usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(fvp);
+                        return 1u32;
+                    }
+                    is_bytes = false;
+                    from_start = pl != 0u32;
+                } else if db_starts_with(ap, alen, bytes_ptr(b"--bytes="), 8usize) {
+                    var pl = 0u32;
+                    if !db_parse_tail_num(ap + 8usize, alen - 8usize, addr_of_mut(pl), addr_of_mut(count)) {
+                        db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"invalid number of bytes"), 23usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(fvp);
+                        return 1u32;
+                    }
+                    is_bytes = true;
+                    from_start = pl != 0u32;
+                } else if db_streq_lit(ap, alen, bytes_ptr(b"--lines"), 7usize) || db_streq_lit(ap, alen, bytes_ptr(b"--bytes"), 7usize) {
+                    let b_mode = db_rd_u8(ap + 2usize) == b'b';
+                    ai = ai + 1u32;
+                    if ai >= argc {
+                        db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"option requires an argument"), 27usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(fvp);
+                        return 1u32;
+                    }
+                    let vlen = db_args_copy(ai, ap, 4128usize);
+                    var pl = 0u32;
+                    if vlen >= 4128usize || !db_parse_tail_num(ap, vlen, addr_of_mut(pl), addr_of_mut(count)) {
+                        db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"invalid count"), 13usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(fvp);
+                        return 1u32;
+                    }
+                    is_bytes = b_mode;
+                    from_start = pl != 0u32;
+                } else {
+                    db_err_msg(bytes_ptr(b"tail"), 4usize, ap, if alen < 4128usize { alen } else { 4127usize }, bytes_ptr(b"unrecognized option"), 19usize);
+                    db_buf_free(fvp);
+                    return 1u32;
+                }
+                if ai < ai_start || ai >= argc { break; }
+                ai = ai + 1u32;
+                continue;
+            }
+            let c1 = db_rd_u8(ap + 1usize);
+            if c1 >= b'0' && c1 <= b'9' {
+                var pl = 0u32;
+                if alen >= 4128usize || !db_parse_tail_num(ap + 1usize, alen - 1usize, addr_of_mut(pl), addr_of_mut(count)) {
+                    db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"invalid count"), 13usize, bytes_ptr(b""), 0usize);
+                    db_buf_free(fvp);
+                    return 1u32;
+                }
+                is_bytes = false;
+                from_start = false;
+                ai = ai + 1u32;
+                continue;
+            }
+            var j = 1usize;
+            let eff_len = if alen < 4128usize { alen } else { 4127usize };
+            while j < eff_len {
+                invariant j <= eff_len
+                decreases eff_len - j
+                prove j < 4128usize;
+                let c = db_rd_u8(ap + j);
+                if c == b'q' { header_mode = 1u32; }
+                else if c == b'v' { header_mode = 2u32; }
+                else if c == b'z' { delim = 0u8; }
+                else if c == b'n' || c == b'c' {
+                    let b_mode = c == b'c';
+                    var pl = 0u32;
+                    if j + 1usize < eff_len {
+                        if !db_parse_tail_num(ap + j + 1usize, eff_len - (j + 1usize), addr_of_mut(pl), addr_of_mut(count)) {
+                            db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"invalid count"), 13usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(fvp);
+                            return 1u32;
+                        }
+                    } else {
+                        ai = ai + 1u32;
+                        if ai >= argc {
+                            db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"option requires an argument"), 27usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(fvp);
+                            return 1u32;
+                        }
+                        let vlen = db_args_copy(ai, ap, 4128usize);
+                        if vlen >= 4128usize || !db_parse_tail_num(ap, vlen, addr_of_mut(pl), addr_of_mut(count)) {
+                            db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"invalid count"), 13usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(fvp);
+                            return 1u32;
+                        }
+                    }
+                    is_bytes = b_mode;
+                    from_start = pl != 0u32;
+                    break;
+                } else {
+                    db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"invalid option"), 14usize, bytes_ptr(b""), 0usize);
+                    db_buf_free(fvp);
+                    return 1u32;
+                }
+                j = j + 1usize;
+            }
+            if ai < ai_start || ai >= argc { break; }
+            ai = ai + 1u32;
+            continue;
+        }
+        if !db_u32_vec_push(fvp, ai) {
+            db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+            db_buf_free(fvp);
+            return 1u32;
+        }
+        ai = ai + 1u32;
+    }
+
+    // GNU tail: `-n 0` / `-c 0` (without `+`) outputs nothing (no headers) and exits 0 immediately!
+    if !from_start && count == 0u64 {
+        db_buf_free(fvp);
+        return 0u32;
+    }
+
+    let fcnt = db_u32_vec_len(fvp);
+    let show_hdr = if header_mode == 1u32 { false } else if header_mode == 2u32 { true } else { fcnt > 1usize };
+    var had_err = false;
+    var first_hdr = true;
+    if fcnt == 0usize {
+        if show_hdr { db_emit_header(true, bytes_ptr(b"'standard input'"), 16usize); }
+        let ok = if from_start {
+            db_tail_from_start(0i64, is_bytes, count, delim, bytes_ptr(b"standard input"), 14usize)
+        } else {
+            db_tail_from_end(0i64, is_bytes, count, delim, bytes_ptr(b"standard input"), 14usize)
+        };
+        if !ok { had_err = true; }
+    } else {
+        var fi = 0usize;
+        while fi < fcnt {
+            invariant fi <= fcnt
+            decreases fcnt - fi
+            let idx = db_u32_vec_get(fvp, fi);
+            var plen = 0usize;
+            if !db_load_path_checked(idx, ap, 4128usize, addr_of_mut(plen), bytes_ptr(b"tail"), 4usize) {
+                had_err = true;
+                fi = fi + 1usize;
+                continue;
+            }
+            let is_stdin = plen == 1usize && db_rd_u8(ap) == b'-';
+            let fd = if is_stdin { 0i64 } else { db_open(ap, DB_O_RDONLY | DB_O_CLOEXEC, 0u64) };
+            if fd < 0i64 {
+                db_err_errno(bytes_ptr(b"tail"), 4usize, ap, plen, fd);
+                had_err = true;
+                fi = fi + 1usize;
+                continue;
+            }
+            let dname = if is_stdin { bytes_ptr(b"'standard input'") } else { ap };
+            let dlen = if is_stdin { 16usize } else { plen };
+            if show_hdr {
+                db_emit_header(first_hdr, dname, dlen);
+                first_hdr = false;
+            }
+            let ok = if from_start {
+                db_tail_from_start(fd, is_bytes, count, delim, dname, dlen)
+            } else {
+                db_tail_from_end(fd, is_bytes, count, delim, dname, dlen)
+            };
+            if !is_stdin { let _ = db_close(fd); }
+            if !ok {
+                had_err = true;
+                if db_out_get_err() != 0u32 { break; }
+            }
+            fi = fi + 1usize;
+        }
+    }
+    db_buf_free(fvp);
+    if !db_out_flush() {
+        db_err_msg(bytes_ptr(b"tail"), 4usize, bytes_ptr(b"write error"), 11usize, bytes_ptr(b"write failed"), 12usize);
+        had_err = true;
+    }
+    if had_err { 1u32 } else { 0u32 }
+}
+
+// ============================================================================
+// 4. APPLET: `cut`
+// ============================================================================
+// Config array for cut: [0]=mode (1=bytes/chars, 2=fields), [1]=delim, [2]=only_delim,
+// [3]=line_delim, [4]=rcnt, [5]=has_out_delim, [6]=out_delim_ptr, [7]=out_delim_len
+#align(8)
+static mut DB_CUT_CFG: [U64; 8] = zeroed
+
+local fn db_cut_process_line(line: USize, llen: USize) -> Unit {
+    returns(_ => true)
+    let cfg = addr_of(DB_CUT_CFG);
+    let mode = db_rd_u64(cfg + 0usize);
+    let delim = u8_from_u32_trunc(u32_from_u64_trunc(db_rd_u64(cfg + 8usize)));
+    let only_delim = db_rd_u64(cfg + 16usize) != 0u64;
+    let ldelim = u8_from_u32_trunc(u32_from_u64_trunc(db_rd_u64(cfg + 24usize)));
+    let rcnt = usize_from_u64(db_rd_u64(cfg + 32usize));
+    let has_od = db_rd_u64(cfg + 40usize) != 0u64;
+    let od_p = usize_from_u64(db_rd_u64(cfg + 48usize));
+    let od_l = usize_from_u64(db_rd_u64(cfg + 56usize));
+    let sp = addr_of(DB_CUT_STARTS);
+    let ep = addr_of(DB_CUT_ENDS);
+
+    if mode == 1u64 {
+        // -b / -c mode: iterate sorted disjoint ranges directly!
+        var first = true;
+        var ri = 0usize;
+        while ri < rcnt && ri < 2048usize {
+            invariant ri <= rcnt && ri <= 2048usize
+            decreases 2048usize - ri
+            prove ri < 2048usize;
+            let s1 = db_rd_u64(sp + (ri << 3usize));
+            let e1 = db_rd_u64(ep + (ri << 3usize));
+            if s1 > u64_from_usize(llen) { break; }
+            let lo = usize_from_u64(s1 - 1u64);
+            let hi = if e1 >= u64_from_usize(llen) { llen } else { usize_from_u64(e1) };
+            if hi > lo && line != 0usize {
+                if !first && has_od {
+                    db_out_bytes(od_p, od_l);
+                }
+                db_out_bytes(line + lo, hi - lo);
+                first = false;
+            }
+            ri = ri + 1usize;
+        }
+        db_out_byte(ldelim);
+        return;
+    }
+
+    // -f mode: AVX2+SWAR delimiter scan
+    let end = line + llen;
+    if line == 0usize || end < line {
+        db_out_byte(ldelim);
+        return;
+    }
+    let first_d = db_memchr_avx2(line, end, delim);
+    if first_d >= end {
+        if !only_delim {
+            db_out_bytes(line, llen);
+            db_out_byte(ldelim);
+        }
+        return;
+    }
+    if rcnt == 0usize && only_delim { return; }
+    var pos = line;
+    var fnum = 1u64;
+    var emitted = false;
+    var ri = 0usize;
+    let limit = if llen < 0x7FFF_FFFFusize { llen + 1usize } else { 0x7FFF_FFFFusize };
+    var max_iter = 0usize;
+    while max_iter < limit {
+        invariant max_iter <= limit && ri <= 2048usize
+        decreases limit - max_iter
+        max_iter = max_iter + 1usize;
+        let next_d = if pos < end { db_memchr_avx2(pos, end, delim) } else { end };
+        let f_end = if next_d <= end { next_d } else { end };
+        // Advance range cursor ri while ends[ri] < fnum
+        if ri > 2048usize { break; }
+        while ri < rcnt && ri < 2048usize {
+            invariant ri <= 2048usize
+            decreases 2048usize - ri
+            prove ri < 2048usize;
+            if db_rd_u64(ep + (ri << 3usize)) >= fnum { break; }
+            ri = ri + 1usize;
+        }
+        if ri > 2048usize { break; }
+        var sel = false;
+        if ri < rcnt && ri < 2048usize {
+            prove ri < 2048usize;
+            let rs = db_rd_u64(sp + (ri << 3usize));
+            let re = db_rd_u64(ep + (ri << 3usize));
+            if fnum >= rs && fnum <= re { sel = true; }
+        }
+        if sel {
+            if emitted {
+                if has_od { db_out_bytes(od_p, od_l); } else { db_out_byte(delim); }
+            }
+            if f_end > pos { db_out_bytes(pos, f_end - pos); }
+            emitted = true;
+        }
+        if f_end >= end { break; }
+        pos = f_end + 1usize;
+        fnum = fnum + 1u64;
+    }
+    db_out_byte(ldelim);
+}
+
+local fn db_cut_stream_fd(fd: I64, ldelim: U8, fname: USize, flen: USize) -> Bool {
+    returns(_ => true)
+    let io_p = addr_of_mut(DB_IO_BUF);
+    var carry: [U64; 3] = zeroed;
+    let cp = addr_of_mut(carry);
+    db_buf_init(cp);
+
+    var iters = 0u32;
+    while iters < 0x7FFF_FFFFu32 {
+        invariant iters <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - iters
+        iters = iters + 1u32;
+        let rc = db_read(fd, io_p, u64_from_usize(DB_IO_CAP));
+        if rc == 0i64 { break; }
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            db_err_errno(bytes_ptr(b"cut"), 3usize, fname, flen, rc);
+            db_buf_free(cp);
+            return false;
+        }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        let end = io_p + n;
+        if end < io_p { break; }
+        var p = io_p;
+        var steps = 0usize;
+        while p < end && steps < DB_IO_CAP + 1usize {
+            invariant p <= end && steps <= DB_IO_CAP + 1usize
+            decreases (DB_IO_CAP + 1usize) - steps
+            steps = steps + 1usize;
+            let nl = db_memchr_avx2(p, end, ldelim);
+            if nl < end {
+                let seg_len = nl - p;
+                if db_buf_len(cp) > 0usize {
+                    if !db_buf_push_bytes(cp, p, seg_len) {
+                        db_buf_free(cp);
+                        return false;
+                    }
+                    db_cut_process_line(db_buf_ptr(cp), db_buf_len(cp));
+                    db_buf_clear(cp);
+                } else {
+                    db_cut_process_line(p, seg_len);
+                }
+                p = nl + 1usize;
+                if db_out_get_err() != 0u32 {
+                    db_buf_free(cp);
+                    return false;
+                }
+            } else {
+                if !db_buf_push_bytes(cp, p, end - p) {
+                    db_buf_free(cp);
+                    return false;
+                }
+                p = end;
+            }
+        }
+    }
+    if db_buf_len(cp) > 0usize {
+        db_cut_process_line(db_buf_ptr(cp), db_buf_len(cp));
+    }
+    db_buf_free(cp);
+    db_out_get_err() == 0u32
+}
+
+pub fn app_cut(arg_start: U32, argc: U32) -> U32 {
+    returns(_ => true)
+    var mode = 0u64; // 1=b/c, 2=f
+    var delim = b'\t';
+    var delim_set = false;
+    var only_delim = false;
+    var complement = false;
+    var ldelim = b'\n';
+    var has_od = false;
+    var od_buf: [U64; 3] = zeroed;
+    let od_bp = addr_of_mut(od_buf);
+    db_buf_init(od_bp);
+    var spec_buf: [U64; 3] = zeroed;
+    let spec_bp = addr_of_mut(spec_buf);
+    db_buf_init(spec_bp);
+
+    var end_opts = false;
+    let ap = addr_of_mut(DB_TXT_PATH);
+    var fvec: [U64; 3] = zeroed;
+    let fvp = addr_of_mut(fvec);
+    db_buf_init(fvp);
+
+    var ai = if arg_start <= argc { arg_start } else { argc };
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        let ai_start = ai;
+        let alen = db_args_copy(ai, ap, 4128usize);
+        if !end_opts && alen >= 2usize && db_rd_u8(ap) == b'-' {
+            if alen == 2usize && db_rd_u8(ap + 1usize) == b'-' {
+                end_opts = true;
+                ai = ai + 1u32;
+                continue;
+            }
+            if db_rd_u8(ap + 1usize) == b'-' {
+                if db_streq_lit(ap, alen, bytes_ptr(b"--complement"), 12usize) {
+                    complement = true;
+                } else if db_streq_lit(ap, alen, bytes_ptr(b"--only-delimited"), 16usize) {
+                    only_delim = true;
+                } else if db_streq_lit(ap, alen, bytes_ptr(b"--zero-terminated"), 17usize) {
+                    ldelim = 0u8;
+                } else if db_starts_with(ap, alen, bytes_ptr(b"--output-delimiter="), 19usize) {
+                    var arg_b: [U64; 3] = zeroed;
+                    let abp = addr_of_mut(arg_b);
+                    db_buf_init(abp);
+                    if db_args_load_buf(ai, abp) && db_buf_len(abp) >= 19usize {
+                        db_buf_clear(od_bp);
+                        let od_n = db_buf_len(abp) - 19usize;
+                        if od_n == 0usize {
+                            let _ = db_buf_push_byte(od_bp, 0u8);
+                        } else {
+                            let _ = db_buf_push_bytes(od_bp, db_buf_ptr(abp) + 19usize, od_n);
+                        }
+                        has_od = true;
+                    }
+                    db_buf_free(abp);
+                } else if db_streq_lit(ap, alen, bytes_ptr(b"--output-delimiter"), 18usize) {
+                    ai = ai + 1u32;
+                    if ai >= argc { db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp); return 1u32; }
+                    let _ = db_args_load_buf(ai, od_bp);
+                    if db_buf_len(od_bp) == 0usize { let _ = db_buf_push_byte(od_bp, 0u8); }
+                    has_od = true;
+                } else if db_starts_with(ap, alen, bytes_ptr(b"--bytes="), 8usize) ||
+                          db_starts_with(ap, alen, bytes_ptr(b"--characters="), 13usize) ||
+                          db_starts_with(ap, alen, bytes_ptr(b"--fields="), 9usize) {
+                    let is_f = db_rd_u8(ap + 2usize) == b'f';
+                    let pref = if is_f { 9usize } else if db_rd_u8(ap + 2usize) == b'b' { 8usize } else { 13usize };
+                    let nm = if is_f { 2u64 } else { 1u64 };
+                    if mode != 0u64 && mode != nm { db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp); return 1u32; }
+                    mode = nm;
+                    var arg_b: [U64; 3] = zeroed;
+                    let abp = addr_of_mut(arg_b);
+                    db_buf_init(abp);
+                    if db_args_load_buf(ai, abp) && db_buf_len(abp) >= pref {
+                        db_buf_clear(spec_bp);
+                        let _ = db_buf_push_bytes(spec_bp, db_buf_ptr(abp) + pref, db_buf_len(abp) - pref);
+                    }
+                    db_buf_free(abp);
+                } else if db_starts_with(ap, alen, bytes_ptr(b"--delimiter="), 12usize) {
+                    let dlen = alen - 12usize;
+                    if dlen == 0usize { delim = 0u8; }
+                    else if dlen == 1usize { delim = db_rd_u8(ap + 12usize); }
+                    else { db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp); return 1u32; }
+                    delim_set = true;
+                } else {
+                    db_err_msg(bytes_ptr(b"cut"), 3usize, ap, if alen < 4128usize { alen } else { 4127usize }, bytes_ptr(b"unrecognized option"), 19usize);
+                    db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp);
+                    return 1u32;
+                }
+                if ai < ai_start || ai >= argc { break; }
+                ai = ai + 1u32;
+                continue;
+            }
+            var j = 1usize;
+            let eff_len = if alen < 4128usize { alen } else { 4127usize };
+            while j < eff_len {
+                invariant j <= eff_len
+                decreases eff_len - j
+                prove j < 4128usize;
+                let c = db_rd_u8(ap + j);
+                if c == b's' { only_delim = true; }
+                else if c == b'z' { ldelim = 0u8; }
+                else if c == b'n' { }
+                else if c == b'b' || c == b'c' || c == b'f' {
+                    let nm = if c == b'f' { 2u64 } else { 1u64 };
+                    if mode != 0u64 && mode != nm {
+                        db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"only one list may be specified"), 30usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp);
+                        return 1u32;
+                    }
+                    mode = nm;
+                    if j + 1usize < eff_len {
+                        var arg_b: [U64; 3] = zeroed;
+                        let abp = addr_of_mut(arg_b);
+                        db_buf_init(abp);
+                        if db_args_load_buf(ai, abp) && db_buf_len(abp) > j + 1usize {
+                            db_buf_clear(spec_bp);
+                            let _ = db_buf_push_bytes(spec_bp, db_buf_ptr(abp) + j + 1usize, db_buf_len(abp) - (j + 1usize));
+                        }
+                        db_buf_free(abp);
+                    } else {
+                        ai = ai + 1u32;
+                        if ai >= argc {
+                            db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"option requires an argument"), 27usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp);
+                            return 1u32;
+                        }
+                        let _ = db_args_load_buf(ai, spec_bp);
+                    }
+                    break;
+                } else if c == b'd' {
+                    if j + 1usize < eff_len {
+                        if eff_len - (j + 1usize) != 1usize {
+                            db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"the delimiter must be a single character"), 40usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp);
+                            return 1u32;
+                        }
+                        delim = db_rd_u8(ap + j + 1usize);
+                    } else {
+                        ai = ai + 1u32;
+                        if ai >= argc {
+                            db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"option requires an argument"), 27usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp);
+                            return 1u32;
+                        }
+                        let dlen = db_args_copy(ai, ap, 4128usize);
+                        if dlen == 0usize { delim = 0u8; }
+                        else if dlen == 1usize { delim = db_rd_u8(ap); }
+                        else {
+                            db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"the delimiter must be a single character"), 40usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp);
+                            return 1u32;
+                        }
+                    }
+                    delim_set = true;
+                    break;
+                } else {
+                    db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"invalid option"), 14usize, bytes_ptr(b""), 0usize);
+                    db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp);
+                    return 1u32;
+                }
+                j = j + 1usize;
+            }
+            if ai < ai_start || ai >= argc { break; }
+            ai = ai + 1u32;
+            continue;
+        }
+        if !db_u32_vec_push(fvp, ai) {
+            db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+            db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp);
+            return 1u32;
+        }
+        ai = ai + 1u32;
+    }
+
+    if mode == 0u64 || db_buf_len(spec_bp) == 0usize {
+        db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"you must specify a list of bytes, characters, or fields"), 55usize, bytes_ptr(b""), 0usize);
+        db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp);
+        return 1u32;
+    }
+    if mode != 2u64 && (delim_set || only_delim) {
+        db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"an input delimiter may be specified only when operating on fields"), 65usize, bytes_ptr(b""), 0usize);
+        db_buf_free(od_bp); db_buf_free(spec_bp); db_buf_free(fvp);
+        return 1u32;
+    }
+
+    var rcnt = 0usize;
+    let ok_spec = db_cut_parse_and_merge(
+        db_buf_ptr(spec_bp),
+        db_buf_len(spec_bp),
+        addr_of_mut(DB_CUT_STARTS),
+        addr_of_mut(DB_CUT_ENDS),
+        2048usize,
+        addr_of_mut(rcnt),
+    );
+    db_buf_free(spec_bp);
+    if !ok_spec {
+        db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"invalid field/byte range"), 24usize, bytes_ptr(b""), 0usize);
+        db_buf_free(od_bp); db_buf_free(fvp);
+        return 1u32;
+    }
+    if complement {
+        let new_cnt = db_cut_complement_ranges(
+            addr_of(DB_CUT_STARTS),
+            addr_of(DB_CUT_ENDS),
+            rcnt,
+            addr_of_mut(DB_CUT_TMP_S),
+            addr_of_mut(DB_CUT_TMP_E),
+            2048usize,
+        );
+        if new_cnt > 0usize && new_cnt <= 2048usize {
+            db_memcpy_fast(addr_of_mut(DB_CUT_STARTS), addr_of(DB_CUT_TMP_S), new_cnt << 3usize);
+            db_memcpy_fast(addr_of_mut(DB_CUT_ENDS), addr_of(DB_CUT_TMP_E), new_cnt << 3usize);
+        }
+        rcnt = new_cnt;
+    }
+
+    let cfg = addr_of_mut(DB_CUT_CFG);
+    db_wr_u64(cfg + 0usize, mode);
+    db_wr_u64(cfg + 8usize, u64_from_u32(u32_from_u8(delim)));
+    db_wr_u64(cfg + 16usize, if only_delim { 1u64 } else { 0u64 });
+    db_wr_u64(cfg + 24usize, u64_from_u32(u32_from_u8(ldelim)));
+    db_wr_u64(cfg + 32usize, u64_from_usize(rcnt));
+    db_wr_u64(cfg + 40usize, if has_od { 1u64 } else { 0u64 });
+    db_wr_u64(cfg + 48usize, u64_from_usize(db_buf_ptr(od_bp)));
+    db_wr_u64(cfg + 56usize, u64_from_usize(db_buf_len(od_bp)));
+
+    let fcnt = db_u32_vec_len(fvp);
+    var had_err = false;
+    if fcnt == 0usize {
+        if !db_cut_stream_fd(0i64, ldelim, bytes_ptr(b"-"), 1usize) { had_err = true; }
+    } else {
+        var fi = 0usize;
+        while fi < fcnt {
+            invariant fi <= fcnt
+            decreases fcnt - fi
+            let idx = db_u32_vec_get(fvp, fi);
+            var plen = 0usize;
+            if !db_load_path_checked(idx, ap, 4128usize, addr_of_mut(plen), bytes_ptr(b"cut"), 3usize) {
+                had_err = true;
+                fi = fi + 1usize;
+                continue;
+            }
+            if plen == 1usize && db_rd_u8(ap) == b'-' {
+                if !db_cut_stream_fd(0i64, ldelim, ap, plen) { had_err = true; }
+            } else {
+                let fd = db_open(ap, DB_O_RDONLY | DB_O_CLOEXEC, 0u64);
+                if fd < 0i64 {
+                    db_err_errno(bytes_ptr(b"cut"), 3usize, ap, plen, fd);
+                    had_err = true;
+                } else {
+                    if !db_cut_stream_fd(fd, ldelim, ap, plen) { had_err = true; }
+                    let _ = db_close(fd);
+                }
+            }
+            fi = fi + 1usize;
+        }
+    }
+
+    db_buf_free(od_bp);
+    db_buf_free(fvp);
+    if !db_out_flush() {
+        db_err_msg(bytes_ptr(b"cut"), 3usize, bytes_ptr(b"write error"), 11usize, bytes_ptr(b"write failed"), 12usize);
+        had_err = true;
+    }
+    if had_err { 1u32 } else { 0u32 }
+}
+
+// ============================================================================
+// 5. APPLET: `tee`
+// ============================================================================
+pub fn app_tee(arg_start: U32, argc: U32) -> U32 {
+    returns(_ => true)
+    var fl_append = false;
+    var fl_ignore_int = false;
+    var end_opts = false;
+    let ap = addr_of_mut(DB_TXT_PATH);
+    var fvec: [U64; 3] = zeroed;
+    let fvp = addr_of_mut(fvec);
+    db_buf_init(fvp);
+
+    var ai = if arg_start <= argc { arg_start } else { argc };
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        let alen = db_args_copy(ai, ap, 4128usize);
+        if !end_opts && alen >= 2usize && db_rd_u8(ap) == b'-' {
+            if alen == 2usize && db_rd_u8(ap + 1usize) == b'-' {
+                end_opts = true;
+                ai = ai + 1u32;
+                continue;
+            }
+            if db_rd_u8(ap + 1usize) == b'-' {
+                if db_streq_lit(ap, alen, bytes_ptr(b"--append"), 8usize) { fl_append = true; }
+                else if db_streq_lit(ap, alen, bytes_ptr(b"--ignore-interrupts"), 19usize) { fl_ignore_int = true; }
+                else {
+                    db_err_msg(bytes_ptr(b"tee"), 3usize, ap, if alen < 4128usize { alen } else { 4127usize }, bytes_ptr(b"unrecognized option"), 19usize);
+                    db_buf_free(fvp);
+                    return 1u32;
+                }
+                ai = ai + 1u32;
+                continue;
+            }
+            var j = 1usize;
+            let eff_len = if alen < 4128usize { alen } else { 4127usize };
+            while j < eff_len {
+                invariant j <= eff_len
+                decreases eff_len - j
+                prove j < 4128usize;
+                let c = db_rd_u8(ap + j);
+                if c == b'a' { fl_append = true; }
+                else if c == b'i' { fl_ignore_int = true; }
+                else {
+                    db_err_msg(bytes_ptr(b"tee"), 3usize, bytes_ptr(b"invalid option"), 14usize, bytes_ptr(b""), 0usize);
+                    db_buf_free(fvp);
+                    return 1u32;
+                }
+                j = j + 1usize;
+            }
+            ai = ai + 1u32;
+            continue;
+        }
+        if !db_u32_vec_push(fvp, ai) {
+            db_err_msg(bytes_ptr(b"tee"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+            db_buf_free(fvp);
+            return 1u32;
+        }
+        ai = ai + 1u32;
+    }
+
+    if fl_ignore_int {
+        let _ = db_ignore_signal(2i32); // SIGINT
+    }
+
+    var fds_b: [U64; 3] = zeroed;
+    let fds_bp = addr_of_mut(fds_b);
+    db_buf_init(fds_bp);
+    var fail_b: [U64; 3] = zeroed;
+    let fail_bp = addr_of_mut(fail_b);
+    db_buf_init(fail_bp);
+
+    // Slot 0 is always stdout
+    var fd0 = 1i64;
+    if !db_buf_push_bytes(fds_bp, addr_of(fd0), 8usize) || !db_buf_push_byte(fail_bp, 0u8) {
+        db_buf_free(fvp); db_buf_free(fds_bp); db_buf_free(fail_bp);
+        return 1u32;
+    }
+    var had_err = false;
+    let oflags = DB_O_WRONLY | DB_O_CREAT | DB_O_CLOEXEC | (if fl_append { DB_O_APPEND } else { DB_O_TRUNC });
+
+    let fcnt = db_u32_vec_len(fvp);
+    var fi = 0usize;
+    while fi < fcnt {
+        invariant fi <= fcnt
+        decreases fcnt - fi
+        let idx = db_u32_vec_get(fvp, fi);
+        var plen = 0usize;
+        if !db_load_path_checked(idx, ap, 4128usize, addr_of_mut(plen), bytes_ptr(b"tee"), 3usize) {
+            had_err = true;
+            fi = fi + 1usize;
+            continue;
+        }
+        // GNU `tee -` opens a file literally named `-` (does NOT alias stdout!)
+        var fd = db_open(ap, oflags, 0x1B6u64); // 0666
+        if fd < 0i64 {
+            db_err_errno(bytes_ptr(b"tee"), 3usize, ap, plen, fd);
+            had_err = true;
+        } else {
+            if !db_buf_push_bytes(fds_bp, addr_of(fd), 8usize) || !db_buf_push_byte(fail_bp, 0u8) {
+                let _ = db_close(fd);
+                db_err_msg(bytes_ptr(b"tee"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+                had_err = true;
+                break;
+            }
+        }
+        fi = fi + 1usize;
+    }
+
+    let n_out = db_buf_len(fail_bp);
+    let fds_p = db_buf_ptr(fds_bp);
+    let fail_p = db_buf_ptr(fail_bp);
+    let io_p = addr_of_mut(DB_IO_BUF);
+    var iters = 0u32;
+    while iters < 0x7FFF_FFFFu32 {
+        invariant iters <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - iters
+        iters = iters + 1u32;
+        let rc = db_read(0i64, io_p, u64_from_usize(DB_IO_CAP));
+        if rc == 0i64 { break; }
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            db_err_errno(bytes_ptr(b"tee"), 3usize, bytes_ptr(b"standard input"), 14usize, rc);
+            had_err = true;
+            break;
+        }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        var oi = 0usize;
+        while oi < n_out {
+            invariant oi <= n_out
+            decreases n_out - oi
+            if fail_p != 0usize && fds_p != 0usize && db_rd_u8(fail_p + oi) == 0u8 {
+                let fd = db_rd_i64(fds_p + (oi << 3usize));
+                if !db_write_all_fd(fd, io_p, n) {
+                    db_wr_u8(fail_p + oi, 1u8);
+                    db_err_msg(bytes_ptr(b"tee"), 3usize, bytes_ptr(b"write error"), 11usize, bytes_ptr(b"write failed"), 12usize);
+                    had_err = true;
+                }
+            }
+            oi = oi + 1usize;
+        }
+    }
+
+    var ci = 0usize;
+    while ci < n_out {
+        invariant ci <= n_out
+        decreases n_out - ci
+        if ci > 0usize && fds_p != 0usize {
+            let fd = db_rd_i64(fds_p + (ci << 3usize));
+            if fd != 1i64 && fd >= 0i64 {
+                if db_close(fd) < 0i64 { had_err = true; }
+            }
+        }
+        ci = ci + 1usize;
+    }
+    db_buf_free(fvp);
+    db_buf_free(fds_bp);
+    db_buf_free(fail_bp);
+    if had_err { 1u32 } else { 0u32 }
+}
