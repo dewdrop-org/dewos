@@ -1,0 +1,1695 @@
+// DewELF `nm` Mode Implementation (`userspace/dewelf/nm.dew`).
+// 100% GNU Binutils 2.47 `nm` compatible (LC_ALL=C):
+//   -g/--extern-only, -u/--undefined-only, --defined-only, -D/--dynamic,
+//   -n/-v/--numeric-sort, -p/--no-sort, -r/--reverse-sort, -S/--print-size,
+//   -a/--debug-syms, -A/-o/--print-file-name, -P/--portability,
+//   -f bsd|posix|sysv, -t x|d|o, multi-file, and Unix `ar` archives.
+// Uses growable mmap symbol arrays (zero silent cap) and O(N log N) Introsort.
+// Pure Dew, zero libc, --prove-strict verified, 0 assume.
+
+pub const NM_FMT_BSD: U32 = 0u32
+pub const NM_FMT_POSIX: U32 = 1u32
+pub const NM_FMT_SYSV: U32 = 2u32
+
+// Compact U32 bitmask for nm options (0 struct spill overhead!)
+pub const NM_F_EXTERN: U32 = 1u32
+pub const NM_F_UNDEF: U32 = 2u32
+pub const NM_F_DEFINED: U32 = 4u32
+pub const NM_F_DYNAMIC: U32 = 8u32
+pub const NM_F_NUMERIC: U32 = 16u32
+pub const NM_F_NOSORT: U32 = 32u32
+pub const NM_F_REVERSE: U32 = 64u32
+pub const NM_F_PRINTSIZE: U32 = 128u32
+pub const NM_F_DEBUG: U32 = 256u32
+pub const NM_F_PRINTFN: U32 = 512u32
+pub const NM_F_SPECIAL: U32 = 1024u32
+// Bits 16..17: format (0=BSD, 1=POSIX, 2=SYSV)
+pub const NM_FMT_SHIFT: U32 = 16u32
+pub const NM_FMT_MASK: U32 = 3u32 << 16u32
+// Bits 20..21: radix (0=hex 16, 1=dec 10, 2=oct 8)
+pub const NM_RAD_SHIFT: U32 = 20u32
+pub const NM_RAD_MASK: U32 = 3u32 << 20u32
+pub const NM_RAD_HEX: U32 = 0u32
+pub const NM_RAD_DEC: U32 = 1u32
+pub const NM_RAD_OCT: U32 = 2u32
+
+#inline
+pub fn de_nm_get_fmt(flags: U32) -> U32 {
+    returns(_ => true)
+    (flags >> NM_FMT_SHIFT) & 3u32
+}
+
+#inline
+pub fn de_nm_get_radix(flags: U32) -> U32 {
+    returns(_ => true)
+    let code = (flags >> NM_RAD_SHIFT) & 3u32;
+    if code == NM_RAD_DEC { return 10u32; }
+    if code == NM_RAD_OCT { return 8u32; }
+    16u32
+}
+
+// 64-byte aligned symbol entry for growable mmap table & fast Introsort
+#repr(C)
+pub struct NmSymEntry {
+    name_ptr: USize     // 0..8
+    ver_ptr: USize      // 8..16
+    value: U64          // 16..24
+    size: U64           // 24..32
+    name_len: U32       // 32..36
+    ver_len: U32        // 36..40
+    orig_idx: U32       // 40..44
+    shndx_ext: U32      // 44..48
+    sec_name_ptr: USize // 48..56
+    sec_name_len: U32   // 56..60
+    sym_char: U8        // 60
+    ver_sep: U8         // 61: 0=none, 1='@', 2="@@"
+    is_undef: U8        // 62: 0=defined, 1=undefined
+    st_type: U8         // 63
+}
+
+#repr(C)
+local struct NmLabel {
+    arch_ptr: USize
+    arch_len: USize
+    obj_ptr: USize
+    obj_len: USize
+    show_header: Bool
+}
+
+// 16-byte cache-hot sort key (fits 4x more entries in L1/L2 cache during O(N log N) Introsort!)
+// For alpha sort: key_u64 holds big-endian first 8 bytes of symbol name (resolves 90%+ compares in 1 cmp!)
+// For numeric sort: key_u64 holds symbol value directly!
+#repr(C)
+local struct NmSortKey {
+    key_u64: U64
+    idx: U32
+    is_undef: U8
+    pad0: U8
+    pad1: U16
+}
+
+local const NM_ENTRY_SIZE: USize = 64usize
+local const NM_KEY_SIZE: USize = 16usize
+
+// ============================================================================
+// Pure-Core GNU `nm` Symbol Type-Letter Classifier (Zone-1 Testable!)
+// ============================================================================
+
+// Universal exact isolation of the 3 ELF section-classification bits (SHF_WRITE|SHF_ALLOC|SHF_EXECINSTR == 7).
+#inline
+pub fn de_nm_flag_low3(sh_flags: U64) -> U64 {
+    returns(r => r <= 7u64)
+    returns(r => r == (sh_flags & 7u64))
+    sh_flags & 7u64
+}
+
+pub fn de_nm_classify_alloc(st_bind: U8, sh_type: U32, is_alloc: Bool, is_exec: Bool, is_write: Bool) -> U8 {
+    returns(r => r != 0u8)
+    returns(r => !is_exec || (st_bind != STB_LOCAL && r == b'T') || (st_bind == STB_LOCAL && r == b't'))
+    returns(r => is_exec || sh_type != SHT_NOBITS || (st_bind != STB_LOCAL && r == b'B') || (st_bind == STB_LOCAL && r == b'b'))
+    returns(r => is_exec || is_alloc || sh_type == SHT_NOBITS || !is_write || r == b'?')
+    returns(r => is_exec || is_alloc || sh_type == SHT_NOBITS || is_write || (st_bind != STB_LOCAL && r == b'N') || (st_bind == STB_LOCAL && r == b'n'))
+    returns(r => is_exec || !is_alloc || sh_type == SHT_NOBITS || !is_write || (st_bind != STB_LOCAL && r == b'D') || (st_bind == STB_LOCAL && r == b'd'))
+    returns(r => is_exec || !is_alloc || sh_type == SHT_NOBITS || is_write || (st_bind != STB_LOCAL && r == b'R') || (st_bind == STB_LOCAL && r == b'r'))
+    // GNU nm 2.47 prioritizes SHF_EXECINSTR over SHT_NOBITS, SHF_ALLOC, and SHF_WRITE.
+    if is_exec {
+        return if st_bind != STB_LOCAL { b'T' } else { b't' };
+    }
+    if sh_type == SHT_NOBITS {
+        return if st_bind != STB_LOCAL { b'B' } else { b'b' };
+    }
+    if !is_alloc {
+        // Writable non-allocated section -> '?' (matches GNU BFD nm)
+        if is_write { return b'?'; }
+        // Non-allocated read-only section: global -> 'N', local -> 'n' (matches GNU BFD nm)
+        return if st_bind != STB_LOCAL { b'N' } else { b'n' };
+    }
+    if is_write {
+        return if st_bind != STB_LOCAL { b'D' } else { b'd' };
+    }
+    if st_bind != STB_LOCAL { b'R' } else { b'r' }
+}
+
+// Exhaustive universal K_CORE classifier over all 32 (PROGBITS/NOBITS x low 0..7 x local/global) cases.
+pub fn de_nm_classify_low3(st_bind: U8, sh_type: U32, low: U64) -> U8 {
+    requires(low <= 7u64)
+    returns(r => r != 0u8)
+    returns(r => low < 4u64 || (st_bind != STB_LOCAL && r == b'T') || (st_bind == STB_LOCAL && r == b't'))
+    returns(r => low >= 4u64 || sh_type != SHT_NOBITS || (st_bind != STB_LOCAL && r == b'B') || (st_bind == STB_LOCAL && r == b'b'))
+    returns(r => sh_type == SHT_NOBITS || low != 3u64 || (st_bind != STB_LOCAL && r == b'D') || (st_bind == STB_LOCAL && r == b'd'))
+    returns(r => sh_type == SHT_NOBITS || low != 2u64 || (st_bind != STB_LOCAL && r == b'R') || (st_bind == STB_LOCAL && r == b'r'))
+    returns(r => sh_type == SHT_NOBITS || low != 1u64 || r == b'?')
+    returns(r => sh_type == SHT_NOBITS || low != 0u64 || (st_bind != STB_LOCAL && r == b'N') || (st_bind == STB_LOCAL && r == b'n'))
+    // SHF_EXECINSTR (bit 2 -> low >= 4) takes precedence over SHT_NOBITS, SHF_ALLOC, and SHF_WRITE.
+    if low >= 4u64 { return if st_bind != STB_LOCAL { b'T' } else { b't' }; }
+    if sh_type == SHT_NOBITS {
+        return if st_bind != STB_LOCAL { b'B' } else { b'b' };
+    }
+    if low == 3u64 { return if st_bind != STB_LOCAL { b'D' } else { b'd' }; }
+    if low == 2u64 { return if st_bind != STB_LOCAL { b'R' } else { b'r' }; }
+    if low == 1u64 { return b'?'; }
+    if st_bind != STB_LOCAL { b'N' } else { b'n' }
+}
+
+pub fn de_nm_classify_sym(
+    st_bind: U8,
+    st_type: U8,
+    st_shndx: U16,
+    has_sh: Bool,
+    sh_type: U32,
+    sh_flags: U64,
+) -> U8 {
+    returns(r => r != 0u8)
+    returns(r => st_shndx != SHN_UNDEF || st_bind == STB_WEAK || r == b'U')
+    returns(r => st_shndx != SHN_UNDEF || st_bind != STB_WEAK || st_type != STT_OBJECT || r == b'v')
+    returns(r => st_shndx != SHN_UNDEF || st_bind != STB_WEAK || st_type == STT_OBJECT || r == b'w')
+    returns(r => st_shndx == SHN_UNDEF || st_bind != STB_GNU_UNIQUE || r == b'u')
+    returns(r => st_shndx == SHN_UNDEF || st_bind == STB_GNU_UNIQUE || st_type != STT_GNU_IFUNC || r == b'i')
+    returns(r => st_shndx != SHN_COMMON || st_bind == STB_GNU_UNIQUE || st_type == STT_GNU_IFUNC || r == b'C')
+    returns(r => st_shndx == SHN_UNDEF || st_shndx == SHN_COMMON || st_bind != STB_WEAK || st_type == STT_GNU_IFUNC || st_type == STT_COMMON || st_type != STT_OBJECT || r == b'V')
+    returns(r => st_shndx == SHN_UNDEF || st_shndx == SHN_COMMON || st_bind != STB_WEAK || st_type == STT_GNU_IFUNC || st_type == STT_COMMON || st_type == STT_OBJECT || r == b'W')
+    returns(r => st_shndx != SHN_ABS || st_bind == STB_WEAK || st_bind == STB_GNU_UNIQUE || st_type == STT_GNU_IFUNC || st_type == STT_COMMON || st_bind != STB_LOCAL || r == b'a')
+    returns(r => st_shndx != SHN_ABS || st_bind == STB_WEAK || st_bind == STB_GNU_UNIQUE || st_type == STT_GNU_IFUNC || st_type == STT_COMMON || st_bind == STB_LOCAL || r == b'A')
+    returns(r => st_shndx == SHN_UNDEF || st_shndx == SHN_COMMON || st_shndx == SHN_ABS || st_bind == STB_WEAK || st_bind == STB_GNU_UNIQUE || st_type == STT_GNU_IFUNC || st_type == STT_COMMON || has_sh || r == b'?')
+    if st_shndx == SHN_UNDEF {
+        if st_bind == STB_WEAK {
+            if st_type == STT_OBJECT { return b'v'; }
+            return b'w';
+        }
+        return b'U';
+    }
+    if st_bind == STB_GNU_UNIQUE {
+        return b'u';
+    }
+    if st_type == STT_GNU_IFUNC {
+        return b'i';
+    }
+    if st_shndx == SHN_COMMON {
+        return b'C';
+    }
+    if st_type == STT_COMMON {
+        return b'C';
+    }
+    // Weak defined symbols take precedence over SHN_ABS (matches GNU BFD nm: `W wa`, not `A wa`)!
+    if st_bind == STB_WEAK {
+        if st_type == STT_OBJECT { return b'V'; }
+        return b'W';
+    }
+    if st_shndx == SHN_ABS {
+        if st_bind == STB_LOCAL { return b'a'; }
+        return b'A';
+    }
+    if !has_sh {
+        return b'?';
+    }
+    let low = de_nm_flag_low3(sh_flags);
+    de_nm_classify_low3(st_bind, sh_type, low)
+}
+
+proof "de_nm_classify_sym all 32 PROGBITS/NOBITS x flag-combo x local/global dispatch cases" {
+    // SHT_PROGBITS x all 8 W/A/X flag combos (with extra high bit 0x400) x global & local
+    let p0g = de_nm_classify_sym(STB_GLOBAL, STT_NOTYPE, 3u16, true, SHT_PROGBITS, 0x400u64); prove p0g == b'N';
+    let p0l = de_nm_classify_sym(STB_LOCAL,  STT_NOTYPE, 3u16, true, SHT_PROGBITS, 0x400u64); prove p0l == b'n';
+    let p1g = de_nm_classify_sym(STB_GLOBAL, STT_NOTYPE, 3u16, true, SHT_PROGBITS, 0x401u64); prove p1g == b'?';
+    let p1l = de_nm_classify_sym(STB_LOCAL,  STT_NOTYPE, 3u16, true, SHT_PROGBITS, 0x401u64); prove p1l == b'?';
+    let p2g = de_nm_classify_sym(STB_GLOBAL, STT_OBJECT, 3u16, true, SHT_PROGBITS, 0x402u64); prove p2g == b'R';
+    let p2l = de_nm_classify_sym(STB_LOCAL,  STT_OBJECT, 3u16, true, SHT_PROGBITS, 0x402u64); prove p2l == b'r';
+    let p2m = de_nm_classify_sym(STB_GLOBAL, STT_OBJECT, 3u16, true, SHT_PROGBITS, 0x12u64);  prove p2m == b'R';
+    let p3g = de_nm_classify_sym(STB_GLOBAL, STT_OBJECT, 3u16, true, SHT_PROGBITS, 0x403u64); prove p3g == b'D';
+    let p3l = de_nm_classify_sym(STB_LOCAL,  STT_OBJECT, 3u16, true, SHT_PROGBITS, 0x403u64); prove p3l == b'd';
+    let p4g = de_nm_classify_sym(STB_GLOBAL, STT_NOTYPE, 3u16, true, SHT_PROGBITS, 0x404u64); prove p4g == b'T';
+    let p4l = de_nm_classify_sym(STB_LOCAL,  STT_NOTYPE, 3u16, true, SHT_PROGBITS, 0x404u64); prove p4l == b't';
+    let p5g = de_nm_classify_sym(STB_GLOBAL, STT_NOTYPE, 3u16, true, SHT_PROGBITS, 0x405u64); prove p5g == b'T';
+    let p5l = de_nm_classify_sym(STB_LOCAL,  STT_NOTYPE, 3u16, true, SHT_PROGBITS, 0x405u64); prove p5l == b't';
+    let p6g = de_nm_classify_sym(STB_GLOBAL, STT_FUNC,   3u16, true, SHT_PROGBITS, 0x406u64); prove p6g == b'T';
+    let p6l = de_nm_classify_sym(STB_LOCAL,  STT_FUNC,   3u16, true, SHT_PROGBITS, 0x406u64); prove p6l == b't';
+    let p7g = de_nm_classify_sym(STB_GLOBAL, STT_FUNC,   3u16, true, SHT_PROGBITS, 0x407u64); prove p7g == b'T';
+    let p7l = de_nm_classify_sym(STB_LOCAL,  STT_FUNC,   3u16, true, SHT_PROGBITS, 0x407u64); prove p7l == b't';
+    // SHT_NOBITS x all 8 W/A/X flag combos (with extra high bit 0x400) x global & local
+    let n0g = de_nm_classify_sym(STB_GLOBAL, STT_NOTYPE, 3u16, true, SHT_NOBITS, 0x400u64); prove n0g == b'B';
+    let n0l = de_nm_classify_sym(STB_LOCAL,  STT_NOTYPE, 3u16, true, SHT_NOBITS, 0x400u64); prove n0l == b'b';
+    let n1g = de_nm_classify_sym(STB_GLOBAL, STT_NOTYPE, 3u16, true, SHT_NOBITS, 0x401u64); prove n1g == b'B';
+    let n1l = de_nm_classify_sym(STB_LOCAL,  STT_NOTYPE, 3u16, true, SHT_NOBITS, 0x401u64); prove n1l == b'b';
+    let n2g = de_nm_classify_sym(STB_GLOBAL, STT_OBJECT, 3u16, true, SHT_NOBITS, 0x402u64); prove n2g == b'B';
+    let n2l = de_nm_classify_sym(STB_LOCAL,  STT_OBJECT, 3u16, true, SHT_NOBITS, 0x402u64); prove n2l == b'b';
+    let n3g = de_nm_classify_sym(STB_GLOBAL, STT_OBJECT, 3u16, true, SHT_NOBITS, 0x403u64); prove n3g == b'B';
+    let n3l = de_nm_classify_sym(STB_LOCAL,  STT_OBJECT, 3u16, true, SHT_NOBITS, 0x403u64); prove n3l == b'b';
+    let n4g = de_nm_classify_sym(STB_GLOBAL, STT_NOTYPE, 3u16, true, SHT_NOBITS, 0x404u64); prove n4g == b'T';
+    let n4l = de_nm_classify_sym(STB_LOCAL,  STT_NOTYPE, 3u16, true, SHT_NOBITS, 0x404u64); prove n4l == b't';
+    let n5g = de_nm_classify_sym(STB_GLOBAL, STT_NOTYPE, 3u16, true, SHT_NOBITS, 0x405u64); prove n5g == b'T';
+    let n5l = de_nm_classify_sym(STB_LOCAL,  STT_NOTYPE, 3u16, true, SHT_NOBITS, 0x405u64); prove n5l == b't';
+    let n6g = de_nm_classify_sym(STB_GLOBAL, STT_FUNC,   3u16, true, SHT_NOBITS, 0x406u64); prove n6g == b'T';
+    let n6l = de_nm_classify_sym(STB_LOCAL,  STT_FUNC,   3u16, true, SHT_NOBITS, 0x406u64); prove n6l == b't';
+    let n7g = de_nm_classify_sym(STB_GLOBAL, STT_FUNC,   3u16, true, SHT_NOBITS, 0x407u64); prove n7g == b'T';
+    let n7l = de_nm_classify_sym(STB_LOCAL,  STT_FUNC,   3u16, true, SHT_NOBITS, 0x407u64); prove n7l == b't';
+    // Also verify STT_NOTYPE on SHT_NOBITS (writable BSS 0x403 -> 'B', executable 0x406 -> 'T')
+    let r_nb_rw = de_nm_classify_sym(STB_GLOBAL, STT_NOTYPE, 3u16, true, SHT_NOBITS, 0x403u64); prove r_nb_rw == b'B';
+    let r_nb_x  = de_nm_classify_sym(STB_GLOBAL, STT_NOTYPE, 3u16, true, SHT_NOBITS, 0x406u64); prove r_nb_x  == b'T';
+}
+
+local fn nm_is_debug_section_name(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || len < 5usize { return false; }
+    if len >= 6usize && de_memeq_fast(ptr, bytes_ptr(b".debug"), 6usize) { return true; }
+    if len >= 7usize && de_memeq_fast(ptr, bytes_ptr(b".zdebug"), 7usize) { return true; }
+    if len >= 5usize && de_memeq_fast(ptr, bytes_ptr(b".stab"), 5usize) { return true; }
+    false
+}
+
+// ============================================================================
+// Growable mmap Symbol Array & 16-Byte Key Introsort Helpers
+// ============================================================================
+
+#inline
+local fn nm_slot_ptr(base: USize, idx: USize) -> USize {
+    returns(_ => true)
+    base + idx * NM_ENTRY_SIZE
+}
+
+#inline
+local fn nm_key_ptr(kbase: USize, idx: USize) -> USize {
+    returns(_ => true)
+    kbase + (idx << 4usize)
+}
+
+#inline
+local fn nm_first8_be(ptr: USize, len: USize) -> U64 {
+    returns(_ => true)
+    if ptr == 0usize || len == 0usize { return 0u64; }
+    if len >= 8usize {
+        prove ptr != 0usize && len >= 8usize;
+        // SAFETY:
+        // Validity/Bounds: len >= 8 guarantees [ptr, ptr+8) is inside live string table.
+        // Alignment: Unaligned 8-byte U64 load.
+        // Aliasing: Read-only symbol name prefix load.
+        // Context: Precomputing big-endian 8-byte sort key.
+        // Proof: ptr != 0usize && len >= 8 proved above.
+        return de_bswap64(unsafe { raw_read_unaligned::<U64>(ptr) });
+    }
+    var acc = 0u64;
+    var i = 0usize;
+    while i < len && i < 8usize {
+        invariant i <= len && i <= 8usize && ptr != 0usize
+        decreases 8usize - i
+        prove i < len && i < 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside live string table.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only symbol name prefix load.
+        // Context: Building short (< 8B) big-endian sort key.
+        // Proof: i < len && ptr != 0usize proved above.
+        let b = u64_from_u32(u32_from_u8(unsafe { raw_read::<U8>(ptr + i) }));
+        let sh = u64_from_usize(7usize - i) << 3u64;
+        acc = acc | (b << sh);
+        i = i + 1usize;
+    }
+    acc
+}
+
+#inline
+local fn nm_key_swap(kbase: USize, i: USize, j: USize, cap: USize) -> Unit {
+    returns(_ => true)
+    if i == j || i >= cap || j >= cap || kbase == 0usize { return; }
+    let pi = nm_key_ptr(kbase, i);
+    let pj = nm_key_ptr(kbase, j);
+    prove i < cap && j < cap && kbase != 0usize;
+    // SAFETY:
+    // Validity/Bounds: i, j < cap inside mmap-allocated [NmSortKey; cap] (16B stride).
+    // Alignment: 16-byte stride preserves 8-byte U64 alignment.
+    // Aliasing: i != j checked above; exclusive single-threaded sort.
+    // Context: Fast 16-byte key swap in Introsort.
+    // Proof: i < cap && j < cap && kbase != 0usize proved above.
+    unsafe {
+        let a0 = raw_read::<U64>(pi);
+        let a1 = raw_read::<U64>(pi + 8usize);
+        let b0 = raw_read::<U64>(pj);
+        let b1 = raw_read::<U64>(pj + 8usize);
+        raw_write::<U64>(pi, b0);
+        raw_write::<U64>(pi + 8usize, b1);
+        raw_write::<U64>(pj, a0);
+        raw_write::<U64>(pj + 8usize, a1);
+    }
+}
+
+// ============================================================================
+// Deterministic, Stable O(N log N) Introsort on 16-Byte Keys
+// ============================================================================
+
+#inline
+local fn nm_key_less(
+    entries: USize,
+    cap: USize,
+    pa: USize,
+    pb: USize,
+    sflags: U32,
+) -> Bool {
+    returns(_ => true)
+    if entries == 0usize || pa == 0usize || pb == 0usize || pa == pb { return false; }
+    let numeric = (sflags & 1u32) != 0u32;
+    let reverse = (sflags & 2u32) != 0u32;
+    prove pa != 0usize && pb != 0usize && entries != 0usize;
+    var ka = 0u64;
+    var kb = 0u64;
+    var ia = 0usize;
+    var ib = 0usize;
+    var ua = 0u8;
+    var ub = 0u8;
+    // SAFETY:
+    // Validity/Bounds: pa and pb point to live 16-byte NmSortKey records.
+    // Alignment: 16-byte aligned records; fields at offsets 0, 8, 12 are naturally aligned.
+    // Aliasing: Read-only comparison.
+    // Context: Fast inline prefix/value comparison before touching 64B entry array.
+    // Proof: pa != 0usize && pb != 0usize proved above.
+    unsafe {
+        ka = raw_read::<U64>(pa);
+        kb = raw_read::<U64>(pb);
+        ia = usize_from_u32(raw_read::<U32>(pa + 8usize));
+        ib = usize_from_u32(raw_read::<U32>(pb + 8usize));
+        ua = raw_read::<U8>(pa + 12usize);
+        ub = raw_read::<U8>(pb + 12usize);
+    }
+    var cmp = 0i32;
+
+    if numeric {
+        if ua != ub {
+            cmp = if ua != 0u8 { -1i32 } else { 1i32 };
+        } else if ua == 0u8 && ka != kb {
+            cmp = if ka < kb { -1i32 } else { 1i32 };
+        } else if ia < cap && ib < cap {
+            let ea = nm_slot_ptr(entries, ia);
+            let eb = nm_slot_ptr(entries, ib);
+            prove ia < cap && ib < cap && entries != 0usize;
+            var a_np = 0usize;
+            var b_np = 0usize;
+            var a_nl = 0usize;
+            var b_nl = 0usize;
+            // SAFETY:
+            // Validity/Bounds: ia, ib < cap inside [NmSymEntry; cap].
+            // Alignment: 64-byte aligned records.
+            // Aliasing: Read-only name tie-break.
+            // Context: Numeric sort tie-break by symbol name.
+            // Proof: ia < cap && ib < cap && entries != 0usize proved above.
+            unsafe {
+                a_np = raw_read::<USize>(ea);
+                b_np = raw_read::<USize>(eb);
+                a_nl = usize_from_u32(raw_read::<U32>(ea + 32usize));
+                b_nl = usize_from_u32(raw_read::<U32>(eb + 32usize));
+            }
+            cmp = de_memcmp_fast(a_np, a_nl, b_np, b_nl);
+        }
+    } else if ka != kb {
+        cmp = if ka < kb { -1i32 } else { 1i32 };
+    } else if ia < cap && ib < cap {
+        let ea = nm_slot_ptr(entries, ia);
+        let eb = nm_slot_ptr(entries, ib);
+        prove ia < cap && ib < cap && entries != 0usize;
+        var a_np = 0usize;
+        var b_np = 0usize;
+        var a_nl = 0usize;
+        var b_nl = 0usize;
+        // SAFETY:
+        // Validity/Bounds: ia, ib < cap inside [NmSymEntry; cap].
+        // Alignment: 64-byte aligned records.
+        // Aliasing: Read-only full-name comparison when first 8 bytes match.
+        // Context: Alpha sort comparison beyond 8-byte prefix.
+        // Proof: ia < cap && ib < cap && entries != 0usize proved above.
+        unsafe {
+            a_np = raw_read::<USize>(ea);
+            b_np = raw_read::<USize>(eb);
+            a_nl = usize_from_u32(raw_read::<U32>(ea + 32usize));
+            b_nl = usize_from_u32(raw_read::<U32>(eb + 32usize));
+        }
+        if a_nl >= 8usize && b_nl >= 8usize {
+            cmp = de_memcmp_fast(a_np + 8usize, a_nl - 8usize, b_np + 8usize, b_nl - 8usize);
+        } else {
+            cmp = de_memcmp_fast(a_np, a_nl, b_np, b_nl);
+        }
+    }
+
+    if reverse {
+        cmp = 0i32 - cmp;
+    }
+    if cmp != 0i32 { return cmp < 0i32; }
+    // Stable tie-breaker (original symbol table index, never reversed!)
+    ia < ib
+}
+
+local fn nm_insertion_sort(entries: USize, kbase: USize, lo: USize, hi: USize, cap: USize, sflags: U32) -> Unit {
+    returns(_ => true)
+    if lo >= hi || hi > cap || kbase == 0usize || entries == 0usize { return; }
+    let len = hi - lo;
+    if len <= 1usize { return; }
+    var key: NmSortKey = zeroed;
+    let kp = addr_of_mut(key);
+    var k = 1usize;
+    while k < len {
+        invariant k <= len
+        decreases len - k
+        let src_p = nm_key_ptr(kbase, lo + k);
+        prove k < len && kbase != 0usize;
+        // SAFETY:
+        // Validity/Bounds: lo + k < hi <= cap inside [NmSortKey; cap].
+        // Alignment: 16-byte aligned NmSortKey.
+        // Aliasing: Copying to exclusive local key slot.
+        // Context: Insertion sort key extraction.
+        // Proof: k < len && kbase != 0usize proved above.
+        unsafe { raw_mem_copy(kp, src_p, NM_KEY_SIZE); }
+        var m = k;
+        while m > 0usize {
+            invariant m <= k
+            decreases m
+            let prev_p = nm_key_ptr(kbase, lo + m - 1usize);
+            if nm_key_less(entries, cap, kp, prev_p, sflags) {
+                let dst_p = nm_key_ptr(kbase, lo + m);
+                prove m <= k && k < len && kbase != 0usize;
+                // SAFETY:
+                // Validity/Bounds: lo + m - 1 and lo + m are < hi <= cap.
+                // Alignment: 16-byte aligned NmSortKey slots.
+                // Aliasing: Adjacent distinct 16-byte slots.
+                // Context: Shifting sorted element right.
+                // Proof: Bounds proved above.
+                unsafe { raw_mem_copy(dst_p, prev_p, NM_KEY_SIZE); }
+                m = m - 1usize;
+            } else {
+                break;
+            }
+        }
+        let ins_p = nm_key_ptr(kbase, lo + m);
+        prove m <= k && k < len && kbase != 0usize;
+        // SAFETY:
+        // Validity/Bounds: lo + m < hi <= cap.
+        // Alignment: 16-byte aligned NmSortKey slots.
+        // Aliasing: Exclusive local key slot to array slot.
+        // Context: Inserting key into sorted prefix.
+        // Proof: Bounds proved above.
+        unsafe { raw_mem_copy(ins_p, kp, NM_KEY_SIZE); }
+        k = k + 1usize;
+    }
+}
+
+#repr(C)
+local struct NmSortCtx {
+    entries: USize
+    kbase: USize
+    cap: USize
+    sflags: U32
+}
+
+local fn nm_sift_down(ctx_p: USize, lo: USize, count: USize, root_in: USize) -> Unit {
+    returns(_ => true)
+    if ctx_p == 0usize { return; }
+    prove ctx_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes address of live NmSortCtx.
+    // Alignment: #repr(C) 8-byte aligned struct.
+    // Aliasing: Read-only sort context.
+    // Context: Heapsort sift-down helper.
+    // Proof: ctx_p != 0usize proved above.
+    let ctx = unsafe { raw_read::<NmSortCtx>(ctx_p) };
+    let entries = ctx.entries;
+    let kbase = ctx.kbase;
+    let cap = ctx.cap;
+    let sflags = ctx.sflags;
+    if count <= 1usize || lo > cap || count > cap - lo || root_in >= count { return; }
+    var root = root_in;
+    var steps = 0u32;
+    while steps < 64u32 {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        steps = steps + 1u32;
+        if root >= count { break; }
+        let left = root + root + 1usize;
+        if left >= count { break; }
+        var best = root;
+        if nm_key_less(entries, cap, nm_key_ptr(kbase, lo + best), nm_key_ptr(kbase, lo + left), sflags) {
+            best = left;
+        }
+        let right = left + 1usize;
+        if right < count {
+            if nm_key_less(entries, cap, nm_key_ptr(kbase, lo + best), nm_key_ptr(kbase, lo + right), sflags) {
+                best = right;
+            }
+        }
+        if best == root { break; }
+        nm_key_swap(kbase, lo + root, lo + best, cap);
+        root = best;
+    }
+}
+
+local fn nm_heapsort_range(ctx_p: USize, lo: USize, hi: USize) -> Unit {
+    returns(_ => true)
+    if ctx_p == 0usize { return; }
+    prove ctx_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes address of live NmSortCtx.
+    // Alignment: #repr(C) 8-byte aligned struct.
+    // Aliasing: Read-only sort context.
+    // Context: Heapsort fallback when Quicksort depth expires.
+    // Proof: ctx_p != 0usize proved above.
+    let ctx = unsafe { raw_read::<NmSortCtx>(ctx_p) };
+    let kbase = ctx.kbase;
+    let cap = ctx.cap;
+    if lo >= hi || hi > cap || kbase == 0usize { return; }
+    let count = hi - lo;
+    if count <= 1usize { return; }
+    var start = count >> 1usize;
+    while start > 0usize {
+        invariant start <= count
+        decreases start
+        start = start - 1usize;
+        nm_sift_down(ctx_p, lo, count, start);
+    }
+    var end = count;
+    while end > 1usize {
+        invariant end <= count
+        decreases end
+        end = end - 1usize;
+        nm_key_swap(kbase, lo, lo + end, cap);
+        nm_sift_down(ctx_p, lo, end, 0usize);
+    }
+}
+
+local fn nm_introsort(entries: USize, kbase: USize, n: USize, cap: USize, sflags: U32) -> Unit {
+    returns(_ => true)
+    if n <= 1usize || n > cap || kbase == 0usize || entries == 0usize { return; }
+    var ctx = NmSortCtx::{ entries: entries; kbase: kbase; cap: cap; sflags: sflags };
+    let ctx_p = addr_of(ctx);
+
+    var max_depth = 0u32;
+    var tmp = n;
+    while tmp > 1usize {
+        invariant tmp <= n
+        decreases tmp
+        tmp = tmp >> 1usize;
+        max_depth = max_depth + 2u32;
+    }
+
+    var stk_lo: [USize; 128] = zeroed;
+    var stk_hi: [USize; 128] = zeroed;
+    var stk_dp: [U32; 128] = zeroed;
+    let p_lo = addr_of_mut(stk_lo);
+    let p_hi = addr_of_mut(stk_hi);
+    let p_dp = addr_of_mut(stk_dp);
+    var pivot_buf: NmSortKey = zeroed;
+    let piv_p = addr_of_mut(pivot_buf);
+
+    var sp = 1usize;
+    prove 0usize < 128usize;
+    // SAFETY:
+    // Validity/Bounds: Index 0 < 128 inside local stack arrays.
+    // Alignment: Natural USize/U32 alignment.
+    // Aliasing: Exclusive local stack buffers.
+    // Context: Pushing initial [0, n) sort range.
+    // Proof: 0 < 128 proved above.
+    unsafe {
+        raw_write::<USize>(p_lo, 0usize);
+        raw_write::<USize>(p_hi, n);
+        raw_write::<U32>(p_dp, max_depth);
+    }
+
+    var work_budget = n + n + 64usize;
+    while sp > 0usize && work_budget > 0usize {
+        invariant sp <= 128usize
+        decreases work_budget
+        work_budget = work_budget - 1usize;
+        sp = sp - 1usize;
+        prove sp < 128usize;
+        var lo = 0usize;
+        var hi = 0usize;
+        var dp = 0u32;
+        // SAFETY:
+        // Validity/Bounds: sp < 128 inside local stack arrays.
+        // Alignment: Natural USize/U32 stride.
+        // Aliasing: Exclusive local stack arrays.
+        // Context: Popping next Introsort partition frame.
+        // Proof: sp < 128 proved above.
+        unsafe {
+            lo = raw_read::<USize>(p_lo + (sp << 3usize));
+            hi = raw_read::<USize>(p_hi + (sp << 3usize));
+            dp = raw_read::<U32>(p_dp + (sp << 2usize));
+        }
+
+        if hi <= lo || hi > n { continue; }
+        let len = hi - lo;
+        if len <= 16usize {
+            nm_insertion_sort(entries, kbase, lo, hi, cap, sflags);
+            continue;
+        }
+        if dp == 0u32 || sp >= 124usize {
+            nm_heapsort_range(ctx_p, lo, hi);
+            continue;
+        }
+
+        let mid = lo + (len >> 1usize);
+        let last = hi - 1usize;
+        if nm_key_less(entries, cap, nm_key_ptr(kbase, mid), nm_key_ptr(kbase, lo), sflags) {
+            nm_key_swap(kbase, lo, mid, cap);
+        }
+        if nm_key_less(entries, cap, nm_key_ptr(kbase, last), nm_key_ptr(kbase, lo), sflags) {
+            nm_key_swap(kbase, lo, last, cap);
+        }
+        if nm_key_less(entries, cap, nm_key_ptr(kbase, last), nm_key_ptr(kbase, mid), sflags) {
+            nm_key_swap(kbase, mid, last, cap);
+        }
+        prove mid < cap && kbase != 0usize;
+        // SAFETY:
+        // Validity/Bounds: mid < hi <= n <= cap inside [NmSortKey; cap].
+        // Alignment: 16-byte aligned NmSortKey.
+        // Aliasing: Copying pivot to exclusive stack slot.
+        // Context: Capturing median-of-3 pivot.
+        // Proof: mid < cap && kbase != 0usize proved above.
+        unsafe { raw_mem_copy(piv_p, nm_key_ptr(kbase, mid), NM_KEY_SIZE); }
+        nm_key_swap(kbase, mid, last - 1usize, cap);
+
+        var i = lo;
+        var j = last - 1usize;
+        let part_limit = len + 2usize;
+        var part_g = part_limit;
+        while part_g > 0usize {
+            invariant part_g <= part_limit
+            decreases part_g
+            part_g = part_g - 1usize;
+            if i < last { i = i + 1usize; }
+            if i <= last {
+                while i < last && nm_key_less(entries, cap, nm_key_ptr(kbase, i), piv_p, sflags) {
+                    invariant i <= last
+                    decreases last - i
+                    i = i + 1usize;
+                }
+            }
+            if j > lo { j = j - 1usize; }
+            if j >= lo {
+                while j > lo && nm_key_less(entries, cap, piv_p, nm_key_ptr(kbase, j), sflags) {
+                    invariant j >= lo
+                    decreases j - lo
+                    j = j - 1usize;
+                }
+            }
+            if i >= j { break; }
+            nm_key_swap(kbase, i, j, cap);
+        }
+        nm_key_swap(kbase, i, last - 1usize, cap);
+
+        let left_len = if i > lo { i - lo } else { 0usize };
+        let right_lo = if i + 1usize <= hi { i + 1usize } else { hi };
+        let right_len = hi - right_lo;
+        let next_dp = dp - 1u32;
+
+        if left_len >= right_len {
+            if left_len > 1usize && sp < 128usize {
+                prove sp < 128usize;
+                // SAFETY:
+                // Validity/Bounds: sp < 128 inside local stack arrays.
+                // Alignment: Natural USize/U32 stride.
+                // Aliasing: Exclusive local stack arrays.
+                // Context: Pushing larger left partition.
+                // Proof: sp < 128 proved above.
+                unsafe {
+                    raw_write::<USize>(p_lo + (sp << 3usize), lo);
+                    raw_write::<USize>(p_hi + (sp << 3usize), i);
+                    raw_write::<U32>(p_dp + (sp << 2usize), next_dp);
+                }
+                sp = sp + 1usize;
+            }
+            if right_len > 1usize && sp < 128usize {
+                prove sp < 128usize;
+                // SAFETY:
+                // Validity/Bounds: sp < 128 inside local stack arrays.
+                // Alignment: Natural USize/U32 stride.
+                // Aliasing: Exclusive local stack arrays.
+                // Context: Pushing smaller right partition.
+                // Proof: sp < 128 proved above.
+                unsafe {
+                    raw_write::<USize>(p_lo + (sp << 3usize), right_lo);
+                    raw_write::<USize>(p_hi + (sp << 3usize), hi);
+                    raw_write::<U32>(p_dp + (sp << 2usize), next_dp);
+                }
+                sp = sp + 1usize;
+            }
+        } else {
+            if right_len > 1usize && sp < 128usize {
+                prove sp < 128usize;
+                // SAFETY:
+                // Validity/Bounds: sp < 128 inside local stack arrays.
+                // Alignment: Natural USize/U32 stride.
+                // Aliasing: Exclusive local stack arrays.
+                // Context: Pushing larger right partition.
+                // Proof: sp < 128 proved above.
+                unsafe {
+                    raw_write::<USize>(p_lo + (sp << 3usize), right_lo);
+                    raw_write::<USize>(p_hi + (sp << 3usize), hi);
+                    raw_write::<U32>(p_dp + (sp << 2usize), next_dp);
+                }
+                sp = sp + 1usize;
+            }
+            if left_len > 1usize && sp < 128usize {
+                prove sp < 128usize;
+                // SAFETY:
+                // Validity/Bounds: sp < 128 inside local stack arrays.
+                // Alignment: Natural USize/U32 stride.
+                // Aliasing: Exclusive local stack arrays.
+                // Context: Pushing smaller left partition.
+                // Proof: sp < 128 proved above.
+                unsafe {
+                    raw_write::<USize>(p_lo + (sp << 3usize), lo);
+                    raw_write::<USize>(p_hi + (sp << 3usize), i);
+                    raw_write::<U32>(p_dp + (sp << 2usize), next_dp);
+                }
+                sp = sp + 1usize;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Output Formatters (BSD, POSIX, SysV)
+// ============================================================================
+
+local fn nm_sysv_type_name(st: U8) -> StrView {
+    returns(_ => true)
+    if st == STT_NOTYPE { return "NOTYPE"; }
+    if st == STT_OBJECT { return "OBJECT"; }
+    if st == STT_FUNC { return "FUNC"; }
+    if st == STT_SECTION { return "SECTION"; }
+    if st == STT_FILE { return "FILE"; }
+    if st == STT_COMMON { return "COMMON"; }
+    if st == STT_TLS { return "TLS"; }
+    if st == STT_GNU_IFUNC { return "<OS specific>: 10"; }
+    "NOTYPE"
+}
+
+local fn nm_emit_name_with_ver(ep: USize) -> Unit {
+    returns(_ => true)
+    if ep == 0usize { return; }
+    prove ep != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes address of live NmSymEntry.
+    // Alignment: #repr(C) 8-byte aligned struct.
+    // Aliasing: Read-only output formatting.
+    // Context: Printing symbol name + optional GNU version suffix.
+    // Proof: ep != 0usize proved above.
+    let e = unsafe { raw_read::<NmSymEntry>(ep) };
+    de_out_bytes(e.name_ptr, usize_from_u32(e.name_len));
+    if e.ver_sep == 2u8 && e.ver_len > 0u32 {
+        de_out_str("@@");
+        de_out_bytes(e.ver_ptr, usize_from_u32(e.ver_len));
+    } else if e.ver_sep == 1u8 && e.ver_len > 0u32 {
+        de_out_byte(b'@');
+        de_out_bytes(e.ver_ptr, usize_from_u32(e.ver_len));
+    }
+}
+
+local fn nm_emit_prefix(lbl_ptr: USize, is_posix: Bool) -> Unit {
+    returns(_ => true)
+    if lbl_ptr == 0usize { return; }
+    prove lbl_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes address of live NmLabel.
+    // Alignment: #repr(C) 8-byte aligned struct.
+    // Aliasing: Read-only output formatting.
+    // Context: Printing -A filename/archive prefix.
+    // Proof: lbl_ptr != 0usize proved above.
+    let lbl = unsafe { raw_read::<NmLabel>(lbl_ptr) };
+    if lbl.arch_len > 0usize {
+        if is_posix {
+            de_out_bytes(lbl.arch_ptr, lbl.arch_len);
+            de_out_byte(b'[');
+            de_out_bytes(lbl.obj_ptr, lbl.obj_len);
+            de_out_str("]: ");
+        } else {
+            de_out_bytes(lbl.arch_ptr, lbl.arch_len);
+            de_out_byte(b':');
+            de_out_bytes(lbl.obj_ptr, lbl.obj_len);
+            de_out_byte(b':');
+        }
+    } else {
+        de_out_bytes(lbl.obj_ptr, lbl.obj_len);
+        if is_posix {
+            de_out_str(": ");
+        } else {
+            de_out_byte(b':');
+        }
+    }
+}
+
+local fn nm_emit_symbols(
+    arr: USize,
+    kbase: USize,
+    count: USize,
+    cap: USize,
+    flags: U32,
+    lbl_ptr: USize,
+) -> Unit {
+    returns(_ => true)
+    if arr == 0usize || lbl_ptr == 0usize { return; }
+    prove lbl_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes address of live NmLabel.
+    // Alignment: #repr(C) 8-byte aligned struct.
+    // Aliasing: Read-only output formatting.
+    // Context: Reading file/member header label.
+    // Proof: lbl_ptr != 0usize proved above.
+    let lbl = unsafe { raw_read::<NmLabel>(lbl_ptr) };
+    let fmt = de_nm_get_fmt(flags);
+    let radix = de_nm_get_radix(flags);
+    let print_fn = (flags & NM_F_PRINTFN) != 0u32;
+    let print_sz = (flags & NM_F_PRINTSIZE) != 0u32;
+
+    if fmt == NM_FMT_SYSV {
+        de_out_str("\n\nSymbols from ");
+        if lbl.arch_len > 0usize {
+            de_out_bytes(lbl.arch_ptr, lbl.arch_len);
+            de_out_byte(b'[');
+            de_out_bytes(lbl.obj_ptr, lbl.obj_len);
+            de_out_byte(b']');
+        } else {
+            de_out_bytes(lbl.obj_ptr, lbl.obj_len);
+        }
+        de_out_str(":\n\nName                  Value           Class        Type         Size             Line  Section\n\n");
+    } else if lbl.show_header && !print_fn {
+        if fmt == NM_FMT_POSIX {
+            if lbl.arch_len > 0usize {
+                de_out_bytes(lbl.arch_ptr, lbl.arch_len);
+                de_out_byte(b'[');
+                de_out_bytes(lbl.obj_ptr, lbl.obj_len);
+                de_out_str("]:\n");
+            } else {
+                de_out_bytes(lbl.obj_ptr, lbl.obj_len);
+                de_out_str(":\n");
+            }
+        } else {
+            de_out_byte(b'\n');
+            de_out_bytes(lbl.obj_ptr, lbl.obj_len);
+            de_out_str(":\n");
+        }
+    }
+
+    var i = 0usize;
+    while i < count && i < cap {
+        invariant i <= count && i <= cap
+        decreases cap - i
+        var eidx = i;
+        if kbase != 0usize {
+            prove i < cap && kbase != 0usize;
+            // SAFETY:
+            // Validity/Bounds: i < cap inside mmap-allocated [NmSortKey; cap].
+            // Alignment: 16-byte stride; idx at offset 8 is 4-byte aligned.
+            // Aliasing: Read-only key array scan.
+            // Context: Indirecting through sorted 16-byte key array.
+            // Proof: i < cap && kbase != 0usize proved above.
+            eidx = usize_from_u32(unsafe { raw_read::<U32>(nm_key_ptr(kbase, i) + 8usize) });
+        }
+        if eidx >= cap { i = i + 1usize; continue; }
+        let ep = nm_slot_ptr(arr, eidx);
+        prove eidx < cap && arr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: eidx < cap inside mmap symbol array.
+        // Alignment: 64-byte aligned NmSymEntry stride.
+        // Aliasing: Read-only output scan.
+        // Context: Emitting sorted symbol line.
+        // Proof: eidx < cap && arr != 0usize proved above.
+        let e = unsafe { raw_read::<NmSymEntry>(ep) };
+
+        if fmt == NM_FMT_BSD {
+            if print_fn {
+                nm_emit_prefix(lbl_ptr, false);
+            }
+            if e.is_undef != 0u8 {
+                de_out_spaces(16usize);
+            } else {
+                de_out_u64_radix(e.value, radix, 16usize, b'0');
+                if print_sz && e.size != 0u64 {
+                    de_out_byte(b' ');
+                    de_out_u64_radix(e.size, radix, 16usize, b'0');
+                }
+            }
+            de_out_byte(b' ');
+            de_out_byte(e.sym_char);
+            de_out_byte(b' ');
+            nm_emit_name_with_ver(ep);
+            de_out_byte(b'\n');
+        } else if fmt == NM_FMT_POSIX {
+            if print_fn {
+                nm_emit_prefix(lbl_ptr, true);
+            }
+            nm_emit_name_with_ver(ep);
+            de_out_byte(b' ');
+            de_out_byte(e.sym_char);
+            de_out_byte(b' ');
+            if e.is_undef != 0u8 {
+                de_out_spaces(8usize);
+            } else {
+                de_out_u64_radix(e.value, radix, 0usize, b'0');
+                de_out_byte(b' ');
+                if e.size != 0u64 {
+                    de_out_u64_radix(e.size, radix, 0usize, b'0');
+                }
+            }
+            de_out_byte(b'\n');
+        } else {
+            if print_fn {
+                nm_emit_prefix(lbl_ptr, false);
+            }
+            let total_nlen = usize_from_u32(e.name_len) +
+                (if e.ver_sep == 2u8 && e.ver_len > 0u32 { usize_from_u32(e.ver_len) + 2usize }
+                 else if e.ver_sep == 1u8 && e.ver_len > 0u32 { usize_from_u32(e.ver_len) + 1usize }
+                 else { 0usize });
+            nm_emit_name_with_ver(ep);
+            if total_nlen < 20usize {
+                de_out_spaces(20usize - total_nlen);
+            }
+            de_out_byte(b'|');
+            if e.is_undef != 0u8 {
+                de_out_spaces(16usize);
+            } else {
+                de_out_u64_radix(e.value, radix, 16usize, b'0');
+            }
+            de_out_str("|   ");
+            de_out_byte(e.sym_char);
+            de_out_str("  |");
+            de_out_str_pad_left(nm_sysv_type_name(e.st_type), 18usize);
+            de_out_byte(b'|');
+            if e.is_undef == 0u8 && e.size != 0u64 {
+                de_out_u64_radix(e.size, radix, 16usize, b'0');
+            } else {
+                de_out_spaces(16usize);
+            }
+            de_out_str("|     |");
+            if e.is_undef != 0u8 {
+                de_out_str("*UND*");
+            } else if e.shndx_ext == u32_from_u16(SHN_ABS) {
+                de_out_str("*ABS*");
+            } else if e.shndx_ext == u32_from_u16(SHN_COMMON) {
+                de_out_str("*COM*");
+            } else if e.sec_name_len > 0u32 {
+                de_out_bytes(e.sec_name_ptr, usize_from_u32(e.sec_name_len));
+            }
+            de_out_byte(b'\n');
+        }
+        i = i + 1usize;
+    }
+}
+
+// ============================================================================
+// Sectionless Dynamic Symbol Discovery via PT_DYNAMIC + PT_LOAD (e_shnum == 0)
+// ============================================================================
+
+local fn nm_discover_sectionless_dynsym(
+    base: USize,
+    file_len: U64,
+    hdr_ptr: USize,
+    out_sym_sh: USize,
+    out_str_sh: USize,
+) -> Bool {
+    returns(_ => true)
+    if hdr_ptr == 0usize || out_sym_sh == 0usize || out_str_sh == 0usize { return false; }
+    prove hdr_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes address of live Elf64Hdr.
+    // Alignment: #repr(C) 8-byte aligned struct.
+    // Aliasing: Read-only header metadata.
+    // Context: Discovering dynsym/dynstr from PT_DYNAMIC on sectionless ELF64.
+    // Proof: hdr_ptr != 0usize proved above.
+    let hdr = unsafe { raw_read::<Elf64Hdr>(hdr_ptr) };
+    let phnum = hdr.phnum;
+    let be = hdr.is_be;
+
+    var dyn_off = 0u64;
+    var dyn_sz = 0u64;
+    var found_dyn = false;
+    var pi = 0u64;
+    var ph: Elf64Phdr = zeroed;
+    while pi < phnum {
+        invariant pi <= phnum
+        decreases phnum - pi
+        if de_elf64_read_phdr(base, file_len, hdr_ptr, pi, addr_of_mut(ph)) {
+            if ph.p_type == PT_DYNAMIC {
+                dyn_off = ph.p_offset;
+                dyn_sz = ph.p_filesz;
+                found_dyn = true;
+                break;
+            }
+        }
+        pi = pi + 1u64;
+    }
+    if !found_dyn || !de_range_ok(file_len, dyn_off, dyn_sz) || dyn_sz < 16u64 { return false; }
+
+    var symtab_va = 0u64;
+    var strtab_va = 0u64;
+    var strsz = 0u64;
+    var syment = 24u64;
+    var hash_va = 0u64;
+    var gnuhash_va = 0u64;
+
+    let max_ents = dyn_sz / 16u64;
+    var di = 0u64;
+    while di < max_ents {
+        invariant di <= max_ents
+        decreases max_ents - di
+        let off = dyn_off + di * 16u64;
+        let tag = de_rd_i64(base, file_len, off, be);
+        let val = de_rd_u64(base, file_len, off + 8u64, be);
+        if tag == DT_NULL { break; }
+        if tag == DT_SYMTAB { symtab_va = val; }
+        else if tag == DT_STRTAB { strtab_va = val; }
+        else if tag == DT_STRSZ { strsz = val; }
+        else if tag == DT_SYMENT && val >= 24u64 { syment = val; }
+        else if tag == DT_HASH { hash_va = val; }
+        else if tag == DT_GNU_HASH { gnuhash_va = val; }
+        di = di + 1u64;
+    }
+
+    if symtab_va == 0u64 || strtab_va == 0u64 || strsz == 0u64 { return false; }
+    var sym_off = 0u64;
+    var str_off = 0u64;
+    if !de_elf64_vaddr_to_foff(base, file_len, hdr_ptr, symtab_va, addr_of_mut(sym_off)) { return false; }
+    if !de_elf64_vaddr_to_foff(base, file_len, hdr_ptr, strtab_va, addr_of_mut(str_off)) { return false; }
+    if !de_range_ok(file_len, str_off, strsz) { return false; }
+
+    var nsyms = 0u64;
+    var has_hash = false;
+    // Prefer SysV DT_HASH (nchains directly gives exact dynsym count)
+    if hash_va != 0u64 {
+        var hoff = 0u64;
+        if de_elf64_vaddr_to_foff(base, file_len, hdr_ptr, hash_va, addr_of_mut(hoff)) && de_range_ok(file_len, hoff, 8u64) {
+            has_hash = true;
+            nsyms = u64_from_u32(de_rd_u32(base, file_len, hoff + 4u64, be));
+        }
+    }
+    // Fallback to DT_GNU_HASH (max non-zero bucket chain end + 1; all-zero buckets => 0 symbols!)
+    if !has_hash && gnuhash_va != 0u64 {
+        var goff = 0u64;
+        if de_elf64_vaddr_to_foff(base, file_len, hdr_ptr, gnuhash_va, addr_of_mut(goff)) && de_range_ok(file_len, goff, 16u64) {
+            let nbuckets = u64_from_u32(de_rd_u32(base, file_len, goff, be));
+            let symndx = u64_from_u32(de_rd_u32(base, file_len, goff + 4u64, be));
+            let maskwords = u64_from_u32(de_rd_u32(base, file_len, goff + 8u64, be));
+            let rem_file = file_len - goff;
+            if nbuckets > 0u64 && de_mul_u64_checked(maskwords, 8u64) && de_mul_u64_checked(nbuckets, 4u64) {
+                let bloom_sz = maskwords * 8u64;
+                let buck_sz = nbuckets * 4u64;
+                if 16u64 <= rem_file && bloom_sz <= rem_file - 16u64 && buck_sz <= (rem_file - 16u64) - bloom_sz {
+                    has_hash = true;
+                    let buck_off = goff + 16u64 + bloom_sz;
+                    let chain_off = buck_off + buck_sz;
+                    let max_chains = ((rem_file - 16u64 - bloom_sz) - buck_sz) / 4u64;
+                    var max_bucket = 0u64;
+                    var bi = 0u64;
+                    while bi < nbuckets {
+                        invariant bi <= nbuckets
+                        decreases nbuckets - bi
+                        let bval = u64_from_u32(de_rd_u32(base, file_len, buck_off + bi * 4u64, be));
+                        if bval > max_bucket { max_bucket = bval; }
+                        bi = bi + 1u64;
+                    }
+                    // Only scan hash chains when at least one bucket is non-zero (>= symndx).
+                    // When all buckets are 0 (empty GNU hash table), GNU BFD reports 0 symbols!
+                    if max_bucket > 0u64 && max_bucket >= symndx {
+                        var max_sym = max_bucket;
+                        var cidx = max_bucket - symndx;
+                        if cidx < max_chains {
+                            while cidx < max_chains {
+                                invariant cidx <= max_chains
+                                decreases max_chains - cidx
+                                let w = de_rd_u32(base, file_len, chain_off + cidx * 4u64, be);
+                                max_sym = symndx + cidx + 1u64;
+                                if (w & 1u32) != 0u32 { break; }
+                                cidx = cidx + 1u64;
+                            }
+                        }
+                        nsyms = max_sym;
+                    } else {
+                        nsyms = 0u64;
+                    }
+                }
+            }
+        }
+    }
+    // Last fallback ONLY when neither DT_HASH nor DT_GNU_HASH is present:
+    // infer count from distance between symtab and strtab.
+    if !has_hash && nsyms == 0u64 && str_off > sym_off && syment > 0u64 {
+        nsyms = (str_off - sym_off) / syment;
+    }
+    if nsyms <= 1u64 || sym_off > file_len || syment == 0u64 { return false; }
+    let max_fit = (file_len - sym_off) / syment;
+    if nsyms > max_fit { nsyms = max_fit; }
+    if nsyms <= 1u64 { return false; }
+
+    prove out_sym_sh != 0usize && out_str_sh != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides live Elf64Shdr output slots.
+    // Alignment: #repr(C) 8-byte aligned structs.
+    // Aliasing: Exclusive output slots.
+    // Context: Writing synthetic sectionless dynsym & dynstr descriptors.
+    // Proof: out_sym_sh != 0usize && out_str_sh != 0usize proved above.
+    unsafe {
+        raw_write::<Elf64Shdr>(out_sym_sh, Elf64Shdr::{
+            sh_name: 0u32; sh_type: SHT_DYNSYM; sh_flags: SHF_ALLOC
+            sh_addr: symtab_va; sh_offset: sym_off; sh_size: nsyms * syment
+            sh_link: 0u32; sh_info: 0u32; sh_addralign: 8u64; sh_entsize: syment
+        });
+        raw_write::<Elf64Shdr>(out_str_sh, Elf64Shdr::{
+            sh_name: 0u32; sh_type: SHT_STRTAB; sh_flags: SHF_ALLOC
+            sh_addr: strtab_va; sh_offset: str_off; sh_size: strsz
+            sh_link: 0u32; sh_info: 0u32; sh_addralign: 1u64; sh_entsize: 0u64
+        });
+    }
+    true
+}
+
+local fn nm_classify_sectionless_va(
+    base: USize,
+    file_len: U64,
+    hdr_ptr: USize,
+    va: U64,
+    st_bind: U8,
+    st_type: U8,
+) -> U8 {
+    returns(r => r != 0u8)
+    let _ = base;
+    let _ = file_len;
+    let _ = hdr_ptr;
+    let _ = va;
+    if st_bind == STB_GNU_UNIQUE { return b'u'; }
+    if st_type == STT_GNU_IFUNC { return b'i'; }
+    if st_bind == STB_WEAK {
+        return if st_type == STT_OBJECT { b'V' } else { b'W' };
+    }
+    // GNU BFD on sectionless ELFs maps STT_FUNC -> T/t, STT_OBJECT/STT_TLS -> D/d,
+    // and STT_NOTYPE (e.g. __bss_start, __data_start, _edata, _end) -> A/a (*ABS*).
+    if st_type == STT_FUNC {
+        return if st_bind != STB_LOCAL { b'T' } else { b't' };
+    }
+    if st_type == STT_OBJECT || st_type == STT_TLS {
+        return if st_bind != STB_LOCAL { b'D' } else { b'd' };
+    }
+    if st_bind != STB_LOCAL { b'A' } else { b'a' }
+}
+
+// ============================================================================
+// Core `nm` Processor for One ELF64 Object Buffer (standalone or ar member)
+// ============================================================================
+
+local fn de_nm_run_elf_obj(
+    base: USize,
+    file_len: U64,
+    flags: U32,
+    lbl_ptr: USize,
+) -> Bool {
+    returns(_ => true)
+    if lbl_ptr == 0usize { return false; }
+    prove lbl_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes address of live Elf64Label.
+    // Alignment: #repr(C) 8-byte aligned struct.
+    // Aliasing: Read-only label metadata.
+    // Context: Inspecting ELF64 object for nm.
+    // Proof: lbl_ptr != 0usize proved above.
+    let lbl = unsafe { raw_read::<NmLabel>(lbl_ptr) };
+
+    var hdr: Elf64Hdr = zeroed;
+    if !de_elf64_parse_hdr(base, file_len, addr_of_mut(hdr)) {
+        de_err_str("dewelf: ");
+        de_err_bytes(lbl.obj_ptr, lbl.obj_len);
+        de_err_str(": file format not recognized\n");
+        return false;
+    }
+    if hdr.sh_trunc || hdr.ph_trunc {
+        de_err_str("dewelf: ");
+        de_err_bytes(lbl.obj_ptr, lbl.obj_len);
+        de_err_str(": file truncated or invalid ELF header table\n");
+        return false;
+    }
+    let hdr_p = addr_of(hdr);
+    let shnum = hdr.shnum;
+    let is_be = hdr.is_be;
+    let want_dyn = (flags & NM_F_DYNAMIC) != 0u32;
+    let want_type = if want_dyn { SHT_DYNSYM } else { SHT_SYMTAB };
+
+    var sym_sec_idx = 0u64;
+    var sym_sh: Elf64Shdr = zeroed;
+    var str_sh: Elf64Shdr = zeroed;
+    var found_sym = false;
+    var sectionless = false;
+    var si = 0u64;
+    while si < shnum {
+        invariant si <= shnum
+        decreases shnum - si
+        if de_elf64_read_shdr(base, file_len, hdr_p, si, addr_of_mut(sym_sh)) {
+            if sym_sh.sh_type == want_type {
+                sym_sec_idx = si;
+                found_sym = true;
+                break;
+            }
+        }
+        si = si + 1u64;
+    }
+
+    var has_str = false;
+    if found_sym {
+        has_str = de_elf64_read_shdr(base, file_len, hdr_p, u64_from_u32(sym_sh.sh_link), addr_of_mut(str_sh)) &&
+                  str_sh.sh_type != SHT_NOBITS;
+    } else if want_dyn && shnum == 0u64 {
+        if nm_discover_sectionless_dynsym(base, file_len, hdr_p, addr_of_mut(sym_sh), addr_of_mut(str_sh)) {
+            found_sym = true;
+            has_str = true;
+            sectionless = true;
+        }
+    }
+
+    if !found_sym {
+        de_err_str("nm: ");
+        de_err_bytes(lbl.obj_ptr, lbl.obj_len);
+        de_err_str(": no symbols\n");
+        return true;
+    }
+
+    let sym_sh_p = addr_of(sym_sh);
+    let total_syms = de_elf64_sym_count(file_len, sym_sh_p);
+    if total_syms <= 1u64 {
+        de_err_str("nm: ");
+        de_err_bytes(lbl.obj_ptr, lbl.obj_len);
+        de_err_str(": no symbols\n");
+        return true;
+    }
+
+    var shndx_sh: Elf64Shdr = zeroed;
+    if !sectionless {
+        let shndx_idx = de_elf64_find_shndx_sec(base, file_len, hdr_p, sym_sec_idx);
+        if shndx_idx != 0u64 {
+            let _ = de_elf64_read_shdr(base, file_len, hdr_p, shndx_idx, addr_of_mut(shndx_sh));
+        }
+    }
+
+    let is_dynsym = sym_sh.sh_type == SHT_DYNSYM;
+    var vt: DeVerTable = zeroed;
+    if is_dynsym {
+        if sectionless {
+            if !de_ver_build_from_dynamic(base, file_len, hdr_p, total_syms, addr_of_mut(vt)) {
+                de_err_str("dewelf: out of memory\n");
+                return false;
+            }
+        } else {
+            if !de_ver_build(base, file_len, hdr_p, sym_sec_idx, addr_of_mut(vt)) {
+                de_err_str("dewelf: out of memory\n");
+                return false;
+            }
+        }
+    }
+
+    // Pre-cache section sh_type & sh_flags for sections 0..255
+    var sh_type_cache: [U32; 256] = zeroed;
+    var sh_flag_cache: [U64; 256] = zeroed;
+    let stc_p = addr_of_mut(sh_type_cache);
+    let sfc_p = addr_of_mut(sh_flag_cache);
+    let cache_lim = if shnum < 256u64 { shnum } else { 256u64 };
+    var ci = 0u64;
+    var csh: Elf64Shdr = zeroed;
+    while ci < cache_lim {
+        invariant ci <= cache_lim && cache_lim <= 256u64
+        decreases cache_lim - ci
+        if de_elf64_read_shdr(base, file_len, hdr_p, ci, addr_of_mut(csh)) {
+            let cu = usize_from_u64(ci);
+            if cu < 256usize {
+                prove cu < 256usize;
+                // SAFETY:
+                // Validity/Bounds: cu < 256 inside local stack cache arrays.
+                // Alignment: Natural U32/U64 alignment.
+                // Aliasing: Exclusive stack buffers.
+                // Context: Caching section metadata for O(1) symbol classification.
+                // Proof: cu < 256 proved above.
+                unsafe {
+                    raw_write::<U32>(stc_p + (cu << 2usize), csh.sh_type);
+                    raw_write::<U64>(sfc_p + (cu << 3usize), csh.sh_flags);
+                }
+            }
+        }
+        ci = ci + 1u64;
+    }
+
+    // Exact initial allocation with strict overflow & OOM propagation (NEVER drop symbols or sorting!)
+    if !de_mul_u64_checked(total_syms, u64_from_usize(NM_ENTRY_SIZE)) {
+        if is_dynsym { de_ver_free(addr_of(vt)); }
+        de_err_str("dewelf: out of memory\n");
+        return false;
+    }
+    var cap = if total_syms < 256u64 { 256usize } else { usize_from_u64(total_syms) };
+    let mp0 = de_mmap_anon(u64_from_usize(cap) * u64_from_usize(NM_ENTRY_SIZE));
+    if mp0 <= 0i64 {
+        if is_dynsym { de_ver_free(addr_of(vt)); }
+        de_err_str("dewelf: out of memory\n");
+        return false;
+    }
+    var arr = usize_from_u64(u64_from_i64_bits(mp0));
+    var cnt = 0usize;
+
+    let debug_syms = (flags & NM_F_DEBUG) != 0u32;
+    let extern_only = (flags & NM_F_EXTERN) != 0u32;
+    let undef_only = (flags & NM_F_UNDEF) != 0u32;
+    let defined_only = (flags & NM_F_DEFINED) != 0u32;
+    let need_sec_name = de_nm_get_fmt(flags) == NM_FMT_SYSV;
+    let numeric_sort = (flags & NM_F_NUMERIC) != 0u32;
+    let no_sort = (flags & NM_F_NOSORT) != 0u32;
+
+    var kbase = 0usize;
+    if !no_sort {
+        let mk0 = de_mmap_anon(u64_from_usize(cap) * u64_from_usize(NM_KEY_SIZE));
+        if mk0 <= 0i64 {
+            let _ = de_munmap(arr, u64_from_usize(cap) * u64_from_usize(NM_ENTRY_SIZE));
+            if is_dynsym { de_ver_free(addr_of(vt)); }
+            de_err_str("dewelf: out of memory\n");
+            return false;
+        }
+        kbase = usize_from_u64(u64_from_i64_bits(mk0));
+    }
+
+    var oom = false;
+    var i = 1u64;
+    var sym: Elf64Sym = zeroed;
+    var sec_sh: Elf64Shdr = zeroed;
+    var ve: DeVerEntry = zeroed;
+    while i < total_syms {
+        invariant i <= total_syms
+        decreases total_syms - i
+        if de_elf64_read_sym(base, file_len, is_be, sym_sh_p, i, addr_of_mut(sym)) {
+            let st_bind = (sym.st_info >> 4u8) & 15u8;
+            let st_type = sym.st_info & 15u8;
+            let is_undef = sym.st_shndx == SHN_UNDEF;
+
+            var keep = true;
+            if !debug_syms {
+                if st_type == STT_FILE || st_type == STT_SECTION { keep = false; }
+            }
+            if keep && extern_only && st_bind == STB_LOCAL { keep = false; }
+            if keep && undef_only && !is_undef { keep = false; }
+            if keep && defined_only && is_undef { keep = false; }
+
+            if keep {
+                let ext_shndx = de_elf64_resolve_sym_xindex(base, file_len, is_be, addr_of(shndx_sh), i, sym.st_shndx);
+                var has_sh = false;
+                var sec_type = 0u32;
+                var sec_flags = 0u64;
+                var sec_nm = DeSlice::{ ptr: 0usize; len: 0usize };
+                if !sectionless && sym.st_shndx != SHN_UNDEF && sym.st_shndx != SHN_ABS && sym.st_shndx != SHN_COMMON &&
+                   (sym.st_shndx < SHN_LORESERVE || sym.st_shndx == SHN_XINDEX) {
+                    let sidx = u64_from_u32(ext_shndx);
+                    if sidx < cache_lim {
+                        let su = usize_from_u64(sidx);
+                        if su < 256usize {
+                            prove su < 256usize;
+                            // SAFETY:
+                            // Validity/Bounds: su < 256 inside local stack cache arrays.
+                            // Alignment: Natural U32/U64 alignment.
+                            // Aliasing: Read-only cache lookup.
+                            // Context: O(1) section type/flags lookup per symbol.
+                            // Proof: su < 256 proved above.
+                            unsafe {
+                                sec_type = raw_read::<U32>(stc_p + (su << 2usize));
+                                sec_flags = raw_read::<U64>(sfc_p + (su << 3usize));
+                            }
+                            has_sh = true;
+                        }
+                        if need_sec_name || st_type == STT_SECTION || (sec_flags & SHF_ALLOC) == 0u64 {
+                            if de_elf64_read_shdr(base, file_len, hdr_p, sidx, addr_of_mut(sec_sh)) {
+                                sec_nm = de_elf64_sh_name(base, file_len, hdr_p, sec_sh.sh_name);
+                            }
+                        }
+                    } else if de_elf64_read_shdr(base, file_len, hdr_p, sidx, addr_of_mut(sec_sh)) {
+                        has_sh = true;
+                        sec_type = sec_sh.sh_type;
+                        sec_flags = sec_sh.sh_flags;
+                        if need_sec_name || st_type == STT_SECTION || (sec_flags & SHF_ALLOC) == 0u64 {
+                            sec_nm = de_elf64_sh_name(base, file_len, hdr_p, sec_sh.sh_name);
+                        }
+                    }
+                }
+
+                var nm = DeSlice::{ ptr: 0usize; len: 0usize };
+                if has_str && sym.st_name != 0u32 {
+                    nm = de_strtab_get(base, file_len, str_sh.sh_offset, str_sh.sh_size, u64_from_u32(sym.st_name));
+                } else if st_type == STT_SECTION && has_sh {
+                    nm = sec_nm;
+                }
+
+                if nm.len > 0usize {
+                    var sym_ch = b'?';
+                    if sectionless && !is_undef && sym.st_shndx != SHN_ABS && sym.st_shndx != SHN_COMMON {
+                        sym_ch = nm_classify_sectionless_va(base, file_len, hdr_p, sym.st_value, st_bind, st_type);
+                    } else {
+                        sym_ch = de_nm_classify_sym(
+                            st_bind,
+                            st_type,
+                            sym.st_shndx,
+                            has_sh,
+                            sec_type,
+                            sec_flags,
+                        );
+                        if sym_ch == b'n' && has_sh && nm_is_debug_section_name(sec_nm.ptr, sec_nm.len) {
+                            sym_ch = b'N';
+                        }
+                    }
+
+                    // GNU nm displays st_size (not alignment st_value) as the value of SHN_COMMON symbols!
+                    let eff_value = if sym.st_shndx == SHN_COMMON || st_type == STT_COMMON { sym.st_size } else { sym.st_value };
+
+                    var ver_ptr = 0usize;
+                    var ver_len = 0u32;
+                    var ver_sep = 0u8;
+                    if is_dynsym && vt.has_versym {
+                        var raw_ver = 0u16;
+                        if de_ver_lookup(base, file_len, addr_of(vt), i, addr_of_mut(ve), addr_of_mut(raw_ver)) && ve.name_len > 0usize {
+                            let is_ver_abs = sym.st_shndx == SHN_ABS && sym.st_value == 0u64 &&
+                                             nm.len == ve.name_len && de_memeq_fast(nm.ptr, ve.name_ptr, nm.len);
+                            if !is_ver_abs {
+                                ver_ptr = ve.name_ptr;
+                                ver_len = u32_from_usize_trunc(ve.name_len);
+                                let hidden = (raw_ver & 0x8000u16) != 0u16;
+                                if !is_undef && !hidden && ve.is_verdef != 0u32 {
+                                    ver_sep = 2u8;
+                                } else {
+                                    ver_sep = 1u8;
+                                }
+                            }
+                        }
+                    }
+
+                    if cnt >= cap {
+                        if !de_add_u64_checked(u64_from_usize(cap), u64_from_usize(cap)) || cnt > cap {
+                            oom = true;
+                            break;
+                        }
+                        let new_cap = cap + cap;
+                        if !de_mul_u64_checked(u64_from_usize(new_cap), u64_from_usize(NM_ENTRY_SIZE)) {
+                            oom = true;
+                            break;
+                        }
+                        let mp1 = de_mmap_anon(u64_from_usize(new_cap) * u64_from_usize(NM_ENTRY_SIZE));
+                        if mp1 <= 0i64 {
+                            oom = true;
+                            break;
+                        }
+                        let new_arr = usize_from_u64(u64_from_i64_bits(mp1));
+                        let copy_bytes = cnt * NM_ENTRY_SIZE;
+                        if cnt <= cap && new_cap > cap {
+                            prove cnt <= cap && new_cap > cap;
+                            // SAFETY:
+                            // Validity/Bounds: new_arr has new_cap == 2*cap entries; cnt <= cap.
+                            // Alignment: Page-aligned mmap allocations.
+                            // Aliasing: Disjoint old and new mmap arrays.
+                            // Context: Growing symbol array for large symbol tables.
+                            // Proof: cnt <= cap < new_cap proved above.
+                            unsafe { raw_mem_copy(new_arr, arr, copy_bytes); }
+                        }
+                        let _ = de_munmap(arr, u64_from_usize(cap) * u64_from_usize(NM_ENTRY_SIZE));
+                        arr = new_arr;
+                        if !no_sort {
+                            let mk1 = de_mmap_anon(u64_from_usize(new_cap) * u64_from_usize(NM_KEY_SIZE));
+                            if mk1 <= 0i64 {
+                                oom = true;
+                                cap = new_cap;
+                                break;
+                            }
+                            let new_k = usize_from_u64(u64_from_i64_bits(mk1));
+                            if cnt <= cap && new_cap > cap && kbase != 0usize {
+                                prove cnt <= cap && new_cap > cap;
+                                // SAFETY:
+                                // Validity/Bounds: new_k has new_cap == 2*cap keys; cnt <= cap.
+                                // Alignment: Page-aligned mmap allocations.
+                                // Aliasing: Disjoint old and new key arrays.
+                                // Context: Growing 16-byte sort key array.
+                                // Proof: cnt <= cap < new_cap proved above.
+                                unsafe { raw_mem_copy(new_k, kbase, cnt * NM_KEY_SIZE); }
+                            }
+                            if kbase != 0usize {
+                                let _ = de_munmap(kbase, u64_from_usize(cap) * u64_from_usize(NM_KEY_SIZE));
+                            }
+                            kbase = new_k;
+                        }
+                        cap = new_cap;
+                    }
+
+                    if cnt < cap && arr != 0usize {
+                        prove cnt < cap && arr != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: cnt < cap inside mmap-allocated [NmSymEntry; cap].
+                        // Alignment: 64-byte aligned NmSymEntry stride.
+                        // Aliasing: Exclusive write to next slot.
+                        // Context: Recording collected symbol entry.
+                        // Proof: cnt < cap && arr != 0usize proved above.
+                        unsafe {
+                            raw_write::<NmSymEntry>(nm_slot_ptr(arr, cnt), NmSymEntry::{
+                                name_ptr: nm.ptr
+                                ver_ptr: ver_ptr
+                                value: eff_value
+                                size: sym.st_size
+                                name_len: u32_from_usize_trunc(nm.len)
+                                ver_len: ver_len
+                                orig_idx: u32_from_u64_trunc(i)
+                                shndx_ext: ext_shndx
+                                sec_name_ptr: sec_nm.ptr
+                                sec_name_len: u32_from_usize_trunc(sec_nm.len)
+                                sym_char: sym_ch
+                                ver_sep: ver_sep
+                                is_undef: if is_undef { 1u8 } else { 0u8 }
+                                st_type: st_type
+                            });
+                        }
+                        if kbase != 0usize {
+                            let kv = if numeric_sort { eff_value } else { nm_first8_be(nm.ptr, nm.len) };
+                            prove cnt < cap && kbase != 0usize;
+                            // SAFETY:
+                            // Validity/Bounds: cnt < cap inside mmap-allocated [NmSortKey; cap].
+                            // Alignment: 16-byte aligned NmSortKey stride.
+                            // Aliasing: Exclusive write to next key slot.
+                            // Context: Recording 16-byte sort key.
+                            // Proof: cnt < cap && kbase != 0usize proved above.
+                            unsafe {
+                                raw_write::<NmSortKey>(nm_key_ptr(kbase, cnt), NmSortKey::{
+                                    key_u64: kv
+                                    idx: u32_from_usize_trunc(cnt)
+                                    is_undef: if is_undef { 1u8 } else { 0u8 }
+                                    pad0: 0u8
+                                    pad1: 0u16
+                                });
+                            }
+                        }
+                        cnt = cnt + 1usize;
+                    }
+                }
+            }
+        }
+        i = i + 1u64;
+    }
+
+    if oom {
+        if kbase != 0usize { let _ = de_munmap(kbase, u64_from_usize(cap) * u64_from_usize(NM_KEY_SIZE)); }
+        let _ = de_munmap(arr, u64_from_usize(cap) * u64_from_usize(NM_ENTRY_SIZE));
+        if is_dynsym { de_ver_free(addr_of(vt)); }
+        de_err_str("dewelf: out of memory\n");
+        return false;
+    }
+
+    if !no_sort && cnt > 1usize && kbase != 0usize {
+        let sflags = (if numeric_sort { 1u32 } else { 0u32 }) | (if (flags & NM_F_REVERSE) != 0u32 { 2u32 } else { 0u32 });
+        nm_introsort(arr, kbase, cnt, cap, sflags);
+    }
+
+    nm_emit_symbols(arr, kbase, cnt, cap, flags, lbl_ptr);
+
+    if kbase != 0usize {
+        let _ = de_munmap(kbase, u64_from_usize(cap) * u64_from_usize(NM_KEY_SIZE));
+    }
+    let _ = de_munmap(arr, u64_from_usize(cap) * u64_from_usize(NM_ENTRY_SIZE));
+    if is_dynsym { de_ver_free(addr_of(vt)); }
+    true
+}
+
+// ============================================================================
+// Top-Level `nm` Entry for One File Buffer (supports ELF64 AND Unix `ar`!)
+// ============================================================================
+
+pub fn de_nm_run_buf(
+    base: USize,
+    file_len: U64,
+    fname_ptr: USize,
+    fname_len: USize,
+    flags: U32,
+    multi_file: Bool,
+) -> Bool {
+    returns(_ => true)
+    if file_len >= 8u64 && de_ar_is_archive(base, file_len) {
+        if multi_file && de_nm_get_fmt(flags) == NM_FMT_BSD {
+            de_out_byte(b'\n');
+            de_out_bytes(fname_ptr, fname_len);
+            de_out_str(":\n");
+        }
+        var ext_off = 0u64;
+        var ext_size = 0u64;
+        var off = 8u64;
+        var ok_all = true;
+        var mem: DeArMember = zeroed;
+        // Strictly bounded by file_len - off (ZERO artificial 131,072 member cap!)
+        while off < file_len {
+            invariant off <= file_len
+            decreases file_len - off
+            if !de_ar_read_member(base, file_len, off, ext_off, ext_size, addr_of_mut(mem)) {
+                de_err_str("dewelf: ");
+                de_err_bytes(fname_ptr, fname_len);
+                de_err_str(": file truncated or malformed archive\n");
+                return false;
+            }
+            let next_o = mem.next_off;
+            if next_o <= off || next_o > file_len {
+                de_err_str("dewelf: ");
+                de_err_bytes(fname_ptr, fname_len);
+                de_err_str(": file truncated or malformed archive\n");
+                return false;
+            }
+            let is_symtab = (mem.name_len == 1usize && de_rd_u8(mem.name_ptr, 1u64, 0u64) == b'/') ||
+                            (mem.name_len == 7usize && de_memeq_fast(mem.name_ptr, bytes_ptr(b"/SYM64/"), 7usize)) ||
+                            (mem.name_len == 9usize && de_memeq_fast(mem.name_ptr, bytes_ptr(b"__.SYMDEF"), 9usize)) ||
+                            (mem.name_len == 16usize && de_memeq_fast(mem.name_ptr, bytes_ptr(b"__.SYMDEF SORTED"), 16usize));
+            let is_ext = mem.name_len == 2usize && de_memeq_fast(mem.name_ptr, bytes_ptr(b"//"), 2usize);
+            if is_ext {
+                ext_off = mem.data_off;
+                ext_size = mem.data_size;
+            } else if !is_symtab {
+                if de_range_ok(file_len, mem.data_off, mem.data_size) {
+                    let mbase = base + usize_from_u64(mem.data_off);
+                    if !de_elf64_has_magic(mbase, mem.data_size) {
+                        // Well-formed archive containing a non-ELF member: warn on stderr & continue (exit 0 matches GNU nm!)
+                        de_err_str("nm: ");
+                        de_err_bytes(mem.name_ptr, mem.name_len);
+                        de_err_str(": file format not recognized\n");
+                    } else {
+                        var mlbl = NmLabel::{
+                            arch_ptr: fname_ptr
+                            arch_len: fname_len
+                            obj_ptr: mem.name_ptr
+                            obj_len: mem.name_len
+                            show_header: true
+                        };
+                        if !de_nm_run_elf_obj(mbase, mem.data_size, flags, addr_of(mlbl)) {
+                            ok_all = false;
+                        }
+                    }
+                } else {
+                    de_err_str("dewelf: ");
+                    de_err_bytes(fname_ptr, fname_len);
+                    de_err_str(": archive member extends past end of file\n");
+                    return false;
+                }
+            }
+            off = next_o;
+        }
+        return ok_all;
+    }
+
+    var lbl = NmLabel::{
+        arch_ptr: 0usize
+        arch_len: 0usize
+        obj_ptr: fname_ptr
+        obj_len: fname_len
+        show_header: multi_file
+    };
+    de_nm_run_elf_obj(base, file_len, flags, addr_of(lbl))
+}

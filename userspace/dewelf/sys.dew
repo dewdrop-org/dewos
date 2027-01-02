@@ -1,0 +1,1302 @@
+// DewELF Linux Syscalls, Zero-Copy mmap, Buffered Output, Formatters, and AVX2+SWAR Kernels
+// (`userspace/dewelf/sys.dew`).
+// Pure Dew, zero libc, --prove-strict verified, 0 assume.
+
+extern "rt" {
+    fn de_sys5(nr: I64, a1: U64, a2: U64, a3: U64, a4: U64, a5: U64) -> I64 = "dd_os_linux_syscall5"
+    fn de_sys6(nr: I64, args_ptr: USize) -> I64 = "dd_os_linux_syscall6"
+    fn de_rt_args_count() -> U32 = "ds_args_count"
+    fn de_rt_args_get(index: U32, out: &Array<U8>) -> Bool = "ds_args_get"
+}
+
+// Linux x86_64 syscall numbers
+pub const DE_NR_READ: I64 = 0i64
+pub const DE_NR_WRITE: I64 = 1i64
+pub const DE_NR_CLOSE: I64 = 3i64
+pub const DE_NR_FSTAT: I64 = 5i64
+pub const DE_NR_MMAP: I64 = 9i64
+pub const DE_NR_MUNMAP: I64 = 11i64
+pub const DE_NR_OPENAT: I64 = 257i64
+
+// Linux UABI flags
+pub const DE_AT_FDCWD: U64 = 0xFFFF_FFFF_FFFF_FF9Cu64
+pub const DE_O_RDONLY: U64 = 0u64
+pub const DE_O_CLOEXEC: U64 = 0x80000u64
+pub const DE_PROT_READ: U64 = 1u64
+pub const DE_PROT_WRITE: U64 = 2u64
+pub const DE_MAP_PRIVATE: U64 = 2u64
+pub const DE_MAP_ANONYMOUS: U64 = 0x20u64
+
+pub const DE_S_IFMT: U32 = 0xF000u32
+pub const DE_S_IFREG: U32 = 0x8000u32
+pub const DE_S_IFDIR: U32 = 0x4000u32
+
+// Buffered stdout (256 KiB) & small-file static read buffer (256 KiB)
+pub const DE_OUT_CAP: USize = 262144usize
+pub const DE_SMALL_FILE_CAP: USize = 262144usize
+
+// File buffer mapping kinds
+pub const DE_MAP_NONE: U32 = 0u32
+pub const DE_MAP_STATIC: U32 = 1u32
+pub const DE_MAP_MMAP: U32 = 2u32
+
+// SWAR constants (carry/borrow-free per-byte equality!)
+local const DE_SWAR_ONES: U64 = 0x0101_0101_0101_0101u64
+local const DE_SWAR_HIGHS: U64 = 0x8080_8080_8080_8080u64
+local const DE_SWAR_LO7: U64 = 0x7F7F_7F7F_7F7F_7F7Fu64
+local const DE_SWAR_ALL1: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+#align(16)
+static mut DE_ARGS6: [U64; 6] = zeroed
+#align(16)
+static mut DE_STAT_BUF: [U8; 144] = zeroed
+#align(64)
+static mut DE_OUT_BUF: [U8; 262144] = zeroed
+// [0] = DE_OUT_LEN (USize as U64), [1] = DE_OUT_ERR (0/1)
+#align(8)
+static mut DE_OUT_META: [U64; 2] = zeroed
+#align(64)
+static mut DE_SMALL_FILE_BUF: [U8; 262144] = zeroed
+
+// Loaded file view
+#repr(C)
+pub struct DeFileBuf {
+    base: USize
+    len: U64
+    map_cap: U64
+    map_kind: U32
+    err_code: I32
+}
+
+// ============================================================================
+// Hardware-lifted bit operations & carry/borrow-free AVX2+SWAR primitives
+// ============================================================================
+
+#inline
+pub fn de_ctz32(x: U32) -> U32 {
+    returns(r => r <= 255u32)
+    let v = (x & (0u32 - x)) - 1u32;
+    let b = v - ((v >> 1u32) & 1431655765u32);
+    let c = (b & 858993459u32) + ((b >> 2u32) & 858993459u32);
+    let d = (c + (c >> 4u32)) & 252645135u32;
+    (d * 16843009u32) >> 24u32
+}
+
+#inline
+pub fn de_ctz64(x: U64) -> U64 {
+    returns(r => r <= 255u64)
+    let v = (x & (0u64 - x)) - 1u64;
+    let b = v - ((v >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    let d = (c + (c >> 4u64)) & 1085102592571150095u64;
+    (d * 72340172838076673u64) >> 56u64
+}
+
+#inline
+pub fn de_swar_splat(b: U8) -> U64 {
+    returns(r => (b != 0u8) || (r == 0u64))
+    returns(r => (b == 0u8) || (r >= 1u64))
+    if b == 0u8 { return 0u64; }
+    let w = u64_from_u32(u32_from_u8(b));
+    let splat = w * DE_SWAR_ONES;
+    if splat == 0u64 { 1u64 } else { splat }
+}
+
+// Carry/borrow-free exact per-byte equality mask:
+// Bit 7 of byte i is 1 iff byte i of (word ^ splat) == 0, with ZERO inter-byte borrow!
+#inline
+pub fn de_swar_eq_mask(word: U64, splat: U64) -> U64 {
+    returns(r => r <= DE_SWAR_HIGHS)
+    let x = word ^ splat;
+    let t = (x & DE_SWAR_LO7) + DE_SWAR_LO7;
+    ((t | x) ^ DE_SWAR_ALL1) & DE_SWAR_HIGHS
+}
+
+// Carry/borrow-free AVX2 (U8x32) + 64-bit SWAR (U64) bounded NUL search (`strnlen`).
+// Guaranteed to terminate at `max_len` even on corrupted string tables missing NUL!
+pub fn de_strnlen_avx2(ptr: USize, max_len: USize) -> USize {
+    returns(r => r <= max_len)
+    if ptr == 0usize || max_len == 0usize { return 0usize; }
+    let vzero = simd_splat::<U8x32>(0u8);
+    var rem = max_len;
+
+    // Fast first-8B SWAR probe for typical short ELF symbol/section names (< 32B)
+    if rem >= 8usize {
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [ptr, ptr+8) is inside the bounded section.
+        // Alignment: Unaligned 8-byte U64 load.
+        // Aliasing: Read-only string table inspection.
+        // Context: Short-symbol fast path before AVX2 loop.
+        // Proof: rem >= 8 && ptr != 0usize proved above.
+        let sm0 = de_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(ptr) }, 0u64);
+        if sm0 != 0u64 {
+            let off = usize_from_u64(de_ctz64(sm0) >> 3u64);
+            if off < 8usize { return off; }
+        }
+        rem = rem - 8usize;
+    }
+
+    // 32-byte AVX2 loop
+    if rem <= max_len {
+        while rem >= 32usize {
+            invariant rem <= max_len && ptr != 0usize
+            decreases rem
+            let pos = max_len - rem;
+            prove rem >= 32usize && ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 32 guarantees [ptr+pos, ptr+pos+32) is in-bounds.
+            // Alignment: Unaligned AVX2 vmovdqu load.
+            // Aliasing: Read-only string table inspection.
+            // Context: 32-byte AVX2 NUL scan.
+            // Proof: rem >= 32 && ptr != 0usize proved above.
+            let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(ptr + pos) }, vzero));
+            if m != 0u32 {
+                let off = usize_from_u32(de_ctz32(m));
+                if off < 32usize {
+                    let hit = pos + off;
+                    if hit <= max_len { return hit; }
+                }
+            }
+            rem = rem - 32usize;
+        }
+
+        // 8-byte SWAR tail
+        if rem <= max_len {
+            while rem >= 8usize {
+                invariant rem <= max_len && ptr != 0usize
+                decreases rem
+                let pos = max_len - rem;
+                prove rem >= 8usize && ptr != 0usize;
+                // SAFETY:
+                // Validity/Bounds: rem >= 8 guarantees [ptr+pos, ptr+pos+8) is in-bounds.
+                // Alignment: Unaligned 8-byte U64 load.
+                // Aliasing: Read-only string table inspection.
+                // Context: 8-byte SWAR NUL scan tail.
+                // Proof: rem >= 8 && ptr != 0usize proved above.
+                let sm = de_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(ptr + pos) }, 0u64);
+                if sm != 0u64 {
+                    let off = usize_from_u64(de_ctz64(sm) >> 3u64);
+                    if off < 8usize {
+                        let hit = pos + off;
+                        if hit <= max_len { return hit; }
+                    }
+                }
+                rem = rem - 8usize;
+            }
+        }
+
+        // Scalar tail (< 8 bytes)
+        if rem <= max_len {
+            while rem > 0usize {
+                invariant rem <= max_len && ptr != 0usize
+                decreases rem
+                let pos = max_len - rem;
+                prove pos < max_len && ptr != 0usize;
+                // SAFETY:
+                // Validity/Bounds: pos < max_len inside caller-bounded buffer.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only string table inspection.
+                // Context: Scalar NUL scan tail.
+                // Proof: pos < max_len && ptr != 0usize proved above.
+                if unsafe { raw_read::<U8>(ptr + pos) } == 0u8 { return pos; }
+                rem = rem - 1usize;
+            }
+        }
+    }
+    max_len
+}
+
+// Fast 8-byte SWAR + scalar byte equality
+#inline
+pub fn de_memeq_fast(a: USize, b: USize, len: USize) -> Bool {
+    returns(ok => len != 0usize || ok)
+    if len == 0usize { return true; }
+    if a == 0usize || b == 0usize { return false; }
+    if len >= 8usize {
+        var i = 0usize;
+        while len - i >= 8usize {
+            invariant i <= len && a != 0usize && b != 0usize
+            decreases len - i
+            prove len - i >= 8usize && a != 0usize && b != 0usize;
+            // SAFETY:
+            // Validity/Bounds: i + 8 <= len inside live caller buffers a and b.
+            // Alignment: Unaligned 8-byte U64 load.
+            // Aliasing: Read-only equality check.
+            // Context: Fast 8-byte SWAR memory comparison.
+            // Proof: len - i >= 8 proved above.
+            if unsafe { raw_read_unaligned::<U64>(a + i) != raw_read_unaligned::<U64>(b + i) } { return false; }
+            i = i + 8usize;
+        }
+        let tail = len - 8usize;
+        prove len >= 8usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: tail = len - 8 >= 0, tail + 8 == len inside buffers a and b.
+        // Alignment: Unaligned 8-byte U64 load.
+        // Aliasing: Read-only equality check.
+        // Context: Overlapping 8-byte tail comparison.
+        // Proof: len >= 8 proved above.
+        return unsafe { raw_read_unaligned::<U64>(a + tail) == raw_read_unaligned::<U64>(b + tail) };
+    }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && a != 0usize && b != 0usize
+        decreases len - i
+        prove i < len && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside live buffers a and b.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only comparison.
+        // Context: Short (< 8B) byte equality comparison.
+        // Proof: i < len proved above.
+        if unsafe { raw_read::<U8>(a + i) != raw_read::<U8>(b + i) } { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+// Fast 8-byte SWAR lexicographical unsigned byte comparison (LC_ALL=C)
+// Returns -1 if a < b, 0 if a == b, +1 if a > b.
+pub fn de_memcmp_fast(a: USize, alen: USize, b: USize, blen: USize) -> I32 {
+    returns(r => r >= -1i32 && r <= 1i32)
+    let min_len = if alen < blen { alen } else { blen };
+    if min_len > 0usize && a != 0usize && b != 0usize {
+        var i = 0usize;
+        while min_len - i >= 8usize {
+            invariant i <= min_len && a != 0usize && b != 0usize
+            decreases min_len - i
+            prove min_len - i >= 8usize && a != 0usize && b != 0usize;
+            var wa = 0u64;
+            var wb = 0u64;
+            // SAFETY:
+            // Validity/Bounds: i + 8 <= min_len <= alen, blen inside live buffers a and b.
+            // Alignment: Unaligned 8-byte U64 loads.
+            // Aliasing: Read-only lexicographical compare.
+            // Context: SWAR accelerated symbol-name comparison for O(N log N) sort.
+            // Proof: min_len - i >= 8 && a != 0usize && b != 0usize proved above.
+            unsafe {
+                wa = raw_read_unaligned::<U64>(a + i);
+                wb = raw_read_unaligned::<U64>(b + i);
+            }
+            if wa != wb {
+                let diff = wa ^ wb;
+                let byte_idx = usize_from_u64(de_ctz64(diff) >> 3u64);
+                if byte_idx < 8usize {
+                    let sh = u64_from_usize(byte_idx) << 3u64;
+                    let ba = (wa >> sh) & 255u64;
+                    let bb = (wb >> sh) & 255u64;
+                    if ba < bb { return -1i32; }
+                    return 1i32;
+                }
+            }
+            i = i + 8usize;
+        }
+        if i <= min_len {
+            while i < min_len {
+                invariant i <= min_len && a != 0usize && b != 0usize
+                decreases min_len - i
+                prove i < min_len && a != 0usize && b != 0usize;
+                var ba = 0u8;
+                var bb = 0u8;
+                // SAFETY:
+                // Validity/Bounds: i < min_len inside live buffers a and b.
+                // Alignment: 1-byte U8 loads.
+                // Aliasing: Read-only comparison.
+                // Context: Scalar tail of lexicographical byte comparison.
+                // Proof: i < min_len proved above.
+                unsafe {
+                    ba = raw_read::<U8>(a + i);
+                    bb = raw_read::<U8>(b + i);
+                }
+                if ba < bb { return -1i32; }
+                if ba > bb { return 1i32; }
+                i = i + 1usize;
+            }
+        }
+    }
+    if alen < blen { return -1i32; }
+    if alen > blen { return 1i32; }
+    0i32
+}
+
+// Fast AVX2 (32B) + SWAR (8B) memcpy for short-to-medium output chunks
+#inline
+pub fn de_memcpy_fast(dst: USize, src: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if dst == 0usize || src == 0usize || len == 0usize { return; }
+    if len >= 512usize {
+        prove dst != 0usize && src != 0usize && len >= 512usize;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees [dst, dst+len) and [src, src+len) are live and disjoint.
+        // Alignment: Byte copy via raw_mem_copy.
+        // Aliasing: Disjoint buffers.
+        // Context: Large chunk copy (>= 512B).
+        // Proof: Non-null proved above.
+        unsafe { raw_mem_copy(dst, src, len); }
+        return;
+    }
+    var d = dst;
+    var s = src;
+    var rem = len;
+    while rem >= 32usize {
+        invariant rem <= len && dst != 0usize && src != 0usize
+        decreases rem
+        prove rem >= 32usize && dst != 0usize && src != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [s, s+32) and [d, d+32) are in-bounds.
+        // Alignment: Unaligned AVX2 loads/stores.
+        // Aliasing: Disjoint buffers.
+        // Context: 32-byte AVX2 copy.
+        // Proof: rem >= 32 proved above.
+        unsafe {
+            let v = raw_read_unaligned::<U8x32>(s);
+            raw_write_unaligned::<U8x32>(d, v);
+        }
+        d = d + 32usize;
+        s = s + 32usize;
+        rem = rem - 32usize;
+    }
+    while rem >= 8usize {
+        invariant rem < 32usize && dst != 0usize && src != 0usize
+        decreases rem
+        prove rem >= 8usize && dst != 0usize && src != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [s, s+8) and [d, d+8) are in-bounds.
+        // Alignment: Unaligned U64 loads/stores.
+        // Aliasing: Disjoint buffers.
+        // Context: 8-byte SWAR copy tail.
+        // Proof: rem >= 8 proved above.
+        unsafe {
+            let w = raw_read_unaligned::<U64>(s);
+            raw_write_unaligned::<U64>(d, w);
+        }
+        d = d + 8usize;
+        s = s + 8usize;
+        rem = rem - 8usize;
+    }
+    while rem > 0usize {
+        invariant rem < 8usize && dst != 0usize && src != 0usize
+        decreases rem
+        prove rem > 0usize && dst != 0usize && src != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees s and d are in-bounds.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: Scalar copy tail.
+        // Proof: rem > 0 proved above.
+        unsafe { raw_write::<U8>(d, raw_read::<U8>(s)); }
+        d = d + 1usize;
+        s = s + 1usize;
+        rem = rem - 1usize;
+    }
+}
+
+// ============================================================================
+// Raw Linux Syscall Wrappers
+// ============================================================================
+
+pub fn de_openat(path_cstr: USize, flags: U64) -> I64 {
+    returns(_ => true)
+    if path_cstr == 0usize { return -14i64; }
+    de_sys5(DE_NR_OPENAT, DE_AT_FDCWD, u64_from_usize(path_cstr), flags, 0u64, 0u64)
+}
+
+pub fn de_close(fd: I64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 { return -9i64; }
+    de_sys5(DE_NR_CLOSE, u64_from_i64_bits(fd), 0u64, 0u64, 0u64, 0u64)
+}
+
+pub fn de_read(fd: I64, buf: USize, len: U64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 || buf == 0usize { return -9i64; }
+    de_sys5(DE_NR_READ, u64_from_i64_bits(fd), u64_from_usize(buf), len, 0u64, 0u64)
+}
+
+pub fn de_write(fd: I64, buf: USize, len: U64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 || buf == 0usize { return -9i64; }
+    de_sys5(DE_NR_WRITE, u64_from_i64_bits(fd), u64_from_usize(buf), len, 0u64, 0u64)
+}
+
+pub fn de_fstat_info(fd: I64, out_mode: USize, out_size: USize) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 || out_mode == 0usize || out_size == 0usize { return -9i64; }
+    let sbuf = addr_of_mut(DE_STAT_BUF);
+    let rc = de_sys5(DE_NR_FSTAT, u64_from_i64_bits(fd), u64_from_usize(sbuf), 0u64, 0u64, 0u64);
+    if rc < 0i64 { return rc; }
+    prove out_mode != 0usize && out_size != 0usize;
+    // SAFETY:
+    // Validity/Bounds: DE_STAT_BUF is 144 bytes (Linux x86_64 struct stat: st_mode @24, st_size @48).
+    // Alignment: #align(16) static buffer; offsets 24 and 48 are naturally aligned.
+    // Aliasing: Single-threaded CLI stat buffer.
+    // Context: Reading file type and size before mmap/stream load.
+    // Proof: Non-null pointers proved above; constant offsets 24+4<=144 and 48+8<=144.
+    unsafe {
+        let mode = raw_read::<U32>(sbuf + 24usize);
+        let sz = raw_read::<I64>(sbuf + 48usize);
+        raw_write::<U32>(out_mode, mode);
+        raw_write::<U64>(out_size, if sz > 0i64 { u64_from_i64_bits(sz) } else { 0u64 });
+    }
+    0i64
+}
+
+pub fn de_mmap_ro(fd: I64, len: U64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 || len == 0u64 { return -22i64; }
+    let base = addr_of_mut(DE_ARGS6);
+    prove fd >= 0i64 && len > 0u64;
+    // SAFETY:
+    // Validity/Bounds: DE_ARGS6 is [U64; 6] (48 bytes); offsets 0..40 are within bounds.
+    // Alignment: #align(16) static array guarantees 8-byte U64 alignment.
+    // Aliasing: Single-threaded mmap argument pack.
+    // Context: Zero-copy read-only private file mapping.
+    // Proof: fd >= 0 && len > 0 proved above; constant offsets 0..40 < 48.
+    unsafe {
+        raw_write::<U64>(base + 0usize, 0u64);
+        raw_write::<U64>(base + 8usize, len);
+        raw_write::<U64>(base + 16usize, DE_PROT_READ);
+        raw_write::<U64>(base + 24usize, DE_MAP_PRIVATE);
+        raw_write::<U64>(base + 32usize, u64_from_i64_bits(fd));
+        raw_write::<U64>(base + 40usize, 0u64);
+    }
+    de_sys6(DE_NR_MMAP, base)
+}
+
+pub fn de_mmap_anon(len: U64) -> I64 {
+    returns(_ => true)
+    if len == 0u64 { return -22i64; }
+    let base = addr_of_mut(DE_ARGS6);
+    prove len > 0u64;
+    // SAFETY:
+    // Validity/Bounds: DE_ARGS6 is [U64; 6] (48 bytes); offsets 0..40 are within bounds.
+    // Alignment: #align(16) static array satisfies 8-byte U64 alignment.
+    // Aliasing: Single-threaded mmap argument pack.
+    // Context: Anonymous private RW mapping for growable symbol/stream buffers.
+    // Proof: len > 0 proved above; constant offsets 0..40 < 48.
+    unsafe {
+        raw_write::<U64>(base + 0usize, 0u64);
+        raw_write::<U64>(base + 8usize, len);
+        raw_write::<U64>(base + 16usize, DE_PROT_READ | DE_PROT_WRITE);
+        raw_write::<U64>(base + 24usize, DE_MAP_PRIVATE | DE_MAP_ANONYMOUS);
+        raw_write::<U64>(base + 32usize, 0xFFFF_FFFF_FFFF_FFFFu64);
+        raw_write::<U64>(base + 40usize, 0u64);
+    }
+    de_sys6(DE_NR_MMAP, base)
+}
+
+pub fn de_munmap(addr: USize, len: U64) -> I64 {
+    returns(_ => true)
+    if addr == 0usize || len == 0u64 { return 0i64; }
+    de_sys5(DE_NR_MUNMAP, u64_from_usize(addr), len, 0u64, 0u64, 0u64)
+}
+
+pub fn de_write_all_fd(fd: I64, ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || len == 0usize { return true; }
+    var off = 0usize;
+    var guard_n = 0u32;
+    while off < len && guard_n < 1048576u32 {
+        invariant off <= len && guard_n <= 1048576u32
+        decreases 1048576u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let rem = len - off;
+        let rc = de_write(fd, ptr + off, u64_from_usize(rem));
+        if rc > 0i64 {
+            let n = usize_from_u64(u64_from_i64_bits(rc));
+            if n == 0usize || n > rem { return false; }
+            off = off + n;
+        } else if rc == -4i64 {
+            // EINTR: retry
+        } else {
+            return false;
+        }
+    }
+    off == len
+}
+
+// ============================================================================
+// Zero-Copy mmap + Streaming File Loader (handles regular files, /proc/*, pipes)
+// ============================================================================
+
+local fn de_load_fd_stream(fd: I64, out_fb: USize) -> Bool {
+    returns(_ => true)
+    if out_fb == 0usize { return false; }
+    var cap = 262144u64;
+    let mp0 = de_mmap_anon(cap);
+    if mp0 <= 0i64 {
+        prove out_fb != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides live DeFileBuf output slot.
+        // Alignment: #repr(C) 8-byte aligned struct.
+        // Aliasing: Exclusive output slot.
+        // Context: Recording mmap OOM error.
+        // Proof: out_fb != 0usize proved above.
+        unsafe { raw_write::<DeFileBuf>(out_fb, DeFileBuf::{ base: 0usize; len: 0u64; map_cap: 0u64; map_kind: DE_MAP_NONE; err_code: -12i32 }); }
+        return false;
+    }
+    var buf = usize_from_u64(u64_from_i64_bits(mp0));
+    var used = 0u64;
+    var saw_eof = false;
+    let max_rounds = 0xFFFF_FFFF_FFFF_FFFEu64;
+    var rounds = 0u64;
+    while rounds < max_rounds {
+        invariant rounds <= max_rounds
+        decreases max_rounds - rounds
+        rounds = rounds + 1u64;
+        if used > cap { break; }
+        if used == cap {
+            if cap >= 1073741824u64 {
+                let _ = de_munmap(buf, cap);
+                prove out_fb != 0usize;
+                // SAFETY:
+                // Validity/Bounds: Caller provides live DeFileBuf output slot.
+                // Alignment: #repr(C) 8-byte aligned struct.
+                // Aliasing: Exclusive output slot.
+                // Context: Recording stream size limit error.
+                // Proof: out_fb != 0usize proved above.
+                unsafe { raw_write::<DeFileBuf>(out_fb, DeFileBuf::{ base: 0usize; len: 0u64; map_cap: 0u64; map_kind: DE_MAP_NONE; err_code: -12i32 }); }
+                return false;
+            }
+            let new_cap = cap + cap;
+            let mp1 = de_mmap_anon(new_cap);
+            if mp1 <= 0i64 {
+                let _ = de_munmap(buf, cap);
+                prove out_fb != 0usize;
+                // SAFETY:
+                // Validity/Bounds: Caller provides live DeFileBuf output slot.
+                // Alignment: #repr(C) 8-byte aligned struct.
+                // Aliasing: Exclusive output slot.
+                // Context: Recording stream grow OOM error.
+                // Proof: out_fb != 0usize proved above.
+                unsafe { raw_write::<DeFileBuf>(out_fb, DeFileBuf::{ base: 0usize; len: 0u64; map_cap: 0u64; map_kind: DE_MAP_NONE; err_code: -12i32 }); }
+                return false;
+            }
+            let new_buf = usize_from_u64(u64_from_i64_bits(mp1));
+            if used > 0u64 {
+                let used_sz = usize_from_u64(used);
+                prove used <= cap && new_cap > cap;
+                // SAFETY:
+                // Validity/Bounds: new_buf has new_cap == 2*cap bytes; used <= cap.
+                // Alignment: Byte copy.
+                // Aliasing: Newly mmapped buffer is disjoint from old buffer.
+                // Context: Growing streaming ELF input buffer.
+                // Proof: used <= cap < new_cap proved above.
+                unsafe { raw_mem_copy(new_buf, buf, used_sz); }
+            }
+            let _ = de_munmap(buf, cap);
+            buf = new_buf;
+            cap = new_cap;
+        }
+        let avail = cap - used;
+        let rc = de_read(fd, buf + usize_from_u64(used), avail);
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            let _ = de_munmap(buf, cap);
+            prove out_fb != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller provides live DeFileBuf output slot.
+            // Alignment: #repr(C) 8-byte aligned struct.
+            // Aliasing: Exclusive output slot.
+            // Context: Recording stream read I/O error.
+            // Proof: out_fb != 0usize proved above.
+            unsafe { raw_write::<DeFileBuf>(out_fb, DeFileBuf::{ base: 0usize; len: 0u64; map_cap: 0u64; map_kind: DE_MAP_NONE; err_code: -5i32 }); }
+            return false;
+        }
+        if rc == 0i64 {
+            saw_eof = true;
+            break;
+        }
+        let got = u64_from_i64_bits(rc);
+        if got > avail { break; }
+        used = used + got;
+    }
+    if !saw_eof {
+        let _ = de_munmap(buf, cap);
+        prove out_fb != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides live DeFileBuf output slot.
+        // Alignment: #repr(C) 8-byte aligned struct.
+        // Aliasing: Exclusive output slot.
+        // Context: Recording premature stream termination error without EOF.
+        // Proof: out_fb != 0usize proved above.
+        unsafe { raw_write::<DeFileBuf>(out_fb, DeFileBuf::{ base: 0usize; len: 0u64; map_cap: 0u64; map_kind: DE_MAP_NONE; err_code: -5i32 }); }
+        return false;
+    }
+    prove out_fb != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides live DeFileBuf output slot.
+    // Alignment: #repr(C) 8-byte aligned struct.
+    // Aliasing: Exclusive output slot.
+    // Context: Writing loaded streaming file metadata.
+    // Proof: out_fb != 0usize proved above.
+    unsafe { raw_write::<DeFileBuf>(out_fb, DeFileBuf::{ base: buf; len: used; map_cap: cap; map_kind: DE_MAP_MMAP; err_code: 0i32 }); }
+    true
+}
+
+pub fn de_load_file(path_cstr: USize, out_fb: USize) -> Bool {
+    returns(_ => true)
+    if out_fb == 0usize { return false; }
+    let fd = de_openat(path_cstr, DE_O_RDONLY | DE_O_CLOEXEC);
+    if fd < 0i64 {
+        prove out_fb != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides live DeFileBuf output slot.
+        // Alignment: #repr(C) 8-byte aligned struct.
+        // Aliasing: Exclusive output slot.
+        // Context: Recording openat error.
+        // Proof: out_fb != 0usize proved above.
+        unsafe { raw_write::<DeFileBuf>(out_fb, DeFileBuf::{ base: 0usize; len: 0u64; map_cap: 0u64; map_kind: DE_MAP_NONE; err_code: i32_from_i64_trunc(fd) }); }
+        return false;
+    }
+    var mode = 0u32;
+    var fsize = 0u64;
+    let st_rc = de_fstat_info(fd, addr_of_mut(mode), addr_of_mut(fsize));
+    if st_rc < 0i64 {
+        let ok = de_load_fd_stream(fd, out_fb);
+        let _ = de_close(fd);
+        return ok;
+    }
+    let ftype = mode & DE_S_IFMT;
+    if ftype == DE_S_IFDIR {
+        let _ = de_close(fd);
+        prove out_fb != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides live DeFileBuf output slot.
+        // Alignment: #repr(C) 8-byte aligned struct.
+        // Aliasing: Exclusive output slot.
+        // Context: Recording EISDIR error.
+        // Proof: out_fb != 0usize proved above.
+        unsafe { raw_write::<DeFileBuf>(out_fb, DeFileBuf::{ base: 0usize; len: 0u64; map_cap: 0u64; map_kind: DE_MAP_NONE; err_code: -21i32 }); }
+        return false;
+    }
+    if ftype == DE_S_IFREG {
+        if fsize == 0u64 {
+            let ok = de_load_fd_stream(fd, out_fb);
+            let _ = de_close(fd);
+            return ok;
+        }
+        if fsize <= u64_from_usize(DE_SMALL_FILE_CAP) {
+            let fsz = usize_from_u64(fsize);
+            if fsz <= DE_SMALL_FILE_CAP {
+                let sbuf = addr_of_mut(DE_SMALL_FILE_BUF);
+                var off = 0usize;
+                var rd_err = false;
+                let max_rd = 0xFFFF_FFFF_FFFF_FFFEu64;
+                var rd_g = 0u64;
+                while off < fsz && rd_g < max_rd {
+                    invariant off <= fsz && fsz <= DE_SMALL_FILE_CAP && rd_g <= max_rd
+                    decreases max_rd - rd_g
+                    rd_g = rd_g + 1u64;
+                    let rc = de_read(fd, sbuf + off, u64_from_usize(fsz - off));
+                    if rc == -4i64 { continue; }
+                    if rc < 0i64 { rd_err = true; break; }
+                    if rc == 0i64 { break; }
+                    let n = usize_from_u64(u64_from_i64_bits(rc));
+                    if n > fsz - off { break; }
+                    off = off + n;
+                }
+                let _ = de_close(fd);
+                if rd_err {
+                    prove out_fb != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: Caller provides live DeFileBuf output slot.
+                    // Alignment: #repr(C) 8-byte aligned struct.
+                    // Aliasing: Exclusive output slot.
+                    // Context: Recording small-file read error.
+                    // Proof: out_fb != 0usize proved above.
+                    unsafe { raw_write::<DeFileBuf>(out_fb, DeFileBuf::{ base: 0usize; len: 0u64; map_cap: 0u64; map_kind: DE_MAP_NONE; err_code: -5i32 }); }
+                    return false;
+                }
+                prove out_fb != 0usize;
+                // SAFETY:
+                // Validity/Bounds: Caller provides live DeFileBuf output slot.
+                // Alignment: #repr(C) 8-byte aligned struct.
+                // Aliasing: Exclusive output slot.
+                // Context: Writing small-file buffer descriptor.
+                // Proof: out_fb != 0usize proved above.
+                unsafe { raw_write::<DeFileBuf>(out_fb, DeFileBuf::{ base: sbuf; len: u64_from_usize(off); map_cap: 0u64; map_kind: DE_MAP_STATIC; err_code: 0i32 }); }
+                return true;
+            }
+        }
+        let mptr = de_mmap_ro(fd, fsize);
+        if mptr > 0i64 {
+            let _ = de_close(fd);
+            prove out_fb != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller provides live DeFileBuf output slot.
+            // Alignment: #repr(C) 8-byte aligned struct.
+            // Aliasing: Exclusive output slot.
+            // Context: Writing mmap file buffer descriptor.
+            // Proof: out_fb != 0usize proved above.
+            unsafe {
+                raw_write::<DeFileBuf>(out_fb, DeFileBuf::{
+                    base: usize_from_u64(u64_from_i64_bits(mptr))
+                    len: fsize
+                    map_cap: fsize
+                    map_kind: DE_MAP_MMAP
+                    err_code: 0i32
+                });
+            }
+            return true;
+        }
+        let ok = de_load_fd_stream(fd, out_fb);
+        let _ = de_close(fd);
+        return ok;
+    }
+    let ok = de_load_fd_stream(fd, out_fb);
+    let _ = de_close(fd);
+    ok
+}
+
+pub fn de_unload_file(fb_ptr: USize) -> Unit {
+    returns(_ => true)
+    if fb_ptr == 0usize { return; }
+    prove fb_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes address of live DeFileBuf struct.
+    // Alignment: #repr(C) 8-byte aligned struct.
+    // Aliasing: Exclusive access during cleanup.
+    // Context: Reading mapping metadata to munmap.
+    // Proof: fb_ptr != 0usize proved above.
+    let fb = unsafe { raw_read::<DeFileBuf>(fb_ptr) };
+    if fb.map_kind == DE_MAP_MMAP && fb.base != 0usize && fb.map_cap > 0u64 {
+        let _ = de_munmap(fb.base, fb.map_cap);
+    }
+}
+
+// ============================================================================
+// Buffered Stdout & Fast Zero-Alloc Formatters
+// ============================================================================
+
+#inline
+local fn de_out_get_len() -> USize {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Offset 0 inside [U64; 2] DE_OUT_META (16 bytes).
+    // Alignment: #align(8) static array satisfies 8-byte U64 alignment.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Reading buffered stdout length.
+    // Proof: 0 + 8 <= 16.
+    usize_from_u64(unsafe { raw_read::<U64>(addr_of(DE_OUT_META)) })
+}
+
+#inline
+local fn de_out_set_len(n: USize) -> Unit {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Offset 0 inside [U64; 2] DE_OUT_META (16 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Updating buffered stdout length.
+    // Proof: 0 + 8 <= 16.
+    unsafe { raw_write::<U64>(addr_of_mut(DE_OUT_META), u64_from_usize(n)); }
+}
+
+pub fn de_out_get_err() -> U32 {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Offset 8 < 16 inside [U64; 2] DE_OUT_META.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Checking sticky write error flag.
+    // Proof: 8 + 8 <= 16.
+    u32_from_u64_trunc(unsafe { raw_read::<U64>(addr_of(DE_OUT_META) + 8usize) })
+}
+
+local fn de_out_set_err() -> Unit {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Offset 8 < 16 inside [U64; 2] DE_OUT_META.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Recording sticky write error flag.
+    // Proof: 8 + 8 <= 16.
+    unsafe { raw_write::<U64>(addr_of_mut(DE_OUT_META) + 8usize, 1u64); }
+}
+
+pub fn de_out_flush() -> Unit {
+    returns(_ => true)
+    let len = de_out_get_len();
+    if len == 0usize { return; }
+    let eff = if len <= DE_OUT_CAP { len } else { DE_OUT_CAP };
+    let ok = de_write_all_fd(1i64, addr_of(DE_OUT_BUF), eff);
+    de_out_set_len(0usize);
+    if !ok { de_out_set_err(); }
+}
+
+pub fn de_out_bytes(src: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if src == 0usize || len == 0usize { return; }
+    let cur = de_out_get_len();
+    if cur <= DE_OUT_CAP {
+        let avail = DE_OUT_CAP - cur;
+        if len <= avail {
+            de_memcpy_fast(addr_of_mut(DE_OUT_BUF) + cur, src, len);
+            de_out_set_len(cur + len);
+            return;
+        }
+    }
+    de_out_flush();
+    if len >= DE_OUT_CAP {
+        let ok = de_write_all_fd(1i64, src, len);
+        if !ok { de_out_set_err(); }
+        return;
+    }
+    prove len < DE_OUT_CAP;
+    // SAFETY:
+    // Validity/Bounds: Buffer just flushed (cur=0) and len < DE_OUT_CAP.
+    // Alignment: Byte copy.
+    // Aliasing: Disjoint input and static stdout buffer.
+    // Context: Appending chunk after flush.
+    // Proof: len < DE_OUT_CAP proved above.
+    unsafe { raw_mem_copy(addr_of_mut(DE_OUT_BUF), src, len); }
+    de_out_set_len(len);
+}
+
+#inline
+pub fn de_out_byte(ch: U8) -> Unit {
+    returns(_ => true)
+    let cur = de_out_get_len();
+    if cur < DE_OUT_CAP {
+        prove cur < DE_OUT_CAP;
+        // SAFETY:
+        // Validity/Bounds: cur < DE_OUT_CAP == DE_OUT_BUF.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded stdout buffer.
+        // Context: Writing single byte to buffered stdout.
+        // Proof: cur < DE_OUT_CAP proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(DE_OUT_BUF) + cur, ch); }
+        de_out_set_len(cur + 1usize);
+        return;
+    }
+    de_out_flush();
+    prove 0usize < DE_OUT_CAP;
+    // SAFETY:
+    // Validity/Bounds: Buffer flushed, index 0 < DE_OUT_CAP.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded stdout buffer.
+    // Context: Writing byte after flush.
+    // Proof: 0 < DE_OUT_CAP proved above.
+    unsafe { raw_write::<U8>(addr_of_mut(DE_OUT_BUF), ch); }
+    de_out_set_len(1usize);
+}
+
+#inline
+pub fn de_out_str(s: StrView) -> Unit {
+    returns(_ => true)
+    let n = usize_from_u32(s.len);
+    if n == 0usize { return; }
+    let cur = de_out_get_len();
+    if cur <= DE_OUT_CAP && n <= DE_OUT_CAP - cur {
+        let avail = DE_OUT_CAP - cur;
+        let dst = addr_of_mut(DE_OUT_BUF) + cur;
+        var i = 0u32;
+        while i < s.len {
+            invariant i <= s.len
+            decreases s.len - i
+            let off = usize_from_u32(i);
+            if off < n && off < avail {
+                prove off < avail && cur <= DE_OUT_CAP;
+                // SAFETY:
+                // Validity/Bounds: cur + off < cur + avail == DE_OUT_CAP == DE_OUT_BUF.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Single-threaded stdout buffer.
+                // Context: Writing static string view to buffered stdout.
+                // Proof: off < avail && cur <= DE_OUT_CAP proved above.
+                unsafe { raw_write::<U8>(dst + off, s[i]); }
+            }
+            i = i + 1u32;
+        }
+        de_out_set_len(cur + n);
+        return;
+    }
+    var i = 0u32;
+    while i < s.len {
+        invariant i <= s.len
+        decreases s.len - i
+        de_out_byte(s[i]);
+        i = i + 1u32;
+    }
+}
+
+pub fn de_out_repeat(ch: U8, count: USize) -> Unit {
+    returns(_ => true)
+    var rem = count;
+    while rem > 0usize {
+        invariant rem <= count
+        decreases rem
+        let cur_raw = de_out_get_len();
+        var cur = 0usize;
+        if cur_raw >= DE_OUT_CAP {
+            de_out_flush();
+        } else {
+            cur = cur_raw;
+        }
+        if cur >= DE_OUT_CAP { break; }
+        let avail = DE_OUT_CAP - cur;
+        let chunk = if rem < avail { rem } else { avail };
+        if chunk == 0usize || chunk > rem { break; }
+        prove chunk <= avail && cur < DE_OUT_CAP && chunk > 0usize;
+        // SAFETY:
+        // Validity/Bounds: cur + chunk <= DE_OUT_CAP == DE_OUT_BUF.len.
+        // Alignment: Byte memset.
+        // Aliasing: Single-threaded stdout buffer.
+        // Context: Padding spaces/zeros in formatted tables.
+        // Proof: cur + chunk <= DE_OUT_CAP proved above.
+        unsafe { raw_mem_set(addr_of_mut(DE_OUT_BUF) + cur, ch, chunk); }
+        de_out_set_len(cur + chunk);
+        rem = rem - chunk;
+    }
+}
+
+pub fn de_out_spaces(n: USize) -> Unit {
+    returns(_ => true)
+    de_out_repeat(b' ', n);
+}
+
+pub fn de_out_bytes_pad_right(ptr: USize, len: USize, width: USize) -> Unit {
+    returns(_ => true)
+    de_out_bytes(ptr, len);
+    if len < width {
+        de_out_spaces(width - len);
+    }
+}
+
+pub fn de_out_str_pad_right(s: StrView, width: USize) -> Unit {
+    returns(_ => true)
+    let n = usize_from_u32(s.len);
+    de_out_str(s);
+    if n < width {
+        de_out_spaces(width - n);
+    }
+}
+
+pub fn de_out_str_pad_left(s: StrView, width: USize) -> Unit {
+    returns(_ => true)
+    let n = usize_from_u32(s.len);
+    if n < width {
+        de_out_spaces(width - n);
+    }
+    de_out_str(s);
+}
+
+pub fn de_out_str_trunc_pad_right(s: StrView, width: USize) -> Unit {
+    returns(_ => true)
+    let n = usize_from_u32(s.len);
+    if n <= width {
+        de_out_str(s);
+        if n < width {
+            de_out_spaces(width - n);
+        }
+        return;
+    }
+    let lim = u32_from_u64_trunc(u64_from_usize(width));
+    var i = 0u32;
+    while i < lim && i < s.len {
+        invariant i <= lim && i <= s.len
+        decreases lim - i
+        de_out_byte(s[i]);
+        i = i + 1u32;
+    }
+}
+
+pub fn de_out_u64_dec_pad(val_in: U64, width: USize, pad: U8) -> Unit {
+    returns(_ => true)
+    var tmp: [U8; 24] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var v = val_in;
+    var pos = 24usize;
+    if v == 0u64 {
+        pos = 23usize;
+        prove pos < 24usize;
+        // SAFETY:
+        // Validity/Bounds: pos == 23 < 24 == tmp.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Formatting zero decimal digit.
+        // Proof: pos < 24 proved above.
+        unsafe { raw_write::<U8>(tp + pos, b'0'); }
+    } else {
+        while v > 0u64 && pos > 0usize {
+            invariant pos <= 24usize
+            decreases pos
+            let q = v / 10u64;
+            let rem = v - q * 10u64;
+            pos = pos - 1usize;
+            prove pos < 24usize;
+            // SAFETY:
+            // Validity/Bounds: pos < 24 == tmp.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive local stack buffer.
+            // Context: Decimal digit formatting.
+            // Proof: pos < 24 proved above.
+            unsafe { raw_write::<U8>(tp + pos, 48u8 + u8_from_u32_trunc(u32_from_u64_trunc(rem))); }
+            v = q;
+        }
+    }
+    let digits = 24usize - pos;
+    if digits < width {
+        de_out_repeat(pad, width - digits);
+    }
+    de_out_bytes(tp + pos, digits);
+}
+
+pub fn de_out_u64_dec(val_in: U64) -> Unit {
+    returns(_ => true)
+    de_out_u64_dec_pad(val_in, 0usize, b' ');
+}
+
+pub fn de_out_u64_hex_pad(val_in: U64, width: USize, pad: U8) -> Unit {
+    returns(_ => true)
+    var tmp: [U8; 24] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var v = val_in;
+    var pos = 24usize;
+    if v == 0u64 {
+        pos = 23usize;
+        prove pos < 24usize;
+        // SAFETY:
+        // Validity/Bounds: pos == 23 < 24 == tmp.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Formatting zero hex digit.
+        // Proof: pos < 24 proved above.
+        unsafe { raw_write::<U8>(tp + pos, b'0'); }
+    } else {
+        while v > 0u64 && pos > 0usize {
+            invariant pos <= 24usize
+            decreases pos
+            let nib = u8_from_u32_trunc(u32_from_u64_trunc(v & 15u64));
+            let ch = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib };
+            pos = pos - 1usize;
+            prove pos < 24usize;
+            // SAFETY:
+            // Validity/Bounds: pos < 24 == tmp.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive local stack buffer.
+            // Context: Lowercase hex digit formatting.
+            // Proof: pos < 24 proved above.
+            unsafe { raw_write::<U8>(tp + pos, ch); }
+            v = v >> 4u64;
+        }
+    }
+    let digits = 24usize - pos;
+    if digits < width {
+        de_out_repeat(pad, width - digits);
+    }
+    de_out_bytes(tp + pos, digits);
+}
+
+pub fn de_out_u64_hex(val_in: U64) -> Unit {
+    returns(_ => true)
+    de_out_u64_hex_pad(val_in, 0usize, b'0');
+}
+
+pub fn de_out_hex0x(val_in: U64) -> Unit {
+    returns(_ => true)
+    de_out_byte(b'0');
+    de_out_byte(b'x');
+    de_out_u64_hex(val_in);
+}
+
+pub fn de_out_hex0x_pad(val_in: U64, width: USize) -> Unit {
+    returns(_ => true)
+    de_out_byte(b'0');
+    de_out_byte(b'x');
+    de_out_u64_hex_pad(val_in, width, b'0');
+}
+
+pub fn de_out_u64_oct_pad(val_in: U64, width: USize, pad: U8) -> Unit {
+    returns(_ => true)
+    var tmp: [U8; 24] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var v = val_in;
+    var pos = 24usize;
+    if v == 0u64 {
+        pos = 23usize;
+        prove pos < 24usize;
+        // SAFETY:
+        // Validity/Bounds: pos == 23 < 24 == tmp.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Formatting zero octal digit.
+        // Proof: pos < 24 proved above.
+        unsafe { raw_write::<U8>(tp + pos, b'0'); }
+    } else {
+        while v > 0u64 && pos > 0usize {
+            invariant pos <= 24usize
+            decreases pos
+            let dig = u8_from_u32_trunc(u32_from_u64_trunc(v & 7u64));
+            pos = pos - 1usize;
+            prove pos < 24usize;
+            // SAFETY:
+            // Validity/Bounds: pos < 24 == tmp.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive local stack buffer.
+            // Context: Octal digit formatting.
+            // Proof: pos < 24 proved above.
+            unsafe { raw_write::<U8>(tp + pos, 48u8 + dig); }
+            v = v >> 3u64;
+        }
+    }
+    let digits = 24usize - pos;
+    if digits < width {
+        de_out_repeat(pad, width - digits);
+    }
+    de_out_bytes(tp + pos, digits);
+}
+
+pub fn de_out_u64_radix(val_in: U64, radix: U32, width: USize, pad: U8) -> Unit {
+    returns(_ => true)
+    if radix == 10u32 {
+        de_out_u64_dec_pad(val_in, width, pad);
+    } else if radix == 8u32 {
+        de_out_u64_oct_pad(val_in, width, pad);
+    } else {
+        de_out_u64_hex_pad(val_in, width, pad);
+    }
+}
+
+pub fn de_out_hex_byte(b: U8) -> Unit {
+    returns(_ => true)
+    let hi = (b >> 4u8) & 15u8;
+    let lo = b & 15u8;
+    de_out_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi });
+    de_out_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo });
+}
+
+// Print `(double)num * 100.0 / (double)den` formatted in width-5 `%5.1f%%`
+// using exact IEEE-754 binary64 arithmetic + exact decimal round-half-to-even,
+// matching glibc printf("%5.1f%%") on every (num, den) pair (e.g. 1/2000->0.1%, 3/2000->0.1%, 315/1008->31.2%)!
+pub fn de_out_pct1(num: U64, den: U64) -> Unit {
+    returns(_ => true)
+    if den == 0u64 || num == 0u64 {
+        de_out_str("  0.0%");
+        return;
+    }
+    var v: F64 = (f64_from_u64(num) * 100.0) / f64_from_u64(den);
+    let vp = addr_of(v);
+    prove vp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: vp points to live 8-byte local F64 variable v.
+    // Alignment: 8-byte aligned F64 / U64 stack slot.
+    // Aliasing: Read-only bit-pattern inspection of local variable.
+    // Context: Exact IEEE-754 binary64 %.1f formatting matching glibc printf.
+    // Proof: vp != 0usize proved above; sizeof(F64) == sizeof(U64) == 8.
+    let bits = unsafe { raw_read::<U64>(vp) };
+    let exp_raw = (bits >> 52u64) & 0x7FFu64;
+    var tenths = 0u64;
+    if exp_raw == 0u64 || exp_raw == 0x7FFu64 {
+        tenths = 0u64;
+    } else {
+        let mant = (bits & 0x000F_FFFF_FFFF_FFFFu64) | 0x0010_0000_0000_0000u64;
+        if exp_raw >= 1075u64 {
+            tenths = 1000u64;
+        } else {
+            let s = 1075u64 - exp_raw;
+            if s < 64u64 && s > 0u64 {
+                let scaled = mant * 10u64;
+                tenths = scaled >> s;
+                let mask = (1u64 << s) - 1u64;
+                let rem = scaled & mask;
+                let half = 1u64 << (s - 1u64);
+                if rem > half || (rem == half && (tenths & 1u64) != 0u64) {
+                    tenths = tenths + 1u64;
+                }
+            }
+        }
+    }
+    let whole = tenths / 10u64;
+    let frac = tenths - whole * 10u64;
+    de_out_u64_dec_pad(whole, 3usize, b' ');
+    de_out_byte(b'.');
+    de_out_u64_dec(frac);
+    de_out_byte(b'%');
+}
+
+// ============================================================================
+// Stderr & CLI Argument Helpers
+// ============================================================================
+
+pub fn de_err_bytes(ptr: USize, len: USize) -> Unit {
+    returns(_ => true)
+    let _ = de_write_all_fd(2i64, ptr, len);
+}
+
+pub fn de_err_str(s: StrView) -> Unit {
+    returns(_ => true)
+    var buf: [U8; 256] = zeroed;
+    let bp = addr_of_mut(buf);
+    var pos = 0u32;
+    while pos < s.len {
+        invariant pos <= s.len
+        decreases s.len - pos
+        let rem = s.len - pos;
+        let chunk = if rem < 256u32 { rem } else { 256u32 };
+        var i = 0u32;
+        while i < chunk {
+            invariant i <= chunk
+            decreases chunk - i
+            let off = usize_from_u32(i);
+            let idx = pos + i;
+            if off < 256usize && idx < s.len {
+                prove off < 256usize && idx < s.len;
+                // SAFETY:
+                // Validity/Bounds: off < 256 == buf.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive local stack buffer.
+                // Context: Copying stderr diagnostic string chunk.
+                // Proof: off < 256 && idx < s.len proved above.
+                unsafe { raw_write::<U8>(bp + off, s[idx]); }
+            }
+            i = i + 1u32;
+        }
+        let _ = de_write_all_fd(2i64, bp, usize_from_u32(chunk));
+        pos = pos + chunk;
+    }
+}
+
+pub fn de_args_count() -> U32 {
+    returns(_ => true)
+    de_rt_args_count()
+}
+
+pub fn de_args_copy_to_buf(index: U32, dst: USize, cap: USize) -> USize {
+    returns(_ => true)
+    if dst == 0usize || cap == 0usize { return 0usize; }
+    let arr: Array<U8> = [];
+    if !de_rt_args_get(index, &arr) { return 0usize; }
+    let n32 = arr.len;
+    let n = usize_from_u32(n32);
+    let max_copy = cap - 1usize;
+    let copy_len = if n < max_copy { n } else { max_copy };
+    var i = 0u32;
+    let copy32 = u32_from_usize_trunc(copy_len);
+    while i < copy32 && i < n32 {
+        invariant i <= copy32 && i <= n32
+        decreases copy32 - i
+        let b = arr[i];
+        let off = usize_from_u32(i);
+        if off < max_copy {
+            prove off < cap;
+            // SAFETY:
+            // Validity/Bounds: off < max_copy < cap inside caller buffer dst.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Caller-owned scratch buffer.
+            // Context: Copying CLI argument into NUL-terminated buffer.
+            // Proof: off < cap proved above.
+            unsafe { raw_write::<U8>(dst + off, b); }
+        }
+        i = i + 1u32;
+    }
+    prove copy_len < cap;
+    // SAFETY:
+    // Validity/Bounds: copy_len <= cap - 1 < cap.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Caller-owned scratch buffer.
+    // Context: NUL-terminating CLI argument buffer.
+    // Proof: copy_len < cap proved above.
+    unsafe { raw_write::<U8>(dst + copy_len, 0u8); }
+    n
+}
