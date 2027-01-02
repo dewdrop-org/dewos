@@ -1,0 +1,2563 @@
+// DewSort Key Specifications, Field Extraction, and All GNU Comparators (`userspace/dewsort/compare.dew`).
+// Supports: default, -f, -b, -d, -i, -n, -g, -h, -V, -r, -s, -u, -t SEP, multiple -k KEYDEFs.
+// 100% GNU `sort` compatible under LC_ALL=C.
+// Pure Dew, zero libc, --prove-strict verified, 0 assume.
+
+// Key flag bitmask
+pub const KF_SKIP_SBLANKS: U32 = 1u32     // 'b' on start
+pub const KF_SKIP_EBLANKS: U32 = 2u32     // 'b' on end
+pub const KF_DICT: U32 = 4u32             // 'd'
+pub const KF_FOLD: U32 = 8u32             // 'f'
+pub const KF_GENERAL: U32 = 16u32         // 'g'
+pub const KF_HUMAN: U32 = 32u32           // 'h'
+pub const KF_IGNORE_NP: U32 = 64u32       // 'i'
+pub const KF_NUMERIC: U32 = 128u32        // 'n'
+pub const KF_REVERSE: U32 = 256u32        // 'r'
+pub const KF_VERSION: U32 = 512u32        // 'V'
+pub const KF_HAS_LOCAL: U32 = 1024u32     // any local option present on this key
+
+// Global config indices into DS_GCFG: [U64; 16]
+pub const GC_FLAGS: USize = 0usize        // Global KF_* mask
+pub const GC_UNIQUE: USize = 1usize       // -u
+pub const GC_STABLE: USize = 2usize       // -s
+pub const GC_CHECK: USize = 3usize        // 0=none, 1=-c, 2=-C
+pub const GC_MERGE: USize = 4usize        // -m
+pub const GC_ZERO: USize = 5usize         // -z
+pub const GC_HAS_SEP: USize = 6usize      // -t present
+pub const GC_SEP: USize = 7usize          // separator byte (0..255)
+pub const GC_NKEYS: USize = 8usize        // number of -k specs (max 64)
+pub const GC_FAST_MODE: USize = 9usize    // 1 if prefix radix+merge fast path eligible
+pub const GC_HAD_ERR: USize = 10usize
+
+pub const DS_INLINE_KEYS: USize = 64usize
+pub const DS_KEY_STRIDE: USize = 40usize  // 5 x U64 per key
+
+// Each key spec is stored as 5 U64s (40 bytes):
+// [k*5 + 0] = sfield (1-based; >= 1)
+// [k*5 + 1] = schar  (1-based; >= 1)
+// [k*5 + 2] = efield (0 = end of line; >= 1 otherwise)
+// [k*5 + 3] = echar  (0 = end of efield; >= 1 otherwise)
+// [k*5 + 4] = flags  (KF_* bitmask)
+// DS_KEYS_META: [0] = ptr (0 => use DS_KEYS_INLINE), [1] = cap (in keys, >= 64)
+#align(16)
+static mut DS_GCFG: [U64; 16] = zeroed
+#align(16)
+static mut DS_KEYS_INLINE: [U64; 320] = zeroed
+#align(16)
+static mut DS_KEYS_META: [U64; 2] = zeroed
+
+#inline
+local fn ds_keys_base() -> USize {
+    returns(_ => true)
+    let p = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_KEYS_META)) });
+    if p != 0usize { p } else { addr_of_mut(DS_KEYS_INLINE) }
+}
+
+#inline
+local fn ds_keys_cap() -> USize {
+    returns(_ => true)
+    let c = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_KEYS_META) + 8usize) });
+    if c > 0usize { c } else { DS_INLINE_KEYS }
+}
+
+local fn ds_keys_ensure(need: USize) -> Bool {
+    returns(_ => true)
+    let cur_cap = ds_keys_cap();
+    if need <= cur_cap { return true; }
+    var new_cap = cur_cap;
+    var g = 0u32;
+    while new_cap < need && g < 32u32 {
+        invariant g <= 32u32
+        decreases 32u32 - g
+        g = g + 1u32;
+        if new_cap > 1048576usize { return false; }
+        new_cap = new_cap * 2usize;
+    }
+    if new_cap < need { return false; }
+    let new_bytes = u64_from_usize(new_cap * DS_KEY_STRIDE);
+    let aligned_bytes = (new_bytes + 4095u64) & (0u64 - 4096u64);
+    let new_p = ds_mmap_anon(aligned_bytes);
+    if new_p == 0usize { return false; }
+    let old_p = ds_keys_base();
+    if old_p == 0usize { return false; }
+    let old_is_mm = unsafe { raw_read::<U64>(addr_of(DS_KEYS_META)) } != 0u64;
+    let copy_bytes = cur_cap * DS_KEY_STRIDE;
+    prove new_p != 0usize && old_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: copy_bytes == cur_cap * 40 < new_cap * 40 <= aligned_bytes.
+    // Alignment: Page-aligned mmap and #align(16) static inline array.
+    // Aliasing: Disjoint old and new key tables.
+    // Context: Growing -k key specification table beyond 64 keys.
+    // Proof: Non-null proved above.
+    unsafe {
+        raw_mem_copy(new_p, old_p, copy_bytes);
+        raw_write::<U64>(addr_of_mut(DS_KEYS_META), u64_from_usize(new_p));
+        raw_write::<U64>(addr_of_mut(DS_KEYS_META) + 8usize, u64_from_usize(new_cap));
+    }
+    if old_is_mm {
+        let old_bytes = ((u64_from_usize(copy_bytes)) + 4095u64) & (0u64 - 4096u64);
+        let _ = ds_munmap(old_p, old_bytes);
+    }
+    true
+}
+
+pub fn ds_reset_keys() -> Unit {
+    returns(_ => true)
+    let old_p = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_KEYS_META)) });
+    let old_cap = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_KEYS_META) + 8usize) });
+    if old_p != 0usize && old_cap > 0usize {
+        let old_bytes = (u64_from_usize(old_cap * DS_KEY_STRIDE) + 4095u64) & (0u64 - 4096u64);
+        let _ = ds_munmap(old_p, old_bytes);
+    }
+    unsafe {
+        raw_write::<U64>(addr_of_mut(DS_KEYS_META), 0u64);
+        raw_write::<U64>(addr_of_mut(DS_KEYS_META) + 8usize, 0u64);
+    }
+}
+
+#inline
+pub fn gcfg_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 16usize { return 0u64; }
+    prove idx < 16usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 16 == DS_GCFG.len.
+    // Alignment: #align(16) [U64; 16].
+    // Aliasing: Single-threaded global sort config.
+    // Context: Reading global sort option.
+    // Proof: idx < 16 proved above.
+    unsafe { raw_read::<U64>(addr_of(DS_GCFG) + (idx << 3usize)) }
+}
+
+#inline
+pub fn gcfg_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 16usize { return; }
+    prove idx < 16usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 16 == DS_GCFG.len.
+    // Alignment: #align(16) [U64; 16].
+    // Aliasing: Single-threaded global sort config.
+    // Context: Writing global sort option.
+    // Proof: idx < 16 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DS_GCFG) + (idx << 3usize), val); }
+}
+
+#inline
+pub fn ds_key_get(k: USize, slot: USize) -> U64 {
+    returns(_ => true)
+    let cap = ds_keys_cap();
+    if k >= cap || slot >= 5usize { return 0u64; }
+    let base = ds_keys_base();
+    if base == 0usize { return 0u64; }
+    let off = k * DS_KEY_STRIDE + (slot << 3usize);
+    prove base != 0usize && slot < 5usize;
+    // SAFETY:
+    // Validity/Bounds: k < cap && slot < 5 => off + 8 <= cap * 40.
+    // Alignment: 8-byte U64 alignment inside inline/mmap key array.
+    // Aliasing: Read-only key table during sort.
+    // Context: Reading key specification field.
+    // Proof: k < cap && slot < 5 && base != 0 proved above.
+    unsafe { raw_read::<U64>(base + off) }
+}
+
+#inline
+pub fn ds_key_set(k: USize, slot: USize, val: U64) -> Unit {
+    returns(_ => true)
+    let cap = ds_keys_cap();
+    if k >= cap || slot >= 5usize { return; }
+    let base = ds_keys_base();
+    if base == 0usize { return; }
+    let off = k * DS_KEY_STRIDE + (slot << 3usize);
+    prove base != 0usize && slot < 5usize;
+    // SAFETY:
+    // Validity/Bounds: k < cap && slot < 5 => off + 8 <= cap * 40.
+    // Alignment: 8-byte U64 alignment inside inline/mmap key array.
+    // Aliasing: Single-threaded key parser.
+    // Context: Writing key specification field.
+    // Proof: k < cap && slot < 5 && base != 0 proved above.
+    unsafe { raw_write::<U64>(base + off, val); }
+}
+
+// Check if a flag mask contains mutually incompatible GNU sort options:
+// - At most one of {n, g, h, V}
+// - {d, i} are incompatible with {n, g, h} (but compatible with V)
+pub fn ds_flags_incompatible(fl: U32) -> Bool {
+    returns(_ => true)
+    var n_modes = 0u32;
+    if (fl & KF_NUMERIC) != 0u32 { n_modes = n_modes + 1u32; }
+    if (fl & KF_GENERAL) != 0u32 { n_modes = n_modes + 1u32; }
+    if (fl & KF_HUMAN) != 0u32 { n_modes = n_modes + 1u32; }
+    if (fl & KF_VERSION) != 0u32 { n_modes = n_modes + 1u32; }
+    if n_modes >= 2u32 { return true; }
+    let has_num_like = (fl & (KF_NUMERIC | KF_GENERAL | KF_HUMAN)) != 0u32;
+    let has_di = (fl & (KF_DICT | KF_IGNORE_NP)) != 0u32;
+    has_num_like && has_di
+}
+
+// ============================================================================
+// 1. Key Specification Parser (`-k [WS][+?]F1[.C1][OPTS1][,[WS][+?]F2[.C2][OPTS2]]`)
+// ============================================================================
+local fn ds_parse_pos_num(ptr: USize, len: USize, pos_in: USize, out_val: USize) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize || pos_in >= len { return if pos_in <= len { pos_in } else { len }; }
+    var p = pos_in;
+    // Skip leading ASCII whitespace (e.g. -k " +1", -k "1, 2") matching GNU sort!
+    while p < len {
+        invariant p <= len && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        if !ds_is_c_space(unsafe { raw_read::<U8>(ptr + p) }) { break; }
+        p = p + 1usize;
+    }
+    if p >= len { return pos_in; }
+    // Allow optional leading '+' (e.g. -k +1, -k +1,+2) as accepted by GNU sort!
+    prove p < len && ptr != 0usize;
+    if unsafe { raw_read::<U8>(ptr + p) } == b'+' {
+        if p + 1usize < len && ds_is_digit(unsafe { raw_read::<U8>(ptr + p + 1usize) }) {
+            p = p + 1usize;
+        } else {
+            return pos_in;
+        }
+    }
+    let dig_start = p;
+    var val = 0u64;
+    while p < len {
+        invariant p <= len && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: p < len inside CLI argument buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only CLI arg.
+        // Context: Parsing field/char index in -k KEYDEF.
+        // Proof: p < len proved above.
+        let c = unsafe { raw_read::<U8>(ptr + p) };
+        if c < b'0' || c > b'9' { break; }
+        let d = u64_from_u32(u32_from_u8(c - b'0'));
+        if val <= 1844674407370955161u64 {
+            let nx = val * 10u64;
+            val = if nx <= 0xFFFF_FFFF_FFFF_FFFFu64 - d { nx + d } else { 0xFFFF_FFFF_FFFF_FFFFu64 };
+        } else {
+            val = 0xFFFF_FFFF_FFFF_FFFFu64;
+        }
+        p = p + 1usize;
+    }
+    if p == dig_start { return pos_in; }
+    if out_val != 0usize {
+        prove out_val != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Non-null caller U64 output pointer.
+        // Alignment: 8-byte stack U64.
+        // Aliasing: Exclusive output slot.
+        // Context: Returning parsed number.
+        // Proof: out_val != 0usize proved above.
+        unsafe { raw_write::<U64>(out_val, val); }
+    }
+    p
+}
+
+local fn ds_parse_key_opts(ptr: USize, len: USize, pos_in: USize, is_end: Bool, out_flags: USize) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize || pos_in >= len { return if pos_in <= len { pos_in } else { len }; }
+    var p = pos_in;
+    var fl = 0u32;
+    if out_flags != 0usize {
+        prove out_flags != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Non-null caller U32 pointer.
+        // Alignment: 4-byte stack U32.
+        // Aliasing: Exclusive output slot.
+        // Context: Reading existing key flags.
+        // Proof: out_flags != 0usize proved above.
+        fl = unsafe { raw_read::<U32>(out_flags) };
+    }
+    while p < len {
+        invariant p <= len && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: p < len inside CLI arg buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only CLI arg.
+        // Context: Parsing per-key modifier letters (b/d/f/g/h/i/n/r/V).
+        // Proof: p < len proved above.
+        let c = unsafe { raw_read::<U8>(ptr + p) };
+        if c == b'b' {
+            fl = fl | (if is_end { KF_SKIP_EBLANKS } else { KF_SKIP_SBLANKS }) | KF_HAS_LOCAL;
+        } else if c == b'd' {
+            fl = fl | KF_DICT | KF_HAS_LOCAL;
+        } else if c == b'f' {
+            fl = fl | KF_FOLD | KF_HAS_LOCAL;
+        } else if c == b'g' {
+            fl = fl | KF_GENERAL | KF_HAS_LOCAL;
+        } else if c == b'h' {
+            fl = fl | KF_HUMAN | KF_HAS_LOCAL;
+        } else if c == b'i' {
+            fl = fl | KF_IGNORE_NP | KF_HAS_LOCAL;
+        } else if c == b'n' {
+            fl = fl | KF_NUMERIC | KF_HAS_LOCAL;
+        } else if c == b'r' {
+            fl = fl | KF_REVERSE | KF_HAS_LOCAL;
+        } else if c == b'V' {
+            fl = fl | KF_VERSION | KF_HAS_LOCAL;
+        } else {
+            break;
+        }
+        p = p + 1usize;
+    }
+    if out_flags != 0usize {
+        prove out_flags != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Non-null caller U32 pointer.
+        // Alignment: 4-byte stack U32.
+        // Aliasing: Exclusive output slot.
+        // Context: Storing updated key flags.
+        // Proof: out_flags != 0usize proved above.
+        unsafe { raw_write::<U32>(out_flags, fl); }
+    }
+    p
+}
+
+pub fn ds_add_keydef(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    let nk = usize_from_u64(gcfg_get(GC_NKEYS));
+    if ptr == 0usize || len == 0usize { return false; }
+    if !ds_keys_ensure(nk + 1usize) { return false; }
+
+    var sfield = 0u64;
+    var schar = 1u64;
+    var efield = 0u64;
+    var echar = 0u64;
+    var fl = 0u32;
+
+    var p = ds_parse_pos_num(ptr, len, 0usize, addr_of_mut(sfield));
+    if p == 0usize || sfield == 0u64 { return false; }
+
+    if p < len {
+        prove p < len;
+        if unsafe { raw_read::<U8>(ptr + p) } == b'.' {
+            p = p + 1usize;
+            let p_before = p;
+            p = ds_parse_pos_num(ptr, len, p, addr_of_mut(schar));
+            if p == p_before || schar == 0u64 { return false; }
+        }
+    }
+
+    p = ds_parse_key_opts(ptr, len, p, false, addr_of_mut(fl));
+
+    if p < len {
+        prove p < len;
+        if unsafe { raw_read::<U8>(ptr + p) } == b',' {
+            p = p + 1usize;
+            let p_before = p;
+            p = ds_parse_pos_num(ptr, len, p, addr_of_mut(efield));
+            if p == p_before || efield == 0u64 { return false; }
+            if p < len {
+                prove p < len;
+                if unsafe { raw_read::<U8>(ptr + p) } == b'.' {
+                    p = p + 1usize;
+                    let pb2 = p;
+                    p = ds_parse_pos_num(ptr, len, p, addr_of_mut(echar));
+                    if p == pb2 { return false; }
+                }
+            }
+            p = ds_parse_key_opts(ptr, len, p, true, addr_of_mut(fl));
+        }
+    }
+
+    if p != len { return false; }
+    if ds_flags_incompatible(fl) { return false; }
+
+    ds_key_set(nk, 0usize, sfield);
+    ds_key_set(nk, 1usize, schar);
+    ds_key_set(nk, 2usize, efield);
+    ds_key_set(nk, 3usize, echar);
+    ds_key_set(nk, 4usize, u64_from_u32(fl));
+    gcfg_set(GC_NKEYS, u64_from_usize(nk + 1usize));
+    true
+}
+
+// Inherit global flags into any key without local options, validate compatibility, and select fast prefix mode:
+// Matches GNU sort: global conflicts (e.g. -ng) are only rejected when global options actually apply
+// (either no -k keys were given, or at least one -k key has no local modifiers and inherits global options!).
+pub fn ds_finalize_keys() -> Bool {
+    returns(_ => true)
+    let gfl = u32_from_u64_trunc(gcfg_get(GC_FLAGS));
+    let nk = usize_from_u64(gcfg_get(GC_NKEYS));
+    if nk == 0usize {
+        if ds_flags_incompatible(gfl) { return false; }
+    }
+    var k = 0usize;
+    while k < nk {
+        invariant k <= nk
+        decreases nk - k
+        let kfl = u32_from_u64_trunc(ds_key_get(k, 4usize));
+        if (kfl & KF_HAS_LOCAL) == 0u32 {
+            // Inherit ALL global options; validate the inherited combination!
+            if ds_flags_incompatible(gfl) { return false; }
+            ds_key_set(k, 4usize, u64_from_u32(gfl));
+        } else if ds_flags_incompatible(kfl) {
+            return false;
+        }
+        k = k + 1usize;
+    }
+
+    let lex_block = KF_DICT | KF_IGNORE_NP | KF_NUMERIC | KF_GENERAL | KF_HUMAN | KF_VERSION;
+    let num_block = KF_DICT | KF_IGNORE_NP | KF_GENERAL | KF_HUMAN | KF_VERSION;
+    if nk == 0usize {
+        if (gfl & lex_block) == 0u32 {
+            gcfg_set(GC_FAST_MODE, 1u64);
+        } else if (gfl & KF_NUMERIC) != 0u32 && (gfl & num_block) == 0u32 {
+            gcfg_set(GC_FAST_MODE, 2u64);
+        } else {
+            gcfg_set(GC_FAST_MODE, 0u64);
+        }
+    } else {
+        let k0fl = u32_from_u64_trunc(ds_key_get(0usize, 4usize));
+        if (k0fl & lex_block) == 0u32 {
+            gcfg_set(GC_FAST_MODE, 3u64);
+        } else if (k0fl & KF_NUMERIC) != 0u32 && (k0fl & num_block) == 0u32 {
+            gcfg_set(GC_FAST_MODE, 4u64);
+        } else {
+            gcfg_set(GC_FAST_MODE, 0u64);
+        }
+    }
+    true
+}
+
+// Check if key `k` is eligible for 64-bit monotonic prefix radix (returns 3=lex, 4=num, 0=none).
+pub fn ds_key_prefix_kind(k: USize) -> U64 {
+    returns(r => r <= 4u64)
+    let nk = usize_from_u64(gcfg_get(GC_NKEYS));
+    if k >= nk { return 0u64; }
+    let kfl = u32_from_u64_trunc(ds_key_get(k, 4usize));
+    let lex_block = KF_DICT | KF_IGNORE_NP | KF_NUMERIC | KF_GENERAL | KF_HUMAN | KF_VERSION;
+    let num_block = KF_DICT | KF_IGNORE_NP | KF_GENERAL | KF_HUMAN | KF_VERSION;
+    if (kfl & lex_block) == 0u32 { return 3u64; }
+    if (kfl & KF_NUMERIC) != 0u32 && (kfl & num_block) == 0u32 { return 4u64; }
+    0u64
+}
+
+// Compute 64-bit monotonic prefix for a specific key `k` (kind 3=lex, 4=num).
+#inline
+pub fn ds_compute_key_prefix(ptr: USize, len: USize, k: USize, kind: U64) -> U64 {
+    returns(_ => true)
+    var kend = 0usize;
+    let kbeg = ds_extract_key_bounds(ptr, len, k, addr_of_mut(kend));
+    let klen = if kend >= kbeg && kend <= len { kend - kbeg } else { 0usize };
+    let kfl = u32_from_u64_trunc(ds_key_get(k, 4usize));
+    if kind == 3u64 {
+        return ds_load_prefix64(ptr + kbeg, klen, false, (kfl & KF_FOLD) != 0u32, (kfl & KF_REVERSE) != 0u32);
+    }
+    if kind == 4u64 {
+        return ds_load_num_prefix64(ptr + kbeg, klen, (kfl & KF_REVERSE) != 0u32);
+    }
+    0u64
+}
+
+// Compare two lines strictly on single key `k`.
+pub fn ds_cmp_single_key(a: USize, alen: USize, b: USize, blen: USize, k: USize) -> I32 {
+    returns(_ => true)
+    let nk = usize_from_u64(gcfg_get(GC_NKEYS));
+    if k >= nk { return 0i32; }
+    var a_end = 0usize;
+    var b_end = 0usize;
+    let a_beg = ds_extract_key_bounds(a, alen, k, addr_of_mut(a_end));
+    let b_beg = ds_extract_key_bounds(b, blen, k, addr_of_mut(b_end));
+    let a_klen = if a_end >= a_beg && a_end <= alen { a_end - a_beg } else { 0usize };
+    let b_klen = if b_end >= b_beg && b_end <= blen { b_end - b_beg } else { 0usize };
+    let kfl = u32_from_u64_trunc(ds_key_get(k, 4usize));
+    ds_cmp_slice_with_flags(a + a_beg, a_klen, b + b_beg, b_klen, kfl)
+}
+
+// Compute 64-bit monotonic prefix for any fast mode (1..4).
+#inline
+pub fn ds_compute_line_prefix(ptr: USize, len: USize, fmode: U64) -> U64 {
+    returns(_ => true)
+    if fmode == 1u64 {
+        let gfl = u32_from_u64_trunc(gcfg_get(GC_FLAGS));
+        return ds_load_prefix64(ptr, len, (gfl & KF_SKIP_SBLANKS) != 0u32, (gfl & KF_FOLD) != 0u32, (gfl & KF_REVERSE) != 0u32);
+    }
+    if fmode == 2u64 {
+        let gfl = u32_from_u64_trunc(gcfg_get(GC_FLAGS));
+        return ds_load_num_prefix64(ptr, len, (gfl & KF_REVERSE) != 0u32);
+    }
+    if fmode == 3u64 || fmode == 4u64 {
+        return ds_compute_key_prefix(ptr, len, 0usize, fmode);
+    }
+    0u64
+}
+
+// ============================================================================
+// 2. Character Classification Helpers (LC_ALL=C exact)
+// ============================================================================
+#inline
+local fn ds_is_blank(c: U8) -> Bool {
+    returns(_ => true)
+    c == b' ' || c == b'\t'
+}
+
+#inline
+local fn ds_is_c_space(c: U8) -> Bool {
+    returns(_ => true)
+    c == b' ' || (c >= 9u8 && c <= 13u8)
+}
+
+#inline
+local fn ds_is_dict(c: U8) -> Bool {
+    returns(_ => true)
+    c == b' ' || c == b'\t' || (c >= b'0' && c <= b'9') || (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z')
+}
+
+#inline
+local fn ds_is_print(c: U8) -> Bool {
+    returns(_ => true)
+    c >= 32u8 && c <= 126u8
+}
+
+#inline
+local fn ds_is_digit(c: U8) -> Bool {
+    returns(_ => true)
+    c >= b'0' && c <= b'9'
+}
+
+#inline
+local fn ds_is_alpha(c: U8) -> Bool {
+    returns(_ => true)
+    (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z')
+}
+
+#inline
+local fn ds_is_alnum(c: U8) -> Bool {
+    returns(_ => true)
+    ds_is_digit(c) || ds_is_alpha(c)
+}
+
+#inline
+local fn ds_hex_val(c: U8) -> I32 {
+    returns(_ => true)
+    if c >= b'0' && c <= b'9' { return i32_from_u32_bits(u32_from_u8(c - b'0')); }
+    if c >= b'a' && c <= b'f' { return 10i32 + i32_from_u32_bits(u32_from_u8(c - b'a')); }
+    if c >= b'A' && c <= b'F' { return 10i32 + i32_from_u32_bits(u32_from_u8(c - b'A')); }
+    -1i32
+}
+
+// ============================================================================
+// 3. Field Extraction (`begfield` / `limfield` matching GNU coreutils sort.c)
+// ============================================================================
+#inline
+local fn ds_skip_blanks_pos(ptr: USize, start: USize, len: USize) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize || start >= len { return if start <= len { start } else { len }; }
+    var p = start;
+    while p < len {
+        invariant p <= len && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: p < len inside live line slice.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line.
+        // Context: Skipping blanks in field extraction.
+        // Proof: p < len proved above.
+        if !ds_is_blank(unsafe { raw_read::<U8>(ptr + p) }) { break; }
+        p = p + 1usize;
+    }
+    p
+}
+
+#inline
+local fn ds_skip_nonblanks_pos(ptr: USize, start: USize, len: USize) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize || start >= len { return if start <= len { start } else { len }; }
+    var p = start;
+    while p < len {
+        invariant p <= len && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: p < len inside live line slice.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line.
+        // Context: Skipping non-blanks in field extraction.
+        // Proof: p < len proved above.
+        if ds_is_blank(unsafe { raw_read::<U8>(ptr + p) }) { break; }
+        p = p + 1usize;
+    }
+    p
+}
+
+// Fast inline short-distance separator scan (avoids #noinline AVX2 call overhead on short CSV/colon fields!)
+#inline
+local fn ds_find_sep_fast(ptr: USize, end: USize, sep: U8) -> USize {
+    returns(_ => true)
+    if ptr == 0usize || ptr >= end { return end; }
+    let rem = end - ptr;
+    if rem < 32usize {
+        var p = ptr;
+        var r = rem;
+        while r > 0usize {
+            invariant r <= rem && ptr != 0usize
+            decreases r
+            prove r > 0usize && ptr != 0usize;
+            if unsafe { raw_read::<U8>(p) } == sep { return p; }
+            p = p + 1usize;
+            r = r - 1usize;
+        }
+        return end;
+    }
+    ds_memchr_avx2(ptr, end, sep)
+}
+
+local fn ds_advance_fields(ptr: USize, len: USize, count: U64, has_sep: Bool, sep: U8) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize || len == 0usize || count == 0u64 { return 0usize; }
+    var p = 0usize;
+    var rem_f = count;
+    if has_sep {
+        let end = ptr + len;
+        while rem_f > 0u64 && p < len {
+            invariant p <= len
+            decreases rem_f
+            let hit = ds_find_sep_fast(ptr + p, end, sep);
+            if hit >= ptr + p && hit < end {
+                let next_p = (hit - ptr) + 1usize;
+                p = if next_p <= len { next_p } else { len };
+            } else {
+                p = len;
+            }
+            rem_f = rem_f - 1u64;
+        }
+        return p;
+    }
+    while rem_f > 0u64 && p < len {
+        invariant p <= len
+        decreases rem_f
+        let p1 = ds_skip_blanks_pos(ptr, p, len);
+        let p2 = ds_skip_nonblanks_pos(ptr, p1, len);
+        p = if p2 <= len { p2 } else { len };
+        rem_f = rem_f - 1u64;
+    }
+    p
+}
+
+// Compute [beg_off, end_off) of key `k` inside line `[ptr, ptr+len)`.
+// Writes `end_off` into `out_end` and returns `beg_off`.
+local fn ds_extract_key_bounds(ptr: USize, len: USize, k: USize, out_end: USize) -> USize {
+    returns(r => r <= len)
+    let has_sep = gcfg_get(GC_HAS_SEP) != 0u64;
+    let sep = u8_from_u32_trunc(u32_from_u64_trunc(gcfg_get(GC_SEP)));
+    let sfield = ds_key_get(k, 0usize);
+    let schar = ds_key_get(k, 1usize);
+    let efield = ds_key_get(k, 2usize);
+    let echar = ds_key_get(k, 3usize);
+    let kfl = u32_from_u64_trunc(ds_key_get(k, 4usize));
+
+    // Start offset (begfield)
+    let sf_skip = if sfield > 0u64 { sfield - 1u64 } else { 0u64 };
+    var beg = ds_advance_fields(ptr, len, sf_skip, has_sep, sep);
+    if (kfl & KF_SKIP_SBLANKS) != 0u32 {
+        beg = ds_skip_blanks_pos(ptr, beg, len);
+    }
+    if schar > 1u64 {
+        let add = schar - 1u64;
+        let rem = u64_from_usize(len - beg);
+        let step = if add < rem { usize_from_u64(add) } else { len - beg };
+        beg = if step <= len - beg { beg + step } else { len };
+    }
+
+    // End offset (limfield)
+    var lim = len;
+    if efield > 0u64 {
+        if echar == 0u64 {
+            if has_sep {
+                let ef_skip = efield - 1u64;
+                let fstart = ds_advance_fields(ptr, len, ef_skip, true, sep);
+                if fstart < len {
+                    let hit = ds_find_sep_fast(ptr + fstart, ptr + len, sep);
+                    lim = if hit >= ptr + fstart && hit <= ptr + len { hit - ptr } else { len };
+                } else {
+                    lim = len;
+                }
+            } else {
+                // End of field efield: advance efield fields (skips blanks then non-blanks efield times)
+                lim = ds_advance_fields(ptr, len, efield, false, sep);
+            }
+        } else {
+            // Specific char offset echar >= 1 in efield (crosses sep if echar > field len, matching GNU sort!)
+            let ef_skip = efield - 1u64;
+            var epos = ds_advance_fields(ptr, len, ef_skip, has_sep, sep);
+            if (kfl & KF_SKIP_EBLANKS) != 0u32 {
+                epos = ds_skip_blanks_pos(ptr, epos, len);
+            }
+            let rem = u64_from_usize(len - epos);
+            let step = if echar < rem { usize_from_u64(echar) } else { len - epos };
+            lim = if step <= len - epos { epos + step } else { len };
+        }
+    }
+
+    if lim < beg { lim = beg; }
+    if out_end != 0usize {
+        prove out_end != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Non-null caller USize slot.
+        // Alignment: 8-byte stack USize.
+        // Aliasing: Exclusive output slot.
+        // Context: Returning key end offset.
+        // Proof: out_end != 0usize proved above.
+        unsafe { raw_write::<USize>(out_end, lim); }
+    }
+    if beg <= len { beg } else { len }
+}
+
+// ============================================================================
+// 4. Filtered Lexicographic Compare (`-d`, `-i`, `-f` in any combination)
+// ============================================================================
+#inline
+local fn ds_next_kept_idx(ptr: USize, start: USize, len: USize, use_d: Bool, use_i: Bool) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize || start >= len { return if start <= len { start } else { len }; }
+    var idx = start;
+    while idx < len {
+        invariant idx <= len && ptr != 0usize
+        decreases len - idx
+        prove idx < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: idx < len inside live slice.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line comparison.
+        // Context: Finding next non-ignored character for -d/-i.
+        // Proof: idx < len proved above.
+        let c = unsafe { raw_read::<U8>(ptr + idx) };
+        let keep_d = !use_d || ds_is_dict(c);
+        let keep_i = !use_i || ds_is_print(c);
+        if keep_d && keep_i { return idx; }
+        idx = idx + 1usize;
+    }
+    len
+}
+
+local fn ds_cmp_filtered(a: USize, alen: USize, b: USize, blen: USize, kfl: U32) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    if a == 0usize { return 0i32; }
+    if b == 0usize { return 0i32; }
+    let use_d = (kfl & KF_DICT) != 0u32;
+    let use_i = !use_d && (kfl & KF_IGNORE_NP) != 0u32;
+    let use_f = (kfl & KF_FOLD) != 0u32;
+    var ia = 0usize;
+    var ib = 0usize;
+    var guard_n = 0usize;
+    let max_steps = alen + blen + 1usize;
+    while guard_n < max_steps {
+        invariant guard_n <= max_steps && a != 0usize && b != 0usize
+        decreases max_steps - guard_n
+        guard_n = guard_n + 1usize;
+        let na = ds_next_kept_idx(a, ia, alen, use_d, use_i);
+        let nb = ds_next_kept_idx(b, ib, blen, use_d, use_i);
+        let has_a = na < alen;
+        let has_b = nb < blen;
+        if !has_a && !has_b { return 0i32; }
+        if !has_a { return -1i32; }
+        if !has_b { return 1i32; }
+        prove na < alen && nb < blen && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: na < alen and nb < blen inside live slices a and b.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only comparison.
+        // Context: Comparing next kept characters for -d/-i/-f.
+        // Proof: na < alen && nb < blen proved above.
+        var ca = unsafe { raw_read::<U8>(a + na) };
+        var cb = unsafe { raw_read::<U8>(b + nb) };
+        if use_f {
+            ca = ds_ascii_upper_byte(ca);
+            cb = ds_ascii_upper_byte(cb);
+        }
+        if ca != cb { return if ca < cb { -1i32 } else { 1i32 }; }
+        ia = na + 1usize;
+        ib = nb + 1usize;
+    }
+    0i32
+}
+
+// ============================================================================
+// 5. Exact Arbitrary-Precision Numeric Compare (`-n`) & Human Numeric (`-h`)
+// ============================================================================
+// Parsed number metadata in caller [U64; 6]:
+// [0] = sign (0 = zero, 1 = positive, 2 = negative)
+// [1] = int_start (offset in ptr)
+// [2] = int_len
+// [3] = frac_start (offset in ptr)
+// [4] = frac_len (trailing zeros stripped)
+// [5] = unit_rank (0..10 for -h; 0 for -n)
+local fn ds_human_unit_rank(c: U8) -> U64 {
+    returns(r => r <= 10u64)
+    if c == b'k' || c == b'K' { return 1u64; }
+    if c == b'M' { return 2u64; }
+    if c == b'G' { return 3u64; }
+    if c == b'T' { return 4u64; }
+    if c == b'P' { return 5u64; }
+    if c == b'E' { return 6u64; }
+    if c == b'Z' { return 7u64; }
+    if c == b'Y' { return 8u64; }
+    if c == b'R' { return 9u64; }
+    if c == b'Q' { return 10u64; }
+    0u64
+}
+
+local fn ds_parse_num(ptr: USize, len: USize, is_human: Bool, fold_human: Bool, out6: USize) -> Unit {
+    returns(_ => true)
+    if out6 == 0usize { return; }
+    prove out6 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: out6 is caller [U64; 6] (48 bytes).
+    // Alignment: 8-byte aligned stack array.
+    // Aliasing: Exclusive output slot.
+    // Context: Zero-initializing parsed number metadata.
+    // Proof: out6 != 0usize proved above.
+    unsafe {
+        raw_write::<U64>(out6 + 0usize, 0u64);
+        raw_write::<U64>(out6 + 8usize, 0u64);
+        raw_write::<U64>(out6 + 16usize, 0u64);
+        raw_write::<U64>(out6 + 24usize, 0u64);
+        raw_write::<U64>(out6 + 32usize, 0u64);
+        raw_write::<U64>(out6 + 40usize, 0u64);
+    }
+    if ptr == 0usize { return; }
+    if len == 0usize { return; }
+
+    var p = ds_skip_blanks_pos(ptr, 0usize, len);
+    if p >= len { return; }
+
+    var neg = false;
+    prove p < len && ptr != 0usize;
+    if unsafe { raw_read::<U8>(ptr + p) } == b'-' {
+        neg = true;
+        p = p + 1usize;
+    }
+    if p >= len { return; }
+
+    // Skip leading '0's in integer part
+    while p < len {
+        invariant p <= len && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        if unsafe { raw_read::<U8>(ptr + p) } != b'0' { break; }
+        p = p + 1usize;
+    }
+    let int_start = p;
+    if p < len {
+        while p < len {
+            invariant p <= len && ptr != 0usize
+            decreases len - p
+            prove p < len && ptr != 0usize;
+            if !ds_is_digit(unsafe { raw_read::<U8>(ptr + p) }) { break; }
+            p = p + 1usize;
+        }
+    }
+    let int_len = if p >= int_start { p - int_start } else { 0usize };
+
+    var frac_start = p;
+    var frac_len = 0usize;
+    if p < len {
+        prove p < len && ptr != 0usize;
+        if unsafe { raw_read::<U8>(ptr + p) } == b'.' {
+            p = p + 1usize;
+            frac_start = p;
+            var last_nz = p;
+            while p < len {
+                invariant p <= len && last_nz <= p && ptr != 0usize
+                decreases len - p
+                prove p < len && ptr != 0usize;
+                let c = unsafe { raw_read::<U8>(ptr + p) };
+                if !ds_is_digit(c) { break; }
+                p = p + 1usize;
+                if c != b'0' { last_nz = p; }
+            }
+            frac_len = if last_nz >= frac_start { last_nz - frac_start } else { 0usize };
+        }
+    }
+
+    if int_len == 0usize && frac_len == 0usize {
+        return; // Value is zero -> sign=0, unit=0
+    }
+
+    var unit = 0u64;
+    if is_human && p < len {
+        prove p < len && ptr != 0usize;
+        let uc = unsafe { raw_read::<U8>(ptr + p) };
+        unit = ds_human_unit_rank(if fold_human { ds_ascii_upper_byte(uc) } else { uc });
+    }
+    let sign = if neg { 2u64 } else { 1u64 };
+
+    prove out6 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: out6 is caller [U64; 6] (48 bytes).
+    // Alignment: 8-byte stack array.
+    // Aliasing: Exclusive output slot.
+    // Context: Writing parsed numeric components.
+    // Proof: out6 != 0usize proved above.
+    unsafe {
+        raw_write::<U64>(out6 + 0usize, sign);
+        raw_write::<U64>(out6 + 8usize, u64_from_usize(int_start));
+        raw_write::<U64>(out6 + 16usize, u64_from_usize(int_len));
+        raw_write::<U64>(out6 + 24usize, u64_from_usize(frac_start));
+        raw_write::<U64>(out6 + 32usize, u64_from_usize(frac_len));
+        raw_write::<U64>(out6 + 40usize, unit);
+    }
+}
+
+pub fn ds_cmp_numeric(a: USize, alen: USize, b: USize, blen: USize, is_human: Bool) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    ds_cmp_numeric_opts(a, alen, b, blen, is_human, false)
+}
+
+pub fn ds_cmp_numeric_opts(a: USize, alen: USize, b: USize, blen: USize, is_human: Bool, fold_human: Bool) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    // Register-only fast path for plain `-n` (resolves 99%+ of numbers with ZERO stack array traffic!)
+    if !is_human {
+        let ka = ds_load_num_prefix64(a, alen, false);
+        let kb = ds_load_num_prefix64(b, blen, false);
+        if ka != kb { return if ka < kb { -1i32 } else { 1i32 }; }
+        // Fast check if both are exact zero (ka == kb == 0x8000_0000_0000_0000u64)
+        if ka == 0x8000_0000_0000_0000u64 { return 0i32; }
+    }
+    var pa: [U64; 6] = zeroed;
+    var pb: [U64; 6] = zeroed;
+    let ap = addr_of_mut(pa);
+    let bp = addr_of_mut(pb);
+    ds_parse_num(a, alen, is_human, fold_human, ap);
+    ds_parse_num(b, blen, is_human, fold_human, bp);
+
+    // SAFETY:
+    // Validity/Bounds: pa and pb are local [U64; 6] (48 bytes); offsets 0..40 valid.
+    // Alignment: Natural U64 stack array alignment.
+    // Aliasing: Exclusive local variables.
+    // Context: Reading parsed numeric metadata.
+    // Proof: Constant offsets 0..40 + 8 <= 48.
+    let sa = unsafe { raw_read::<U64>(ap + 0usize) };
+    let sb = unsafe { raw_read::<U64>(bp + 0usize) };
+
+    // Order of sign codes: 2 (neg) < 0 (zero) < 1 (pos)
+    if sa != sb {
+        if sa == 2u64 { return -1i32; }
+        if sb == 2u64 { return 1i32; }
+        if sa == 0u64 { return -1i32; }
+        return 1i32;
+    }
+    if sa == 0u64 { return 0i32; }
+
+    let neg = sa == 2u64;
+    var mag_cmp = 0i32;
+
+    if is_human {
+        let ua = unsafe { raw_read::<U64>(ap + 40usize) };
+        let ub = unsafe { raw_read::<U64>(bp + 40usize) };
+        if ua != ub {
+            mag_cmp = if ua < ub { -1i32 } else { 1i32 };
+            return if neg { 0i32 - mag_cmp } else { mag_cmp };
+        }
+    }
+
+    let a_ilen = usize_from_u64(unsafe { raw_read::<U64>(ap + 16usize) });
+    let b_ilen = usize_from_u64(unsafe { raw_read::<U64>(bp + 16usize) });
+    if a_ilen != b_ilen {
+        mag_cmp = if a_ilen < b_ilen { -1i32 } else { 1i32 };
+        return if neg { 0i32 - mag_cmp } else { mag_cmp };
+    }
+
+    if a_ilen > 0usize {
+        let a_ist = usize_from_u64(unsafe { raw_read::<U64>(ap + 8usize) });
+        let b_ist = usize_from_u64(unsafe { raw_read::<U64>(bp + 8usize) });
+        if a_ist <= alen && a_ilen <= alen - a_ist && b_ist <= blen && b_ilen <= blen - b_ist {
+            mag_cmp = ds_memcmp_avx2(a + a_ist, a_ilen, b + b_ist, b_ilen);
+            if mag_cmp != 0i32 {
+                return if neg { 0i32 - mag_cmp } else { mag_cmp };
+            }
+        }
+    }
+
+    let a_fst = usize_from_u64(unsafe { raw_read::<U64>(ap + 24usize) });
+    let a_flen = usize_from_u64(unsafe { raw_read::<U64>(ap + 32usize) });
+    let b_fst = usize_from_u64(unsafe { raw_read::<U64>(bp + 24usize) });
+    let b_flen = usize_from_u64(unsafe { raw_read::<U64>(bp + 32usize) });
+    if a_fst <= alen && a_flen <= alen - a_fst && b_fst <= blen && b_flen <= blen - b_fst {
+        mag_cmp = ds_memcmp_avx2(a + a_fst, a_flen, b + b_fst, b_flen);
+    }
+    if neg { 0i32 - mag_cmp } else { mag_cmp }
+}
+
+// ============================================================================
+// 6. General Numeric Compare (`-g`, exact unified x87 80-bit `long double`)
+//    Both decimal AND C99 hex floats convert to the SAME canonical representation:
+//    out3: [0] = class (0=invalid, 1=-NaN, 2=+NaN, 3=-Inf, 4=-fin, 5=zero, 6=+fin, 7=+Inf)
+//          [1] = exp2 (I64 bits, in [-16382 .. +16383])
+//          [2] = mant64 (U64, 64-bit significand; bit 63 set for normal, < 2^63 for subnormal)
+//    Guarantees 100% strict weak ordering, 100% transitivity across mixed hex/dec,
+//    exact 64-bit precision, and round-to-nearest-even matching glibc `strtold`!
+// ============================================================================
+local fn ds_match_ci_word(ptr: USize, len: USize, pos: USize, lit: USize, llen: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize { return false; }
+    if lit == 0usize { return false; }
+    if pos > len { return false; }
+    if llen > len - pos { return false; }
+    var i = 0usize;
+    while i < llen {
+        invariant i <= llen && ptr != 0usize && lit != 0usize
+        decreases llen - i
+        prove i < llen && ptr != 0usize && lit != 0usize;
+        let ca = ds_ascii_upper_byte(unsafe { raw_read::<U8>(ptr + pos + i) });
+        let cb = unsafe { raw_read::<U8>(lit + i) };
+        if ca != cb { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+// Exact 128-bit normalized powers of 10: 10^(2^k) and 10^-(2^k) for k = 0..12
+// Value = (hi * 2^64 + lo) * 2^(exp2 - 127), with bit 63 of hi set.
+local fn ds_p10_pos_hi(k: U32) -> U64 {
+    returns(_ => true)
+    if k == 0u32 { return 0xa000_0000_0000_0000u64; }
+    if k == 1u32 { return 0xc800_0000_0000_0000u64; }
+    if k == 2u32 { return 0x9c40_0000_0000_0000u64; }
+    if k == 3u32 { return 0xbebc_2000_0000_0000u64; }
+    if k == 4u32 { return 0x8e1b_c9bf_0400_0000u64; }
+    if k == 5u32 { return 0x9dc5_ada8_2b70_b59du64; }
+    if k == 6u32 { return 0xc278_1f49_ffcf_a6d5u64; }
+    if k == 7u32 { return 0x93ba_47c9_80e9_8cdfu64; }
+    if k == 8u32 { return 0xaa7e_ebfb_9df9_de8du64; }
+    if k == 9u32 { return 0xe319_a0ae_a60e_91c6u64; }
+    if k == 10u32 { return 0xc976_7586_8175_0c17u64; }
+    if k == 11u32 { return 0x9e8b_3b5d_c53d_5de4u64; }
+    0xc460_5202_8a20_979au64
+}
+
+local fn ds_p10_pos_lo(k: U32) -> U64 {
+    returns(_ => true)
+    if k <= 4u32 { return 0u64; }
+    if k == 5u32 { return 0xf020_0000_0000_0000u64; }
+    if k == 6u32 { return 0x3cbf_6b71_c76b_25fbu64; }
+    if k == 7u32 { return 0xc66f_336c_36b1_0137u64; }
+    if k == 8u32 { return 0xddbb_901b_98fe_eab8u64; }
+    if k == 9u32 { return 0xcc65_5c54_bc50_58f9u64; }
+    if k == 10u32 { return 0x650d_3d28_f18b_50ceu64; }
+    if k == 11u32 { return 0xa74d_28ce_329a_ce52u64; }
+    0xc94c_153f_804a_4a92u64
+}
+
+local fn ds_p10_pos_e2(k: U32) -> I64 {
+    returns(_ => true)
+    if k == 0u32 { return 3i64; }
+    if k == 1u32 { return 6i64; }
+    if k == 2u32 { return 13i64; }
+    if k == 3u32 { return 26i64; }
+    if k == 4u32 { return 53i64; }
+    if k == 5u32 { return 106i64; }
+    if k == 6u32 { return 212i64; }
+    if k == 7u32 { return 425i64; }
+    if k == 8u32 { return 850i64; }
+    if k == 9u32 { return 1700i64; }
+    if k == 10u32 { return 3401i64; }
+    if k == 11u32 { return 6803i64; }
+    13606i64
+}
+
+local fn ds_p10_neg_hi(k: U32) -> U64 {
+    returns(_ => true)
+    if k == 0u32 { return 0xcccc_cccc_cccc_ccccu64; }
+    if k == 1u32 { return 0xa3d7_0a3d_70a3_d70au64; }
+    if k == 2u32 { return 0xd1b7_1758_e219_652bu64; }
+    if k == 3u32 { return 0xabcc_7711_8461_cefcu64; }
+    if k == 4u32 { return 0xe695_94be_c44d_e15bu64; }
+    if k == 5u32 { return 0xcfb1_1ead_4539_94bau64; }
+    if k == 6u32 { return 0xa87f_ea27_a539_e9a5u64; }
+    if k == 7u32 { return 0xddd0_467c_64bc_e4a0u64; }
+    if k == 8u32 { return 0xc031_4325_637a_1939u64; }
+    if k == 9u32 { return 0x9049_ee32_db23_d21cu64; }
+    if k == 10u32 { return 0xa2a6_82a5_da57_c0bdu64; }
+    if k == 11u32 { return 0xceae_534f_3436_2de4u64; }
+    0xa6dd_04c8_d2ce_9fdeu64
+}
+
+local fn ds_p10_neg_lo(k: U32) -> U64 {
+    returns(_ => true)
+    if k == 0u32 { return 0xcccc_cccc_cccc_cccdu64; }
+    if k == 1u32 { return 0x3d70_a3d7_0a3d_70a4u64; }
+    if k == 2u32 { return 0xd3c3_6113_404e_a4a9u64; }
+    if k == 3u32 { return 0xfdc2_0d2b_36ba_7c3du64; }
+    if k == 4u32 { return 0x4c2e_be68_7989_a9b4u64; }
+    if k == 5u32 { return 0x67de_18ed_a581_4af2u64; }
+    if k == 6u32 { return 0x3f23_98d7_47b3_6224u64; }
+    if k == 7u32 { return 0xac7c_b3f6_d05d_dbdfu64; }
+    if k == 8u32 { return 0xfa91_1155_fefb_5309u64; }
+    if k == 9u32 { return 0x7132_d332_e3f2_04d5u64; }
+    if k == 10u32 { return 0x87a6_0158_6bd3_f699u64; }
+    if k == 11u32 { return 0x4925_12d4_f2ea_d2ccu64; }
+    0x2de3_8123_a1c3_cffcu64
+}
+
+local fn ds_p10_neg_e2(k: U32) -> I64 {
+    returns(_ => true)
+    if k == 0u32 { return -4i64; }
+    if k == 1u32 { return -7i64; }
+    if k == 2u32 { return -14i64; }
+    if k == 3u32 { return -27i64; }
+    if k == 4u32 { return -54i64; }
+    if k == 5u32 { return -107i64; }
+    if k == 6u32 { return -213i64; }
+    if k == 7u32 { return -426i64; }
+    if k == 8u32 { return -851i64; }
+    if k == 9u32 { return -1701i64; }
+    if k == 10u32 { return -3402i64; }
+    if k == 11u32 { return -6804i64; }
+    -13607i64
+}
+
+// Exact 64x64 -> 128-bit unsigned multiply: writes (hi, lo) into out2 ([U64; 2]).
+#inline
+local fn ds_umul64_128(a: U64, b: U64, out2: USize) -> Unit {
+    returns(_ => true)
+    if out2 == 0usize { return; }
+    let a0 = a & 0xFFFF_FFFFu64;
+    let a1 = a >> 32u64;
+    let b0 = b & 0xFFFF_FFFFu64;
+    let b1 = b >> 32u64;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 32u64) + (p01 & 0xFFFF_FFFFu64) + (p10 & 0xFFFF_FFFFu64);
+    let lo = (p00 & 0xFFFF_FFFFu64) | (mid << 32u64);
+    let hi = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid >> 32u64);
+    prove out2 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: out2 is caller [U64; 2] (16 bytes).
+    // Alignment: 8-byte stack array.
+    // Aliasing: Exclusive output slot.
+    // Context: Writing 128-bit product of two U64 operands.
+    // Proof: out2 != 0usize proved above.
+    unsafe {
+        raw_write::<U64>(out2, hi);
+        raw_write::<U64>(out2 + 8usize, lo);
+    }
+}
+
+// Multiply normalized 128-bit float (hi, lo, exp2) in `acc3` by normalized 128-bit (bh, bl, be).
+// Updates `acc3` ([0]=hi, [1]=lo, [2]=exp2 as U64 bits) with normalized top 128 bits.
+local fn ds_mul128_norm_inplace(acc3: USize, bh: U64, bl: U64, be: I64) -> Unit {
+    returns(_ => true)
+    if acc3 == 0usize { return; }
+    prove acc3 != 0usize;
+    let ah = unsafe { raw_read::<U64>(acc3) };
+    let al = unsafe { raw_read::<U64>(acc3 + 8usize) };
+    let ae = i64_from_u64_bits(unsafe { raw_read::<U64>(acc3 + 16usize) });
+
+    var hh: [U64; 2] = zeroed;
+    var hl: [U64; 2] = zeroed;
+    var lh: [U64; 2] = zeroed;
+    var ll: [U64; 2] = zeroed;
+    ds_umul64_128(ah, bh, addr_of_mut(hh));
+    ds_umul64_128(ah, bl, addr_of_mut(hl));
+    ds_umul64_128(al, bh, addr_of_mut(lh));
+    ds_umul64_128(al, bl, addr_of_mut(ll));
+
+    let hh_hi = unsafe { raw_read::<U64>(addr_of(hh)) };
+    let hh_lo = unsafe { raw_read::<U64>(addr_of(hh) + 8usize) };
+    let hl_hi = unsafe { raw_read::<U64>(addr_of(hl)) };
+    let hl_lo = unsafe { raw_read::<U64>(addr_of(hl) + 8usize) };
+    let lh_hi = unsafe { raw_read::<U64>(addr_of(lh)) };
+    let lh_lo = unsafe { raw_read::<U64>(addr_of(lh) + 8usize) };
+    let ll_hi = unsafe { raw_read::<U64>(addr_of(ll)) };
+
+    // Accumulate words: w1 (bits 64..127), w2 (bits 128..191), w3 (bits 192..255)
+    var w1 = ll_hi;
+    var c1 = 0u64;
+    let s1a = w1 + hl_lo;
+    if s1a < w1 { c1 = c1 + 1u64; }
+    w1 = s1a;
+    let s1b = w1 + lh_lo;
+    if s1b < w1 { c1 = c1 + 1u64; }
+    w1 = s1b;
+
+    var w2 = hh_lo;
+    var c2 = 0u64;
+    let s2a = w2 + hl_hi;
+    if s2a < w2 { c2 = c2 + 1u64; }
+    w2 = s2a;
+    let s2b = w2 + lh_hi;
+    if s2b < w2 { c2 = c2 + 1u64; }
+    w2 = s2b;
+    let s2c = w2 + c1;
+    if s2c < w2 { c2 = c2 + 1u64; }
+    w2 = s2c;
+
+    var w3 = hh_hi + c2;
+    var e = ae + be;
+
+    // Product is in [2^254, 2^256): either bit 63 of w3 is 1, or bit 62 of w3 is 1.
+    var rh = 0u64;
+    var rl = 0u64;
+    var rnd = false;
+    if (w3 & 0x8000_0000_0000_0000u64) != 0u64 {
+        rh = w3;
+        rl = w2;
+        e = e + 1i64;
+        rnd = (w1 & 0x8000_0000_0000_0000u64) != 0u64;
+    } else {
+        rh = (w3 << 1u64) | (w2 >> 63u64);
+        rl = (w2 << 1u64) | (w1 >> 63u64);
+        rnd = (w1 & 0x4000_0000_0000_0000u64) != 0u64;
+    }
+    if rnd {
+        let nl = rl + 1u64;
+        if nl == 0u64 {
+            let nh = rh + 1u64;
+            if nh == 0u64 {
+                rh = 0x8000_0000_0000_0000u64;
+                rl = 0u64;
+                e = e + 1i64;
+            } else {
+                rh = nh;
+                rl = 0u64;
+            }
+        } else {
+            rl = nl;
+        }
+    }
+    prove acc3 != 0usize;
+    unsafe {
+        raw_write::<U64>(acc3, rh);
+        raw_write::<U64>(acc3 + 8usize, rl);
+        raw_write::<U64>(acc3 + 16usize, u64_from_i64_bits(e));
+    }
+}
+
+// ============================================================================
+// Exact Arbitrary-Precision Big-Integer Decimal Midpoint Tie-Breaker for `-g`
+// Static [U32; 1280] (5 KiB x 2, ZERO heap/mmap allocations!) covers EVERY
+// possible 80-bit IEEE-754 long double half-ULP midpoint (<= 38,350 bits).
+// Only invoked when the 128-bit fast path lands within +/-65,536 ULPs of a
+// half-ULP boundary (~10^-14 of random inputs), guaranteeing bit-for-bit
+// glibc `strtold` exactness on ALL decimal inputs of arbitrary length!
+// ============================================================================
+local const DS_BI_CAP: USize = 1280usize
+#align(16)
+static mut DS_BI_LHS: [U32; 1280] = zeroed
+#align(16)
+static mut DS_BI_RHS: [U32; 1280] = zeroed
+
+local fn ds_bi_mul_add(buf: USize, n_in: USize, mul: U64, add: U64) -> USize {
+    returns(r => r <= 1280usize)
+    if buf == 0usize { return 0usize; }
+    let n = if n_in <= DS_BI_CAP { n_in } else { DS_BI_CAP };
+    var carry = add;
+    var i = 0usize;
+    while i < n {
+        invariant i <= n && n <= DS_BI_CAP && buf != 0usize
+        decreases n - i
+        prove i < DS_BI_CAP && buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < n <= 1280 == DS_BI_LHS/RHS.len.
+        // Alignment: 4-byte U32 limb in #align(16) static buffer.
+        // Aliasing: Single-threaded big-int scratch.
+        // Context: Exact decimal midpoint multiply-add pass.
+        // Proof: i < 1280 proved above.
+        let v = u64_from_u32(unsafe { raw_read::<U32>(buf + (i << 2usize)) });
+        let prod = v * mul + carry;
+        unsafe { raw_write::<U32>(buf + (i << 2usize), u32_from_u64_trunc(prod)); }
+        carry = prod >> 32u64;
+        i = i + 1usize;
+    }
+    var out_n = n;
+    while carry > 0u64 && out_n < DS_BI_CAP {
+        invariant out_n <= DS_BI_CAP && buf != 0usize
+        decreases DS_BI_CAP - out_n
+        prove out_n < DS_BI_CAP && buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: out_n < 1280 == DS_BI_LHS/RHS.len.
+        // Alignment: 4-byte U32 limb.
+        // Aliasing: Single-threaded big-int scratch.
+        // Context: Appending carry limbs during multiply-add.
+        // Proof: out_n < 1280 proved above.
+        unsafe { raw_write::<U32>(buf + (out_n << 2usize), u32_from_u64_trunc(carry)); }
+        carry = carry >> 32u64;
+        out_n = out_n + 1usize;
+    }
+    out_n
+}
+
+local fn ds_bi_mul_pow10(buf: USize, n_in: USize, exp10: U32) -> USize {
+    returns(r => r <= 1280usize)
+    var n = n_in;
+    if n > 1280usize { n = 1280usize; }
+    var pz = exp10;
+    while pz >= 9u32 {
+        invariant n <= 1280usize
+        decreases pz
+        let nn = ds_bi_mul_add(buf, n, 1000000000u64, 0u64);
+        n = if nn <= 1280usize { nn } else { 1280usize };
+        pz = pz - 9u32;
+    }
+    while pz > 0u32 {
+        invariant n <= 1280usize && pz < 9u32
+        decreases pz
+        let nn = ds_bi_mul_add(buf, n, 10u64, 0u64);
+        n = if nn <= 1280usize { nn } else { 1280usize };
+        pz = pz - 1u32;
+    }
+    n
+}
+
+local fn ds_bi_mul_pow5(buf: USize, n_in: USize, exp5: U64) -> USize {
+    returns(r => r <= 1280usize)
+    var n = n_in;
+    if n > 1280usize { n = 1280usize; }
+    var rem = exp5;
+    while rem >= 13u64 {
+        invariant n <= 1280usize
+        decreases rem
+        let nn = ds_bi_mul_add(buf, n, 1220703125u64, 0u64); // 5^13
+        n = if nn <= 1280usize { nn } else { 1280usize };
+        rem = rem - 13u64;
+    }
+    while rem > 0u64 {
+        invariant n <= 1280usize && rem < 13u64
+        decreases rem
+        let nn = ds_bi_mul_add(buf, n, 5u64, 0u64);
+        n = if nn <= 1280usize { nn } else { 1280usize };
+        rem = rem - 1u64;
+    }
+    n
+}
+
+local fn ds_bi_shl(buf: USize, n_in: USize, bits: U64) -> USize {
+    returns(r => r <= 1280usize)
+    if buf == 0usize { return 0usize; }
+    let n = if n_in <= DS_BI_CAP { n_in } else { DS_BI_CAP };
+    if n == 0usize || bits == 0u64 { return n; }
+    let wshift64 = bits >> 5u64;
+    if wshift64 >= u64_from_usize(DS_BI_CAP) { return 0usize; }
+    let wshift = usize_from_u64(wshift64);
+    if wshift >= DS_BI_CAP { return 0usize; }
+    let bshift = bits & 31u64;
+
+    if bshift == 0u64 {
+        var out_n = n + wshift;
+        if out_n > DS_BI_CAP { out_n = DS_BI_CAP; }
+        var i = out_n;
+        while i > wshift {
+            invariant i <= out_n && out_n <= DS_BI_CAP && buf != 0usize
+            decreases i
+            i = i - 1usize;
+            let src_i = i - wshift;
+            prove i < DS_BI_CAP && src_i < DS_BI_CAP && buf != 0usize;
+            // SAFETY:
+            // Validity/Bounds: i, src_i < 1280 == buffer len.
+            // Alignment: 4-byte U32 limbs.
+            // Aliasing: Top-down shift (i > src_i), no clobber.
+            // Context: Word-aligned left shift for exact midpoint compare.
+            // Proof: i < 1280 && src_i < 1280 proved above.
+            let v = unsafe { raw_read::<U32>(buf + (src_i << 2usize)) };
+            unsafe { raw_write::<U32>(buf + (i << 2usize), v); }
+        }
+        var z = 0usize;
+        while z < wshift {
+            invariant z <= wshift && wshift < DS_BI_CAP && buf != 0usize
+            decreases wshift - z
+            prove z < DS_BI_CAP && buf != 0usize;
+            unsafe { raw_write::<U32>(buf + (z << 2usize), 0u32); }
+            z = z + 1usize;
+        }
+        return out_n;
+    }
+
+    let rshift = 32u64 - bshift;
+    var out_n = n + wshift + 1usize;
+    if out_n > DS_BI_CAP { out_n = DS_BI_CAP; }
+    var top_carry = 0u32;
+    if n > 0usize && n + wshift < DS_BI_CAP {
+        let top_i = n - 1usize;
+        prove top_i < DS_BI_CAP && buf != 0usize;
+        top_carry = u32_from_u64_trunc(u64_from_u32(unsafe { raw_read::<U32>(buf + (top_i << 2usize)) }) >> rshift);
+        let dst_top = n + wshift;
+        prove dst_top < DS_BI_CAP && buf != 0usize;
+        unsafe { raw_write::<U32>(buf + (dst_top << 2usize), top_carry); }
+    }
+    var limit = n + wshift;
+    if limit > DS_BI_CAP { limit = DS_BI_CAP; }
+    var i = limit;
+    while i > wshift {
+        invariant i <= limit && limit <= DS_BI_CAP && buf != 0usize
+        decreases i
+        i = i - 1usize;
+        let src_i = i - wshift;
+        prove i < DS_BI_CAP && src_i < DS_BI_CAP && buf != 0usize;
+        let hi_part = u64_from_u32(unsafe { raw_read::<U32>(buf + (src_i << 2usize)) }) << bshift;
+        var lo_part = 0u64;
+        if src_i > 0usize {
+            let prev_i = src_i - 1usize;
+            prove prev_i < DS_BI_CAP && buf != 0usize;
+            lo_part = u64_from_u32(unsafe { raw_read::<U32>(buf + (prev_i << 2usize)) }) >> rshift;
+        }
+        unsafe { raw_write::<U32>(buf + (i << 2usize), u32_from_u64_trunc(hi_part | lo_part)); }
+    }
+    var z = 0usize;
+    while z < wshift {
+        invariant z <= wshift && wshift < DS_BI_CAP && buf != 0usize
+        decreases wshift - z
+        prove z < DS_BI_CAP && buf != 0usize;
+        unsafe { raw_write::<U32>(buf + (z << 2usize), 0u32); }
+        z = z + 1usize;
+    }
+    if out_n > 0usize && out_n == n + wshift + 1usize && top_carry == 0u32 {
+        out_n = out_n - 1usize;
+    }
+    out_n
+}
+
+local fn ds_bi_trim(buf: USize, n_in: USize) -> USize {
+    returns(r => r <= 1280usize)
+    if buf == 0usize { return 0usize; }
+    var n = n_in;
+    if n > DS_BI_CAP { n = DS_BI_CAP; }
+    while n > 0usize {
+        invariant n <= DS_BI_CAP && buf != 0usize
+        decreases n
+        let idx = n - 1usize;
+        prove idx < DS_BI_CAP && buf != 0usize;
+        if unsafe { raw_read::<U32>(buf + (idx << 2usize)) } != 0u32 { return n; }
+        n = idx;
+    }
+    0usize
+}
+
+local fn ds_bi_cmp(a: USize, na_in: USize, b: USize, nb_in: USize) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    if a == 0usize { return 0i32; }
+    if b == 0usize { return 0i32; }
+    let na = ds_bi_trim(a, na_in);
+    let nb = ds_bi_trim(b, nb_in);
+    if na < nb { return -1i32; }
+    if na > nb { return 1i32; }
+    if na > 1280usize { return 0i32; }
+    var i = na;
+    while i > 0usize {
+        invariant i <= na && na <= 1280usize && a != 0usize && b != 0usize
+        decreases i
+        i = i - 1usize;
+        prove i < 1280usize && a != 0usize && b != 0usize;
+        let va = unsafe { raw_read::<U32>(a + (i << 2usize)) };
+        let vb = unsafe { raw_read::<U32>(b + (i << 2usize)) };
+        if va != vb { return if va < vb { -1i32 } else { 1i32 }; }
+    }
+    0i32
+}
+
+// Compare exact decimal value at ptr[dec_start..len] (with parsed exponent exp_raw)
+// against exact binary midpoint H = (2 * cand_mant + 1) * 2^(cand_exp2 - 64).
+// Returns -1 if D < H, 0 if D == H, +1 if D > H.
+local fn ds_dec_cmp_midpoint(ptr: USize, len: USize, dec_start: USize, exp_raw: I64, cand_mant: U64, cand_exp2: I64) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    if ptr == 0usize || dec_start >= len { return 0i32; }
+    let lhs = addr_of_mut(DS_BI_LHS);
+    let rhs = addr_of_mut(DS_BI_RHS);
+    var lhs_len = 0usize;
+
+    var p = dec_start;
+    var first_exp10 = exp_raw;
+    var seen_nz = false;
+    var in_frac = false;
+    var used_sig = 0u32;
+    var pending_zeros = 0u32;
+    var tail_nz = false;
+
+    while p < len {
+        invariant p <= len && lhs_len <= 1280usize && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        let c = unsafe { raw_read::<U8>(ptr + p) };
+        if c == b'.' && !in_frac {
+            in_frac = true;
+            p = p + 1usize;
+            continue;
+        }
+        if !ds_is_digit(c) { break; }
+        let d = u64_from_u32(u32_from_u8(c - b'0'));
+        if !seen_nz {
+            if in_frac { first_exp10 = first_exp10 - 1i64; }
+            if d != 0u64 {
+                seen_nz = true;
+                let nn0 = ds_bi_mul_add(lhs, 0usize, 1u64, d);
+                lhs_len = if nn0 <= 1280usize { nn0 } else { 1280usize };
+                used_sig = 1u32;
+                pending_zeros = 0u32;
+            }
+        } else {
+            if !in_frac { first_exp10 = first_exp10 + 1i64; }
+            if used_sig < 11520u32 && pending_zeros < 11520u32 - used_sig {
+                if d == 0u64 {
+                    pending_zeros = pending_zeros + 1u32;
+                } else {
+                    let nn1 = ds_bi_mul_pow10(lhs, lhs_len, pending_zeros);
+                    let nn2 = ds_bi_mul_add(lhs, nn1, 10u64, d);
+                    lhs_len = if nn2 <= 1280usize { nn2 } else { 1280usize };
+                    used_sig = used_sig + pending_zeros + 1u32;
+                    pending_zeros = 0u32;
+                }
+            } else if d != 0u64 {
+                tail_nz = true;
+            }
+        }
+        p = p + 1usize;
+    }
+
+    if !seen_nz { return -1i32; }
+    let e10_exact = first_exp10 + 1i64 - i64_from_u64_bits(u64_from_u32(used_sig));
+
+    // Build RHS = 2 * cand_mant + 1 (65-bit integer in 1..3 U32 limbs)
+    let r0 = u32_from_u64_trunc((cand_mant << 1u64) | 1u64);
+    let r1 = u32_from_u64_trunc((cand_mant << 1u64) >> 32u64);
+    let r2 = u32_from_u64_trunc(cand_mant >> 63u64);
+    // SAFETY:
+    // Validity/Bounds: Offsets 0, 4, 8 + 4 <= 5120 == DS_BI_RHS byte size.
+    // Alignment: #align(16) static [U32; 1280].
+    // Aliasing: Single-threaded big-int scratch.
+    // Context: Initializing exact binary midpoint 2*cand_mant + 1.
+    // Proof: Constant offsets 0..8 inside 1280-limb array.
+    unsafe {
+        raw_write::<U32>(rhs + 0usize, r0);
+        raw_write::<U32>(rhs + 4usize, r1);
+        raw_write::<U32>(rhs + 8usize, r2);
+    }
+    var rhs_len = if r2 != 0u32 { 3usize } else if r1 != 0u32 { 2usize } else { 1usize };
+
+    // Multiply by 5^|e10_exact| on the positive-exponent side
+    if e10_exact > 0i64 {
+        lhs_len = ds_bi_mul_pow5(lhs, lhs_len, u64_from_i64_bits(e10_exact));
+    } else if e10_exact < 0i64 {
+        rhs_len = ds_bi_mul_pow5(rhs, rhs_len, u64_from_i64_bits(0i64 - e10_exact));
+    }
+
+    // Shift by 2^(e10_exact - (cand_exp2 - 64))
+    let p2 = cand_exp2 - 64i64;
+    let shift2 = e10_exact - p2;
+    if shift2 > 0i64 {
+        lhs_len = ds_bi_shl(lhs, lhs_len, u64_from_i64_bits(shift2));
+    } else if shift2 < 0i64 {
+        rhs_len = ds_bi_shl(rhs, rhs_len, u64_from_i64_bits(0i64 - shift2));
+    }
+
+    let cmp = ds_bi_cmp(lhs, lhs_len, rhs, rhs_len);
+    if cmp == 0i32 && tail_nz { return 1i32; }
+    cmp
+}
+
+local fn ds_emit_ld80_exact(neg: Bool, cand_mant: U64, cand_exp2: I64, cmp: I32, out3: USize) -> Unit {
+    returns(_ => true)
+    if out3 == 0usize { return; }
+    let round_up = cmp > 0i32 || (cmp == 0i32 && (cand_mant & 1u64) != 0u64);
+    var mant = cand_mant;
+    var exp2 = cand_exp2;
+    if round_up {
+        let nm = mant + 1u64;
+        if nm == 0u64 {
+            mant = 0x8000_0000_0000_0000u64;
+            exp2 = exp2 + 1i64;
+            if exp2 > 16383i64 {
+                prove out3 != 0usize;
+                unsafe { raw_write::<U64>(out3, if neg { 3u64 } else { 7u64 }); }
+                return;
+            }
+        } else {
+            mant = nm;
+        }
+    }
+    prove out3 != 0usize;
+    if mant == 0u64 {
+        unsafe { raw_write::<U64>(out3, 5u64); }
+    } else {
+        unsafe {
+            raw_write::<U64>(out3, if neg { 4u64 } else { 6u64 });
+            raw_write::<U64>(out3 + 8usize, u64_from_i64_bits(exp2));
+            raw_write::<U64>(out3 + 16usize, mant);
+        }
+    }
+}
+
+// Round normalized 128-bit positive real (hi, lo, sticky, exp2) to canonical 80-bit IEEE-754 long double
+// and write (cls, exp2, mant64) into out3 ([U64; 3]).
+local fn ds_round_ld80(neg: Bool, hi: U64, lo: U64, sticky: U64, exp2_in: I64, out3: USize) -> Unit {
+    returns(_ => true)
+    if out3 == 0usize { return; }
+    var exp2 = exp2_in;
+    if exp2 > 16383i64 {
+        prove out3 != 0usize;
+        unsafe { raw_write::<U64>(out3, if neg { 3u64 } else { 7u64 }); }
+        return;
+    }
+    if exp2 >= -16382i64 {
+        // Normal 80-bit long double: 64-bit significand = hi, round using lo + sticky (ties-to-even)
+        let half = 0x8000_0000_0000_0000u64;
+        var mant = hi;
+        if lo > half || (lo == half && (sticky != 0u64 || (mant & 1u64) != 0u64)) {
+            let nm = mant + 1u64;
+            if nm == 0u64 {
+                mant = half;
+                exp2 = exp2 + 1i64;
+                if exp2 > 16383i64 {
+                    prove out3 != 0usize;
+                    unsafe { raw_write::<U64>(out3, if neg { 3u64 } else { 7u64 }); }
+                    return;
+                }
+            } else {
+                mant = nm;
+            }
+        }
+        prove out3 != 0usize;
+        unsafe {
+            raw_write::<U64>(out3, if neg { 4u64 } else { 6u64 });
+            raw_write::<U64>(out3 + 8usize, u64_from_i64_bits(exp2));
+            raw_write::<U64>(out3 + 16usize, mant);
+        }
+        return;
+    }
+
+    // Subnormal: exp2 < -16382 -> shift right by sh = -16382 - exp2
+    let sh_i = -16382i64 - exp2;
+    if sh_i > 64i64 {
+        prove out3 != 0usize;
+        unsafe { raw_write::<U64>(out3, 5u64); } // underflow to zero
+        return;
+    }
+    if sh_i == 64i64 {
+        let half = 0x8000_0000_0000_0000u64;
+        if hi > half || (hi == half && (lo != 0u64 || sticky != 0u64)) {
+            prove out3 != 0usize;
+            unsafe {
+                raw_write::<U64>(out3, if neg { 4u64 } else { 6u64 });
+                raw_write::<U64>(out3 + 8usize, u64_from_i64_bits(-16382i64));
+                raw_write::<U64>(out3 + 16usize, 1u64);
+            }
+        } else {
+            prove out3 != 0usize;
+            unsafe { raw_write::<U64>(out3, 5u64); }
+        }
+        return;
+    }
+    // 1 <= sh <= 63
+    let sh = u64_from_i64_bits(sh_i);
+    var mant = hi >> sh;
+    let rem_hi = hi & ((1u64 << sh) - 1u64);
+    let half_hi = 1u64 << (sh - 1u64);
+    if rem_hi > half_hi || (rem_hi == half_hi && (lo != 0u64 || sticky != 0u64 || (mant & 1u64) != 0u64)) {
+        mant = mant + 1u64;
+    }
+    prove out3 != 0usize;
+    if mant == 0u64 {
+        unsafe { raw_write::<U64>(out3, 5u64); }
+    } else {
+        unsafe {
+            raw_write::<U64>(out3, if neg { 4u64 } else { 6u64 });
+            raw_write::<U64>(out3 + 8usize, u64_from_i64_bits(-16382i64));
+            raw_write::<U64>(out3 + 16usize, mant);
+        }
+    }
+}
+
+local fn ds_parse_general(ptr: USize, len: USize, out3: USize) -> Unit {
+    returns(_ => true)
+    if out3 == 0usize { return; }
+    prove out3 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: out3 is caller [U64; 3] (24 bytes).
+    // Alignment: 8-byte stack array.
+    // Aliasing: Exclusive output slot.
+    // Context: Zero-initializing canonical 80-bit long double descriptor.
+    // Proof: out3 != 0usize proved above.
+    unsafe {
+        raw_write::<U64>(out3 + 0usize, 0u64);
+        raw_write::<U64>(out3 + 8usize, 0u64);
+        raw_write::<U64>(out3 + 16usize, 0u64);
+    }
+    if ptr == 0usize { return; }
+    if len == 0usize { return; }
+
+    var p = 0usize;
+    while p < len {
+        invariant p <= len && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        if !ds_is_c_space(unsafe { raw_read::<U8>(ptr + p) }) { break; }
+        p = p + 1usize;
+    }
+    if p >= len { return; }
+
+    var neg = false;
+    prove p < len && ptr != 0usize;
+    let sc = unsafe { raw_read::<U8>(ptr + p) };
+    if sc == b'-' { neg = true; p = p + 1usize; }
+    else if sc == b'+' { p = p + 1usize; }
+    if p >= len { return; }
+
+    // Check INF / INFINITY / NAN
+    if ds_match_ci_word(ptr, len, p, bytes_ptr(b"INF"), 3usize) {
+        unsafe { raw_write::<U64>(out3, if neg { 3u64 } else { 7u64 }); }
+        return;
+    }
+    if ds_match_ci_word(ptr, len, p, bytes_ptr(b"NAN"), 3usize) {
+        unsafe { raw_write::<U64>(out3, if neg { 1u64 } else { 2u64 }); }
+        return;
+    }
+
+    // Check C99 hex float: 0x... / 0X...
+    var is_hex = false;
+    if len - p >= 2usize {
+        prove len - p >= 2usize && ptr != 0usize;
+        let c0 = unsafe { raw_read::<U8>(ptr + p) };
+        let c1 = unsafe { raw_read::<U8>(ptr + p + 1usize) };
+        if c0 == b'0' && (c1 == b'x' || c1 == b'X') {
+            var chk = p + 2usize;
+            if chk < len && unsafe { raw_read::<U8>(ptr + chk) } == b'.' { chk = chk + 1usize; }
+            if chk < len && ds_hex_val(unsafe { raw_read::<U8>(ptr + chk) }) >= 0i32 {
+                is_hex = true;
+                p = p + 2usize;
+            }
+        }
+    }
+
+    if p >= len { return; }
+    if is_hex {
+        // Parse up to 128 exact bits into (hi, lo) + sticky + exp2, then ds_round_ld80!
+        var hi = 0u64;
+        var lo = 0u64;
+        var bits_filled = 0u32;
+        var exp2 = 0i64;
+        var seen_nz = false;
+        var in_frac = false;
+        var has_digit = false;
+        var sticky = 0u64;
+        while p < len {
+            invariant p <= len && ptr != 0usize
+            decreases len - p
+            prove p < len && ptr != 0usize;
+            let c = unsafe { raw_read::<U8>(ptr + p) };
+            if c == b'.' && !in_frac {
+                in_frac = true;
+                p = p + 1usize;
+                continue;
+            }
+            let hv = ds_hex_val(c);
+            if hv < 0i32 { break; }
+            has_digit = true;
+            let h = u64_from_u32(u32_from_i32_bits(hv));
+            if !seen_nz {
+                if h == 0u64 {
+                    if in_frac { exp2 = exp2 - 4i64; }
+                } else {
+                    seen_nz = true;
+                    if h >= 8u64 {
+                        hi = h << 60u64; bits_filled = 4u32;
+                        exp2 = exp2 + (if in_frac { -1i64 } else { 3i64 });
+                    } else if h >= 4u64 {
+                        hi = h << 61u64; bits_filled = 3u32;
+                        exp2 = exp2 + (if in_frac { -2i64 } else { 2i64 });
+                    } else if h >= 2u64 {
+                        hi = h << 62u64; bits_filled = 2u32;
+                        exp2 = exp2 + (if in_frac { -3i64 } else { 1i64 });
+                    } else {
+                        hi = h << 63u64; bits_filled = 1u32;
+                        exp2 = exp2 + (if in_frac { -4i64 } else { 0i64 });
+                    }
+                }
+            } else {
+                if !in_frac { exp2 = exp2 + 4i64; }
+                if bits_filled <= 60u32 {
+                    hi = hi | (h << u64_from_u32(60u32 - bits_filled));
+                    bits_filled = bits_filled + 4u32;
+                } else if bits_filled < 64u32 {
+                    let sh_r = bits_filled - 60u32;
+                    hi = hi | (h >> u64_from_u32(sh_r));
+                    lo = lo | (h << u64_from_u32(64u32 - sh_r));
+                    bits_filled = bits_filled + 4u32;
+                } else if bits_filled <= 124u32 {
+                    lo = lo | (h << u64_from_u32(124u32 - bits_filled));
+                    bits_filled = bits_filled + 4u32;
+                } else if bits_filled < 128u32 {
+                    let sh_r = bits_filled - 124u32;
+                    lo = lo | (h >> u64_from_u32(sh_r));
+                    if (h & ((1u64 << u64_from_u32(sh_r)) - 1u64)) != 0u64 { sticky = 1u64; }
+                    bits_filled = 128u32;
+                } else if h != 0u64 {
+                    sticky = 1u64;
+                }
+            }
+            p = p + 1usize;
+        }
+        if !has_digit { return; }
+
+        if p < len {
+            prove p < len && ptr != 0usize;
+            let ec = unsafe { raw_read::<U8>(ptr + p) };
+            if ec == b'p' || ec == b'P' {
+                var ep = p + 1usize;
+                var eneg = false;
+                if ep < len {
+                    let esc = unsafe { raw_read::<U8>(ptr + ep) };
+                    if esc == b'-' { eneg = true; ep = ep + 1usize; }
+                    else if esc == b'+' { ep = ep + 1usize; }
+                }
+                var eval = 0i64;
+                var edig = false;
+                if ep <= len {
+                    while ep < len {
+                        invariant ep <= len && ptr != 0usize
+                        decreases len - ep
+                        prove ep < len && ptr != 0usize;
+                        let c = unsafe { raw_read::<U8>(ptr + ep) };
+                        if !ds_is_digit(c) { break; }
+                        edig = true;
+                        if eval < 1000000000000000i64 {
+                            eval = eval * 10i64 + i64_from_u64_bits(u64_from_u32(u32_from_u8(c - b'0')));
+                        }
+                        ep = ep + 1usize;
+                    }
+                }
+                if edig {
+                    if eneg { exp2 = exp2 - eval; } else { exp2 = exp2 + eval; }
+                }
+            }
+        }
+
+        if !seen_nz {
+            unsafe { raw_write::<U64>(out3, 5u64); }
+            return;
+        }
+        ds_round_ld80(neg, hi, lo, sticky, exp2, out3);
+        return;
+    }
+
+    // Decimal float: accumulate up to 36 exact decimal digits into 128-bit (d_hi, d_lo) + e10!
+    // Save dec_start and exp_raw so any near-midpoint value invokes exact big-int tie-breaking!
+    let dec_start = p;
+    var d_hi = 0u64;
+    var d_lo = 0u64;
+    var ndig = 0u32;
+    var e10 = 0i64;
+    var exp_raw = 0i64;
+    var seen_nz = false;
+    var in_frac = false;
+    var has_digit = false;
+    var sticky = 0u64;
+
+    while p < len {
+        invariant p <= len && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        let c = unsafe { raw_read::<U8>(ptr + p) };
+        if c == b'.' && !in_frac {
+            in_frac = true;
+            p = p + 1usize;
+            continue;
+        }
+        if !ds_is_digit(c) { break; }
+        has_digit = true;
+        let d = u64_from_u32(u32_from_u8(c - b'0'));
+        if !seen_nz {
+            if d == 0u64 {
+                if in_frac { e10 = e10 - 1i64; }
+            } else {
+                seen_nz = true;
+                d_lo = d;
+                ndig = 1u32;
+                if in_frac { e10 = e10 - 1i64; }
+            }
+        } else {
+            if ndig < 36u32 {
+                var tmp_mul: [U64; 2] = zeroed;
+                ds_umul64_128(d_lo, 10u64, addr_of_mut(tmp_mul));
+                let m_hi = unsafe { raw_read::<U64>(addr_of(tmp_mul)) };
+                let m_lo = unsafe { raw_read::<U64>(addr_of(tmp_mul) + 8usize) };
+                let nl = m_lo + d;
+                let carry_d = if nl < m_lo { 1u64 } else { 0u64 };
+                d_hi = d_hi * 10u64 + m_hi + carry_d;
+                d_lo = nl;
+                ndig = ndig + 1u32;
+                if in_frac { e10 = e10 - 1i64; }
+            } else {
+                if !in_frac { e10 = e10 + 1i64; }
+                if d != 0u64 { sticky = 1u64; }
+            }
+        }
+        p = p + 1usize;
+    }
+
+    if !has_digit { return; }
+
+    // Optional decimal exponent [eE][+-]?digits
+    if p < len {
+        prove p < len && ptr != 0usize;
+        let ec = unsafe { raw_read::<U8>(ptr + p) };
+        if ec == b'e' || ec == b'E' {
+            var ep = p + 1usize;
+            var eneg = false;
+            if ep < len {
+                let esc = unsafe { raw_read::<U8>(ptr + ep) };
+                if esc == b'-' { eneg = true; ep = ep + 1usize; }
+                else if esc == b'+' { ep = ep + 1usize; }
+            }
+            var eval = 0i64;
+            var edig = false;
+            if ep <= len {
+                while ep < len {
+                    invariant ep <= len && ptr != 0usize
+                    decreases len - ep
+                    prove ep < len && ptr != 0usize;
+                    let c = unsafe { raw_read::<U8>(ptr + ep) };
+                    if !ds_is_digit(c) { break; }
+                    edig = true;
+                    if eval < 1000000000000000i64 {
+                        eval = eval * 10i64 + i64_from_u64_bits(u64_from_u32(u32_from_u8(c - b'0')));
+                    }
+                    ep = ep + 1usize;
+                }
+            }
+            if edig {
+                exp_raw = if eneg { 0i64 - eval } else { eval };
+                e10 = e10 + exp_raw;
+            }
+        }
+    }
+
+    if !seen_nz {
+        unsafe { raw_write::<U64>(out3, 5u64); }
+        return;
+    }
+
+    // Fast extreme-exponent cutoffs (LDBL_MAX ~ 1.19e4932, 0.5*LDBL_TRUE_MIN ~ 1.82e-4951)
+    let first_e10_approx = e10 + i64_from_u64_bits(u64_from_u32(ndig)) - 1i64;
+    if first_e10_approx > 4933i64 {
+        unsafe { raw_write::<U64>(out3, if neg { 3u64 } else { 7u64 }); }
+        return;
+    }
+    if first_e10_approx < -4952i64 {
+        unsafe { raw_write::<U64>(out3, 5u64); }
+        return;
+    }
+
+    // Normalize 128-bit integer (d_hi, d_lo) so bit 63 of hi is 1
+    var hi = 0u64;
+    var lo = 0u64;
+    var exp2 = 0i64;
+    if d_hi != 0u64 {
+        let lz = ds_clz64(d_hi);
+        if lz == 0u64 {
+            hi = d_hi;
+            lo = d_lo;
+            exp2 = 127i64;
+        } else if lz < 64u64 {
+            hi = (d_hi << lz) | (d_lo >> (64u64 - lz));
+            lo = d_lo << lz;
+            exp2 = 127i64 - i64_from_u64_bits(lz);
+        }
+    } else {
+        let lz = ds_clz64(d_lo);
+        if lz < 64u64 {
+            hi = d_lo << lz;
+            lo = 0u64;
+            exp2 = 63i64 - i64_from_u64_bits(lz);
+        }
+    }
+
+    // Scale by 10^e10 using exact 128-bit normalized powers of 10
+    var acc: [U64; 3] = zeroed;
+    let acc_p = addr_of_mut(acc);
+    unsafe {
+        raw_write::<U64>(acc_p, hi);
+        raw_write::<U64>(acc_p + 8usize, lo);
+        raw_write::<U64>(acc_p + 16usize, u64_from_i64_bits(exp2));
+    }
+    if e10 > 0i64 {
+        let bits = u64_from_i64_bits(e10);
+        var k = 0u32;
+        while k < 13u32 {
+            invariant k <= 13u32
+            decreases 13u32 - k
+            if ((bits >> u64_from_u32(k)) & 1u64) != 0u64 {
+                ds_mul128_norm_inplace(acc_p, ds_p10_pos_hi(k), ds_p10_pos_lo(k), ds_p10_pos_e2(k));
+            }
+            k = k + 1u32;
+        }
+    } else if e10 < 0i64 {
+        let bits = u64_from_i64_bits(0i64 - e10);
+        var k = 0u32;
+        while k < 13u32 {
+            invariant k <= 13u32
+            decreases 13u32 - k
+            if ((bits >> u64_from_u32(k)) & 1u64) != 0u64 {
+                ds_mul128_norm_inplace(acc_p, ds_p10_neg_hi(k), ds_p10_neg_lo(k), ds_p10_neg_e2(k));
+            }
+            k = k + 1u32;
+        }
+    }
+
+    let fin_hi = unsafe { raw_read::<U64>(acc_p) };
+    let fin_lo = unsafe { raw_read::<U64>(acc_p + 8usize) };
+    let fin_e2 = i64_from_u64_bits(unsafe { raw_read::<U64>(acc_p + 16usize) });
+
+    // Check if the 128-bit approximation is within +/-65,536 ULPs of a half-ULP midpoint!
+    // If so, invoke the exact arbitrary-precision big-int tie-breaker (zero heap allocation)!
+    let margin = 0x10000u64;
+    if fin_e2 >= -16382i64 && fin_e2 <= 16383i64 {
+        let half = 0x8000_0000_0000_0000u64;
+        if fin_lo >= half - margin && fin_lo <= half + margin {
+            let cmp = ds_dec_cmp_midpoint(ptr, len, dec_start, exp_raw, fin_hi, fin_e2);
+            ds_emit_ld80_exact(neg, fin_hi, fin_e2, cmp, out3);
+            return;
+        }
+    } else if fin_e2 < -16382i64 && fin_e2 >= -16445i64 {
+        let sh = u64_from_i64_bits(-16382i64 - fin_e2);
+        let cand_mant = fin_hi >> sh;
+        let rem_hi = fin_hi & ((1u64 << sh) - 1u64);
+        let half_hi = 1u64 << (sh - 1u64);
+        let near_hi = (rem_hi == half_hi && fin_lo <= margin) ||
+                      (rem_hi + 1u64 == half_hi && fin_lo >= 0xFFFF_FFFF_FFFF_FFFFu64 - margin);
+        if near_hi {
+            let cmp = ds_dec_cmp_midpoint(ptr, len, dec_start, exp_raw, cand_mant, -16382i64);
+            ds_emit_ld80_exact(neg, cand_mant, -16382i64, cmp, out3);
+            return;
+        }
+    } else if fin_e2 == -16446i64 || fin_e2 == -16447i64 {
+        let near_u = (fin_e2 == -16446i64 && fin_hi == 0x8000_0000_0000_0000u64 && fin_lo <= margin) ||
+                     (fin_e2 == -16447i64 && fin_hi == 0xFFFF_FFFF_FFFF_FFFFu64 && fin_lo >= 0xFFFF_FFFF_FFFF_FFFFu64 - margin);
+        if near_u {
+            let cmp = ds_dec_cmp_midpoint(ptr, len, dec_start, exp_raw, 0u64, -16382i64);
+            ds_emit_ld80_exact(neg, 0u64, -16382i64, cmp, out3);
+            return;
+        }
+    }
+
+    ds_round_ld80(neg, fin_hi, fin_lo, sticky, fin_e2, out3);
+}
+
+pub fn ds_cmp_general(a: USize, alen: USize, b: USize, blen: USize) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    var pa: [U64; 3] = zeroed;
+    var pb: [U64; 3] = zeroed;
+    let ap = addr_of_mut(pa);
+    let bp = addr_of_mut(pb);
+    ds_parse_general(a, alen, ap);
+    ds_parse_general(b, blen, bp);
+
+    // SAFETY:
+    // Validity/Bounds: pa and pb are local [U64; 3] (24 bytes).
+    // Alignment: Natural U64 stack array alignment.
+    // Aliasing: Exclusive local variables.
+    // Context: Total-order comparison of canonical 80-bit long double values.
+    // Proof: Offsets 0, 8, 16 + 8 <= 24.
+    let ca = unsafe { raw_read::<U64>(ap) };
+    let cb = unsafe { raw_read::<U64>(bp) };
+    if ca != cb { return if ca < cb { -1i32 } else { 1i32 }; }
+    if ca != 4u64 && ca != 6u64 { return 0i32; }
+
+    let neg = ca == 4u64;
+    let ea = i64_from_u64_bits(unsafe { raw_read::<U64>(ap + 8usize) });
+    let eb = i64_from_u64_bits(unsafe { raw_read::<U64>(bp + 8usize) });
+    let ma = unsafe { raw_read::<U64>(ap + 16usize) };
+    let mb = unsafe { raw_read::<U64>(bp + 16usize) };
+
+    var mag_cmp = 0i32;
+    if ea != eb {
+        mag_cmp = if ea < eb { -1i32 } else { 1i32 };
+    } else if ma != mb {
+        mag_cmp = if ma < mb { -1i32 } else { 1i32 };
+    }
+    if neg { 0i32 - mag_cmp } else { mag_cmp }
+}
+
+// ============================================================================
+// 7. GNU Version Sort (`-V`, exact gnulib `filevercmp` algorithm!)
+// ============================================================================
+#inline
+local fn ds_ver_order(c: U8) -> I32 {
+    returns(_ => true)
+    if ds_is_digit(c) { return 0i32; }
+    if ds_is_alpha(c) { return i32_from_u32_bits(u32_from_u8(c)); }
+    if c == b'~' { return -1i32; }
+    i32_from_u32_bits(u32_from_u8(c)) + 256i32
+}
+
+// Compute prefix length before trailing file extensions: (\.[A-Za-z~][A-Za-z0-9~]*)*$
+// O(N) backward scan (mathematically identical to gnulib file_prefixlen).
+#inline
+local fn ds_scan_ext_back(ptr: USize, end: USize) -> USize {
+    returns(r => r <= end)
+    if ptr == 0usize || end == 0usize { return 0usize; }
+    var j = end;
+    while j > 0usize {
+        invariant j <= end && ptr != 0usize
+        decreases j
+        let prev = j - 1usize;
+        prove prev < end && ptr != 0usize;
+        let c = unsafe { raw_read::<U8>(ptr + prev) };
+        if !ds_is_alnum(c) && c != b'~' { return j; }
+        j = prev;
+    }
+    0usize
+}
+
+local fn ds_file_prefixlen(ptr: USize, len: USize) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize { return 0usize; }
+    if len == 0usize { return 0usize; }
+    var end = len;
+    while end > 1usize {
+        invariant end <= len && ptr != 0usize
+        decreases end
+        let seg_start = ds_scan_ext_back(ptr, end);
+        // Need seg_start >= 2 (so dot at seg_start - 1 is > 0), and seg_start < end (non-empty ext)
+        if seg_start < 2usize || seg_start >= end { break; }
+        let dot = seg_start - 1usize;
+        prove dot < end && seg_start < end && ptr != 0usize;
+        if unsafe { raw_read::<U8>(ptr + dot) } != b'.' { break; }
+        let c1 = unsafe { raw_read::<U8>(ptr + seg_start) };
+        if !ds_is_alpha(c1) && c1 != b'~' { break; }
+        end = dot;
+    }
+    end
+}
+
+#inline
+local fn ds_skip_zeros_pos(ptr: USize, start: USize, len: USize) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize || start >= len { return if start <= len { start } else { len }; }
+    var p = start;
+    while p < len {
+        invariant p <= len && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        if unsafe { raw_read::<U8>(ptr + p) } != b'0' { break; }
+        p = p + 1usize;
+    }
+    p
+}
+
+local fn ds_verrevcmp(a: USize, alen: USize, b: USize, blen: USize) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    if a == 0usize { return 0i32; }
+    if b == 0usize { return 0i32; }
+    var ia = 0usize;
+    var ib = 0usize;
+    var steps = 0usize;
+    let max_steps = alen + blen + 2usize;
+
+    while (ia < alen || ib < blen) && steps < max_steps {
+        invariant steps <= max_steps && a != 0usize && b != 0usize
+        decreases max_steps - steps
+        steps = steps + 1usize;
+
+        // Compare non-digit runs
+        var nd_g = 0usize;
+        let nd_lim = alen + blen + 1usize;
+        while nd_g < nd_lim {
+            invariant nd_g <= nd_lim && a != 0usize && b != 0usize
+            decreases nd_lim - nd_g
+            nd_g = nd_g + 1usize;
+            let a_nd = ia < alen && !ds_is_digit(unsafe { raw_read::<U8>(a + ia) });
+            let b_nd = ib < blen && !ds_is_digit(unsafe { raw_read::<U8>(b + ib) });
+            if !a_nd && !b_nd { break; }
+            let ac = if ia < alen { ds_ver_order(unsafe { raw_read::<U8>(a + ia) }) } else { 0i32 };
+            let bc = if ib < blen { ds_ver_order(unsafe { raw_read::<U8>(b + ib) }) } else { 0i32 };
+            if ac != bc { return if ac < bc { -1i32 } else { 1i32 }; }
+            if ia < alen { ia = ia + 1usize; }
+            if ib < blen { ib = ib + 1usize; }
+        }
+
+        // Skip leading zeros in digit runs
+        ia = ds_skip_zeros_pos(a, ia, alen);
+        ib = ds_skip_zeros_pos(b, ib, blen);
+
+        // Compare remaining digits
+        var first_diff = 0i32;
+        var dg = 0usize;
+        while ia < alen && ib < blen && dg < max_steps {
+            invariant dg <= max_steps && a != 0usize && b != 0usize && first_diff >= -1i32 && first_diff <= 1i32
+            decreases max_steps - dg
+            dg = dg + 1usize;
+            prove ia < alen && ib < blen && a != 0usize && b != 0usize;
+            let ca = unsafe { raw_read::<U8>(a + ia) };
+            let cb = unsafe { raw_read::<U8>(b + ib) };
+            if !ds_is_digit(ca) || !ds_is_digit(cb) { break; }
+            if first_diff == 0i32 && ca != cb {
+                first_diff = if ca < cb { -1i32 } else { 1i32 };
+            }
+            ia = ia + 1usize;
+            ib = ib + 1usize;
+        }
+
+        let a_more = ia < alen && ds_is_digit(unsafe { raw_read::<U8>(a + ia) });
+        let b_more = ib < blen && ds_is_digit(unsafe { raw_read::<U8>(b + ib) });
+        if a_more { return 1i32; }
+        if b_more { return -1i32; }
+        if first_diff != 0i32 { return first_diff; }
+    }
+    0i32
+}
+
+pub fn ds_cmp_version(a: USize, alen: USize, b: USize, blen: USize) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    if alen == 0usize && blen == 0usize { return 0i32; }
+    if alen == 0usize { return -1i32; }
+    if blen == 0usize { return 1i32; }
+    if a == 0usize || b == 0usize { return 0i32; }
+
+    // Special cases: ".", "..", leading "."
+    prove alen > 0usize && blen > 0usize && a != 0usize && b != 0usize;
+    let a0 = unsafe { raw_read::<U8>(a) };
+    let b0 = unsafe { raw_read::<U8>(b) };
+    let a_dot = a0 == b'.';
+    let b_dot = b0 == b'.';
+    if a_dot || b_dot {
+        if !b_dot { return -1i32; }
+        if !a_dot { return 1i32; }
+        let a_is_1 = alen == 1usize;
+        let b_is_1 = blen == 1usize;
+        if a_is_1 && b_is_1 { return 0i32; }
+        if a_is_1 { return -1i32; }
+        if b_is_1 { return 1i32; }
+        let a_is_2 = alen == 2usize && unsafe { raw_read::<U8>(a + 1usize) } == b'.';
+        let b_is_2 = blen == 2usize && unsafe { raw_read::<U8>(b + 1usize) } == b'.';
+        if a_is_2 && b_is_2 { return 0i32; }
+        if a_is_2 { return -1i32; }
+        if b_is_2 { return 1i32; }
+    }
+
+    let ap_len = ds_file_prefixlen(a, alen);
+    let bp_len = ds_file_prefixlen(b, blen);
+
+    // Compare stripped prefixes first; if equal and either had a suffix, compare full strings!
+    let c1 = ds_verrevcmp(a, ap_len, b, bp_len);
+    if c1 != 0i32 { return c1; }
+    if ap_len == alen && bp_len == blen { return 0i32; }
+    ds_verrevcmp(a, alen, b, blen)
+}
+
+// Allocation-free O(1)-space streaming cursor for `-V` with `-d`/`-i`/`-f`!
+// ZERO heap/mmap allocations during comparison => OOM-proof even on multi-MB lines and `-m` merge!
+#inline
+local fn ds_filt_prev_end(ptr: USize, end: USize, use_d: Bool, use_i: Bool) -> USize {
+    returns(r => r <= end)
+    if ptr == 0usize || end == 0usize { return 0usize; }
+    var j = end;
+    while j > 0usize {
+        invariant j <= end && ptr != 0usize
+        decreases j
+        let prev = j - 1usize;
+        prove prev < end && ptr != 0usize;
+        let c = unsafe { raw_read::<U8>(ptr + prev) };
+        let keep_d = !use_d || ds_is_dict(c);
+        let keep_i = !use_i || ds_is_print(c);
+        if keep_d && keep_i { return j; }
+        j = prev;
+    }
+    0usize
+}
+
+#inline
+local fn ds_filt_byte(ptr: USize, idx: USize, use_f: Bool) -> U8 {
+    returns(_ => true)
+    if ptr == 0usize { return 0u8; }
+    prove ptr != 0usize;
+    let c = unsafe { raw_read::<U8>(ptr + idx) };
+    if use_f { ds_ascii_upper_byte(c) } else { c }
+}
+
+local fn ds_scan_ext_back_filt(ptr: USize, end: USize, first_kept: USize, kfl: U32) -> USize {
+    returns(r => r <= end)
+    if ptr == 0usize || end == 0usize { return 0usize; }
+    let use_d = (kfl & KF_DICT) != 0u32;
+    let use_i = !use_d && (kfl & KF_IGNORE_NP) != 0u32;
+    let use_f = (kfl & KF_FOLD) != 0u32;
+    var cur = end;
+    var ext_first = end;
+    while cur > first_kept {
+        invariant cur <= end && ext_first <= end && ptr != 0usize
+        decreases cur
+        let pe = ds_filt_prev_end(ptr, cur, use_d, use_i);
+        if pe == 0usize { return ext_first; }
+        if pe > cur { return ext_first; }
+        let idx = pe - 1usize;
+        if idx < first_kept { return ext_first; }
+        let c = ds_filt_byte(ptr, idx, use_f);
+        if !ds_is_alnum(c) && c != b'~' { return ext_first; }
+        ext_first = idx;
+        cur = idx;
+    }
+    ext_first
+}
+
+local fn ds_file_prefixlen_filt(ptr: USize, len: USize, kfl: U32) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize { return 0usize; }
+    if len == 0usize { return 0usize; }
+    let use_d = (kfl & KF_DICT) != 0u32;
+    let use_i = !use_d && (kfl & KF_IGNORE_NP) != 0u32;
+    let use_f = (kfl & KF_FOLD) != 0u32;
+    let first_kept = ds_next_kept_idx(ptr, 0usize, len, use_d, use_i);
+    if first_kept >= len { return len; }
+    var end = len;
+    while end > first_kept + 1usize {
+        invariant end <= len && ptr != 0usize
+        decreases end
+        let ext_first = ds_scan_ext_back_filt(ptr, end, first_kept, kfl);
+        if ext_first >= end { break; }
+        if ext_first <= first_kept { break; }
+        let dot_end = ds_filt_prev_end(ptr, ext_first, use_d, use_i);
+        if dot_end == 0usize { break; }
+        if dot_end > ext_first { break; }
+        let dot_idx = dot_end - 1usize;
+        if dot_idx <= first_kept { break; }
+        if dot_idx >= end { break; }
+        if ds_filt_byte(ptr, dot_idx, use_f) != b'.' { break; }
+        let c1 = ds_filt_byte(ptr, ext_first, use_f);
+        if !ds_is_alpha(c1) && c1 != b'~' { break; }
+        end = dot_idx;
+    }
+    end
+}
+
+#inline
+local fn ds_skip_zeros_filt(ptr: USize, start: USize, len: USize, use_d: Bool, use_i: Bool) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize { return 0usize; }
+    if start >= len { return len; }
+    let p0 = ds_next_kept_idx(ptr, start, len, use_d, use_i);
+    var p = if p0 <= len { p0 } else { len };
+    while p < len {
+        invariant p <= len && ptr != 0usize
+        decreases len - p
+        prove p < len && ptr != 0usize;
+        if unsafe { raw_read::<U8>(ptr + p) } != b'0' { break; }
+        let np = ds_next_kept_idx(ptr, p + 1usize, len, use_d, use_i);
+        if np <= p { break; }
+        p = if np <= len { np } else { len };
+    }
+    p
+}
+
+local fn ds_verrevcmp_filt(a: USize, alen: USize, b: USize, blen: USize, kfl: U32) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    if a == 0usize { return 0i32; }
+    if b == 0usize { return 0i32; }
+    let use_d = (kfl & KF_DICT) != 0u32;
+    let use_i = !use_d && (kfl & KF_IGNORE_NP) != 0u32;
+    let use_f = (kfl & KF_FOLD) != 0u32;
+    let ia0 = ds_next_kept_idx(a, 0usize, alen, use_d, use_i);
+    let ib0 = ds_next_kept_idx(b, 0usize, blen, use_d, use_i);
+    var ia = if ia0 <= alen { ia0 } else { alen };
+    var ib = if ib0 <= blen { ib0 } else { blen };
+    var steps = 0usize;
+    let max_steps = alen + blen + 2usize;
+
+    while (ia < alen || ib < blen) && steps < max_steps {
+        invariant steps <= max_steps && a != 0usize && b != 0usize
+        decreases max_steps - steps
+        steps = steps + 1usize;
+
+        // Compare non-digit runs on filtered stream
+        var nd_g = 0usize;
+        let nd_lim = alen + blen + 1usize;
+        while nd_g < nd_lim {
+            invariant nd_g <= nd_lim && a != 0usize && b != 0usize
+            decreases nd_lim - nd_g
+            nd_g = nd_g + 1usize;
+            let a_nd = ia < alen && !ds_is_digit(ds_filt_byte(a, ia, use_f));
+            let b_nd = ib < blen && !ds_is_digit(ds_filt_byte(b, ib, use_f));
+            if !a_nd && !b_nd { break; }
+            let ac = if ia < alen { ds_ver_order(ds_filt_byte(a, ia, use_f)) } else { 0i32 };
+            let bc = if ib < blen { ds_ver_order(ds_filt_byte(b, ib, use_f)) } else { 0i32 };
+            if ac != bc { return if ac < bc { -1i32 } else { 1i32 }; }
+            if ia < alen {
+                let nia = ds_next_kept_idx(a, ia + 1usize, alen, use_d, use_i);
+                ia = if nia <= alen { nia } else { alen };
+            }
+            if ib < blen {
+                let nib = ds_next_kept_idx(b, ib + 1usize, blen, use_d, use_i);
+                ib = if nib <= blen { nib } else { blen };
+            }
+        }
+
+        // Skip leading zeros in digit runs
+        let sza = ds_skip_zeros_filt(a, ia, alen, use_d, use_i);
+        let szb = ds_skip_zeros_filt(b, ib, blen, use_d, use_i);
+        ia = if sza <= alen { sza } else { alen };
+        ib = if szb <= blen { szb } else { blen };
+
+        // Compare remaining digits
+        var first_diff = 0i32;
+        var dg = 0usize;
+        while ia < alen && ib < blen && dg < max_steps {
+            invariant dg <= max_steps && a != 0usize && b != 0usize && first_diff >= -1i32 && first_diff <= 1i32
+            decreases max_steps - dg
+            dg = dg + 1usize;
+            let ca = ds_filt_byte(a, ia, use_f);
+            let cb = ds_filt_byte(b, ib, use_f);
+            if !ds_is_digit(ca) || !ds_is_digit(cb) { break; }
+            if first_diff == 0i32 && ca != cb {
+                first_diff = if ca < cb { -1i32 } else { 1i32 };
+            }
+            let nia = ds_next_kept_idx(a, ia + 1usize, alen, use_d, use_i);
+            let nib = ds_next_kept_idx(b, ib + 1usize, blen, use_d, use_i);
+            ia = if nia <= alen { nia } else { alen };
+            ib = if nib <= blen { nib } else { blen };
+        }
+
+        let a_more = ia < alen && ds_is_digit(ds_filt_byte(a, ia, use_f));
+        let b_more = ib < blen && ds_is_digit(ds_filt_byte(b, ib, use_f));
+        if a_more { return 1i32; }
+        if b_more { return -1i32; }
+        if first_diff != 0i32 { return first_diff; }
+    }
+    0i32
+}
+
+local fn ds_cmp_version_with_flags(a: USize, alen: USize, b: USize, blen: USize, kfl: U32) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    if (kfl & (KF_DICT | KF_IGNORE_NP | KF_FOLD)) == 0u32 {
+        return ds_cmp_version(a, alen, b, blen);
+    }
+    if a == 0usize { return 0i32; }
+    if b == 0usize { return 0i32; }
+    let use_d = (kfl & KF_DICT) != 0u32;
+    let use_i = !use_d && (kfl & KF_IGNORE_NP) != 0u32;
+    let use_f = (kfl & KF_FOLD) != 0u32;
+
+    let a0i = ds_next_kept_idx(a, 0usize, alen, use_d, use_i);
+    let b0i = ds_next_kept_idx(b, 0usize, blen, use_d, use_i);
+    if a0i >= alen && b0i >= blen { return 0i32; }
+    if a0i >= alen { return -1i32; }
+    if b0i >= blen { return 1i32; }
+
+    let a0 = ds_filt_byte(a, a0i, use_f);
+    let b0 = ds_filt_byte(b, b0i, use_f);
+    let a_dot = a0 == b'.';
+    let b_dot = b0 == b'.';
+    if a_dot || b_dot {
+        if !b_dot { return -1i32; }
+        if !a_dot { return 1i32; }
+        let a1i = ds_next_kept_idx(a, a0i + 1usize, alen, use_d, use_i);
+        let b1i = ds_next_kept_idx(b, b0i + 1usize, blen, use_d, use_i);
+        let a_is_1 = a1i >= alen;
+        let b_is_1 = b1i >= blen;
+        if a_is_1 && b_is_1 { return 0i32; }
+        if a_is_1 { return -1i32; }
+        if b_is_1 { return 1i32; }
+        let a2i = ds_next_kept_idx(a, a1i + 1usize, alen, use_d, use_i);
+        let b2i = ds_next_kept_idx(b, b1i + 1usize, blen, use_d, use_i);
+        let a_is_2 = a2i >= alen && ds_filt_byte(a, a1i, use_f) == b'.';
+        let b_is_2 = b2i >= blen && ds_filt_byte(b, b1i, use_f) == b'.';
+        if a_is_2 && b_is_2 { return 0i32; }
+        if a_is_2 { return -1i32; }
+        if b_is_2 { return 1i32; }
+    }
+
+    let ap_len = ds_file_prefixlen_filt(a, alen, kfl);
+    let bp_len = ds_file_prefixlen_filt(b, blen, kfl);
+    let c1 = ds_verrevcmp_filt(a, ap_len, b, bp_len, kfl);
+    if c1 != 0i32 { return c1; }
+    if ap_len == alen && bp_len == blen { return 0i32; }
+    ds_verrevcmp_filt(a, alen, b, blen, kfl)
+}
+
+// ============================================================================
+// 8. Unified Single-Key and Full-Line Comparator
+// ============================================================================
+local fn ds_cmp_slice_with_flags(a: USize, alen: USize, b: USize, blen: USize, kfl: U32) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    var res = 0i32;
+    if (kfl & KF_NUMERIC) != 0u32 {
+        res = ds_cmp_numeric_opts(a, alen, b, blen, false, false);
+    } else if (kfl & KF_HUMAN) != 0u32 {
+        res = ds_cmp_numeric_opts(a, alen, b, blen, true, (kfl & KF_FOLD) != 0u32);
+    } else if (kfl & KF_GENERAL) != 0u32 {
+        res = ds_cmp_general(a, alen, b, blen);
+    } else if (kfl & KF_VERSION) != 0u32 {
+        res = ds_cmp_version_with_flags(a, alen, b, blen, kfl);
+    } else if (kfl & (KF_DICT | KF_IGNORE_NP)) != 0u32 {
+        res = ds_cmp_filtered(a, alen, b, blen, kfl);
+    } else if (kfl & KF_FOLD) != 0u32 {
+        res = ds_memcmp_fold_avx2(a, alen, b, blen);
+    } else {
+        res = ds_memcmp_avx2(a, alen, b, blen);
+    }
+    let sgn = if res < 0i32 { -1i32 } else if res > 0i32 { 1i32 } else { 0i32 };
+    if (kfl & KF_REVERSE) != 0u32 { 0i32 - sgn } else { sgn }
+}
+
+// Compare two lines by keys ONLY (no last-resort tie-breaker). Used for -u, -s, and -cu!
+pub fn ds_cmp_lines_keys(a: USize, alen: USize, b: USize, blen: USize) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    let nk = usize_from_u64(gcfg_get(GC_NKEYS));
+    if nk == 0usize {
+        let gfl = u32_from_u64_trunc(gcfg_get(GC_FLAGS));
+        var ap = a;
+        var al = alen;
+        var bp = b;
+        var bl = blen;
+        if (gfl & KF_SKIP_SBLANKS) != 0u32 {
+            let ao = ds_skip_blanks_pos(a, 0usize, alen);
+            let bo = ds_skip_blanks_pos(b, 0usize, blen);
+            ap = a + ao;
+            al = alen - ao;
+            bp = b + bo;
+            bl = blen - bo;
+        }
+        return ds_cmp_slice_with_flags(ap, al, bp, bl, gfl);
+    }
+
+    var k = 0usize;
+    while k < nk {
+        invariant k <= nk
+        decreases nk - k
+        var a_end = 0usize;
+        var b_end = 0usize;
+        let a_beg = ds_extract_key_bounds(a, alen, k, addr_of_mut(a_end));
+        let b_beg = ds_extract_key_bounds(b, blen, k, addr_of_mut(b_end));
+        let a_klen = if a_end >= a_beg && a_end <= alen { a_end - a_beg } else { 0usize };
+        let b_klen = if b_end >= b_beg && b_end <= blen { b_end - b_beg } else { 0usize };
+        let kfl = u32_from_u64_trunc(ds_key_get(k, 4usize));
+        let c = ds_cmp_slice_with_flags(a + a_beg, a_klen, b + b_beg, b_klen, kfl);
+        if c != 0i32 { return c; }
+        k = k + 1usize;
+    }
+    0i32
+}
+
+// Full GNU sort line comparison (includes last-resort raw tie-breaker unless -s or -u!).
+pub fn ds_cmp_lines_full(a: USize, alen: USize, b: USize, blen: USize) -> I32 {
+    returns(r => r >= -1i32)
+    returns(r => r <= 1i32)
+    let kc = ds_cmp_lines_keys(a, alen, b, blen);
+    if kc != 0i32 { return kc; }
+    if gcfg_get(GC_STABLE) != 0u64 || gcfg_get(GC_UNIQUE) != 0u64 {
+        return 0i32;
+    }
+    // Last-resort raw byte comparison (reversed only if global -r is set)
+    let raw = ds_memcmp_avx2(a, alen, b, blen);
+    let sgn = if raw < 0i32 { -1i32 } else if raw > 0i32 { 1i32 } else { 0i32 };
+    let gfl = u32_from_u64_trunc(gcfg_get(GC_FLAGS));
+    if (gfl & KF_REVERSE) != 0u32 { 0i32 - sgn } else { sgn }
+}

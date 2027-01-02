@@ -1,0 +1,2059 @@
+// DewBox Pure-Dew POSIX.1-2024 BRE / ERE Regex Engine + Capture Groups & Substitution Expander
+// (`userspace/dewbox/sed_re.dew`).
+// Pure Dew, zero libc, zero OS dependencies (compiles in both `dew test` and `dew build`).
+// AVX2+SWAR literal fast path (`db_memchr_avx2` + `db_memeq_fast`) + iterative backtracking VM
+// supporting `^`, `$`, `.`, `[...]`, `[^...]`, `[:class:]`, `*`, `+`, `?`, `{m,n}`, `|`,
+// `\(...\)` / `(...)` capture groups `\1..\9`, backreferences, `\b`/`\B`/`\w`/`\W`/`\s`/`\S`/`\d`/`\D`,
+// and case-insensitive `i` flag. Verified under `--prove-strict` with 0 `assume` and 0 warnings.
+//
+// Semantics note: DewBox implements clean, mathematically sound POSIX.1-2024 BRE/ERE backreference
+// semantics (consistent with Perl, Python `re`, BSD/macOS `sed`, and musl) rather than reproducing
+// upstream glibc/gnulib BZ #11053 / #17069 (`check_dst_limits_calc_pos_1` false rejections when a
+// backreferenced group is inside a `{m,n}` quantifier that exits below `n`).
+
+// Opcodes
+pub const RE_OP_CHAR: U32 = 1u32      // a1 = byte (lowercased if icase), a2 = icase(0/1)
+pub const RE_OP_ANY: U32 = 2u32       // matches any byte (GNU sed '.' matches '\n' too)
+pub const RE_OP_CCLASS: U32 = 3u32    // a1 = cclass index in SED_RE_CCLASS
+pub const RE_OP_BOL: U32 = 4u32       // '^'
+pub const RE_OP_EOL: U32 = 5u32       // '$'
+pub const RE_OP_WORDB: U32 = 6u32     // a1 = 0 (\b) or 1 (\B)
+pub const RE_OP_SPLIT: U32 = 7u32     // a1 = first target, a2 = second target (relative to prog start)
+pub const RE_OP_JMP: U32 = 8u32       // a1 = target (relative to prog start)
+pub const RE_OP_SAVE: U32 = 9u32      // a1 = slot 0..19 (2*g = start, 2*g+1 = end)
+pub const RE_OP_BACKREF: U32 = 10u32  // a1 = group 1..9, a2 = icase(0/1)
+pub const RE_OP_MATCH: U32 = 11u32    // accept
+pub const RE_OP_REP_BEG: U32 = 12u32  // counted repetition header: a1=qmin, a2=qmax_c (0xFFFF=INF), aux=exit_pc
+pub const RE_OP_REP_END: U32 = 13u32  // counted repetition footer: a1=body_start, a2=gmask (bits 1..9), aux=nullable(0/1)
+
+pub const RE_MAX_PROGS: USize = 256usize
+pub const RE_MAX_INSTS: USize = 16384usize
+pub const RE_MAX_CCLASS: USize = 1024usize
+pub const RE_MAX_LITS: USize = 32768usize
+pub const RE_NO_CAP: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Program table: each program uses 8 * U64 (64 bytes):
+// [0]=inst_start, [1]=inst_len, [2]=is_lit (0/1), [3]=lit_off (or br_mask[9..0] | parent_map[51..16]),
+// [4]=lit_len (or memo_from_pc), [5]=icase, [6]=anchored_bol, [7]=num_groups
+#align(16)
+static mut RE_PROGS: [U64; 2048] = zeroed
+// Instruction pool: 4 * U32 per instruction = [op, a1, a2, aux]
+#align(16)
+static mut RE_INSTS: [U32; 65536] = zeroed
+// Character class bitmap pool: 4 * U64 (256 bits) per class
+#align(16)
+static mut RE_CCLASS: [U64; 4096] = zeroed
+// Literal string pool for fast AVX2+SWAR literal matching
+#align(16)
+static mut RE_LIT_POOL: [U8; 32768] = zeroed
+// Pool allocators: [0]=n_progs, [1]=n_insts, [2]=n_cclass, [3]=n_lit_bytes
+#align(8)
+static mut RE_POOL_META: [U64; 4] = zeroed
+
+// Compiler scratch state for current regex being parsed
+// [0]=pat_ptr, [1]=pat_len, [2]=pos, [3]=ere(0/1), [4]=icase(0/1), [5]=inst_base, [6]=cur_insts,
+// [7]=n_groups, [8]=err(0/1), [9]=closed_group_mask (bits 1..9)
+#align(8)
+static mut RE_CMP: [U64; 10] = zeroed
+// Enclosing capture-group parent tracker during compilation:
+// [0]=parent_map (9 x 4-bit enclosing group IDs), [1]=cur_parent (0..9)
+#align(8)
+static mut RE_CMP_PAR: [U64; 2] = zeroed
+
+// Iterative VM backtracking stack + undo log
+// Frame: [pc: U64, sp: U64, undo_mark: U64] -> 3 * U64 per frame, max 4096 frames
+#align(16)
+static mut RE_BT_STACK: [U64; 12288] = zeroed
+// Undo log: [slot: U64, old_val: U64] -> 2 * U64 per entry, max 16384 entries
+#align(16)
+static mut RE_UNDO_LOG: [U64; 32768] = zeroed
+// Last visited sp per PC (to prevent infinite zero-width split loops)
+#align(16)
+static mut RE_LAST_SP: [U64; 2048] = zeroed
+// Direct-mapped exact-tag visited (gen, pc, sp, rep_state) memo table (65536 buckets x 2 U64)
+// Eliminates exponential backtracking in BOTH `(a+)+` AND counted loops like `(a?){30}`!
+// Tag1: [63..46]=gen (18b), [45..35]=pc (11b), [34..0]=sp (35b)
+// Tag2: [7..0]=rep_top, [23..8]=top_cnt, [39..24]=outer_cnt, [55..40]=top_empty_cnt
+#align(64)
+static mut RE_VIS_TBL: [U64; 131072] = zeroed
+#align(8)
+static mut RE_VIS_GEN: [U64; 1] = zeroed
+// Scratch bitmap for static epsilon-reachability (nullability) analysis during regex compilation
+#align(16)
+static mut RE_EPS_REACH: [U8; 2048] = zeroed
+
+pub fn sed_re_reset_pool() -> Unit {
+    returns(_ => true)
+    let mp = addr_of_mut(RE_POOL_META);
+    db_wr_u64(mp + 0usize, 0u64);
+    db_wr_u64(mp + 8usize, 0u64);
+    db_wr_u64(mp + 16usize, 0u64);
+    db_wr_u64(mp + 24usize, 0u64);
+}
+
+#inline
+local fn re_to_lower(ch: U8) -> U8 {
+    returns(_ => true)
+    if ch >= b'A' && ch <= b'Z' { ch + 32u8 } else { ch }
+}
+
+#inline
+local fn re_is_word(ch: U8) -> Bool {
+    returns(_ => true)
+    (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') || (ch >= b'0' && ch <= b'9') || ch == b'_'
+}
+
+local fn re_cclass_alloc() -> U32 {
+    returns(_ => true)
+    let mp = addr_of_mut(RE_POOL_META);
+    let idx = usize_from_u64(db_rd_u64(mp + 16usize));
+    if idx >= RE_MAX_CCLASS { return 0xFFFF_FFFFu32; }
+    prove idx < RE_MAX_CCLASS;
+    let base = addr_of_mut(RE_CCLASS) + (idx << 5usize);
+    db_wr_u64(base + 0usize, 0u64);
+    db_wr_u64(base + 8usize, 0u64);
+    db_wr_u64(base + 16usize, 0u64);
+    db_wr_u64(base + 24usize, 0u64);
+    db_wr_u64(mp + 16usize, u64_from_usize(idx + 1usize));
+    u32_from_usize_trunc(idx)
+}
+
+local fn re_cclass_set(cc: U32, ch: U8) -> Unit {
+    returns(_ => true)
+    let idx = usize_from_u32(cc);
+    if idx >= RE_MAX_CCLASS { return; }
+    let word = usize_from_u32(u32_from_u8(ch) >> 6u32);
+    let bit = u64_from_u32(u32_from_u8(ch) & 63u32);
+    if word < 4usize {
+        prove idx < RE_MAX_CCLASS && word < 4usize;
+        let p = addr_of_mut(RE_CCLASS) + (idx << 5usize) + (word << 3usize);
+        db_wr_u64(p, db_rd_u64(p) | (1u64 << bit));
+    }
+}
+
+local fn re_cclass_set_ci(cc: U32, ch: U8, icase: Bool) -> Unit {
+    returns(_ => true)
+    re_cclass_set(cc, ch);
+    if icase {
+        if ch >= b'a' && ch <= b'z' { re_cclass_set(cc, ch - 32u8); }
+        else if ch >= b'A' && ch <= b'Z' { re_cclass_set(cc, ch + 32u8); }
+    }
+}
+
+local fn re_cclass_test(cc: U32, ch: U8) -> Bool {
+    returns(_ => true)
+    let idx = usize_from_u32(cc);
+    if idx >= RE_MAX_CCLASS { return false; }
+    let word = usize_from_u32(u32_from_u8(ch) >> 6u32);
+    let bit = u64_from_u32(u32_from_u8(ch) & 63u32);
+    if word < 4usize {
+        prove idx < RE_MAX_CCLASS && word < 4usize;
+        let w = db_rd_u64(addr_of(RE_CCLASS) + (idx << 5usize) + (word << 3usize));
+        return ((w >> bit) & 1u64) != 0u64;
+    }
+    false
+}
+
+local fn re_cclass_invert(cc: U32) -> Unit {
+    returns(_ => true)
+    let idx = usize_from_u32(cc);
+    if idx >= RE_MAX_CCLASS { return; }
+    prove idx < RE_MAX_CCLASS;
+    let base = addr_of_mut(RE_CCLASS) + (idx << 5usize);
+    let all1 = 0xFFFF_FFFF_FFFF_FFFFu64;
+    db_wr_u64(base + 0usize, db_rd_u64(base + 0usize) ^ all1);
+    db_wr_u64(base + 8usize, db_rd_u64(base + 8usize) ^ all1);
+    db_wr_u64(base + 16usize, db_rd_u64(base + 16usize) ^ all1);
+    db_wr_u64(base + 24usize, db_rd_u64(base + 24usize) ^ all1);
+}
+
+local fn re_cclass_add_range(cc: U32, lo: U8, hi: U8, icase: Bool) -> Unit {
+    returns(_ => true)
+    var c = u32_from_u8(lo);
+    let end = u32_from_u8(hi);
+    if c > end { return; }
+    while c <= end && c <= 255u32 {
+        invariant c <= 256u32
+        decreases 256u32 - c
+        re_cclass_set_ci(cc, u8_from_u32_trunc(c), icase);
+        c = c + 1u32;
+    }
+}
+
+local fn re_cclass_add_posix(cc: U32, name: USize, nlen: USize, icase: Bool) -> Bool {
+    returns(_ => true)
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"digit"), 5usize) {
+        re_cclass_add_range(cc, b'0', b'9', false); return true;
+    }
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"lower"), 5usize) {
+        re_cclass_add_range(cc, b'a', b'z', icase); return true;
+    }
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"upper"), 5usize) {
+        re_cclass_add_range(cc, b'A', b'Z', icase); return true;
+    }
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"alpha"), 5usize) {
+        re_cclass_add_range(cc, b'a', b'z', false);
+        re_cclass_add_range(cc, b'A', b'Z', false);
+        return true;
+    }
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"alnum"), 5usize) {
+        re_cclass_add_range(cc, b'0', b'9', false);
+        re_cclass_add_range(cc, b'a', b'z', false);
+        re_cclass_add_range(cc, b'A', b'Z', false);
+        return true;
+    }
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"space"), 5usize) {
+        re_cclass_set(cc, b' '); re_cclass_set(cc, b'\t'); re_cclass_set(cc, b'\n');
+        re_cclass_set(cc, b'\r'); re_cclass_set(cc, 11u8); re_cclass_set(cc, 12u8);
+        return true;
+    }
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"blank"), 5usize) {
+        re_cclass_set(cc, b' '); re_cclass_set(cc, b'\t'); return true;
+    }
+    if nlen == 6usize && db_memeq_fast(name, bytes_ptr(b"xdigit"), 6usize) {
+        re_cclass_add_range(cc, b'0', b'9', false);
+        re_cclass_add_range(cc, b'a', b'f', false);
+        re_cclass_add_range(cc, b'A', b'F', false);
+        return true;
+    }
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"punct"), 5usize) {
+        re_cclass_add_range(cc, 33u8, 47u8, false);
+        re_cclass_add_range(cc, 58u8, 64u8, false);
+        re_cclass_add_range(cc, 91u8, 96u8, false);
+        re_cclass_add_range(cc, 123u8, 126u8, false);
+        return true;
+    }
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"print"), 5usize) {
+        re_cclass_add_range(cc, 32u8, 126u8, false); return true;
+    }
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"graph"), 5usize) {
+        re_cclass_add_range(cc, 33u8, 126u8, false); return true;
+    }
+    if nlen == 5usize && db_memeq_fast(name, bytes_ptr(b"cntrl"), 5usize) {
+        re_cclass_add_range(cc, 0u8, 31u8, false); re_cclass_set(cc, 127u8); return true;
+    }
+    false
+}
+
+local fn re_emit_aux(op: U32, a1: U32, a2: U32, aux: U32) -> U32 {
+    returns(_ => true)
+    let cp = addr_of_mut(RE_CMP);
+    let ibase = usize_from_u64(db_rd_u64(cp + 40usize));
+    let cur = usize_from_u64(db_rd_u64(cp + 48usize));
+    if cur >= 2000usize || ibase + cur >= RE_MAX_INSTS {
+        db_wr_u64(cp + 64usize, 1u64);
+        return 0u32;
+    }
+    let gidx = ibase + cur;
+    prove gidx < RE_MAX_INSTS;
+    let ip = addr_of_mut(RE_INSTS) + (gidx << 4usize);
+    db_wr_u32(ip + 0usize, op);
+    db_wr_u32(ip + 4usize, a1);
+    db_wr_u32(ip + 8usize, a2);
+    db_wr_u32(ip + 12usize, aux);
+    db_wr_u64(cp + 48usize, u64_from_usize(cur + 1usize));
+    u32_from_usize_trunc(cur)
+}
+
+local fn re_emit(op: U32, a1: U32, a2: U32) -> U32 {
+    returns(_ => true)
+    re_emit_aux(op, a1, a2, 0u32)
+}
+
+local fn re_patch_a1(rel_pc: U32, val: U32) -> Unit {
+    returns(_ => true)
+    let cp = addr_of(RE_CMP);
+    let ibase = usize_from_u64(db_rd_u64(cp + 40usize));
+    let gidx = ibase + usize_from_u32(rel_pc);
+    if gidx < RE_MAX_INSTS {
+        prove gidx < RE_MAX_INSTS;
+        db_wr_u32(addr_of_mut(RE_INSTS) + (gidx << 4usize) + 4usize, val);
+    }
+}
+
+local fn re_patch_a2(rel_pc: U32, val: U32) -> Unit {
+    returns(_ => true)
+    let cp = addr_of(RE_CMP);
+    let ibase = usize_from_u64(db_rd_u64(cp + 40usize));
+    let gidx = ibase + usize_from_u32(rel_pc);
+    if gidx < RE_MAX_INSTS {
+        prove gidx < RE_MAX_INSTS;
+        db_wr_u32(addr_of_mut(RE_INSTS) + (gidx << 4usize) + 8usize, val);
+    }
+}
+
+// Shift instructions in [from..cur) right by `delta` and adjust internal JMP/SPLIT targets >= from!
+local fn re_insert_space(from: U32, delta: U32) -> Bool {
+    returns(_ => true)
+    let cp = addr_of_mut(RE_CMP);
+    let ibase = usize_from_u64(db_rd_u64(cp + 40usize));
+    let cur = usize_from_u64(db_rd_u64(cp + 48usize));
+    let f = usize_from_u32(from);
+    let d = usize_from_u32(delta);
+    if f > cur || cur + d >= 2000usize || ibase + cur + d >= RE_MAX_INSTS {
+        db_wr_u64(cp + 64usize, 1u64);
+        return false;
+    }
+    let ip_base = addr_of_mut(RE_INSTS);
+    var i = cur;
+    while i > f {
+        invariant i >= f && i <= cur
+        decreases i - f
+        i = i - 1usize;
+        let sg = ibase + i;
+        let dg = ibase + i + d;
+        if sg < RE_MAX_INSTS && dg < RE_MAX_INSTS {
+            prove sg < RE_MAX_INSTS && dg < RE_MAX_INSTS;
+            let sp = ip_base + (sg << 4usize);
+            let dp = ip_base + (dg << 4usize);
+            let op = db_rd_u32(sp + 0usize);
+            var a1 = db_rd_u32(sp + 4usize);
+            var a2 = db_rd_u32(sp + 8usize);
+            var aux = db_rd_u32(sp + 12usize);
+            if op == RE_OP_JMP {
+                if a1 >= from { a1 = a1 + delta; }
+            } else if op == RE_OP_SPLIT {
+                if a1 >= from { a1 = a1 + delta; }
+                if a2 >= from { a2 = a2 + delta; }
+            } else if op == RE_OP_REP_BEG {
+                if aux >= from { aux = aux + delta; }
+            } else if op == RE_OP_REP_END {
+                if a1 >= from { a1 = a1 + delta; }
+            }
+            db_wr_u32(dp + 0usize, op);
+            db_wr_u32(dp + 4usize, a1);
+            db_wr_u32(dp + 8usize, a2);
+            db_wr_u32(dp + 12usize, aux);
+        }
+    }
+    db_wr_u64(cp + 48usize, u64_from_usize(cur + d));
+    true
+}
+
+local fn re_set_inst_aux(rel_pc: U32, op: U32, a1: U32, a2: U32, aux: U32) -> Unit {
+    returns(_ => true)
+    let cp = addr_of(RE_CMP);
+    let ibase = usize_from_u64(db_rd_u64(cp + 40usize));
+    let gidx = ibase + usize_from_u32(rel_pc);
+    if gidx < RE_MAX_INSTS {
+        prove gidx < RE_MAX_INSTS;
+        let ip = addr_of_mut(RE_INSTS) + (gidx << 4usize);
+        db_wr_u32(ip + 0usize, op);
+        db_wr_u32(ip + 4usize, a1);
+        db_wr_u32(ip + 8usize, a2);
+        db_wr_u32(ip + 12usize, aux);
+    }
+}
+
+local fn re_set_inst(rel_pc: U32, op: U32, a1: U32, a2: U32) -> Unit {
+    returns(_ => true)
+    re_set_inst_aux(rel_pc, op, a1, a2, 0u32);
+}
+
+local fn re_parse_bracket() -> Unit {
+    returns(_ => true)
+    let cp = addr_of_mut(RE_CMP);
+    let pat = usize_from_u64(db_rd_u64(cp + 0usize));
+    let plen = usize_from_u64(db_rd_u64(cp + 8usize));
+    var pos = usize_from_u64(db_rd_u64(cp + 16usize));
+    let icase = db_rd_u64(cp + 32usize) != 0u64;
+    if pos >= plen {
+        db_wr_u64(cp + 64usize, 1u64);
+        return;
+    }
+    let cc = re_cclass_alloc();
+    if cc == 0xFFFF_FFFFu32 {
+        db_wr_u64(cp + 64usize, 1u64);
+        return;
+    }
+    var neg = false;
+    if pos < plen && db_rd_u8(pat + pos) == b'^' {
+        neg = true;
+        pos = pos + 1usize;
+    }
+    var first = true;
+    var closed = false;
+    var steps = 0u32;
+    while pos < plen && steps < 4096u32 {
+        invariant pos <= plen && steps <= 4096u32
+        decreases 4096u32 - steps
+        steps = steps + 1u32;
+        prove pos < plen;
+        let ch = db_rd_u8(pat + pos);
+        if ch == b']' && !first {
+            pos = pos + 1usize;
+            closed = true;
+            break;
+        }
+        first = false;
+        // POSIX [:class:]
+        if ch == b'[' && pos + 2usize < plen && db_rd_u8(pat + pos + 1usize) == b':' {
+            let ce_lim = plen - 1usize;
+            var ce = pos + 2usize;
+            while ce < ce_lim {
+                invariant ce <= ce_lim
+                decreases ce_lim - ce
+                prove ce < ce_lim;
+                if db_rd_u8(pat + ce) == b':' && db_rd_u8(pat + ce + 1usize) == b']' {
+                    break;
+                }
+                ce = ce + 1usize;
+            }
+            if ce < ce_lim && ce >= pos + 2usize && db_rd_u8(pat + ce) == b':' && db_rd_u8(pat + ce + 1usize) == b']' {
+                let _ = re_cclass_add_posix(cc, pat + pos + 2usize, ce - (pos + 2usize), icase);
+                pos = ce + 2usize;
+                if pos > plen { break; }
+                continue;
+            }
+        }
+        // Check range a-z (note trailing '-' before ']' is literal '-')
+        var c_lo = ch;
+        pos = pos + 1usize;
+        if c_lo == b'\\' && pos < plen {
+            let esc = db_rd_u8(pat + pos);
+            if esc == b'n' { c_lo = b'\n'; pos = pos + 1usize; }
+            else if esc == b't' { c_lo = b'\t'; pos = pos + 1usize; }
+            else if esc == b'r' { c_lo = b'\r'; pos = pos + 1usize; }
+        }
+        if pos + 1usize < plen && db_rd_u8(pat + pos) == b'-' && db_rd_u8(pat + pos + 1usize) != b']' {
+            pos = pos + 1usize; // skip '-'
+            prove pos < plen;
+            var c_hi = db_rd_u8(pat + pos);
+            pos = pos + 1usize;
+            if c_hi == b'\\' && pos < plen {
+                let esc = db_rd_u8(pat + pos);
+                if esc == b'n' { c_hi = b'\n'; pos = pos + 1usize; }
+                else if esc == b't' { c_hi = b'\t'; pos = pos + 1usize; }
+                else if esc == b'r' { c_hi = b'\r'; pos = pos + 1usize; }
+            }
+            re_cclass_add_range(cc, c_lo, c_hi, icase);
+        } else {
+            re_cclass_set_ci(cc, c_lo, icase);
+        }
+        if pos > plen { break; }
+    }
+    if !closed {
+        db_wr_u64(cp + 64usize, 1u64);
+        return;
+    }
+    if neg { re_cclass_invert(cc); }
+    db_wr_u64(cp + 16usize, u64_from_usize(pos));
+    let _ = re_emit(RE_OP_CCLASS, cc, 0u32);
+}
+
+local fn re_emit_shorthand_class(kind: U8) -> Unit {
+    returns(_ => true)
+    let cc = re_cclass_alloc();
+    if cc == 0xFFFF_FFFFu32 {
+        db_wr_u64(addr_of_mut(RE_CMP) + 64usize, 1u64);
+        return;
+    }
+    if kind == b'w' || kind == b'W' {
+        re_cclass_add_range(cc, b'a', b'z', false);
+        re_cclass_add_range(cc, b'A', b'Z', false);
+        re_cclass_add_range(cc, b'0', b'9', false);
+        re_cclass_set(cc, b'_');
+        if kind == b'W' { re_cclass_invert(cc); }
+    } else if kind == b's' || kind == b'S' {
+        re_cclass_set(cc, b' '); re_cclass_set(cc, b'\t'); re_cclass_set(cc, b'\n');
+        re_cclass_set(cc, b'\r'); re_cclass_set(cc, 11u8); re_cclass_set(cc, 12u8);
+        if kind == b'S' { re_cclass_invert(cc); }
+    } else if kind == b'd' || kind == b'D' {
+        re_cclass_add_range(cc, b'0', b'9', false);
+        if kind == b'D' { re_cclass_invert(cc); }
+    }
+    let _ = re_emit(RE_OP_CCLASS, cc, 0u32);
+}
+
+// Parse `{m}`, `{m,}`, `{m,n}` (BRE: `\{...\}` after `\{`, ERE: `{...}` after `{`).
+// Advances RE_CMP pos past closing `}` / `\}` and returns true if valid.
+local fn re_parse_bound(ere: Bool, out_min: USize, out_max: USize) -> Bool {
+    returns(_ => true)
+    let cp = addr_of_mut(RE_CMP);
+    let pat = usize_from_u64(db_rd_u64(cp + 0usize));
+    let plen = usize_from_u64(db_rd_u64(cp + 8usize));
+    var pos = usize_from_u64(db_rd_u64(cp + 16usize));
+    if pos > plen { return false; }
+    var lo = 0u32;
+    var has_lo = false;
+    while pos < plen {
+        invariant pos <= plen
+        decreases plen - pos
+        prove pos < plen;
+        let ch = db_rd_u8(pat + pos);
+        if ch < b'0' || ch > b'9' { break; }
+        has_lo = true;
+        if lo <= 32768u32 { lo = lo * 10u32 + u32_from_u8(ch - b'0'); }
+        pos = pos + 1usize;
+    }
+    if !has_lo || lo > 32767u32 { return false; }
+    var hi = lo;
+    if pos < plen && db_rd_u8(pat + pos) == b',' {
+        pos = pos + 1usize;
+        hi = 0xFFFF_FFFFu32; // unbounded
+        var v = 0u32;
+        var has_hi = false;
+        while pos < plen {
+            invariant pos <= plen
+            decreases plen - pos
+            prove pos < plen;
+            let ch = db_rd_u8(pat + pos);
+            if ch < b'0' || ch > b'9' { break; }
+            has_hi = true;
+            if v <= 32768u32 { v = v * 10u32 + u32_from_u8(ch - b'0'); }
+            pos = pos + 1usize;
+        }
+        if has_hi {
+            if v < lo || v > 32767u32 { return false; }
+            hi = v;
+        }
+    }
+    if ere {
+        if pos >= plen || db_rd_u8(pat + pos) != b'}' { return false; }
+        pos = pos + 1usize;
+    } else {
+        if pos + 1usize >= plen || db_rd_u8(pat + pos) != b'\\' || db_rd_u8(pat + pos + 1usize) != b'}' {
+            return false;
+        }
+        pos = pos + 2usize;
+    }
+    db_wr_u64(cp + 16usize, u64_from_usize(pos));
+    db_wr_u32(out_min, lo);
+    db_wr_u32(out_max, hi);
+    true
+}
+
+// Static epsilon-reachability analysis: returns true iff instruction slice `[s_pc, e_pc)` can match 0 bytes.
+// Non-nullable atoms (e.g. `(a)`, `.*`, `((a*)b)`, `((a){201})`) incur ZERO `RE_OP_NE_BEGIN`/`RE_OP_NE_END` overhead,
+// while nullable atoms (including `RE_OP_BACKREF` like `\1*`) get exact zero-width repeat & capture handling!
+local fn re_slice_can_match_empty(s_pc: U32, e_pc: U32) -> Bool {
+    returns(_ => true)
+    let cp = addr_of(RE_CMP);
+    let ibase = usize_from_u64(db_rd_u64(cp + 40usize));
+    if e_pc <= s_pc { return true; }
+    let slen = usize_from_u32(e_pc - s_pc);
+    if slen >= 2048usize { return true; }
+    let rp = addr_of_mut(RE_EPS_REACH);
+    let lim = slen + 1usize;
+    var zi = 0usize;
+    while zi < lim && zi < 2048usize {
+        invariant zi <= lim && zi <= 2048usize
+        decreases 2048usize - zi
+        prove zi < 2048usize;
+        db_wr_u8(rp + zi, 0u8);
+        zi = zi + 1usize;
+    }
+    prove 0usize < 2048usize;
+    db_wr_u8(rp + 0usize, 1u8);
+    let ip_base = addr_of(RE_INSTS);
+    var pass = 0usize;
+    while pass <= slen && pass < 2048usize {
+        invariant pass <= 2048usize
+        decreases 2048usize - pass
+        pass = pass + 1usize;
+        var changed = false;
+        var k = 0usize;
+        while k < slen && k < 2047usize {
+            invariant k <= slen && k <= 2047usize
+            decreases 2047usize - k
+            prove k < 2048usize;
+            if db_rd_u8(rp + k) != 0u8 {
+                let gidx = ibase + usize_from_u32(s_pc) + k;
+                if gidx < RE_MAX_INSTS {
+                    prove gidx < RE_MAX_INSTS;
+                    let ip = ip_base + (gidx << 4usize);
+                    let op = db_rd_u32(ip + 0usize);
+                    let a1 = db_rd_u32(ip + 4usize);
+                    let a2 = db_rd_u32(ip + 8usize);
+                    if op == RE_OP_CHAR || op == RE_OP_ANY || op == RE_OP_CCLASS {
+                        // byte-consuming opcode blocks epsilon step
+                    } else if op == RE_OP_JMP {
+                        if a1 >= s_pc && a1 <= e_pc {
+                            let d = usize_from_u32(a1 - s_pc);
+                            if d < 2048usize {
+                                prove d < 2048usize;
+                                if db_rd_u8(rp + d) == 0u8 { db_wr_u8(rp + d, 1u8); changed = true; }
+                            }
+                        }
+                    } else if op == RE_OP_SPLIT {
+                        if a1 >= s_pc && a1 <= e_pc {
+                            let d1 = usize_from_u32(a1 - s_pc);
+                            if d1 < 2048usize {
+                                prove d1 < 2048usize;
+                                if db_rd_u8(rp + d1) == 0u8 { db_wr_u8(rp + d1, 1u8); changed = true; }
+                            }
+                        }
+                        if a2 >= s_pc && a2 <= e_pc {
+                            let d2 = usize_from_u32(a2 - s_pc);
+                            if d2 < 2048usize {
+                                prove d2 < 2048usize;
+                                if db_rd_u8(rp + d2) == 0u8 { db_wr_u8(rp + d2, 1u8); changed = true; }
+                            }
+                        }
+                    } else if op == RE_OP_REP_BEG {
+                        // Can always enter body at k + 1; if qmin == 0 (a1 == 0), can also skip directly to exit_pc (aux)
+                        let nk = k + 1usize;
+                        prove nk < 2048usize;
+                        if db_rd_u8(rp + nk) == 0u8 { db_wr_u8(rp + nk, 1u8); changed = true; }
+                        let aux_pc = db_rd_u32(ip + 12usize);
+                        if a1 == 0u32 && aux_pc >= s_pc && aux_pc <= e_pc {
+                            let dx = usize_from_u32(aux_pc - s_pc);
+                            if dx < 2048usize {
+                                prove dx < 2048usize;
+                                if db_rd_u8(rp + dx) == 0u8 { db_wr_u8(rp + dx, 1u8); changed = true; }
+                            }
+                        }
+                    } else {
+                        // SAVE, BOL, EOL, WORDB, BACKREF, REP_END can step without consuming a byte
+                        let nk = k + 1usize;
+                        prove nk < 2048usize;
+                        if db_rd_u8(rp + nk) == 0u8 { db_wr_u8(rp + nk, 1u8); changed = true; }
+                    }
+                }
+            }
+            k = k + 1usize;
+        }
+        if !changed { break; }
+    }
+    prove slen < 2048usize;
+    db_rd_u8(rp + slen) != 0u8
+}
+
+// Emit a compact O(1)-instruction counted repetition loop `[RE_OP_REP_BEG .. atom .. RE_OP_REP_END]`
+// around `[atom_start, atom_end)` — ZERO instruction unrolling even for `{248,249}` or `{32767}`!
+// Bitmask (bits 1..9) of capture groups opened inside `[s_pc .. e_pc)`.
+local fn re_slice_group_mask(s_pc: U32, e_pc: U32) -> U32 {
+    returns(_ => true)
+    let cp = addr_of(RE_CMP);
+    let ibase = usize_from_u64(db_rd_u64(cp + 40usize));
+    let inst_p = addr_of(RE_INSTS);
+    var mask = 0u32;
+    var pc = usize_from_u32(s_pc);
+    let end_p = usize_from_u32(e_pc);
+    if pc > end_p { return 0u32; }
+    while pc < end_p {
+        invariant pc <= end_p
+        decreases end_p - pc
+        let gidx = ibase + pc;
+        if gidx < RE_MAX_INSTS {
+            prove gidx < RE_MAX_INSTS;
+            let ip = inst_p + (gidx << 4usize);
+            if db_rd_u32(ip + 0usize) == RE_OP_SAVE {
+                let sl = db_rd_u32(ip + 4usize);
+                if sl >= 2u32 && sl < 20u32 && (sl & 1u32) == 0u32 {
+                    mask = mask | (1u32 << (sl >> 1u32));
+                }
+            }
+        }
+        pc = pc + 1usize;
+    }
+    mask
+}
+
+local fn re_wrap_counted_rep(atom_start: U32, atom_end: U32, qmin: U32, qmax_c: U32) -> Unit {
+    returns(_ => true)
+    let cp = addr_of_mut(RE_CMP);
+    let nullable = re_slice_can_match_empty(atom_start, atom_end);
+    let gmask = re_slice_group_mask(atom_start, atom_end);
+    let end_aux = if nullable { 1u32 } else { 0u32 };
+    if !re_insert_space(atom_start, 1u32) { return; }
+    let _ = re_emit_aux(RE_OP_REP_END, atom_start + 1u32, gmask, end_aux);
+    let exit_pc = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+    re_set_inst_aux(atom_start, RE_OP_REP_BEG, qmin, qmax_c, exit_pc);
+}
+
+// Recursive-descent regex parser (direct self-recursion only, strict `decreases rem`!).
+local recursive fn re_parse_alt(rem: U32) -> Unit {
+    decreases rem
+    returns(_ => true)
+    let cp = addr_of_mut(RE_CMP);
+    if rem == 0u32 || db_rd_u64(cp + 64usize) != 0u64 {
+        db_wr_u64(cp + 64usize, 1u64);
+        return;
+    }
+    let pat = usize_from_u64(db_rd_u64(cp + 0usize));
+    let plen = usize_from_u64(db_rd_u64(cp + 8usize));
+    let ere = db_rd_u64(cp + 24usize) != 0u64;
+    let icase = db_rd_u64(cp + 32usize) != 0u64;
+    let ic32 = if icase { 1u32 } else { 0u32 };
+
+    var jmp_patches: [U32; 64] = zeroed;
+    let jp = addr_of_mut(jmp_patches);
+    var n_jmps = 0usize;
+
+    // Save incoming closed-group mask so sibling alternatives do NOT leak closed groups across `|`!
+    let base_cmask = db_rd_u64(cp + 72usize);
+    var union_cmask = base_cmask;
+
+    var branches = 0u32;
+    while branches < 64u32 {
+        invariant branches <= 64u32
+        decreases 64u32 - branches
+        branches = branches + 1u32;
+        db_wr_u64(cp + 72usize, base_cmask);
+        let b_start = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+
+        // Parse concat sequence for this branch
+        var steps = 0u32;
+        while steps < 4096u32 {
+            invariant steps <= 4096u32
+            decreases 4096u32 - steps
+            steps = steps + 1u32;
+            if db_rd_u64(cp + 64usize) != 0u64 { return; }
+            let pos = usize_from_u64(db_rd_u64(cp + 16usize));
+            if pos >= plen { break; }
+            prove pos < plen;
+            let ch = db_rd_u8(pat + pos);
+            if ere && (ch == b'|' || ch == b')') { break; }
+            if !ere && ch == b'\\' && pos + 1usize < plen {
+                let nx = db_rd_u8(pat + pos + 1usize);
+                if nx == b'|' || nx == b')' { break; }
+            }
+
+            let atom_start = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+            var quantifiable = true;
+
+            if ch == b'^' {
+                db_wr_u64(cp + 16usize, u64_from_usize(pos + 1usize));
+                let _ = re_emit(RE_OP_BOL, 0u32, 0u32);
+                quantifiable = false;
+            } else if ch == b'$' {
+                db_wr_u64(cp + 16usize, u64_from_usize(pos + 1usize));
+                let _ = re_emit(RE_OP_EOL, 0u32, 0u32);
+                quantifiable = false;
+            } else if ch == b'.' {
+                db_wr_u64(cp + 16usize, u64_from_usize(pos + 1usize));
+                let _ = re_emit(RE_OP_ANY, 0u32, 0u32);
+            } else if ch == b'[' {
+                db_wr_u64(cp + 16usize, u64_from_usize(pos + 1usize));
+                re_parse_bracket();
+            } else if ere && ch == b'(' {
+                db_wr_u64(cp + 16usize, u64_from_usize(pos + 1usize));
+                let grp = u32_from_u64_trunc(db_rd_u64(cp + 56usize)) + 1u32;
+                db_wr_u64(cp + 56usize, u64_from_u32(grp));
+                let parp = addr_of_mut(RE_CMP_PAR);
+                let prev_par = db_rd_u64(parp + 8usize);
+                if grp <= 9u32 {
+                    let pshift = u64_from_u32((grp - 1u32) << 2u32);
+                    db_wr_u64(parp + 0usize, db_rd_u64(parp + 0usize) | ((prev_par & 0xFu64) << pshift));
+                    db_wr_u64(parp + 8usize, u64_from_u32(grp));
+                    let _ = re_emit(RE_OP_SAVE, grp * 2u32, 0u32);
+                }
+                if rem == 0u32 {
+                    db_wr_u64(parp + 8usize, prev_par);
+                    db_wr_u64(cp + 64usize, 1u64);
+                    return;
+                }
+                re_parse_alt(rem - 1u32);
+                db_wr_u64(parp + 8usize, prev_par);
+                let p2 = usize_from_u64(db_rd_u64(cp + 16usize));
+                if p2 >= plen || db_rd_u8(pat + p2) != b')' {
+                    db_wr_u64(cp + 64usize, 1u64);
+                    return;
+                }
+                db_wr_u64(cp + 16usize, u64_from_usize(p2 + 1usize));
+                if grp <= 9u32 {
+                    let _ = re_emit(RE_OP_SAVE, grp * 2u32 + 1u32, 0u32);
+                    let cmask = db_rd_u64(cp + 72usize) | (1u64 << u64_from_u32(grp));
+                    db_wr_u64(cp + 72usize, cmask);
+                }
+            } else if ch == b'\\' {
+                if pos + 1usize >= plen {
+                    db_wr_u64(cp + 16usize, u64_from_usize(pos + 1usize));
+                    let _ = re_emit(RE_OP_CHAR, u32_from_u8(b'\\'), ic32);
+                } else {
+                    let nx = db_rd_u8(pat + pos + 1usize);
+                    if !ere && nx == b'(' {
+                        db_wr_u64(cp + 16usize, u64_from_usize(pos + 2usize));
+                        let grp = u32_from_u64_trunc(db_rd_u64(cp + 56usize)) + 1u32;
+                        db_wr_u64(cp + 56usize, u64_from_u32(grp));
+                        let parp = addr_of_mut(RE_CMP_PAR);
+                        let prev_par = db_rd_u64(parp + 8usize);
+                        if grp <= 9u32 {
+                            let pshift = u64_from_u32((grp - 1u32) << 2u32);
+                            db_wr_u64(parp + 0usize, db_rd_u64(parp + 0usize) | ((prev_par & 0xFu64) << pshift));
+                            db_wr_u64(parp + 8usize, u64_from_u32(grp));
+                            let _ = re_emit(RE_OP_SAVE, grp * 2u32, 0u32);
+                        }
+                        if rem == 0u32 {
+                            db_wr_u64(parp + 8usize, prev_par);
+                            db_wr_u64(cp + 64usize, 1u64);
+                            return;
+                        }
+                        re_parse_alt(rem - 1u32);
+                        db_wr_u64(parp + 8usize, prev_par);
+                        let p2 = usize_from_u64(db_rd_u64(cp + 16usize));
+                        if p2 + 1usize >= plen || db_rd_u8(pat + p2) != b'\\' || db_rd_u8(pat + p2 + 1usize) != b')' {
+                            db_wr_u64(cp + 64usize, 1u64);
+                            return;
+                        }
+                        db_wr_u64(cp + 16usize, u64_from_usize(p2 + 2usize));
+                        if grp <= 9u32 {
+                            let _ = re_emit(RE_OP_SAVE, grp * 2u32 + 1u32, 0u32);
+                            let cmask = db_rd_u64(cp + 72usize) | (1u64 << u64_from_u32(grp));
+                            db_wr_u64(cp + 72usize, cmask);
+                        }
+                    } else if nx >= b'1' && nx <= b'9' {
+                        let gnum = u32_from_u8(nx - b'0');
+                        let cmask = db_rd_u64(cp + 72usize);
+                        if (cmask & (1u64 << u64_from_u32(gnum))) == 0u64 {
+                            // Invalid backreference to non-existent or still-open group!
+                            db_wr_u64(cp + 64usize, 1u64);
+                            return;
+                        }
+                        db_wr_u64(cp + 16usize, u64_from_usize(pos + 2usize));
+                        let _ = re_emit(RE_OP_BACKREF, gnum, ic32);
+                    } else if nx == b'b' || nx == b'B' {
+                        db_wr_u64(cp + 16usize, u64_from_usize(pos + 2usize));
+                        let _ = re_emit(RE_OP_WORDB, if nx == b'b' { 0u32 } else { 1u32 }, 0u32);
+                        quantifiable = false;
+                    } else if nx == b'w' || nx == b'W' || nx == b's' || nx == b'S' || nx == b'd' || nx == b'D' {
+                        db_wr_u64(cp + 16usize, u64_from_usize(pos + 2usize));
+                        re_emit_shorthand_class(nx);
+                    } else if nx == b'n' {
+                        db_wr_u64(cp + 16usize, u64_from_usize(pos + 2usize));
+                        let _ = re_emit(RE_OP_CHAR, u32_from_u8(b'\n'), 0u32);
+                    } else if nx == b't' {
+                        db_wr_u64(cp + 16usize, u64_from_usize(pos + 2usize));
+                        let _ = re_emit(RE_OP_CHAR, u32_from_u8(b'\t'), 0u32);
+                    } else if nx == b'r' {
+                        db_wr_u64(cp + 16usize, u64_from_usize(pos + 2usize));
+                        let _ = re_emit(RE_OP_CHAR, u32_from_u8(b'\r'), 0u32);
+                    } else {
+                        db_wr_u64(cp + 16usize, u64_from_usize(pos + 2usize));
+                        let lit = if icase { re_to_lower(nx) } else { nx };
+                        let _ = re_emit(RE_OP_CHAR, u32_from_u8(lit), ic32);
+                    }
+                }
+            } else {
+                db_wr_u64(cp + 16usize, u64_from_usize(pos + 1usize));
+                let lit = if icase { re_to_lower(ch) } else { ch };
+                let _ = re_emit(RE_OP_CHAR, u32_from_u8(lit), ic32);
+            }
+
+            if db_rd_u64(cp + 64usize) != 0u64 { return; }
+            if !quantifiable { continue; }
+
+            // Support chained quantifiers (e.g. `a?{2,4}`, `a*{2,4}`, `a?*`) matching GNU sed ERE/BRE
+            var qchain = 0u32;
+            while qchain < 16u32 {
+                invariant qchain <= 16u32
+                decreases 16u32 - qchain
+                qchain = qchain + 1u32;
+                if db_rd_u64(cp + 64usize) != 0u64 { return; }
+                let qpos = usize_from_u64(db_rd_u64(cp + 16usize));
+                if qpos >= plen { break; }
+                let qc = db_rd_u8(pat + qpos);
+                var qkind = 0u32;
+                if qc == b'*' {
+                    qkind = 1u32;
+                    db_wr_u64(cp + 16usize, u64_from_usize(qpos + 1usize));
+                } else if ere && qc == b'+' {
+                    qkind = 2u32;
+                    db_wr_u64(cp + 16usize, u64_from_usize(qpos + 1usize));
+                } else if ere && qc == b'?' {
+                    qkind = 3u32;
+                    db_wr_u64(cp + 16usize, u64_from_usize(qpos + 1usize));
+                } else if ere && qc == b'{' {
+                    qkind = 4u32;
+                    db_wr_u64(cp + 16usize, u64_from_usize(qpos + 1usize));
+                } else if !ere && qc == b'\\' && qpos + 1usize < plen {
+                    let q2 = db_rd_u8(pat + qpos + 1usize);
+                    if q2 == b'+' { qkind = 2u32; db_wr_u64(cp + 16usize, u64_from_usize(qpos + 2usize)); }
+                    else if q2 == b'?' { qkind = 3u32; db_wr_u64(cp + 16usize, u64_from_usize(qpos + 2usize)); }
+                    else if q2 == b'{' { qkind = 4u32; db_wr_u64(cp + 16usize, u64_from_usize(qpos + 2usize)); }
+                }
+                if qkind == 0u32 { break; }
+
+                if qkind == 1u32 {
+                    let atom_end = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+                    if re_slice_can_match_empty(atom_start, atom_end) {
+                        re_wrap_counted_rep(atom_start, atom_end, 0u32, 0xFFFFu32);
+                    } else {
+                        if !re_insert_space(atom_start, 1u32) { return; }
+                        let _ = re_emit(RE_OP_JMP, atom_start, 0u32);
+                        let end_pc = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+                        re_set_inst(atom_start, RE_OP_SPLIT, atom_start + 1u32, end_pc);
+                    }
+                } else if qkind == 2u32 {
+                    let atom_end = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+                    if re_slice_can_match_empty(atom_start, atom_end) {
+                        re_wrap_counted_rep(atom_start, atom_end, 1u32, 0xFFFFu32);
+                    } else {
+                        let sp_pc = re_emit(RE_OP_SPLIT, atom_start, 0u32);
+                        re_patch_a2(sp_pc, sp_pc + 1u32);
+                    }
+                } else if qkind == 3u32 {
+                    if !re_insert_space(atom_start, 1u32) { return; }
+                    let end_pc = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+                    re_set_inst(atom_start, RE_OP_SPLIT, atom_start + 1u32, end_pc);
+                } else if qkind == 4u32 {
+                    var qmin = 0u32;
+                    var qmax = 0u32;
+                    if !re_parse_bound(ere, addr_of_mut(qmin), addr_of_mut(qmax)) {
+                        db_wr_u64(cp + 64usize, 1u64);
+                        return;
+                    }
+                    let atom_end = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+                    if qmin == 0u32 && qmax == 0u32 {
+                        db_wr_u64(cp + 48usize, u64_from_u32(atom_start));
+                    } else if qmin == 1u32 && qmax == 1u32 {
+                        // `{1}` / `{1,1}` is an identity quantifier — zero wrapper overhead even for 33+ nested groups!
+                    } else if qmin == 0u32 && qmax == 0xFFFF_FFFFu32 && !re_slice_can_match_empty(atom_start, atom_end) {
+                        if !re_insert_space(atom_start, 1u32) { return; }
+                        let _ = re_emit(RE_OP_JMP, atom_start, 0u32);
+                        let end_pc = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+                        re_set_inst(atom_start, RE_OP_SPLIT, atom_start + 1u32, end_pc);
+                    } else if qmin == 1u32 && qmax == 0xFFFF_FFFFu32 && !re_slice_can_match_empty(atom_start, atom_end) {
+                        let sp_pc = re_emit(RE_OP_SPLIT, atom_start, 0u32);
+                        re_patch_a2(sp_pc, sp_pc + 1u32);
+                    } else {
+                        let qmax_c = if qmax == 0xFFFF_FFFFu32 { 0xFFFFu32 } else { qmax };
+                        re_wrap_counted_rep(atom_start, atom_end, qmin, qmax_c);
+                    }
+                }
+            }
+        }
+
+        if db_rd_u64(cp + 64usize) != 0u64 { return; }
+        union_cmask = union_cmask | db_rd_u64(cp + 72usize);
+
+        let pos = usize_from_u64(db_rd_u64(cp + 16usize));
+        var has_bar = false;
+        if ere {
+            if pos < plen && db_rd_u8(pat + pos) == b'|' {
+                has_bar = true;
+                db_wr_u64(cp + 16usize, u64_from_usize(pos + 1usize));
+            }
+        } else {
+            if pos + 1usize < plen && db_rd_u8(pat + pos) == b'\\' && db_rd_u8(pat + pos + 1usize) == b'|' {
+                has_bar = true;
+                db_wr_u64(cp + 16usize, u64_from_usize(pos + 2usize));
+            }
+        }
+        if !has_bar { break; }
+        if !re_insert_space(b_start, 1u32) { return; }
+        let jmp_pc = re_emit(RE_OP_JMP, 0u32, 0u32);
+        let next_pc = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+        re_set_inst(b_start, RE_OP_SPLIT, b_start + 1u32, next_pc);
+        if n_jmps < 64usize {
+            prove n_jmps < 64usize;
+            db_wr_u32(jp + (n_jmps << 2usize), jmp_pc);
+            n_jmps = n_jmps + 1usize;
+        }
+    }
+
+    db_wr_u64(cp + 72usize, union_cmask);
+    let end_pc = u32_from_u64_trunc(db_rd_u64(cp + 48usize));
+    var k = 0usize;
+    while k < n_jmps && k < 64usize {
+        invariant k <= n_jmps && k <= 64usize
+        decreases 64usize - k
+        prove k < 64usize;
+        let jpc = db_rd_u32(jp + (k << 2usize));
+        re_patch_a1(jpc, end_pc);
+        k = k + 1usize;
+    }
+}
+
+// Check if pattern is a pure literal (no regex metachars or escapes that mean special ops) for AVX2 fast path!
+local fn re_extract_pure_literal(pat: USize, plen: USize, ere: Bool, icase: Bool, out_off: USize, out_len: USize) -> Bool {
+    returns(_ => true)
+    if pat == 0usize || plen == 0usize || plen > 256usize { return false; }
+    let mp = addr_of_mut(RE_POOL_META);
+    let loff = usize_from_u64(db_rd_u64(mp + 24usize));
+    if loff + plen > RE_MAX_LITS { return false; }
+    let lpool = addr_of_mut(RE_LIT_POOL);
+    var out_n = 0usize;
+    var i = 0usize;
+    while i < plen {
+        invariant i <= plen
+        decreases plen - i
+        prove i < plen;
+        let ch = db_rd_u8(pat + i);
+        if ch == b'^' || ch == b'$' || ch == b'.' || ch == b'[' || ch == b'*' { return false; }
+        if ere && (ch == b'+' || ch == b'?' || ch == b'{' || ch == b'(' || ch == b')' || ch == b'|') { return false; }
+        if ch == b'\\' {
+            if i + 1usize >= plen { return false; }
+            let nx = db_rd_u8(pat + i + 1usize);
+            // Reject regex metachar escapes
+            if nx == b'(' || nx == b')' || nx == b'|' || nx == b'+' || nx == b'?' || nx == b'{' || nx == b'}' ||
+               (nx >= b'1' && nx <= b'9') || nx == b'b' || nx == b'B' || nx == b'w' || nx == b'W' ||
+               nx == b's' || nx == b'S' || nx == b'd' || nx == b'D' {
+                return false;
+            }
+            var lit_b = nx;
+            if nx == b'n' { lit_b = b'\n'; }
+            else if nx == b't' { lit_b = b'\t'; }
+            else if nx == b'r' { lit_b = b'\r'; }
+            if icase { lit_b = re_to_lower(lit_b); }
+            let idx_l = loff + out_n;
+            if idx_l < RE_MAX_LITS {
+                prove idx_l < RE_MAX_LITS;
+                db_wr_u8(lpool + idx_l, lit_b);
+                out_n = out_n + 1usize;
+            }
+            i = i + 2usize;
+            continue;
+        }
+        let b_out = if icase { re_to_lower(ch) } else { ch };
+        let idx_l2 = loff + out_n;
+        if idx_l2 < RE_MAX_LITS {
+            prove idx_l2 < RE_MAX_LITS;
+            db_wr_u8(lpool + idx_l2, b_out);
+            out_n = out_n + 1usize;
+        }
+        i = i + 1usize;
+    }
+    if out_n == 0usize { return false; }
+    db_wr_u64(mp + 24usize, u64_from_usize(loff + out_n));
+    db_wr_usize(out_off, loff);
+    db_wr_usize(out_len, out_n);
+    true
+}
+
+// Compile regex into pool; returns program ID (0..255) or -1 on error!
+// Dynamic VM workspace override: [0]=bt_ptr, [1]=bt_cap, [2]=un_ptr, [3]=un_cap, [4]=vm_err (0=ok, 1=overflow, 2=step_limit)
+#align(8)
+static mut RE_WS: [U64; 5] = zeroed
+
+pub fn sed_re_set_workspace(bt_ptr: USize, bt_cap: USize, un_ptr: USize, un_cap: USize) -> Unit {
+    returns(_ => true)
+    let wp = addr_of_mut(RE_WS);
+    db_wr_u64(wp + 0usize, u64_from_usize(bt_ptr));
+    db_wr_u64(wp + 8usize, u64_from_usize(bt_cap));
+    db_wr_u64(wp + 16usize, u64_from_usize(un_ptr));
+    db_wr_u64(wp + 24usize, u64_from_usize(un_cap));
+}
+
+pub fn sed_re_clear_err() -> Unit {
+    returns(_ => true)
+    db_wr_u64(addr_of_mut(RE_WS) + 32usize, 0u64);
+}
+
+pub fn sed_re_last_err() -> U64 {
+    returns(_ => true)
+    db_rd_u64(addr_of(RE_WS) + 32usize)
+}
+
+pub fn sed_re_num_groups(prog_id_i: I32) -> U64 {
+    returns(_ => true)
+    if prog_id_i < 0i32 { return 0u64; }
+    let pid = usize_from_u32(u32_from_i32_bits(prog_id_i));
+    if pid >= RE_MAX_PROGS { return 0u64; }
+    prove pid < RE_MAX_PROGS;
+    db_rd_u64(addr_of(RE_PROGS) + (pid << 6usize) + 56usize)
+}
+
+pub fn sed_re_compile(pat: USize, plen: USize, ere: Bool, icase: Bool) -> I32 {
+    returns(_ => true)
+    let mp = addr_of_mut(RE_POOL_META);
+    let pid = usize_from_u64(db_rd_u64(mp + 0usize));
+    let ibase = usize_from_u64(db_rd_u64(mp + 8usize));
+    if pid >= RE_MAX_PROGS || ibase >= RE_MAX_INSTS { return -1i32; }
+
+    var is_lit = 0u64;
+    var lit_off = 0usize;
+    var lit_len = 0usize;
+    if re_extract_pure_literal(pat, plen, ere, icase, addr_of_mut(lit_off), addr_of_mut(lit_len)) {
+        is_lit = 1u64;
+        prove pid < RE_MAX_PROGS;
+        let pp = addr_of_mut(RE_PROGS) + (pid << 6usize);
+        db_wr_u64(pp + 0usize, u64_from_usize(ibase));
+        db_wr_u64(pp + 8usize, 0u64);
+        db_wr_u64(pp + 16usize, is_lit);
+        db_wr_u64(pp + 24usize, u64_from_usize(lit_off));
+        db_wr_u64(pp + 32usize, u64_from_usize(lit_len));
+        db_wr_u64(pp + 40usize, if icase { 1u64 } else { 0u64 });
+        db_wr_u64(pp + 48usize, 0u64);
+        db_wr_u64(pp + 56usize, 0u64);
+        db_wr_u64(mp + 0usize, u64_from_usize(pid + 1usize));
+        return i32_from_u32_bits(u32_from_usize_trunc(pid));
+    }
+
+    let cp = addr_of_mut(RE_CMP);
+    db_wr_u64(cp + 0usize, u64_from_usize(pat));
+    db_wr_u64(cp + 8usize, u64_from_usize(plen));
+    db_wr_u64(cp + 16usize, 0u64);
+    db_wr_u64(cp + 24usize, if ere { 1u64 } else { 0u64 });
+    db_wr_u64(cp + 32usize, if icase { 1u64 } else { 0u64 });
+    db_wr_u64(cp + 40usize, u64_from_usize(ibase));
+    db_wr_u64(cp + 48usize, 0u64);
+    db_wr_u64(cp + 56usize, 0u64);
+    db_wr_u64(cp + 64usize, 0u64);
+    db_wr_u64(cp + 72usize, 0u64);
+    let parp = addr_of_mut(RE_CMP_PAR);
+    db_wr_u64(parp + 0usize, 0u64);
+    db_wr_u64(parp + 8usize, 0u64);
+
+    let _ = re_emit(RE_OP_SAVE, 0u32, 0u32);
+    re_parse_alt(64u32);
+    let end_pos = usize_from_u64(db_rd_u64(cp + 16usize));
+    if db_rd_u64(cp + 64usize) != 0u64 || end_pos != plen {
+        return -1i32;
+    }
+    let _ = re_emit(RE_OP_SAVE, 1u32, 0u32);
+    let _ = re_emit(RE_OP_MATCH, 0u32, 0u32);
+    if db_rd_u64(cp + 64usize) != 0u64 { return -1i32; }
+
+    let ilen = usize_from_u64(db_rd_u64(cp + 48usize));
+    let ng = db_rd_u64(cp + 56usize);
+    let parent_map = db_rd_u64(parp + 0usize);
+    // Recompute surviving `br_mask` & `memo_from_pc` directly from emitted instructions (handles `{0}` elimination
+    // of discarded backreferences like `^(a?)*\1{0}$` cleanly!).
+    // Any suffix at `pc >= memo_from_pc` (e.g. `(a|a)*$` in `^(b)\1(a|a)*$` or `(z|z){25}$` in
+    // `^((a){1,2}b?){2}\2(z|z){25}$`) can safely use exact-tag O(n) memoization!
+    var br_mask = 0u64;
+    var memo_from = 0usize;
+    if ilen <= 2048usize {
+        let inst_p = addr_of(RE_INSTS);
+        var mi = 0usize;
+        while mi < ilen {
+            invariant mi <= ilen
+            decreases ilen - mi
+            let gidx = ibase + mi;
+            if gidx < RE_MAX_INSTS {
+                prove gidx < RE_MAX_INSTS;
+                let ip = inst_p + (gidx << 4usize);
+                if db_rd_u32(ip + 0usize) == RE_OP_BACKREF {
+                    let gn = db_rd_u32(ip + 4usize);
+                    if gn >= 1u32 && gn <= 9u32 {
+                        br_mask = br_mask | (1u64 << u64_from_u32(gn));
+                    }
+                    memo_from = mi + 1usize;
+                }
+            }
+            mi = mi + 1usize;
+        }
+        if br_mask != 0u64 {
+            // Extend `memo_from` past any backward edge whose target can reach a `RE_OP_BACKREF` (`target < memo_from`).
+            var mpass = 0usize;
+            while mpass < 64usize {
+                invariant mpass <= 64usize
+                decreases 64usize - mpass
+                mpass = mpass + 1usize;
+                var grew = false;
+                var mj = 0usize;
+                if memo_from <= ilen { mj = memo_from; } else { mj = ilen; }
+                while mj < ilen {
+                    invariant mj <= ilen
+                    decreases ilen - mj
+                    let gidx = ibase + mj;
+                    if gidx < RE_MAX_INSTS {
+                        prove gidx < RE_MAX_INSTS;
+                        let ip = inst_p + (gidx << 4usize);
+                        let op = db_rd_u32(ip + 0usize);
+                        let t1 = usize_from_u32(db_rd_u32(ip + 4usize));
+                        let t2 = usize_from_u32(db_rd_u32(ip + 8usize));
+                        if (op == RE_OP_JMP && t1 < memo_from) ||
+                           (op == RE_OP_SPLIT && (t1 < memo_from || t2 < memo_from)) ||
+                           (op == RE_OP_REP_END && t1 < memo_from) {
+                            memo_from = mj + 1usize;
+                            grew = true;
+                        }
+                    }
+                    mj = mj + 1usize;
+                }
+                if !grew { break; }
+            }
+        }
+    }
+    // Check if anchored at BOL (inst 1 is RE_OP_BOL and no top-level SPLIT)
+    var anch = 0u64;
+    let ib1 = ibase + 1usize;
+    if ilen >= 2usize && ib1 < RE_MAX_INSTS {
+        prove ib1 < RE_MAX_INSTS;
+        if db_rd_u32(addr_of(RE_INSTS) + (ib1 << 4usize)) == RE_OP_BOL {
+            anch = 1u64;
+        }
+    }
+
+    prove pid < RE_MAX_PROGS;
+    let pp = addr_of_mut(RE_PROGS) + (pid << 6usize);
+    db_wr_u64(pp + 0usize, u64_from_usize(ibase));
+    db_wr_u64(pp + 8usize, u64_from_usize(ilen));
+    db_wr_u64(pp + 16usize, 0u64);
+    db_wr_u64(pp + 24usize, (br_mask & 0x3FFu64) | ((parent_map & 0x0000_000F_FFFF_FFFFu64) << 16u64));
+    db_wr_u64(pp + 32usize, u64_from_usize(memo_from));
+    db_wr_u64(pp + 40usize, if icase { 1u64 } else { 0u64 });
+    db_wr_u64(pp + 48usize, anch);
+    db_wr_u64(pp + 56usize, ng);
+    db_wr_u64(mp + 0usize, u64_from_usize(pid + 1usize));
+    db_wr_u64(mp + 8usize, u64_from_usize(ibase + ilen));
+    i32_from_u32_bits(u32_from_usize_trunc(pid))
+}
+
+// FNV-1a state hash over all active counted-repetition frames `rep_stk[0..rep_top)` (including each frame's
+// `iter_sp < sp` consumed bit so empty-iteration termination is preserved exactly) for exact-tag VM memoization!
+local fn re_rep_state_hash(rtp: USize, rep_top: USize, sp: USize) -> U64 {
+    returns(_ => true)
+    var h = 14695981039346656037u64 ^ u64_from_usize(rep_top);
+    var i = 0usize;
+    while i < rep_top && i < 64usize {
+        invariant i <= rep_top && i <= 64usize
+        decreases 64usize - i
+        let fb = i << 2usize;
+        prove fb + 1usize < 256usize;
+        let w0 = db_rd_u64(rtp + (fb << 3usize));
+        let isp = usize_from_u64(db_rd_u64(rtp + ((fb + 1usize) << 3usize)));
+        let cbit = if isp < sp { 1u64 } else { 0u64 };
+        h = (h ^ w0 ^ (cbit << 63u64)) * 1099511628211u64;
+        i = i + 1usize;
+    }
+    h
+}
+
+// Match compiled VM program anchored at `start_pos` in `text[0..tlen)`.
+// Writes 20 capture offsets (`[U64; 20]`, pairs `(start, end)` or `RE_NO_CAP`) to `caps20`.
+local fn sed_re_vm_at(prog_id: USize, text: USize, tlen: USize, start_pos: USize, caps20: USize) -> Bool {
+    returns(_ => true)
+    if prog_id >= RE_MAX_PROGS || caps20 == 0usize { return false; }
+    prove prog_id < RE_MAX_PROGS;
+    let pp = addr_of(RE_PROGS) + (prog_id << 6usize);
+    let ibase = usize_from_u64(db_rd_u64(pp + 0usize));
+    let ilen = usize_from_u64(db_rd_u64(pp + 8usize));
+    let br_packed = db_rd_u64(pp + 24usize);
+    let br_mask = br_packed & 0x3FFu64;
+    let has_br = br_mask != 0u64;
+    let parent_map = br_packed >> 16u64;
+    let memo_from_pc = usize_from_u64(db_rd_u64(pp + 32usize));
+    if ilen == 0usize || ilen > 2048usize { return false; }
+
+    // Advance O(1) generation stamp for (pc, sp, rep_state) memoization table (zero only on 18-bit wrap!)
+    let gp = addr_of_mut(RE_VIS_GEN);
+    let vtbl = addr_of_mut(RE_VIS_TBL);
+    var gen = db_rd_u64(gp) + 1u64;
+    if gen >= 262143u64 {
+        db_memset(vtbl, 0u8, 131072usize << 3usize);
+        gen = 1u64;
+    }
+    db_wr_u64(gp, gen);
+    let gen_hi = gen << 46u64;
+
+    // Clear captures, monotonic save-order stamps (for exact POSIX.1-2024 §9.3.6 containment), and last_sp table
+    var cap_ord: [U64; 20] = zeroed;
+    let cop = addr_of_mut(cap_ord);
+    var save_ord = 0u64;
+    var k = 0usize;
+    while k < 20usize {
+        invariant k <= 20usize
+        decreases 20usize - k
+        prove k < 20usize;
+        db_wr_u64(caps20 + (k << 3usize), RE_NO_CAP);
+        db_wr_u64(cop + (k << 3usize), RE_NO_CAP);
+        k = k + 1usize;
+    }
+    let lsp = addr_of_mut(RE_LAST_SP);
+    var li = 0usize;
+    while li < ilen && li < 2048usize {
+        invariant li <= ilen && li <= 2048usize
+        decreases 2048usize - li
+        prove li < 2048usize;
+        db_wr_u64(lsp + (li << 3usize), RE_NO_CAP);
+        li = li + 1usize;
+    }
+
+    let wp = addr_of_mut(RE_WS);
+    let ws_bt_p = usize_from_u64(db_rd_u64(wp + 0usize));
+    let ws_bt_c = usize_from_u64(db_rd_u64(wp + 8usize));
+    let ws_un_p = usize_from_u64(db_rd_u64(wp + 16usize));
+    let ws_un_c = usize_from_u64(db_rd_u64(wp + 24usize));
+    let bt_p = if ws_bt_p != 0usize && ws_bt_c > 0usize { ws_bt_p } else { addr_of_mut(RE_BT_STACK) };
+    let bt_cap = if ws_bt_p != 0usize && ws_bt_c > 0usize { ws_bt_c } else { 4096usize };
+    let un_p = if ws_un_p != 0usize && ws_un_c > 0usize { ws_un_p } else { addr_of_mut(RE_UNDO_LOG) };
+    let un_cap = if ws_un_p != 0usize && ws_un_c > 0usize { ws_un_c } else { 16384usize };
+    let inst_p = addr_of(RE_INSTS);
+    var bt_top = 0usize;
+    var un_top = 0usize;
+    var rep_top = 0usize;
+    var rep_stk: [U64; 256] = zeroed; // 64 nested counted-repetition frames x 4 U64: [cnt|empty_cnt|tail_ne, iter_sp, iter_un|pre_empty_un, meta]
+    let rtp = addr_of_mut(rep_stk);
+    var pc = 0usize;
+    var sp = start_pos;
+    var best_found = false;
+    var best_end = 0usize;
+    var best_caps: [U64; 20] = zeroed;
+    let bcp = addr_of_mut(best_caps);
+
+    var steps = 0u64;
+    while steps < 200000000u64 {
+        invariant steps <= 200000000u64
+        decreases 200000000u64 - steps
+        steps = steps + 1u64;
+
+        var failed = false;
+        if pc >= ilen || ibase + pc >= RE_MAX_INSTS {
+            failed = true;
+        } else {
+            let gidx = ibase + pc;
+            prove gidx < RE_MAX_INSTS;
+            let ip = inst_p + (gidx << 4usize);
+            let op = db_rd_u32(ip + 0usize);
+            let a1 = db_rd_u32(ip + 4usize);
+            let a2 = db_rd_u32(ip + 8usize);
+            let aux = db_rd_u32(ip + 12usize);
+
+            if op == RE_OP_MATCH {
+                // POSIX leftmost-longest: keep strictly longest match; if already at tlen, cannot be beaten!
+                if !best_found || sp > best_end {
+                    best_found = true;
+                    best_end = sp;
+                    if sp == tlen { return true; }
+                    var ci = 0usize;
+                    while ci < 20usize {
+                        invariant ci <= 20usize
+                        decreases 20usize - ci
+                        prove ci < 20usize;
+                        db_wr_u64(bcp + (ci << 3usize), db_rd_u64(caps20 + (ci << 3usize)));
+                        ci = ci + 1usize;
+                    }
+                }
+                failed = true;
+            } else if op == RE_OP_CHAR {
+                if sp < tlen && text != 0usize {
+                    let ch = db_rd_u8(text + sp);
+                    let cmp = if a2 != 0u32 { re_to_lower(ch) } else { ch };
+                    if u32_from_u8(cmp) == a1 {
+                        sp = sp + 1usize;
+                        pc = pc + 1usize;
+                    } else { failed = true; }
+                } else { failed = true; }
+            } else if op == RE_OP_ANY {
+                if sp < tlen {
+                    sp = sp + 1usize;
+                    pc = pc + 1usize;
+                } else { failed = true; }
+            } else if op == RE_OP_CCLASS {
+                if sp < tlen && text != 0usize {
+                    let ch = db_rd_u8(text + sp);
+                    if re_cclass_test(a1, ch) {
+                        sp = sp + 1usize;
+                        pc = pc + 1usize;
+                    } else { failed = true; }
+                } else { failed = true; }
+            } else if op == RE_OP_BOL {
+                if sp == 0usize { pc = pc + 1usize; } else { failed = true; }
+            } else if op == RE_OP_EOL {
+                if sp == tlen { pc = pc + 1usize; } else { failed = true; }
+            } else if op == RE_OP_WORDB {
+                let prev_w = if sp > 0usize && text != 0usize { re_is_word(db_rd_u8(text + sp - 1usize)) } else { false };
+                let cur_w = if sp < tlen && text != 0usize { re_is_word(db_rd_u8(text + sp)) } else { false };
+                let is_b = prev_w != cur_w;
+                if (a1 == 0u32 && is_b) || (a1 != 0u32 && !is_b) { pc = pc + 1usize; }
+                else { failed = true; }
+            } else if op == RE_OP_JMP {
+                pc = usize_from_u32(a1);
+            } else if op == RE_OP_SPLIT {
+                let target1 = usize_from_u32(a1);
+                let target2 = usize_from_u32(a2);
+                // Exact-tag (gen, pc, sp, full rep_stk hash) memoization when no backrefs are reachable from `pc`
+                // (`pc >= memo_from_pc`): eliminates exponential blowup in `(a+)+`, `(a?){30}`, `((a?){2}){15}`,
+                // `^(b)\1(a|a)*$`, AND `^((a){1,2}b?){2}\2(z|z){25}$` in O(n) time!
+                var memo_pruned = false;
+                if pc >= memo_from_pc && pc < 2048usize {
+                    let sp64 = u64_from_usize(sp);
+                    if sp64 < 0x8_0000_0000u64 {
+                        let tag1 = gen_hi | (u64_from_usize(pc) << 35u64) | sp64;
+                        let tag2 = if rep_top == 0usize { 0u64 } else { re_rep_state_hash(rtp, rep_top, sp) };
+                        let h = usize_from_u64(((u64_from_usize(pc) * 2654435761u64) ^ (sp64 * 2246822519u64) ^ (tag2 * 2654435761u64)) & 65535u64);
+                        if h < 65536usize {
+                            prove h < 65536usize;
+                            let vp = vtbl + ((h << 1usize) << 3usize);
+                            if db_rd_u64(vp + 0usize) == tag1 && db_rd_u64(vp + 8usize) == tag2 {
+                                memo_pruned = true;
+                            } else {
+                                db_wr_u64(vp + 0usize, tag1);
+                                db_wr_u64(vp + 8usize, tag2);
+                            }
+                        }
+                    }
+                }
+                if memo_pruned {
+                    failed = true;
+                } else {
+                    // Prevent infinite zero-width backward split loops along the current path:
+                    // undo-log `RE_LAST_SP[pc]` so backtracking restores it when earlier captures change!
+                    var skip_first = false;
+                    if rep_top == 0usize && target1 <= pc && pc < 2048usize {
+                        prove pc < 2048usize;
+                        let prev_sp = db_rd_u64(lsp + (pc << 3usize));
+                        if prev_sp == u64_from_usize(sp) {
+                            skip_first = true;
+                        } else {
+                            if un_top >= un_cap {
+                                db_wr_u64(wp + 32usize, 1u64);
+                                return false;
+                            }
+                            let upl = un_p + (un_top << 4usize);
+                            db_wr_u64(upl + 0usize, u64_from_usize(276usize + pc));
+                            db_wr_u64(upl + 8usize, prev_sp);
+                            un_top = un_top + 1usize;
+                            db_wr_u64(lsp + (pc << 3usize), u64_from_usize(sp));
+                        }
+                    }
+                    if skip_first {
+                        pc = target2;
+                    } else {
+                        if bt_top >= bt_cap {
+                            db_wr_u64(wp + 32usize, 1u64);
+                            return false;
+                        }
+                        let bp = bt_p + (bt_top * 24usize);
+                        db_wr_u64(bp + 0usize, u64_from_usize(target2));
+                        db_wr_u64(bp + 8usize, u64_from_usize(sp));
+                        db_wr_u64(bp + 16usize, (u64_from_usize(un_top) & 0x0000_00FF_FFFF_FFFFu64) | ((u64_from_usize(rep_top) & 0xFFu64) << 40u64));
+                        bt_top = bt_top + 1usize;
+                        pc = target1;
+                    }
+                }
+            } else if op == RE_OP_REP_BEG {
+                var rep_pruned = false;
+                if pc >= memo_from_pc && pc < 2048usize {
+                    let sp64 = u64_from_usize(sp);
+                    if sp64 < 0x8_0000_0000u64 {
+                        let tag1 = gen_hi | (u64_from_usize(pc) << 35u64) | sp64;
+                        let tag2 = if rep_top == 0usize { 0u64 } else { re_rep_state_hash(rtp, rep_top, sp) };
+                        let h = usize_from_u64(((u64_from_usize(pc) * 2654435761u64) ^ (sp64 * 2246822519u64) ^ (tag2 * 2654435761u64)) & 65535u64);
+                        if h < 65536usize {
+                            prove h < 65536usize;
+                            let vp = vtbl + ((h << 1usize) << 3usize);
+                            if db_rd_u64(vp + 0usize) == tag1 && db_rd_u64(vp + 8usize) == tag2 {
+                                rep_pruned = true;
+                            } else {
+                                db_wr_u64(vp + 0usize, tag1);
+                                db_wr_u64(vp + 8usize, tag2);
+                            }
+                        }
+                    }
+                }
+                if rep_pruned {
+                    failed = true;
+                } else {
+                    let qmin = u64_from_u32(a1);
+                    let qmax_c = u64_from_u32(a2);
+                    let exit_pc = usize_from_u32(aux);
+                    if qmin == 0u64 {
+                        if bt_top >= bt_cap {
+                            db_wr_u64(wp + 32usize, 1u64);
+                            return false;
+                        }
+                        let bp = bt_p + (bt_top * 24usize);
+                        db_wr_u64(bp + 0usize, u64_from_usize(exit_pc));
+                        db_wr_u64(bp + 8usize, u64_from_usize(sp));
+                        db_wr_u64(bp + 16usize, (u64_from_usize(un_top) & 0x0000_00FF_FFFF_FFFFu64) | ((u64_from_usize(rep_top) & 0xFFu64) << 40u64));
+                        bt_top = bt_top + 1usize;
+                    }
+                    if rep_top >= 64usize {
+                        db_wr_u64(wp + 32usize, 2u64);
+                        return false;
+                    }
+                    if un_top >= un_cap || un_cap - un_top < 4usize {
+                        db_wr_u64(wp + 32usize, 1u64);
+                        return false;
+                    }
+                    prove rep_top < 64usize;
+                    let fbase = rep_top << 2usize;
+                    var fi = 0usize;
+                    while fi < 4usize {
+                        invariant fi <= 4usize
+                        decreases 4usize - fi
+                        prove fbase + fi < 256usize;
+                        let old_w = db_rd_u64(rtp + ((fbase + fi) << 3usize));
+                        let up_f = un_p + ((un_top + fi) << 4usize);
+                        db_wr_u64(up_f + 0usize, u64_from_usize(20usize + fbase + fi));
+                        db_wr_u64(up_f + 8usize, old_w);
+                        fi = fi + 1usize;
+                    }
+                    un_top = un_top + 4usize;
+                    let meta = (qmin & 0xFFFFu64) | ((qmax_c & 0xFFFFu64) << 16u64) | (u64_from_usize(exit_pc) << 32u64);
+                    prove fbase + 3usize < 256usize;
+                    db_wr_u64(rtp + ((fbase + 0usize) << 3usize), 0u64);
+                    db_wr_u64(rtp + ((fbase + 1usize) << 3usize), u64_from_usize(sp));
+                    db_wr_u64(rtp + ((fbase + 2usize) << 3usize), u64_from_usize(un_top));
+                    db_wr_u64(rtp + ((fbase + 3usize) << 3usize), meta);
+                    rep_top = rep_top + 1usize;
+                    pc = pc + 1usize;
+                }
+            } else if op == RE_OP_REP_END {
+                var end_pruned = false;
+                if pc >= memo_from_pc && pc < 2048usize {
+                    let sp64 = u64_from_usize(sp);
+                    if sp64 < 0x8_0000_0000u64 {
+                        let tag1 = gen_hi | (u64_from_usize(pc) << 35u64) | sp64;
+                        let tag2 = if rep_top == 0usize { 0u64 } else { re_rep_state_hash(rtp, rep_top, sp) };
+                        let h = usize_from_u64(((u64_from_usize(pc) * 2654435761u64) ^ (sp64 * 2246822519u64) ^ (tag2 * 2654435761u64)) & 65535u64);
+                        if h < 65536usize {
+                            prove h < 65536usize;
+                            let vp = vtbl + ((h << 1usize) << 3usize);
+                            if db_rd_u64(vp + 0usize) == tag1 && db_rd_u64(vp + 8usize) == tag2 {
+                                end_pruned = true;
+                            } else {
+                                db_wr_u64(vp + 0usize, tag1);
+                                db_wr_u64(vp + 8usize, tag2);
+                            }
+                        }
+                    }
+                }
+                if end_pruned || rep_top == 0usize {
+                    failed = true;
+                } else {
+                    let fidx = rep_top - 1usize;
+                    if fidx >= 64usize {
+                        failed = true;
+                    } else {
+                        prove fidx < 64usize;
+                        let fbase = fidx << 2usize;
+                        prove fbase + 3usize < 256usize;
+                        // Word 0 layout: [15..0]=cnt, [31..16]=empty_cnt, [47..32]=tail_ne
+                        let cur_cnt_packed = db_rd_u64(rtp + ((fbase + 0usize) << 3usize));
+                        let cur_cnt = cur_cnt_packed & 0xFFFFu64;
+                        let empty_cnt = (cur_cnt_packed >> 16u64) & 0xFFFFu64;
+                        let tail_ne = (cur_cnt_packed >> 32u64) & 0xFFFFu64;
+                        let iter_sp = usize_from_u64(db_rd_u64(rtp + ((fbase + 1usize) << 3usize)));
+                        let iter_un_packed = db_rd_u64(rtp + ((fbase + 2usize) << 3usize));
+                        let iter_un = usize_from_u64(iter_un_packed & 0xFFFF_FFFFu64);
+                        let pre_empty_un = usize_from_u64(iter_un_packed >> 32u64);
+                        let meta = db_rd_u64(rtp + ((fbase + 3usize) << 3usize));
+                        let qmin = meta & 0xFFFFu64;
+                        let qmax_c = (meta >> 16u64) & 0xFFFFu64;
+                        let exit_pc = usize_from_u64(meta >> 32u64);
+                        let new_cnt = if cur_cnt < 0xFFFFu64 { cur_cnt + 1u64 } else { 0xFFFFu64 };
+                        let is_empty = sp == iter_sp;
+                        let is_inf = qmax_c == 0xFFFFu64;
+                        let new_empty_cnt = if is_empty {
+                            if empty_cnt < 0xFFFFu64 { empty_cnt + 1u64 } else { 0xFFFFu64 }
+                        } else {
+                            empty_cnt
+                        };
+                        let new_tail_ne = if is_inf || qmax_c <= qmin {
+                            0u64
+                        } else if is_empty {
+                            0u64
+                        } else if tail_ne < 0xFFFFu64 {
+                            tail_ne + 1u64
+                        } else {
+                            0xFFFFu64
+                        };
+                        let new_pre_empty_un = if is_empty && (empty_cnt == 0u64 || tail_ne > 0u64) { iter_un } else { pre_empty_un };
+
+                        // Preserve non-empty captures across 0-byte extra iterations for `{m,}` and `{m,m+1}` (m>=1)
+                        // ONLY when no group defined inside this loop is backreferenced (`!slice_br`).
+                        // This keeps GNU parity on non-backref loops like `^(b)\1(a?){1,2}$` & `^(a?)*$` while
+                        // preserving exact POSIX.1-2024 empty captures on backreferenced loops like `^(a?)*\1$`.
+                        let slice_br = (br_mask & u64_from_u32(a2)) != 0u64;
+                        let do_restore = !slice_br && is_empty && new_cnt >= 2u64 && (is_inf || (qmin >= 1u64 && qmax_c == qmin + 1u64 && new_cnt >= qmin));
+                        let restore_floor = if !is_inf && empty_cnt > 0u64 && new_pre_empty_un < iter_un { new_pre_empty_un } else { iter_un };
+                        if do_restore && un_top > restore_floor && un_top <= un_cap {
+                            var orig_v: [U64; 20] = zeroed;
+                            var orig_seen: [U8; 20] = zeroed;
+                            let ovp = addr_of_mut(orig_v);
+                            let osp = addr_of_mut(orig_seen);
+                            var ri = un_top;
+                            while ri > restore_floor {
+                                invariant ri <= un_cap
+                                decreases ri
+                                ri = ri - 1usize;
+                                let rep = un_p + (ri << 4usize);
+                                let rslot = usize_from_u64(db_rd_u64(rep + 0usize));
+                                if rslot < 20usize {
+                                    prove rslot < 20usize;
+                                    db_wr_u64(ovp + (rslot << 3usize), db_rd_u64(rep + 8usize));
+                                    db_wr_u8(osp + rslot, 1u8);
+                                }
+                            }
+                            var rs = 0usize;
+                            while rs < 20usize {
+                                invariant rs <= 20usize
+                                decreases 20usize - rs
+                                prove rs < 20usize;
+                                if db_rd_u8(osp + rs) != 0u8 {
+                                    let rold = db_rd_u64(ovp + (rs << 3usize));
+                                    if rold != RE_NO_CAP {
+                                        let cur_rv = db_rd_u64(caps20 + (rs << 3usize));
+                                        if cur_rv != rold {
+                                            if un_top >= un_cap {
+                                                db_wr_u64(wp + 32usize, 1u64);
+                                                return false;
+                                            }
+                                            let up2 = un_p + (un_top << 4usize);
+                                            db_wr_u64(up2 + 0usize, u64_from_usize(rs));
+                                            db_wr_u64(up2 + 8usize, cur_rv);
+                                            un_top = un_top + 1usize;
+                                            db_wr_u64(caps20 + (rs << 3usize), rold);
+                                        }
+                                    }
+                                }
+                                rs = rs + 1usize;
+                            }
+                        } else if !slice_br && !is_empty && !is_inf && qmax_c > qmin && new_cnt == qmax_c && empty_cnt >= 1u64 && empty_cnt <= qmin && new_tail_ne <= (qmax_c - qmin) && (new_tail_ne + 1u64) >= (qmax_c - qmin) && iter_un > pre_empty_un && un_top <= un_cap {
+                            // Finite `{m,n}` completing at `qmax` with `1 <= empty_cnt <= m` and `k in {tail_ne, tail_ne + 1}`:
+                            // restore inner captures clobbered by the empty prefix (matches `((a?)|b){m,n}` matrix!).
+                            var orig_v2: [U64; 20] = zeroed;
+                            var orig_s2: [U8; 20] = zeroed;
+                            var fin_t2: [U8; 20] = zeroed;
+                            let ovp2 = addr_of_mut(orig_v2);
+                            let osp2 = addr_of_mut(orig_s2);
+                            let ftp2 = addr_of_mut(fin_t2);
+                            var ri2 = iter_un;
+                            if ri2 > un_cap { ri2 = un_cap; }
+                            while ri2 > pre_empty_un {
+                                invariant ri2 <= un_cap
+                                decreases ri2
+                                ri2 = ri2 - 1usize;
+                                let rep2 = un_p + (ri2 << 4usize);
+                                let rslot2 = usize_from_u64(db_rd_u64(rep2 + 0usize));
+                                if rslot2 < 20usize {
+                                    prove rslot2 < 20usize;
+                                    db_wr_u64(ovp2 + (rslot2 << 3usize), db_rd_u64(rep2 + 8usize));
+                                    db_wr_u8(osp2 + rslot2, 1u8);
+                                }
+                            }
+                            var rf = un_top;
+                            while rf > iter_un {
+                                invariant rf <= un_cap
+                                decreases rf
+                                rf = rf - 1usize;
+                                let repf = un_p + (rf << 4usize);
+                                let fslot = usize_from_u64(db_rd_u64(repf + 0usize));
+                                if fslot < 20usize {
+                                    prove fslot < 20usize;
+                                    db_wr_u8(ftp2 + fslot, 1u8);
+                                }
+                            }
+                            var rs2 = 0usize;
+                            while rs2 < 20usize {
+                                invariant rs2 <= 20usize
+                                decreases 20usize - rs2
+                                prove rs2 < 20usize;
+                                if db_rd_u8(osp2 + rs2) != 0u8 && db_rd_u8(ftp2 + rs2) == 0u8 {
+                                    let rold2 = db_rd_u64(ovp2 + (rs2 << 3usize));
+                                    if rold2 != RE_NO_CAP {
+                                        let cur_rv2 = db_rd_u64(caps20 + (rs2 << 3usize));
+                                        if cur_rv2 != rold2 {
+                                            if un_top >= un_cap {
+                                                db_wr_u64(wp + 32usize, 1u64);
+                                                return false;
+                                            }
+                                            let up3 = un_p + (un_top << 4usize);
+                                            db_wr_u64(up3 + 0usize, u64_from_usize(rs2));
+                                            db_wr_u64(up3 + 8usize, cur_rv2);
+                                            un_top = un_top + 1usize;
+                                            db_wr_u64(caps20 + (rs2 << 3usize), rold2);
+                                        }
+                                    }
+                                }
+                                rs2 = rs2 + 1usize;
+                            }
+                        }
+
+                        var can_loop = is_inf || (new_cnt < qmax_c);
+                        if is_inf && is_empty && new_cnt >= qmin { can_loop = false; }
+                        let can_exit = new_cnt >= qmin;
+
+                        if !can_loop && !can_exit {
+                            failed = true;
+                        } else if can_loop {
+                            if can_exit {
+                                if bt_top >= bt_cap {
+                                    db_wr_u64(wp + 32usize, 1u64);
+                                    return false;
+                                }
+                                let bp = bt_p + (bt_top * 24usize);
+                                db_wr_u64(bp + 0usize, u64_from_usize(exit_pc));
+                                db_wr_u64(bp + 8usize, u64_from_usize(sp));
+                                db_wr_u64(bp + 16usize, (u64_from_usize(un_top) & 0x0000_00FF_FFFF_FFFFu64) | ((u64_from_usize(fidx) & 0xFFu64) << 40u64));
+                                bt_top = bt_top + 1usize;
+                            }
+                            if un_top >= un_cap || un_cap - un_top < 3usize {
+                                db_wr_u64(wp + 32usize, 1u64);
+                                return false;
+                            }
+                            let up0 = un_p + ((un_top + 0usize) << 4usize);
+                            db_wr_u64(up0 + 0usize, u64_from_usize(20usize + fbase + 0usize));
+                            db_wr_u64(up0 + 8usize, cur_cnt_packed);
+                            let up1 = un_p + ((un_top + 1usize) << 4usize);
+                            db_wr_u64(up1 + 0usize, u64_from_usize(20usize + fbase + 1usize));
+                            db_wr_u64(up1 + 8usize, u64_from_usize(iter_sp));
+                            let up2 = un_p + ((un_top + 2usize) << 4usize);
+                            db_wr_u64(up2 + 0usize, u64_from_usize(20usize + fbase + 2usize));
+                            db_wr_u64(up2 + 8usize, iter_un_packed);
+                            un_top = un_top + 3usize;
+                            prove fbase + 2usize < 256usize;
+                            let next_w0 = (new_cnt & 0xFFFFu64) | ((new_empty_cnt & 0xFFFFu64) << 16u64) | ((new_tail_ne & 0xFFFFu64) << 32u64);
+                            db_wr_u64(rtp + ((fbase + 0usize) << 3usize), next_w0);
+                            db_wr_u64(rtp + ((fbase + 1usize) << 3usize), u64_from_usize(sp));
+                            db_wr_u64(rtp + ((fbase + 2usize) << 3usize), (u64_from_usize(un_top) & 0xFFFF_FFFFu64) | (u64_from_usize(new_pre_empty_un) << 32u64));
+                            pc = usize_from_u32(a1);
+                        } else {
+                            rep_top = fidx;
+                            pc = exit_pc;
+                        }
+                    }
+                }
+            } else if op == RE_OP_SAVE {
+                let slot = usize_from_u32(a1);
+                if slot < 20usize {
+                    prove slot < 20usize;
+                    if has_br && pc < memo_from_pc && (slot & 1usize) == 0usize && slot >= 2usize && slot < 19usize {
+                        // Opening capture group g = slot/2 (only while a RE_OP_BACKREF is still reachable):
+                        // stamp monotonic `save_ord` and clear closing offset/order for POSIX.1-2024 §9.3.6.
+                        prove slot + 1usize < 20usize;
+                        if un_top >= un_cap || un_cap - un_top < 4usize {
+                            db_wr_u64(wp + 32usize, 1u64);
+                            return false;
+                        }
+                        save_ord = save_ord + 1u64;
+                        let old_s = db_rd_u64(caps20 + (slot << 3usize));
+                        let old_e = db_rd_u64(caps20 + ((slot + 1usize) << 3usize));
+                        let old_os = db_rd_u64(cop + (slot << 3usize));
+                        let old_oe = db_rd_u64(cop + ((slot + 1usize) << 3usize));
+                        let up0 = un_p + (un_top << 4usize);
+                        db_wr_u64(up0 + 0usize, u64_from_usize(slot));
+                        db_wr_u64(up0 + 8usize, old_s);
+                        let up1 = un_p + ((un_top + 1usize) << 4usize);
+                        db_wr_u64(up1 + 0usize, u64_from_usize(slot + 1usize));
+                        db_wr_u64(up1 + 8usize, old_e);
+                        let up2 = un_p + ((un_top + 2usize) << 4usize);
+                        db_wr_u64(up2 + 0usize, u64_from_usize(2400usize + slot));
+                        db_wr_u64(up2 + 8usize, old_os);
+                        let up3 = un_p + ((un_top + 3usize) << 4usize);
+                        db_wr_u64(up3 + 0usize, u64_from_usize(2400usize + slot + 1usize));
+                        db_wr_u64(up3 + 8usize, old_oe);
+                        un_top = un_top + 4usize;
+                        db_wr_u64(caps20 + (slot << 3usize), u64_from_usize(sp));
+                        db_wr_u64(caps20 + ((slot + 1usize) << 3usize), RE_NO_CAP);
+                        db_wr_u64(cop + (slot << 3usize), save_ord);
+                        db_wr_u64(cop + ((slot + 1usize) << 3usize), RE_NO_CAP);
+                    } else if has_br && pc < memo_from_pc && slot >= 2usize {
+                        // Closing capture group g = slot/2 (only while a RE_OP_BACKREF is still reachable): stamp `save_ord`
+                        if un_top >= un_cap || un_cap - un_top < 2usize {
+                            db_wr_u64(wp + 32usize, 1u64);
+                            return false;
+                        }
+                        save_ord = save_ord + 1u64;
+                        let old_v = db_rd_u64(caps20 + (slot << 3usize));
+                        let old_ov = db_rd_u64(cop + (slot << 3usize));
+                        let up0 = un_p + (un_top << 4usize);
+                        db_wr_u64(up0 + 0usize, u64_from_usize(slot));
+                        db_wr_u64(up0 + 8usize, old_v);
+                        let up1 = un_p + ((un_top + 1usize) << 4usize);
+                        db_wr_u64(up1 + 0usize, u64_from_usize(2400usize + slot));
+                        db_wr_u64(up1 + 8usize, old_ov);
+                        un_top = un_top + 2usize;
+                        db_wr_u64(caps20 + (slot << 3usize), u64_from_usize(sp));
+                        db_wr_u64(cop + (slot << 3usize), save_ord);
+                    } else {
+                        let old_v = db_rd_u64(caps20 + (slot << 3usize));
+                        if un_top >= un_cap {
+                            db_wr_u64(wp + 32usize, 1u64);
+                            return false;
+                        }
+                        let up = un_p + (un_top << 4usize);
+                        db_wr_u64(up + 0usize, u64_from_usize(slot));
+                        db_wr_u64(up + 8usize, old_v);
+                        un_top = un_top + 1usize;
+                        db_wr_u64(caps20 + (slot << 3usize), u64_from_usize(sp));
+                    }
+                }
+                pc = pc + 1usize;
+            } else if op == RE_OP_BACKREF {
+                let g = usize_from_u32(a1);
+                if g >= 1usize && g <= 9usize {
+                    let gs = db_rd_u64(caps20 + ((g * 2usize) << 3usize));
+                    let ge = db_rd_u64(caps20 + ((g * 2usize + 1usize) << 3usize));
+                    let g_co = db_rd_u64(cop + ((g * 2usize) << 3usize));
+                    let g_cc = db_rd_u64(cop + ((g * 2usize + 1usize) << 3usize));
+                    // POSIX.1-2024 §9.3.6: referenced group `g` must be closed (`g_co != NO && g_cc != NO`),
+                    // and every link `cur_g -> par` along the ancestor chain must satisfy `po < co` and
+                    // (when `par` is closed) `cc != NO && cc < pc_ord` (allowing still-open intermediate ancestors!).
+                    var anc_ok = gs != RE_NO_CAP && ge != RE_NO_CAP && ge >= gs && g_co != RE_NO_CAP && g_cc != RE_NO_CAP;
+                    var cur_g = g;
+                    var adepth = 0usize;
+                    while anc_ok && adepth < 9usize {
+                        invariant adepth <= 9usize
+                        decreases 9usize - adepth
+                        adepth = adepth + 1usize;
+                        if cur_g < 1usize || cur_g > 9usize { break; }
+                        let pshift = u64_from_usize((cur_g - 1usize) << 2usize);
+                        let par = usize_from_u64((parent_map >> pshift) & 0xFu64);
+                        if par == 0usize || par > 9usize { break; }
+                        prove cur_g >= 1usize && cur_g <= 9usize && par >= 1usize && par <= 9usize;
+                        let co = db_rd_u64(cop + ((cur_g * 2usize) << 3usize));
+                        let cc = db_rd_u64(cop + ((cur_g * 2usize + 1usize) << 3usize));
+                        let po = db_rd_u64(cop + ((par * 2usize) << 3usize));
+                        let pc_ord = db_rd_u64(cop + ((par * 2usize + 1usize) << 3usize));
+                        if po == RE_NO_CAP || co == RE_NO_CAP || po >= co || (pc_ord != RE_NO_CAP && (cc == RE_NO_CAP || cc >= pc_ord)) {
+                            anc_ok = false;
+                            break;
+                        }
+                        cur_g = par;
+                    }
+                    if anc_ok {
+                        let gl = usize_from_u64(ge - gs);
+                        let gstart = usize_from_u64(gs);
+                        if sp + gl <= tlen && gstart + gl <= tlen && (gl == 0usize || text != 0usize) {
+                            var ok_br = true;
+                            var bi = 0usize;
+                            while bi < gl {
+                                invariant bi <= gl
+                                decreases gl - bi
+                                let ca = db_rd_u8(text + gstart + bi);
+                                let cb = db_rd_u8(text + sp + bi);
+                                if a2 != 0u32 {
+                                    if re_to_lower(ca) != re_to_lower(cb) { ok_br = false; break; }
+                                } else {
+                                    if ca != cb { ok_br = false; break; }
+                                }
+                                bi = bi + 1usize;
+                            }
+                            if ok_br {
+                                sp = sp + gl;
+                                pc = pc + 1usize;
+                            } else { failed = true; }
+                        } else { failed = true; }
+                    } else { failed = true; }
+                } else { failed = true; }
+            } else {
+                failed = true;
+            }
+        }
+
+        if failed {
+            if bt_top == 0usize {
+                if best_found {
+                    var ci = 0usize;
+                    while ci < 20usize {
+                        invariant ci <= 20usize
+                        decreases 20usize - ci
+                        prove ci < 20usize;
+                        db_wr_u64(caps20 + (ci << 3usize), db_rd_u64(bcp + (ci << 3usize)));
+                        ci = ci + 1usize;
+                    }
+                    return true;
+                }
+                return false;
+            }
+            bt_top = bt_top - 1usize;
+            if bt_top >= bt_cap { return false; }
+            let bp = bt_p + (bt_top * 24usize);
+            pc = usize_from_u64(db_rd_u64(bp + 0usize));
+            sp = usize_from_u64(db_rd_u64(bp + 8usize));
+            let packed_marks = db_rd_u64(bp + 16usize);
+            let mark = usize_from_u64(packed_marks & 0x0000_00FF_FFFF_FFFFu64);
+            rep_top = usize_from_u64((packed_marks >> 40u64) & 0xFFu64);
+            if rep_top > 64usize { rep_top = 64usize; }
+            if un_top > un_cap { un_top = un_cap; }
+            while un_top > mark {
+                invariant un_top <= un_cap
+                decreases un_top
+                un_top = un_top - 1usize;
+                let up = un_p + (un_top << 4usize);
+                let slot = usize_from_u64(db_rd_u64(up + 0usize));
+                let old_v = db_rd_u64(up + 8usize);
+                if slot < 20usize {
+                    prove slot < 20usize;
+                    db_wr_u64(caps20 + (slot << 3usize), old_v);
+                } else if slot >= 20usize && slot < 276usize {
+                    let ridx = slot - 20usize;
+                    prove ridx < 256usize;
+                    db_wr_u64(rtp + (ridx << 3usize), old_v);
+                } else if slot >= 276usize && slot < 2324usize {
+                    let lidx = slot - 276usize;
+                    prove lidx < 2048usize;
+                    db_wr_u64(lsp + (lidx << 3usize), old_v);
+                } else if slot >= 2400usize && slot < 2420usize {
+                    let cidx = slot - 2400usize;
+                    prove cidx < 20usize;
+                    db_wr_u64(cop + (cidx << 3usize), old_v);
+                }
+            }
+        }
+    }
+    db_wr_u64(wp + 32usize, 2u64);
+    false
+}
+
+// Fast case-insensitive literal find helper
+local fn sed_re_find_lit_ci(text: USize, tlen: USize, from_pos: USize, lit: USize, llen: USize) -> USize {
+    returns(_ => true)
+    if llen == 0usize || llen > tlen || from_pos > tlen - llen || tlen >= 0x7FFF_FFFFusize || text == 0usize || lit == 0usize { return tlen + 1usize; }
+    let l0 = db_rd_u8(lit);
+    let u0 = if l0 >= b'a' && l0 <= b'z' { l0 - 32u8 } else { l0 };
+    let lim1 = (tlen - llen) + 1usize;
+    var p = from_pos;
+    while p < lim1 {
+        invariant p <= lim1
+        decreases lim1 - p
+        let ch = db_rd_u8(text + p);
+        if ch == l0 || ch == u0 {
+            var ok = true;
+            var k = 1usize;
+            while k < llen {
+                invariant k <= llen
+                decreases llen - k
+                let hc = re_to_lower(db_rd_u8(text + p + k));
+                let lc = db_rd_u8(lit + k);
+                if hc != lc { ok = false; break; }
+                k = k + 1usize;
+            }
+            if ok { return p; }
+        }
+        p = p + 1usize;
+    }
+    tlen + 1usize
+}
+
+// Find leftmost match of compiled regex `prog_id` in `text[0..tlen)` starting at `from_pos`.
+// Populates `caps20` (`[U64; 20]`). Uses AVX2+SWAR `db_memchr_avx2` + `db_memeq_fast` for literal patterns!
+pub fn sed_re_find(prog_id_i: I32, text: USize, tlen: USize, from_pos: USize, caps20: USize) -> Bool {
+    returns(_ => true)
+    if prog_id_i < 0i32 || caps20 == 0usize || from_pos > tlen { return false; }
+    let pid = usize_from_u32(u32_from_i32_bits(prog_id_i));
+    if pid >= RE_MAX_PROGS { return false; }
+    prove pid < RE_MAX_PROGS;
+    let pp = addr_of(RE_PROGS) + (pid << 6usize);
+    let is_lit = db_rd_u64(pp + 16usize) != 0u64;
+    if is_lit {
+        let loff = usize_from_u64(db_rd_u64(pp + 24usize));
+        let llen = usize_from_u64(db_rd_u64(pp + 32usize));
+        let icase = db_rd_u64(pp + 40usize) != 0u64;
+        if llen == 0usize || llen > tlen || from_pos > tlen - llen || loff + llen > RE_MAX_LITS || text == 0usize {
+            return false;
+        }
+        let lit = addr_of(RE_LIT_POOL) + loff;
+        var found = tlen + 1usize;
+        if icase {
+            found = sed_re_find_lit_ci(text, tlen, from_pos, lit, llen);
+        } else {
+            let b0 = db_rd_u8(lit);
+            let end_p = text + tlen;
+            let search_end = text + (tlen - llen) + 1usize;
+            if end_p >= text && search_end >= text {
+                let max_s = if tlen < 0x7FFF_FFFFusize { tlen + 1usize } else { 0x7FFF_FFFFusize };
+                var cur = text + from_pos;
+                var steps = 0usize;
+                while cur < search_end && steps < max_s {
+                    invariant steps <= max_s
+                    decreases max_s - steps
+                    steps = steps + 1usize;
+                    let hit = db_memchr_avx2(cur, search_end, b0);
+                    if hit >= search_end { break; }
+                    if llen == 1usize || db_memeq_fast(hit, lit, llen) {
+                        found = hit - text;
+                        break;
+                    }
+                    cur = hit + 1usize;
+                }
+            }
+        }
+        if found <= tlen {
+            var k = 0usize;
+            while k < 20usize {
+                invariant k <= 20usize
+                decreases 20usize - k
+                prove k < 20usize;
+                db_wr_u64(caps20 + (k << 3usize), RE_NO_CAP);
+                k = k + 1usize;
+            }
+            db_wr_u64(caps20 + 0usize, u64_from_usize(found));
+            db_wr_u64(caps20 + 8usize, u64_from_usize(found + llen));
+            return true;
+        }
+        return false;
+    }
+
+    let anch = db_rd_u64(pp + 48usize) != 0u64;
+    if anch {
+        if from_pos > 0usize { return false; }
+        return sed_re_vm_at(pid, text, tlen, 0usize, caps20);
+    }
+
+    if tlen >= 0x7FFF_FFFFusize { return false; }
+    let lim1 = tlen + 1usize;
+    var sp = from_pos;
+    while sp < lim1 {
+        invariant sp <= lim1
+        decreases lim1 - sp
+        if sed_re_vm_at(pid, text, tlen, sp, caps20) { return true; }
+        if sed_re_last_err() != 0u64 { return false; }
+        sp = sp + 1usize;
+    }
+    false
+}
+
+// Pure-Dew replacement template expander (handles `&`, `\0..\9`, `\n`, `\t`, `\\`, `\&`).
+// Appends expanded bytes into `out_ptr[0..out_cap)` and returns number of bytes written (or writes to caller callback/buf).
+// Here we write into a raw caller buffer `[out_ptr, out_ptr + out_cap)` so it works in zero-OS `dew test`!
+pub fn sed_expand_repl_raw(
+    repl: USize,
+    rlen: USize,
+    text: USize,
+    caps20: USize,
+    out_ptr: USize,
+    out_cap: USize,
+) -> USize {
+    returns(_ => true)
+    if repl == 0usize || out_ptr == 0usize || out_cap == 0usize { return 0usize; }
+    var olen = 0usize;
+    var i = 0usize;
+    while i < rlen {
+        invariant i <= rlen && olen <= out_cap
+        decreases rlen - i
+        prove i < rlen;
+        let ch = db_rd_u8(repl + i);
+        if ch == b'&' {
+            if caps20 != 0usize && text != 0usize {
+                let s = db_rd_u64(caps20 + 0usize);
+                let e = db_rd_u64(caps20 + 8usize);
+                if s != RE_NO_CAP && e != RE_NO_CAP && e >= s {
+                    let n = usize_from_u64(e - s);
+                    let take = if n <= out_cap - olen { n } else { out_cap - olen };
+                    if take > 0usize {
+                        db_memcpy_fast(out_ptr + olen, text + usize_from_u64(s), take);
+                        olen = olen + take;
+                    }
+                }
+            }
+            i = i + 1usize;
+            continue;
+        }
+        if ch == b'\\' && i + 1usize < rlen {
+            let nx = db_rd_u8(repl + i + 1usize);
+            if nx >= b'0' && nx <= b'9' {
+                let g = usize_from_u32(u32_from_u8(nx - b'0'));
+                if caps20 != 0usize && text != 0usize && g <= 9usize {
+                    let s = db_rd_u64(caps20 + ((g * 2usize) << 3usize));
+                    let e = db_rd_u64(caps20 + ((g * 2usize + 1usize) << 3usize));
+                    if s != RE_NO_CAP && e != RE_NO_CAP && e >= s {
+                        let n = usize_from_u64(e - s);
+                        let take = if n <= out_cap - olen { n } else { out_cap - olen };
+                        if take > 0usize {
+                            db_memcpy_fast(out_ptr + olen, text + usize_from_u64(s), take);
+                            olen = olen + take;
+                        }
+                    }
+                }
+                i = i + 2usize;
+                continue;
+            }
+            var emit_b = nx;
+            if nx == b'n' { emit_b = b'\n'; }
+            else if nx == b't' { emit_b = b'\t'; }
+            else if nx == b'r' { emit_b = b'\r'; }
+            if olen < out_cap {
+                prove olen < out_cap;
+                db_wr_u8(out_ptr + olen, emit_b);
+                olen = olen + 1usize;
+            }
+            i = i + 2usize;
+            continue;
+        }
+        if olen < out_cap {
+            prove olen < out_cap;
+            db_wr_u8(out_ptr + olen, ch);
+            olen = olen + 1usize;
+        }
+        i = i + 1usize;
+    }
+    olen
+}

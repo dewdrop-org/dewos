@@ -1,0 +1,664 @@
+// DewGzip Hot Kernels: Slicing-by-8 IEEE 802.3 CRC32, Hardware-Lifted Bitops,
+// Fused AVX2 (`U8x32`) + 64-bit SWAR (`U64`) Match-Length Comparator & LZ77 Copy
+// (`userspace/dewgzip/crc32.dew`).
+// Pure Dew, zero libc, --prove-strict verified, 0 assume.
+
+local const GZ_CRC32_POLY: U32 = 0xEDB8_8320u32
+local const GZ_SWAR_ONES: U64 = 0x0101_0101_0101_0101u64
+
+// 8x256 slicing-by-8 CRC32 lookup table (8 KiB -> fits completely in L1d cache!)
+#align(64)
+static mut GZ_CRC_TAB: [U32; 2048] = zeroed
+#align(8)
+static mut GZ_CRC_READY: [U64; 1] = zeroed
+
+// ============================================================================
+// Hardware-lifted 32-bit & 64-bit bit operations (`tzcnt`, `lzcnt`, `bitrev`)
+// ============================================================================
+#inline
+pub fn gz_ctz32(x: U32) -> U32 {
+    returns(r => r <= 32u32)
+    if x == 0u32 { return 32u32; }
+    let v = (x & (0u32 - x)) - 1u32;
+    let b = v - ((v >> 1u32) & 1431655765u32);
+    let c = (b & 858993459u32) + ((b >> 2u32) & 858993459u32);
+    let d = (c + (c >> 4u32)) & 252645135u32;
+    let r = (d * 16843009u32) >> 24u32;
+    if r <= 32u32 { r } else { 32u32 }
+}
+
+#inline
+pub fn gz_ctz64(x: U64) -> U64 {
+    returns(r => r <= 64u64)
+    if x == 0u64 { return 64u64; }
+    let v = (x & (0u64 - x)) - 1u64;
+    let b = v - ((v >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    let d = (c + (c >> 4u64)) & 1085102592571150095u64;
+    let r = (d * 72340172838076673u64) >> 56u64;
+    if r <= 64u64 { r } else { 64u64 }
+}
+
+// Reverse the low `nbits` bits of `code` (1 <= nbits <= 15) for LSB-first DEFLATE Huffman codes.
+#inline
+pub fn gz_bitrev16(code: U32, nbits: U32) -> U32 {
+    returns(r => r <= 65535u32)
+    var x = code & 65535u32;
+    x = ((x & 0x5555u32) << 1u32) | ((x >> 1u32) & 0x5555u32);
+    x = ((x & 0x3333u32) << 2u32) | ((x >> 2u32) & 0x3333u32);
+    x = ((x & 0x0F0Fu32) << 4u32) | ((x >> 4u32) & 0x0F0Fu32);
+    x = ((x & 0x00FFu32) << 8u32) | ((x >> 8u32) & 0x00FFu32);
+    if nbits == 0u32 || nbits >= 16u32 { return x & 65535u32; }
+    let sh = 16u32 - nbits;
+    (x >> sh) & 65535u32
+}
+
+// ============================================================================
+// Slicing-by-8 IEEE 802.3 CRC32 (0xEDB88320)
+// ============================================================================
+pub fn gz_crc32_init() -> Unit {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 8 inside static [U64; 1] GZ_CRC_READY.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded initialization check.
+    // Context: Guarding one-time CRC32 table generation.
+    // Proof: 0 + 8 <= 8.
+    if unsafe { raw_read::<U64>(addr_of(GZ_CRC_READY)) } != 0u64 { return; }
+    let tab = addr_of_mut(GZ_CRC_TAB);
+
+    // Slice 0: standard 256-entry IEEE CRC32 table
+    var i = 0u32;
+    while i < 256u32 {
+        invariant i <= 256u32
+        decreases 256u32 - i
+        var c = i;
+        var b = 0u32;
+        while b < 8u32 {
+            invariant b <= 8u32
+            decreases 8u32 - b
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ GZ_CRC32_POLY;
+            } else {
+                c = c >> 1u32;
+            }
+            b = b + 1u32;
+        }
+        let idx = usize_from_u32(i);
+        prove idx < 2048usize;
+        // SAFETY:
+        // Validity/Bounds: idx < 256 < 2048 == GZ_CRC_TAB.len.
+        // Alignment: #align(64) [U32; 2048]; idx << 2 preserves 4-byte alignment.
+        // Aliasing: Single-threaded table initialization.
+        // Context: Populating CRC32 slice-0 table.
+        // Proof: idx < 2048 proved above.
+        unsafe { raw_write::<U32>(tab + (idx << 2usize), c); }
+        i = i + 1u32;
+    }
+
+    // Slices 1..7: slicing-by-8 recurrence
+    var s = 1usize;
+    while s < 8usize {
+        invariant s >= 1usize && s <= 8usize
+        decreases 8usize - s
+        let s_cur = s;
+        let prev_base = (s_cur - 1usize) << 8usize;
+        let cur_base = s_cur << 8usize;
+        var j = 0usize;
+        while j < 256usize {
+            invariant j <= 256usize
+            decreases 256usize - j
+            let prev_idx = prev_base + j;
+            let cur_idx = cur_base + j;
+            if prev_idx < 2048usize && cur_idx < 2048usize {
+                prove prev_idx < 2048usize && cur_idx < 2048usize;
+                // SAFETY:
+                // Validity/Bounds: prev_idx < 2048, cur_idx < 2048, and masked t0_idx < 256 < 2048 inside GZ_CRC_TAB.
+                // Alignment: #align(64) [U32; 2048]; index << 2 preserves 4-byte alignment.
+                // Aliasing: Single-threaded table initialization.
+                // Context: Computing slicing-by-8 CRC32 slice s from slice s-1.
+                // Proof: prev_idx < 2048 && cur_idx < 2048 proved above; (prev & 255) < 256 < 2048.
+                unsafe {
+                    let prev = raw_read::<U32>(tab + (prev_idx << 2usize));
+                    let t0_idx = usize_from_u32(prev & 255u32);
+                    let t0 = raw_read::<U32>(tab + (t0_idx << 2usize));
+                    raw_write::<U32>(tab + (cur_idx << 2usize), (prev >> 8u32) ^ t0);
+                }
+            }
+            j = j + 1usize;
+        }
+        s = s + 1usize;
+    }
+
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 8 inside static [U64; 1] GZ_CRC_READY.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded initialization completion.
+    // Context: Marking CRC32 table ready.
+    // Proof: 0 + 8 <= 8.
+    unsafe { raw_write::<U64>(addr_of_mut(GZ_CRC_READY), 1u64); }
+}
+
+// Computes running IEEE 802.3 CRC32 (pass crc_in = 0u32 initially; returns finalized CRC32).
+pub fn gz_crc32_update(crc_in: U32, ptr: USize, len: USize) -> U32 {
+    returns(r => (len != 0usize && ptr != 0usize) || r == crc_in)
+    if ptr == 0usize || len == 0usize { return crc_in; }
+    gz_crc32_init();
+    let tab = addr_of(GZ_CRC_TAB);
+    var c = crc_in ^ 0xFFFF_FFFFu32;
+    var p = ptr;
+    var rem = len;
+
+    // Hot 16-byte/iter slicing-by-8 loop (sequential XOR pairs -> ZERO register spills!)
+    while rem >= 16usize {
+        invariant rem <= len && ptr != 0usize
+        decreases rem
+        prove rem >= 16usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 16 guarantees [p, p+16) is inside live buffer [ptr, ptr+len);
+        //   every masked byte index is < 256 so slice*256 + idx < 2048 == GZ_CRC_TAB.len.
+        // Alignment: Unaligned U64 input loads; 4-byte aligned U32 table reads.
+        // Aliasing: Read-only input buffer and immutable initialized GZ_CRC_TAB.
+        // Context: Zero-spill 2x-unrolled slicing-by-8 IEEE 802.3 CRC32 hot loop.
+        // Proof: rem >= 16 proved above; masked byte indices strictly < 256.
+        unsafe {
+            let w0 = raw_read_unaligned::<U64>(p) ^ u64_from_u32(c);
+            let lo0 = u32_from_u64_trunc(w0);
+            let hi0 = u32_from_u64_trunc(w0 >> 32u64);
+            var acc = raw_read::<U32>(tab + ((1792usize + usize_from_u32(lo0 & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((1536usize + usize_from_u32((lo0 >> 8u32) & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((1280usize + usize_from_u32((lo0 >> 16u32) & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((1024usize + usize_from_u32(lo0 >> 24u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((768usize + usize_from_u32(hi0 & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((512usize + usize_from_u32((hi0 >> 8u32) & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((256usize + usize_from_u32((hi0 >> 16u32) & 255u32)) << 2usize));
+            c = acc ^ raw_read::<U32>(tab + (usize_from_u32(hi0 >> 24u32) << 2usize));
+
+            let w1 = raw_read_unaligned::<U64>(p + 8usize) ^ u64_from_u32(c);
+            let lo1 = u32_from_u64_trunc(w1);
+            let hi1 = u32_from_u64_trunc(w1 >> 32u64);
+            acc = raw_read::<U32>(tab + ((1792usize + usize_from_u32(lo1 & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((1536usize + usize_from_u32((lo1 >> 8u32) & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((1280usize + usize_from_u32((lo1 >> 16u32) & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((1024usize + usize_from_u32(lo1 >> 24u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((768usize + usize_from_u32(hi1 & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((512usize + usize_from_u32((hi1 >> 8u32) & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((256usize + usize_from_u32((hi1 >> 16u32) & 255u32)) << 2usize));
+            c = acc ^ raw_read::<U32>(tab + (usize_from_u32(hi1 >> 24u32) << 2usize));
+        }
+        p = p + 16usize;
+        rem = rem - 16usize;
+    }
+
+    // 8-byte slicing-by-8 tail
+    let rem_after_16 = rem;
+    while rem >= 8usize {
+        invariant rem <= rem_after_16 && ptr != 0usize
+        decreases rem
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p, p+8) is inside [ptr, ptr+len); all masked indices < 256.
+        // Alignment: Unaligned U32 loads; 4-byte aligned U32 table reads.
+        // Aliasing: Read-only input and immutable table.
+        // Context: 8-byte slicing-by-8 CRC32 tail.
+        // Proof: rem >= 8 proved above; masked indices < 256 so slice*256+idx < 2048.
+        unsafe {
+            let lo = raw_read_unaligned::<U32>(p) ^ c;
+            let hi = raw_read_unaligned::<U32>(p + 4usize);
+            var acc = raw_read::<U32>(tab + ((1792usize + usize_from_u32(lo & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((1536usize + usize_from_u32((lo >> 8u32) & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((1280usize + usize_from_u32((lo >> 16u32) & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((1024usize + usize_from_u32(lo >> 24u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((768usize + usize_from_u32(hi & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((512usize + usize_from_u32((hi >> 8u32) & 255u32)) << 2usize));
+            acc = acc ^ raw_read::<U32>(tab + ((256usize + usize_from_u32((hi >> 16u32) & 255u32)) << 2usize));
+            c = acc ^ raw_read::<U32>(tab + (usize_from_u32(hi >> 24u32) << 2usize));
+        }
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    // Scalar byte tail (< 8 bytes)
+    while rem > 0usize {
+        invariant rem < 8usize && ptr != 0usize
+        decreases rem
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees p is inside [ptr, ptr+len); masked idx < 256 < 2048.
+        // Alignment: 1-byte U8 load; 4-byte aligned U32 table read.
+        // Aliasing: Read-only input and immutable table.
+        // Context: Slicing-by-8 CRC32 tail bytes.
+        // Proof: rem > 0 proved above; (c ^ b) & 255 < 256.
+        unsafe {
+            let b = raw_read::<U8>(p);
+            let idx = usize_from_u32((c ^ u32_from_u8(b)) & 255u32);
+            c = (c >> 8u32) ^ raw_read::<U32>(tab + (idx << 2usize));
+        }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+
+    c ^ 0xFFFF_FFFFu32
+}
+
+// ============================================================================
+// Fused AVX2 (`U8x32`) + 64-bit SWAR (`U64`) Match-Length Comparator
+// Computes longest common prefix length of [a, a+max_len) and [b, b+max_len).
+// ============================================================================
+#inline
+pub fn gz_match_len_avx2(a: USize, b: USize, max_len: USize) -> USize {
+    returns(r => r <= max_len)
+    if a == 0usize || b == 0usize || max_len == 0usize { return 0usize; }
+    var rem = max_len;
+
+    // Fast first-8-byte SWAR probe (handles >90% of LZ77 candidates in 3 instructions!)
+    if rem >= 8usize {
+        prove rem >= 8usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [a, a+8) and [b, b+8) are live.
+        // Alignment: Unaligned 8-byte U64 loads.
+        // Aliasing: Read-only comparison.
+        // Context: Fast 8-byte SWAR prefix check via XOR + ctz64.
+        // Proof: rem >= 8 proved above.
+        let d0 = unsafe { raw_read_unaligned::<U64>(a) ^ raw_read_unaligned::<U64>(b) };
+        if d0 != 0u64 {
+            let m = usize_from_u64(gz_ctz64(d0) >> 3u64);
+            return if m < 8usize { m } else { 7usize };
+        }
+        rem = rem - 8usize;
+
+        // 32-byte AVX2 `U8x32` loop for long matches (up to 258 bytes!)
+        let rem1 = rem;
+        while rem >= 32usize {
+            invariant rem <= rem1 && a != 0usize && b != 0usize
+            decreases rem
+            let off = max_len - rem;
+            prove rem >= 32usize && a != 0usize && b != 0usize;
+            // SAFETY:
+            // Validity/Bounds: off + 32 <= max_len inside live caller buffers a and b.
+            // Alignment: Unaligned 32-byte AVX2 loads.
+            // Aliasing: Read-only comparison.
+            // Context: 32-byte AVX2 match-length comparison loop.
+            // Proof: rem >= 32 proved above.
+            let eq = unsafe {
+                simd_movemask(simd_cmpeq(
+                    raw_read_unaligned::<U8x32>(a + off),
+                    raw_read_unaligned::<U8x32>(b + off)
+                ))
+            };
+            if eq != 0xFFFF_FFFFu32 {
+                let diff_mask = eq ^ 0xFFFF_FFFFu32;
+                let k = usize_from_u32(gz_ctz32(diff_mask));
+                let delta = if k < 32usize { k } else { 31usize };
+                let r = off + delta;
+                return if r <= max_len { r } else { max_len };
+            }
+            rem = rem - 32usize;
+        }
+
+        // 8-byte SWAR tail
+        let rem2 = rem;
+        while rem >= 8usize {
+            invariant rem <= rem2 && a != 0usize && b != 0usize
+            decreases rem
+            let off = max_len - rem;
+            prove rem >= 8usize && a != 0usize && b != 0usize;
+            // SAFETY:
+            // Validity/Bounds: off + 8 <= max_len inside live buffers a and b.
+            // Alignment: Unaligned 8-byte U64 loads.
+            // Aliasing: Read-only comparison.
+            // Context: 8-byte SWAR match-length tail.
+            // Proof: rem >= 8 proved above.
+            let d = unsafe { raw_read_unaligned::<U64>(a + off) ^ raw_read_unaligned::<U64>(b + off) };
+            if d != 0u64 {
+                let k = usize_from_u64(gz_ctz64(d) >> 3u64);
+                let delta = if k < 8usize { k } else { 7usize };
+                let r = off + delta;
+                return if r <= max_len { r } else { max_len };
+            }
+            rem = rem - 8usize;
+        }
+    }
+
+    // Scalar byte tail (< 8 bytes remaining)
+    let rem3 = rem;
+    while rem > 0usize {
+        invariant rem <= rem3 && a != 0usize && b != 0usize
+        decreases rem
+        let off = max_len - rem;
+        prove rem > 0usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off < max_len inside live buffers a and b.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only comparison.
+        // Context: Final scalar bytes of LZ77 match length.
+        // Proof: rem > 0 proved above.
+        if unsafe { raw_read::<U8>(a + off) != raw_read::<U8>(b + off) } {
+            return if off <= max_len { off } else { max_len };
+        }
+        rem = rem - 1usize;
+    }
+    max_len
+}
+
+// ============================================================================
+// Fast LZ77 Back-Reference Copy (AVX2 `U8x32` + SWAR `U64` + Exact Overlap RLE)
+// Copies `len` bytes from `dst - dist` to `dst`, handling all `1 <= dist <= 32768`
+// including overlapping copies (`dist < len`, `dist == 1, 2, 3, 4, 5, 6, 7, ...`).
+// Caller guarantees [dst - dist, dst + len) is valid inside the sliding window.
+// ============================================================================
+#inline
+pub fn gz_lz_copy(dst: USize, dist: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if dst == 0usize || dist == 0usize || len == 0usize || dist > dst { return; }
+    let src = dst - dist;
+
+    // Fast path 1: non-overlapping 32-byte AVX2 + 8-byte SWAR copy (dist >= 32)
+    if dist >= 32usize {
+        var d = dst;
+        var s = src;
+        var rem = len;
+        while rem >= 32usize {
+            invariant rem <= len && dst != 0usize
+            decreases rem
+            prove rem >= 32usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller proved [dst-dist, dst+len) is in-bounds of window; rem >= 32.
+            // Alignment: Unaligned 32-byte AVX2 load/store.
+            // Aliasing: dist >= 32 guarantees [s, s+32) and [d, d+32) do not overlap.
+            // Context: AVX2 32-byte LZ77 match copy.
+            // Proof: rem >= 32 and dist >= 32 proved above.
+            unsafe {
+                let v = raw_read_unaligned::<U8x32>(s);
+                raw_write_unaligned::<U8x32>(d, v);
+            }
+            d = d + 32usize;
+            s = s + 32usize;
+            rem = rem - 32usize;
+        }
+        while rem >= 8usize {
+            invariant rem < 32usize && dst != 0usize
+            decreases rem
+            prove rem >= 8usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 8 within [dst-dist, dst+len).
+            // Alignment: Unaligned 8-byte U64 load/store.
+            // Aliasing: dist >= 32 >= 8 guarantees disjoint 8-byte chunks.
+            // Context: SWAR 8-byte LZ77 copy tail.
+            // Proof: rem >= 8 proved above.
+            unsafe {
+                raw_write_unaligned::<U64>(d, raw_read_unaligned::<U64>(s));
+            }
+            d = d + 8usize;
+            s = s + 8usize;
+            rem = rem - 8usize;
+        }
+        while rem > 0usize {
+            invariant rem < 8usize && dst != 0usize
+            decreases rem
+            prove rem > 0usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem > 0 within [dst-dist, dst+len).
+            // Alignment: 1-byte U8 load/store.
+            // Aliasing: Disjoint bytes.
+            // Context: Scalar LZ77 copy tail.
+            // Proof: rem > 0 proved above.
+            unsafe { raw_write::<U8>(d, raw_read::<U8>(s)); }
+            d = d + 1usize;
+            s = s + 1usize;
+            rem = rem - 1usize;
+        }
+        return;
+    }
+
+    // Fast path 2: dist >= 8 -> 8-byte SWAR chunks are non-overlapping!
+    if dist >= 8usize {
+        var d = dst;
+        var s = src;
+        var rem = len;
+        while rem >= 8usize {
+            invariant rem <= len && dst != 0usize
+            decreases rem
+            prove rem >= 8usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 8 within [dst-dist, dst+len).
+            // Alignment: Unaligned 8-byte U64 load/store.
+            // Aliasing: dist >= 8 guarantees each 8-byte read completes strictly before d.
+            // Context: SWAR 8-byte LZ77 copy for 8 <= dist < 32.
+            // Proof: rem >= 8 and dist >= 8 proved above.
+            unsafe {
+                raw_write_unaligned::<U64>(d, raw_read_unaligned::<U64>(s));
+            }
+            d = d + 8usize;
+            s = s + 8usize;
+            rem = rem - 8usize;
+        }
+        while rem > 0usize {
+            invariant rem < 8usize && dst != 0usize
+            decreases rem
+            prove rem > 0usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem > 0 within [dst-dist, dst+len).
+            // Alignment: 1-byte U8 load/store.
+            // Aliasing: s < d.
+            // Context: Scalar LZ77 copy tail.
+            // Proof: rem > 0 proved above.
+            unsafe { raw_write::<U8>(d, raw_read::<U8>(s)); }
+            d = d + 1usize;
+            s = s + 1usize;
+            rem = rem - 1usize;
+        }
+        return;
+    }
+
+    // Fast path 3: dist == 1 (RLE single-byte fill via AVX2 U8x32 + SWAR U64 splat!)
+    if dist == 1usize {
+        prove src < dst && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: src = dst - 1 is in-bounds of sliding window.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded inflate output window.
+        // Context: Reading repeated RLE byte for dist == 1.
+        // Proof: dist == 1 && dist <= dst proved above.
+        let ch = unsafe { raw_read::<U8>(src) };
+        let v32 = simd_splat::<U8x32>(ch);
+        let w8 = u64_from_u32(u32_from_u8(ch)) * GZ_SWAR_ONES;
+        var d = dst;
+        var rem = len;
+        while rem >= 32usize {
+            invariant rem <= len && dst != 0usize
+            decreases rem
+            prove rem >= 32usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 32 within [dst, dst+len).
+            // Alignment: Unaligned AVX2 store.
+            // Aliasing: Exclusive write to [d, d+32).
+            // Context: AVX2 32-byte RLE fill for dist == 1.
+            // Proof: rem >= 32 proved above.
+            unsafe { raw_write_unaligned::<U8x32>(d, v32); }
+            d = d + 32usize;
+            rem = rem - 32usize;
+        }
+        while rem >= 8usize {
+            invariant rem < 32usize && dst != 0usize
+            decreases rem
+            prove rem >= 8usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 8 within [dst, dst+len).
+            // Alignment: Unaligned U64 store.
+            // Aliasing: Exclusive write to [d, d+8).
+            // Context: SWAR 8-byte RLE fill tail for dist == 1.
+            // Proof: rem >= 8 proved above.
+            unsafe { raw_write_unaligned::<U64>(d, w8); }
+            d = d + 8usize;
+            rem = rem - 8usize;
+        }
+        while rem > 0usize {
+            invariant rem < 8usize && dst != 0usize
+            decreases rem
+            prove rem > 0usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem > 0 within [dst, dst+len).
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive write.
+            // Context: Scalar RLE fill tail for dist == 1.
+            // Proof: rem > 0 proved above.
+            unsafe { raw_write::<U8>(d, ch); }
+            d = d + 1usize;
+            rem = rem - 1usize;
+        }
+        return;
+    }
+
+    // Fast path 4: dist == 2 or dist == 4 (broadcast repeating 2B/4B pattern to U64!)
+    if (dist == 2usize || dist == 4usize) && len >= 8usize {
+        prove src < dst && dst != 0usize && len >= 8usize;
+        var w8 = 0u64;
+        if dist == 2usize {
+            // SAFETY:
+            // Validity/Bounds: [src, src+2) is in-bounds because dist == 2 <= dst.
+            // Alignment: Unaligned U16 load.
+            // Aliasing: Read completes before stores begin.
+            // Context: Reading 2-byte repeating pattern for SWAR broadcast.
+            // Proof: dist == 2 && src < dst proved above.
+            let p16 = u64_from_u32(u32_from_u16(unsafe { raw_read_unaligned::<U16>(src) }));
+            w8 = p16 | (p16 << 16u64) | (p16 << 32u64) | (p16 << 48u64);
+        } else {
+            // SAFETY:
+            // Validity/Bounds: [src, src+4) is in-bounds because dist == 4 <= dst.
+            // Alignment: Unaligned U32 load.
+            // Aliasing: Read completes before stores begin.
+            // Context: Reading 4-byte repeating pattern for SWAR broadcast.
+            // Proof: dist == 4 && src < dst proved above.
+            let p32 = u64_from_u32(unsafe { raw_read_unaligned::<U32>(src) });
+            w8 = p32 | (p32 << 32u64);
+        }
+        var d = dst;
+        var rem = len;
+        while rem >= 8usize {
+            invariant rem <= len && dst != 0usize
+            decreases rem
+            prove rem >= 8usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 8 guarantees [d, d+8) is inside [dst, dst+len).
+            // Alignment: Unaligned U64 store.
+            // Aliasing: Exclusive write to window output.
+            // Context: SWAR 8-byte repeating pattern store for dist == 2 or 4.
+            // Proof: rem >= 8 proved above.
+            unsafe { raw_write_unaligned::<U64>(d, w8); }
+            d = d + 8usize;
+            rem = rem - 8usize;
+        }
+        var s = d - dist;
+        while rem > 0usize {
+            invariant rem < 8usize && dst != 0usize
+            decreases rem
+            prove rem > 0usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem > 0 guarantees s and d are within [dst-dist, dst+len).
+            // Alignment: 1-byte U8 load/store.
+            // Aliasing: Sequential byte copy executes exact overlap recurrence.
+            // Context: Scalar tail for dist == 2 or 4.
+            // Proof: rem > 0 proved above.
+            unsafe { raw_write::<U8>(d, raw_read::<U8>(s)); }
+            d = d + 1usize;
+            s = s + 1usize;
+            rem = rem - 1usize;
+        }
+        return;
+    }
+
+    // Exact byte-by-byte overlapping copy for dist in {2,3,4,5,6,7} (or short len < 8)
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && dst != 0usize
+        decreases len - i
+        prove i < len && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len and src = dst - dist guarantees both src+i and dst+i are in-bounds.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Sequential byte copy executes exact overlapping RLE recurrence dst[i] = dst[i - dist].
+        // Context: Exact overlapping LZ77 back-reference copy.
+        // Proof: i < len proved above.
+        unsafe { raw_write::<U8>(dst + i, raw_read::<U8>(src + i)); }
+        i = i + 1usize;
+    }
+}
+
+// Long/overlapping wild-copy fallback (kept #noinline so hot inflate loop has zero register spills!)
+#noinline
+pub fn gz_lz_copy_wild_long(dst: USize, dist: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if dst == 0usize || dist == 0usize || len == 0usize || dist > dst { return; }
+    let src = dst - dist;
+    if dist >= 32usize {
+        var off = 0usize;
+        var rem = len;
+        while rem > 0usize {
+            invariant rem <= len && dst != 0usize
+            decreases rem
+            prove dst != 0usize && dist >= 32usize;
+            // SAFETY:
+            // Validity/Bounds: Caller guarantees [dst-dist, dst+len+32) is inside GZ_INF_WIN.
+            // Alignment: Unaligned 32-byte AVX2 load/store.
+            // Aliasing: dist >= 32 guarantees src+off+32 <= dst+off, so zero overlap hazard.
+            // Context: AVX2 32-byte wild-copy LZ77 loop for len > 16.
+            // Proof: dist >= 32 proved above.
+            unsafe {
+                raw_write_unaligned::<U8x32>(dst + off, raw_read_unaligned::<U8x32>(src + off));
+            }
+            off = off + 32usize;
+            if rem <= 32usize { break; }
+            rem = rem - 32usize;
+        }
+        return;
+    }
+    if dist >= 8usize {
+        var off = 0usize;
+        var rem = len;
+        while rem > 0usize {
+            invariant rem <= len && dst != 0usize
+            decreases rem
+            prove dst != 0usize && dist >= 8usize;
+            // SAFETY:
+            // Validity/Bounds: Caller guarantees [dst-dist, dst+len+32) is inside GZ_INF_WIN.
+            // Alignment: Unaligned 8-byte U64 load/store.
+            // Aliasing: dist >= 8 guarantees src+off+8 <= dst+off.
+            // Context: SWAR 8-byte wild-copy LZ77 loop for 8 <= dist < 32 and len > 16.
+            // Proof: dist >= 8 proved above.
+            unsafe {
+                raw_write_unaligned::<U64>(dst + off, raw_read_unaligned::<U64>(src + off));
+            }
+            off = off + 8usize;
+            if rem <= 8usize { break; }
+            rem = rem - 8usize;
+        }
+        return;
+    }
+    gz_lz_copy(dst, dist, len);
+}
+
+// Ultra-tiny inline wild-copy LZ77 fast path (1 or 2 U64 ops for >85% of matches!).
+#inline
+pub fn gz_lz_copy_wild(dst: USize, dist: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if dst == 0usize || dist == 0usize || len == 0usize || dist > dst { return; }
+    if dist >= 8usize && len <= 16usize {
+        let src = dst - dist;
+        prove dst != 0usize && dist >= 8usize;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees [dst-dist, dst+len+32) is inside GZ_INF_WIN.
+        // Alignment: Unaligned U64 load/store.
+        // Aliasing: dist >= 8 guarantees src+8 <= dst, so both 8-byte chunks see finalized bytes.
+        // Context: Branch-minimal inline 8B/16B wild-copy for short LZ77 matches.
+        // Proof: dist >= 8 proved above.
+        unsafe {
+            raw_write_unaligned::<U64>(dst, raw_read_unaligned::<U64>(src));
+            if len > 8usize {
+                raw_write_unaligned::<U64>(dst + 8usize, raw_read_unaligned::<U64>(src + 8usize));
+            }
+        }
+        return;
+    }
+    gz_lz_copy_wild_long(dst, dist, len);
+}

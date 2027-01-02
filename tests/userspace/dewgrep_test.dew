@@ -1,0 +1,179 @@
+// Tier-0 Unit Tests for DewGrep Fused AVX2 SIMD + 64-bit SWAR Kernels and Matcher Core.
+// Run with:
+//   dew test --cpu=x86-64-v3 \
+//       userspace/dewgrep/simd_scan.dew userspace/dewgrep/matcher.dew tests/userspace/dewgrep_test.dew
+
+#align(64)
+static mut DGT_HAY: [U8; 20000] = zeroed
+#align(16)
+static mut DGT_NEEDLE: [U8; 64] = zeroed
+
+local fn dgt_fill(len: USize, ch: U8) -> Unit {
+    returns(_ => true)
+    if len > 20000usize { return; }
+    // SAFETY:
+    // Validity/Bounds: len <= 20000 == DGT_HAY.len.
+    // Alignment: Byte memset.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Filling test haystack.
+    // Proof: len <= 20000 checked above.
+    unsafe { raw_mem_set(addr_of_mut(DGT_HAY), ch, len); }
+}
+
+local fn dgt_put(off: USize, ch: U8) -> Unit {
+    returns(_ => true)
+    if off >= 20000usize { return; }
+    // SAFETY:
+    // Validity/Bounds: off < 20000 == DGT_HAY.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Writing test marker byte.
+    // Proof: off < 20000 checked above.
+    unsafe { raw_write::<U8>(addr_of_mut(DGT_HAY) + off, ch); }
+}
+
+local fn dgt_put_str(dst: USize, s: StrView) -> USize {
+    returns(_ => true)
+    let n = usize_from_u32(s.len);
+    var i = 0u32;
+    while i < s.len {
+        invariant i <= s.len
+        decreases s.len - i
+        // SAFETY:
+        // Validity/Bounds: Caller provides dst with >= s.len bytes capacity.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded unit test setup.
+        // Context: Copying literal into raw test buffer.
+        // Proof: i < s.len enforced by loop condition.
+        unsafe { raw_write::<U8>(dst + usize_from_u32(i), s[i]); }
+        i = i + 1u32;
+    }
+    n
+}
+
+test "dewgrep bit-count SWAR-lifted hardware ops" {
+    assert(dg_popcnt32(0u32) == 0u32);
+    assert(dg_popcnt32(0xFFFF_FFFFu32) == 32u32);
+    assert(dg_popcnt32(0xA5A5_5A5Au32) == 16u32);
+    assert(dg_ctz32(1u32) == 0u32);
+    assert(dg_ctz32(0x8000_0000u32) == 31u32);
+    assert(dg_clz32(0x8000_0000u32) == 0u32);
+    assert(dg_clz32(1u32) == 31u32);
+
+    assert(dg_popcnt64(0u64) == 0u64);
+    assert(dg_popcnt64(0xFFFF_FFFF_FFFF_FFFFu64) == 64u64);
+    assert(dg_popcnt64(0x8080_8080_8080_8080u64) == 8u64);
+    assert(dg_ctz64(0x0000_0000_0080_0000u64) == 23u64);
+    assert(dg_clz64(0x8000_0000_0000_0000u64) == 0u64);
+    assert(dg_clz64(1u64) == 63u64);
+}
+
+test "dewgrep memchr and backward line-start across SIMD+SWAR boundaries" {
+    let base = addr_of(DGT_HAY);
+    // Test hits at every critical stride boundary: 0, 1, 7, 8, 31, 32, 63, 128, 136, 143, 144, 175, 176, 511
+    let positions: Array<U32> = [0u32, 1u32, 7u32, 8u32, 31u32, 32u32, 63u32, 128u32, 136u32, 143u32, 144u32, 175u32, 176u32, 511u32];
+    var pi = 0u32;
+    while pi < 14u32 {
+        let pos = usize_from_u32(positions[pi]);
+        dgt_fill(600usize, b'a');
+        dgt_put(pos, b'\n');
+        let hit = dg_memchr_avx2(base, base + 600usize, b'\n');
+        assert(hit == base + pos);
+        // Backward line start from pos + 40 should find pos + 1
+        let ls = dg_find_line_start_avx2(base, base + pos + 40usize);
+        assert(ls == base + pos + 1usize);
+        pi = pi + 1u32;
+    }
+    // No-match case
+    dgt_fill(600usize, b'x');
+    assert(dg_memchr_avx2(base, base + 600usize, b'\n') == base + 600usize);
+    assert(dg_find_line_start_avx2(base, base + 600usize) == base);
+
+    // Zero-borrow SWAR regression: '\n' (0x0A) immediately followed by '\v' (0x0B)
+    // must NOT set a false-positive match bit on '\v'!
+    dgt_fill(20000usize, b'1');
+    dgt_put(0usize, b'\n');
+    dgt_put(1usize, 11u8); // '\v'
+    dgt_put(7usize, b'\n');
+    assert(dg_count_byte_avx2(base, base + 9usize, b'\n') == 2u64);
+    assert(dg_find_line_start_avx2(base, base + 6usize) == base + 1usize);
+    // Also test inside 272B/16320B SWAR slice (offsets 256..272 and 128..144)
+    dgt_fill(17000usize, b'z');
+    dgt_put(256usize, b'\n');
+    dgt_put(257usize, 11u8);
+    dgt_put(264usize, b'\n');
+    dgt_put(265usize, 11u8);
+    assert(dg_count_byte_avx2(base, base + 16500usize, b'\n') == 2u64);
+}
+
+test "dewgrep count_byte across 272B batch, 16320B boundary, 8640B mid-tail, 144B/32B/8B/1B tails" {
+    let base = addr_of(DGT_HAY);
+    dgt_fill(19000usize, b'z');
+    // Plant 1 newline every 17 bytes across 18500 bytes (crosses 16320B batch + tails!)
+    var expected = 0u64;
+    var i = 0usize;
+    while i < 18500usize {
+        dgt_put(i, b'\n');
+        expected = expected + 1u64;
+        i = i + 17usize;
+    }
+    assert(dg_count_byte_avx2(base, base + 18500usize, b'\n') == expected);
+    // Test exact 8640B, 144B, 32B, 8B, 7B sub-slices
+    assert(dg_count_byte_avx2(base, base + 17usize, b'\n') == 1u64);
+    assert(dg_count_byte_avx2(base, base + 18usize, b'\n') == 2u64);
+    assert(dg_count_byte_avx2(base, base + 16320usize, b'\n') == 960u64);
+}
+
+test "dewgrep memmem, count_lines_memmem, and memmem_ci SIMD+SWAR" {
+    let base = addr_of(DGT_HAY);
+    let np = addr_of_mut(DGT_NEEDLE);
+    let nlen = dgt_put_str(np, "QuantumKey");
+    assert(nlen == 10usize);
+
+    dgt_fill(2000usize, b'.');
+    // Put lines with newlines and 3 matches (including one near SWAR boundary 128..136 and one in tail!)
+    let _ = dgt_put_str(base + 129usize, "QuantumKey\n");
+    let _ = dgt_put_str(base + 500usize, "QuantumKey foo QuantumKey\n"); // same line -> counts as 1!
+    let _ = dgt_put_str(base + 1950usize, "QuantumKey\n");
+
+    let h1 = dg_memmem_avx2(base, base + 2000usize, np, nlen, 0usize, 7usize);
+    assert(h1 == base + 129usize);
+    let cnt = dg_count_lines_memmem_avx2(base, base + 2000usize, np, nlen, 0usize, 7usize);
+    assert(cnt == 3u64);
+
+    // Case-insensitive search
+    let _ = dgt_put_str(np, "quantumkey");
+    dgt_fill(1000usize, b'.');
+    let _ = dgt_put_str(base + 271usize, "qUaNtUmKeY");
+    let ci_hit = dg_memmem_ci_avx2(base, base + 1000usize, np, nlen, 0usize, 7usize);
+    assert(ci_hit == base + 271usize);
+}
+
+test "dewgrep 2-byte pair and 2-byte Teddy vpshufb multi-literal & NFA regex" {
+    let base = addr_of(DGT_HAY);
+    let np = addr_of_mut(DGT_NEEDLE);
+    // 6-branch literal alternation -> activates 2-byte SIMD Teddy (`dg_teddy2_simd_swar`)
+    let plen = dgt_put_str(np, "alpha|beta|gamma|delta|epsilon|zeta");
+    assert(dg_compile_pattern(np, plen, false, false, false));
+    assert(dg_get_mode() == DG_MODE_MULTI_LIT);
+
+    dgt_fill(1000usize, b'_');
+    let _ = dgt_put_str(base + 73usize, "epsilon");
+    let _ = dgt_put_str(base + 400usize, "zeta");
+    var mlen = 0usize;
+    let t1 = dg_find_multi_lit(base, base + 1000usize, addr_of_mut(mlen));
+    assert(t1 == base + 73usize && mlen == 7usize);
+    let t2 = dg_find_multi_lit(t1 + 1usize, base + 1000usize, addr_of_mut(mlen));
+    assert(t2 == base + 400usize && mlen == 4usize);
+
+    // Prefiltered Thompson NFA regex
+    let rlen = dgt_put_str(np, "err: .*code=[0-9]+");
+    assert(dg_compile_pattern(np, rlen, false, false, false));
+    assert(dg_get_mode() == DG_MODE_REGEX);
+    assert(dg_get_pre_active() != 0u32);
+    dgt_fill(100usize, b' ');
+    let l1 = dgt_put_str(base, "prefix err: timeout code=404 ok");
+    assert(dg_nfa_match_line(base, base + l1));
+    let l2 = dgt_put_str(base, "prefix err: timeout code=xyz ok");
+    assert(!dg_nfa_match_line(base, base + l2));
+}

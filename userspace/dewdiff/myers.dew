@@ -1,0 +1,752 @@
+// DewDiff Linear-Space O(ND) Myers + Hirschberg Diff Engine (`userspace/dewdiff/myers.dew`).
+// Pure Dew, zero libc, zero recursion (O(log(N+M)) explicit work stack <= 128 frames),
+// exact minimal edit distance, unique-line exact discard, and GNU-style hunk boundary shifting.
+// Standalone: compiles cleanly in both Tier-0 `dew test` and bare-metal/Linux `dew build`.
+// Verified under `--prove-strict` with 0 `assume`.
+
+#repr(C)
+pub struct DdMyersCtx {
+    a_ids: USize   // *const U32 (length n)
+    b_ids: USize   // *const U32 (length m)
+    n: USize
+    m: USize
+    chg_a: USize   // *mut U8 (length n; 1 = deleted)
+    chg_b: USize   // *mut U8 (length m; 1 = inserted)
+    vf: USize      // *mut I64 (length v_cap >= n + m + 6)
+    vb: USize      // *mut I64 (length v_cap >= n + m + 6)
+    v_cap: USize
+}
+
+#inline
+local fn dd_read_u32(base: USize, idx: USize) -> U32 {
+    returns(_ => true)
+    if base == 0usize { return 0u32; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees idx < sequence length inside live U32 array base.
+    // Alignment: 4-byte aligned U32 element at base + (idx << 2).
+    // Aliasing: Read-only equivalence-ID array.
+    // Context: Reading line equivalence ID in Myers snake loop.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_read::<U32>(base + (idx << 2usize)) }
+}
+
+#inline
+local fn dd_read_i64(base: USize, idx: USize) -> I64 {
+    returns(_ => true)
+    if base == 0usize { return 0i64; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees idx < v_cap inside live I64 scratch array base.
+    // Alignment: 8-byte aligned I64 element at base + (idx << 3).
+    // Aliasing: Exclusive Myers V-vector scratch memory.
+    // Context: Reading diagonal endpoint in Myers wave.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_read::<I64>(base + (idx << 3usize)) }
+}
+
+#inline
+local fn dd_write_i64(base: USize, idx: USize, val: I64) -> Unit {
+    returns(_ => true)
+    if base == 0usize { return; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees idx < v_cap inside live I64 scratch array base.
+    // Alignment: 8-byte aligned I64 element at base + (idx << 3).
+    // Aliasing: Exclusive Myers V-vector scratch memory.
+    // Context: Writing diagonal endpoint in Myers wave.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_write::<I64>(base + (idx << 3usize), val); }
+}
+
+#inline
+local fn dd_mark_chg(arr: USize, start: USize, end: USize) -> Unit {
+    returns(_ => true)
+    if arr == 0usize || start >= end { return; }
+    var i = start;
+    while i < end {
+        invariant i <= end && arr != 0usize
+        decreases end - i
+        prove i < end && arr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < end <= sequence length inside live change-flag array arr.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive diff output buffer.
+        // Context: Marking deleted/inserted lines.
+        // Proof: i < end && arr != 0usize proved above.
+        unsafe { raw_write::<U8>(arr + i, 1u8); }
+        i = i + 1usize;
+    }
+}
+
+// Find optimal middle snake for A[x0..x0+n] vs B[y0..y0+m] where n >= 1, m >= 1,
+// A[x0] != B[y0], and A[x0+n-1] != B[y0+m-1].
+// Writes relative (sx, sy, ex, ey) into `out4` ([USize; 4]) with 0 <= sx <= ex <= n, 0 <= sy <= ey <= m.
+// Uses OOB sentinels (-1 for vf, n+2 for vb) so out-of-grid diagonals can NEVER spuriously overlap.
+local fn dd_middle_snake(
+    ctx_ptr: USize,
+    x0: USize,
+    y0: USize,
+    n: USize,
+    m: USize,
+    out4: USize,
+) -> Bool {
+    returns(_ => true)
+    if ctx_ptr == 0usize || out4 == 0usize || n == 0usize || m == 0usize { return false; }
+    var a_ids = 0usize;
+    var b_ids = 0usize;
+    var vf = 0usize;
+    var vb = 0usize;
+    var v_cap = 0usize;
+    prove ctx_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: ctx_ptr points to valid DdMyersCtx (72 bytes).
+    // Alignment: 8-byte aligned USize fields.
+    // Aliasing: Read-only context pointers; exclusive vf/vb scratch arrays.
+    // Context: Loading Myers context fields.
+    // Proof: ctx_ptr != 0usize proved above.
+    unsafe {
+        a_ids = raw_read::<USize>(ctx_ptr + 0usize);
+        b_ids = raw_read::<USize>(ctx_ptr + 8usize);
+        vf = raw_read::<USize>(ctx_ptr + 48usize);
+        vb = raw_read::<USize>(ctx_ptr + 56usize);
+        v_cap = raw_read::<USize>(ctx_ptr + 64usize);
+    }
+    if a_ids == 0usize || b_ids == 0usize || vf == 0usize || vb == 0usize { return false; }
+
+    let nm = n + m;
+    let max_d_u = (nm + 1usize) >> 1usize;
+    if max_d_u == 0usize { return false; }
+    let need_v = (max_d_u << 1usize) + 3usize;
+    if v_cap < need_v { return false; }
+
+    let i_n = i64_from_u64_bits(u64_from_usize(n));
+    let i_m = i64_from_u64_bits(u64_from_usize(m));
+    if i_n <= 0i64 || i_m <= 0i64 || i_n > 0x1FFF_FFFF_FFFF_FFFFi64 || i_m > 0x1FFF_FFFF_FFFF_FFFFi64 {
+        return false;
+    }
+    let delta = i_n - i_m;
+    let odd = (delta & 1i64) != 0i64;
+    let max_d = i64_from_u64_bits(u64_from_usize(max_d_u));
+    if max_d <= 0i64 || max_d > 0x1FFF_FFFF_FFFF_FFFFi64 { return false; }
+    let z = max_d + 1i64;
+    let inf_x = i_n + 2i64;
+
+    // Seed d=0 entries: vf[+1] = 0, vb[-1] = n
+    dd_write_i64(vf, usize_from_u64(u64_from_i64_bits(z + 1i64)), 0i64);
+    dd_write_i64(vb, usize_from_u64(u64_from_i64_bits(z - 1i64)), i_n);
+
+    let d_lim = max_d_u + 1usize;
+    var d_u = 0usize;
+    while d_u < d_lim {
+        invariant d_u <= d_lim && out4 != 0usize
+        decreases d_lim - d_u
+        let d = i64_from_u64_bits(u64_from_usize(d_u));
+        let d_plus1 = d_u + 1usize;
+
+        // --- Forward wave at edit distance d (descending k: +d down to -d, matching GNU diffseq.h!) ---
+        var sk = 0usize;
+        while sk < d_plus1 {
+            invariant sk <= d_plus1 && out4 != 0usize
+            decreases d_plus1 - sk
+            let isk = i64_from_u64_bits(u64_from_usize(sk));
+            let k = d - (isk + isk);
+            let idx_k = usize_from_u64(u64_from_i64_bits(z + k));
+            let idx_km1 = usize_from_u64(u64_from_i64_bits(z + k - 1i64));
+            let idx_kp1 = usize_from_u64(u64_from_i64_bits(z + k + 1i64));
+
+            var x = -1i64;
+            if sk == d_u {
+                // k == -d (including d == 0 where vf[+1] = 0 is seeded)
+                x = dd_read_i64(vf, idx_kp1);
+            } else if sk == 0usize {
+                // k == +d (d > 0)
+                let prev = dd_read_i64(vf, idx_km1);
+                x = if prev < 0i64 { -1i64 } else { prev + 1i64 };
+            } else {
+                let v_left = dd_read_i64(vf, idx_km1);
+                let v_down = dd_read_i64(vf, idx_kp1);
+                if v_left < v_down {
+                    x = v_down;
+                } else {
+                    x = if v_left < 0i64 { -1i64 } else { v_left + 1i64 };
+                }
+            }
+
+            let y0_rel = x - k;
+            if x >= 0i64 && x <= i_n && y0_rel >= 0i64 && y0_rel <= i_m {
+                var ux = usize_from_u64(u64_from_i64_bits(x));
+                var uy = usize_from_u64(u64_from_i64_bits(y0_rel));
+                if ux > n { ux = n; }
+                if uy > m { uy = m; }
+                let sx = ux;
+                let sy = uy;
+                while ux < n && uy < m {
+                    invariant ux <= n && uy <= m
+                    decreases n - ux
+                    if dd_read_u32(a_ids, x0 + ux) != dd_read_u32(b_ids, y0 + uy) { break; }
+                    ux = ux + 1usize;
+                    uy = uy + 1usize;
+                }
+                let fx = i64_from_u64_bits(u64_from_usize(ux));
+                dd_write_i64(vf, idx_k, fx);
+
+                if odd && d_u > 0usize {
+                    let c = k - delta;
+                    let dm1 = d - 1i64;
+                    if c >= (0i64 - dm1) && c <= dm1 {
+                        let bx = dd_read_i64(vb, usize_from_u64(u64_from_i64_bits(z + c)));
+                        if bx >= 0i64 && bx <= i_n && fx >= bx {
+                            prove out4 != 0usize;
+                            // SAFETY:
+                            // Validity/Bounds: out4 points to caller [USize; 4] (32 bytes).
+                            // Alignment: 8-byte aligned USize stores.
+                            // Aliasing: Exclusive local output buffer.
+                            // Context: Returning middle snake from forward wave overlap.
+                            // Proof: out4 != 0usize proved above.
+                            unsafe {
+                                raw_write::<USize>(out4 + 0usize, sx);
+                                raw_write::<USize>(out4 + 8usize, sy);
+                                raw_write::<USize>(out4 + 16usize, ux);
+                                raw_write::<USize>(out4 + 24usize, uy);
+                            }
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                dd_write_i64(vf, idx_k, -1i64);
+            }
+            sk = sk + 1usize;
+        }
+
+        // --- Backward wave at edit distance d (descending c: +d down to -d, matching GNU diffseq.h!) ---
+        var sc = 0usize;
+        while sc < d_plus1 {
+            invariant sc <= d_plus1 && out4 != 0usize
+            decreases d_plus1 - sc
+            let isc = i64_from_u64_bits(u64_from_usize(sc));
+            let c = d - (isc + isc);
+            let idx_c = usize_from_u64(u64_from_i64_bits(z + c));
+            let idx_cm1 = usize_from_u64(u64_from_i64_bits(z + c - 1i64));
+            let idx_cp1 = usize_from_u64(u64_from_i64_bits(z + c + 1i64));
+
+            var x = inf_x;
+            if sc == 0usize {
+                // c == +d (including d == 0 where vb[-1] = n is seeded)
+                x = dd_read_i64(vb, idx_cm1);
+            } else if sc == d_u {
+                // c == -d (d > 0)
+                let prev = dd_read_i64(vb, idx_cp1);
+                x = if prev > i_n { inf_x } else { prev - 1i64 };
+            } else {
+                let v_up = dd_read_i64(vb, idx_cm1);
+                let v_right = dd_read_i64(vb, idx_cp1);
+                if v_up < v_right {
+                    x = v_up;
+                } else {
+                    x = if v_right > i_n { inf_x } else { v_right - 1i64 };
+                }
+            }
+
+            let fk = c + delta;
+            let y0_rel = x - fk;
+            if x >= 0i64 && x <= i_n && y0_rel >= 0i64 && y0_rel <= i_m {
+                var ux = usize_from_u64(u64_from_i64_bits(x));
+                var uy = usize_from_u64(u64_from_i64_bits(y0_rel));
+                if ux > n { ux = n; }
+                if uy > m { uy = m; }
+                let ex = ux;
+                let ey = uy;
+                while ux > 0usize && uy > 0usize {
+                    invariant ux <= n && uy <= m
+                    decreases ux
+                    if dd_read_u32(a_ids, x0 + (ux - 1usize)) != dd_read_u32(b_ids, y0 + (uy - 1usize)) { break; }
+                    ux = ux - 1usize;
+                    uy = uy - 1usize;
+                }
+                let bx = i64_from_u64_bits(u64_from_usize(ux));
+                dd_write_i64(vb, idx_c, bx);
+
+                if !odd && fk >= (0i64 - d) && fk <= d {
+                    let fx = dd_read_i64(vf, usize_from_u64(u64_from_i64_bits(z + fk)));
+                    if fx >= 0i64 && fx <= i_n && fx >= bx {
+                        prove out4 != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: out4 points to caller [USize; 4] (32 bytes).
+                        // Alignment: 8-byte aligned USize stores.
+                        // Aliasing: Exclusive local output buffer.
+                        // Context: Returning middle snake from backward wave overlap.
+                        // Proof: out4 != 0usize proved above.
+                        unsafe {
+                            raw_write::<USize>(out4 + 0usize, ux);
+                            raw_write::<USize>(out4 + 8usize, uy);
+                            raw_write::<USize>(out4 + 16usize, ex);
+                            raw_write::<USize>(out4 + 24usize, ey);
+                        }
+                        return true;
+                    }
+                }
+            } else {
+                dd_write_i64(vb, idx_c, inf_x);
+            }
+            sc = sc + 1usize;
+        }
+
+        d_u = d_u + 1usize;
+    }
+    false
+}
+
+// Non-recursive linear-space O(ND) Myers + Hirschberg solver!
+// Always pushes the LARGER half and continues immediately with the SMALLER half,
+// guaranteeing stack depth <= log2(N + M) + 2 <= 65 frames (we allocate 128 frames on stack!).
+pub fn dd_myers_solve(ctx_ptr: USize) -> Bool {
+    returns(_ => true)
+    if ctx_ptr == 0usize { return false; }
+    var a_ids = 0usize;
+    var b_ids = 0usize;
+    var n_all = 0usize;
+    var m_all = 0usize;
+    var chg_a = 0usize;
+    var chg_b = 0usize;
+    prove ctx_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: ctx_ptr points to valid DdMyersCtx (72 bytes).
+    // Alignment: 8-byte aligned USize fields.
+    // Aliasing: Exclusive diff context.
+    // Context: Reading top-level Myers problem dimensions.
+    // Proof: ctx_ptr != 0usize proved above.
+    unsafe {
+        a_ids = raw_read::<USize>(ctx_ptr + 0usize);
+        b_ids = raw_read::<USize>(ctx_ptr + 8usize);
+        n_all = raw_read::<USize>(ctx_ptr + 16usize);
+        m_all = raw_read::<USize>(ctx_ptr + 24usize);
+        chg_a = raw_read::<USize>(ctx_ptr + 32usize);
+        chg_b = raw_read::<USize>(ctx_ptr + 40usize);
+    }
+
+    if n_all == 0usize {
+        dd_mark_chg(chg_b, 0usize, m_all);
+        return true;
+    }
+    if m_all == 0usize {
+        dd_mark_chg(chg_a, 0usize, n_all);
+        return true;
+    }
+    if a_ids == 0usize || b_ids == 0usize || chg_a == 0usize || chg_b == 0usize { return false; }
+
+    // 128 frames * 4 USize (x0, y0, x1, y1) = 4096 bytes on stack.
+    var stk: [USize; 512] = zeroed;
+    let sp_base = addr_of_mut(stk);
+    var sp = 0usize; // number of frames on stack (0..128)
+    var x0 = 0usize;
+    var y0 = 0usize;
+    var x1 = n_all;
+    var y1 = m_all;
+    var has_cur = true;
+    var snake: [USize; 4] = zeroed;
+    let snake_p = addr_of_mut(snake);
+
+    // Every split strictly decreases total subproblem work; bounded by 4*(n_all+m_all)+16 iterations.
+    let max_iter = ((n_all + m_all) << 2usize) + 16usize;
+    var it = 0usize;
+    while has_cur && it < max_iter {
+        invariant it <= max_iter && sp <= 128usize
+        decreases max_iter - it
+        it = it + 1usize;
+        if x0 > x1 { x0 = x1; }
+        if y0 > y1 { y0 = y1; }
+
+        // 1. Trim common prefix
+        while x0 < x1 && y0 < y1 {
+            invariant x0 <= x1 && y0 <= y1
+            decreases x1 - x0
+            if dd_read_u32(a_ids, x0) != dd_read_u32(b_ids, y0) { break; }
+            x0 = x0 + 1usize;
+            y0 = y0 + 1usize;
+        }
+        if x0 > x1 { x0 = x1; }
+        if y0 > y1 { y0 = y1; }
+        // 2. Trim common suffix
+        while x0 < x1 && y0 < y1 {
+            invariant x0 <= x1 && y0 <= y1
+            decreases x1 - x0
+            if dd_read_u32(a_ids, x1 - 1usize) != dd_read_u32(b_ids, y1 - 1usize) { break; }
+            x1 = x1 - 1usize;
+            y1 = y1 - 1usize;
+        }
+        if x0 > x1 { x0 = x1; }
+        if y0 > y1 { y0 = y1; }
+
+        let cn = x1 - x0;
+        let cm = y1 - y0;
+
+        if cn == 0usize || cm == 0usize {
+            if cn == 0usize && cm > 0usize {
+                dd_mark_chg(chg_b, y0, y1);
+            } else if cm == 0usize && cn > 0usize {
+                dd_mark_chg(chg_a, x0, x1);
+            }
+            if sp == 0usize {
+                has_cur = false;
+            } else {
+                sp = sp - 1usize;
+                let off = sp << 2usize;
+                prove off + 3usize < 512usize;
+                // SAFETY:
+                // Validity/Bounds: sp < 128 => off <= 508, off + 3 <= 511 < 512 == stk.len.
+                // Alignment: 8-byte aligned stack array stk.
+                // Aliasing: Exclusive local work stack.
+                // Context: Popping deferred Hirschberg subproblem.
+                // Proof: off + 3 < 512 proved above.
+                unsafe {
+                    x0 = raw_read::<USize>(sp_base + ((off + 0usize) << 3usize));
+                    y0 = raw_read::<USize>(sp_base + ((off + 1usize) << 3usize));
+                    x1 = raw_read::<USize>(sp_base + ((off + 2usize) << 3usize));
+                    y1 = raw_read::<USize>(sp_base + ((off + 3usize) << 3usize));
+                }
+                if x0 > x1 { x0 = x1; }
+                if y0 > y1 { y0 = y1; }
+            }
+            continue;
+        }
+
+        // 3. Find middle snake in O(ND) time and O(N+M) scratch space
+        if !dd_middle_snake(ctx_ptr, x0, y0, cn, cm, snake_p) {
+            // Defensive fallback (should never trigger): mark whole box changed
+            dd_mark_chg(chg_a, x0, x1);
+            dd_mark_chg(chg_b, y0, y1);
+            return false;
+        }
+        var sx = 0usize;
+        var sy = 0usize;
+        var ex = 0usize;
+        var ey = 0usize;
+        // SAFETY:
+        // Validity/Bounds: snake is local [USize; 4] (32 bytes); offsets 0..24 < 32.
+        // Alignment: 8-byte aligned stack array.
+        // Aliasing: Exclusive local buffer.
+        // Context: Reading middle snake endpoints.
+        // Proof: Constant offsets 0..24 < 32.
+        unsafe {
+            sx = raw_read::<USize>(snake_p + 0usize);
+            sy = raw_read::<USize>(snake_p + 8usize);
+            ex = raw_read::<USize>(snake_p + 16usize);
+            ey = raw_read::<USize>(snake_p + 24usize);
+        }
+
+        if sx > cn || sy > cm || ex > cn || ey > cm {
+            dd_mark_chg(chg_a, x0, x1);
+            dd_mark_chg(chg_b, y0, y1);
+            return false;
+        }
+
+        let lx0 = x0;
+        let ly0 = y0;
+        let lx1 = x0 + sx;
+        let ly1 = y0 + sy;
+        let rx0 = x0 + ex;
+        let ry0 = y0 + ey;
+        let rx1 = x1;
+        let ry1 = y1;
+
+        let lsz = sx + sy;
+        let rsz = (cn - ex) + (cm - ey);
+        let cur_sz = cn + cm;
+
+        // Guard strict progress (guaranteed mathematically, defensive check for safety)
+        if lsz >= cur_sz || rsz >= cur_sz {
+            dd_mark_chg(chg_a, x0, x1);
+            dd_mark_chg(chg_b, y0, y1);
+            return false;
+        }
+        if lx0 > lx1 { return false; }
+        if ly0 > ly1 { return false; }
+        if rx0 > rx1 { return false; }
+        if ry0 > ry1 { return false; }
+
+        if lsz == 0usize {
+            x0 = rx0;
+            y0 = ry0;
+            x1 = rx1;
+            y1 = ry1;
+        } else if rsz == 0usize {
+            x0 = lx0;
+            y0 = ly0;
+            x1 = lx1;
+            y1 = ly1;
+        } else if lsz >= rsz {
+            // Push LARGER left half; immediately solve SMALLER right half!
+            if sp >= 128usize { return false; }
+            let off = sp << 2usize;
+            prove off + 3usize < 512usize;
+            // SAFETY:
+            // Validity/Bounds: sp < 128 => off + 3 < 512 == stk.len.
+            // Alignment: 8-byte aligned stack array.
+            // Aliasing: Exclusive local work stack.
+            // Context: Pushing larger left Hirschberg subproblem.
+            // Proof: off + 3 < 512 proved above.
+            unsafe {
+                raw_write::<USize>(sp_base + ((off + 0usize) << 3usize), lx0);
+                raw_write::<USize>(sp_base + ((off + 1usize) << 3usize), ly0);
+                raw_write::<USize>(sp_base + ((off + 2usize) << 3usize), lx1);
+                raw_write::<USize>(sp_base + ((off + 3usize) << 3usize), ly1);
+            }
+            sp = sp + 1usize;
+            x0 = rx0;
+            y0 = ry0;
+            x1 = rx1;
+            y1 = ry1;
+        } else {
+            // Push LARGER right half; immediately solve SMALLER left half!
+            if sp >= 128usize { return false; }
+            let off = sp << 2usize;
+            prove off + 3usize < 512usize;
+            // SAFETY:
+            // Validity/Bounds: sp < 128 => off + 3 < 512 == stk.len.
+            // Alignment: 8-byte aligned stack array.
+            // Aliasing: Exclusive local work stack.
+            // Context: Pushing larger right Hirschberg subproblem.
+            // Proof: off + 3 < 512 proved above.
+            unsafe {
+                raw_write::<USize>(sp_base + ((off + 0usize) << 3usize), rx0);
+                raw_write::<USize>(sp_base + ((off + 1usize) << 3usize), ry0);
+                raw_write::<USize>(sp_base + ((off + 2usize) << 3usize), rx1);
+                raw_write::<USize>(sp_base + ((off + 3usize) << 3usize), ry1);
+            }
+            sp = sp + 1usize;
+            x0 = lx0;
+            y0 = ly0;
+            x1 = lx1;
+            y1 = ly1;
+        }
+        if sp > 128usize { return false; }
+    }
+    !has_cur
+}
+
+// ============================================================================
+// GNU-style Hunk Boundary Shifter (edit-distance preserving, coalesces hunks!)
+// Slides runs of changed lines downward over equal adjacent unchanged lines,
+// matching GNU diff's shift_boundaries() so hunks align cleanly at block ends.
+// ============================================================================
+#inline
+local fn dd_skip_chg_u8(arr: USize, idx_in: USize, len: USize) -> USize {
+    returns(r => r <= len)
+    if arr == 0usize || idx_in >= len { return if idx_in <= len { idx_in } else { len }; }
+    var k = idx_in;
+    while k < len {
+        invariant k <= len && arr != 0usize
+        decreases len - k
+        prove k < len && arr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: k < len inside live U8 change-flag array arr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only flag scan.
+        // Context: Skipping contiguous changed lines.
+        // Proof: k < len && arr != 0usize proved above.
+        if unsafe { raw_read::<U8>(arr + k) } == 0u8 { return k; }
+        k = k + 1usize;
+    }
+    len
+}
+
+#inline
+local fn dd_skip_chg_back_u8(arr: USize, idx_in: USize) -> USize {
+    returns(r => r <= idx_in)
+    if arr == 0usize || idx_in == 0usize { return 0usize; }
+    var k = idx_in;
+    while k > 0usize {
+        invariant k <= idx_in && arr != 0usize
+        decreases k
+        prove k > 0usize && arr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: k - 1 < idx_in <= sequence length inside arr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only flag scan.
+        // Context: Absorbing adjacent preceding changed lines during upward shift.
+        // Proof: k > 0 && arr != 0usize proved above.
+        if unsafe { raw_read::<U8>(arr + (k - 1usize)) } == 0u8 { return k; }
+        k = k - 1usize;
+    }
+    0usize
+}
+
+// GNU diffutils `shift_boundaries()` algorithm (src/analyze.c):
+// For each changed run, shifts UPWARD first (coalescing with preceding runs & discovering
+// adjacent changes on the other side), then shifts DOWNWARD (coalescing with following runs
+// or sliding to the end of the block), and if no merge occurred restores the latest position
+// paired with a change on the other side (turning separate insert+delete into clean replacements!).
+local fn dd_shift_one_side(
+    ids: USize,
+    chg: USize,
+    len: USize,
+    other_chg: USize,
+    other_len: USize,
+) -> Unit {
+    returns(_ => true)
+    if ids == 0usize || chg == 0usize || len == 0usize { return; }
+    var i = 0usize;
+    var j = 0usize;
+    var guard_n = 0usize;
+    while i < len && guard_n < len {
+        invariant i <= len && guard_n <= len && chg != 0usize
+        decreases len - guard_n
+        guard_n = guard_n + 1usize;
+
+        prove i < len && chg != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside chg array.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Exclusive diff output buffer.
+        // Context: Advancing to start of next changed run.
+        // Proof: i < len proved above.
+        if unsafe { raw_read::<U8>(chg + i) } == 0u8 {
+            j = dd_skip_chg_u8(other_chg, j, other_len);
+            if j < other_len { j = j + 1usize; } else { j = other_len; }
+            i = i + 1usize;
+            continue;
+        }
+
+        var start = i;
+        var end = dd_skip_chg_u8(chg, i, len);
+        if end > len { end = len; }
+        if start > end { start = end; }
+        var j_cur = if j <= other_len { j } else { other_len };
+
+        // Coalescing loop: repeat whenever shifting up or down merges with an adjacent run!
+        var coal_g = 0usize;
+        while coal_g < len {
+            invariant coal_g <= len && chg != 0usize
+            decreases len - coal_g
+            coal_g = coal_g + 1usize;
+            if end > len { end = len; }
+            if start > end { start = end; }
+            let runlength = end - start;
+
+            // Phase 1: Shift UPWARD as far as possible, absorbing any preceding run on this side!
+            var up_g = 0usize;
+            while up_g < len {
+                invariant up_g <= len && chg != 0usize
+                decreases len - up_g
+                up_g = up_g + 1usize;
+                if start == 0usize || end == 0usize || start >= end || end > len { break; }
+                if dd_read_u32(ids, start - 1usize) != dd_read_u32(ids, end - 1usize) { break; }
+                start = start - 1usize;
+                end = end - 1usize;
+                if start >= len || end >= len { break; }
+                prove start < len && end < len && chg != 0usize;
+                // SAFETY:
+                // Validity/Bounds: start < end < len inside chg array.
+                // Alignment: 1-byte U8 stores.
+                // Aliasing: Exclusive diff output buffer.
+                // Context: Shifting changed run upward by 1 equal line.
+                // Proof: start < len && end < len proved above.
+                unsafe {
+                    raw_write::<U8>(chg + start, 1u8);
+                    raw_write::<U8>(chg + end, 0u8);
+                }
+                start = dd_skip_chg_back_u8(chg, start);
+                j_cur = dd_skip_chg_back_u8(other_chg, j_cur);
+                if j_cur > 0usize { j_cur = j_cur - 1usize; }
+                j_cur = dd_skip_chg_back_u8(other_chg, j_cur);
+                if j_cur > other_len { j_cur = other_len; }
+            }
+            if end > len { end = len; }
+            if start > end { start = end; }
+
+            let j_after_up = dd_skip_chg_u8(other_chg, j_cur, other_len);
+            var has_best_paired = j_after_up > j_cur;
+            var best_start = start;
+            var best_end = end;
+            var best_j = if j_after_up <= other_len { j_after_up } else { other_len };
+            j_cur = best_j;
+
+            // Phase 2: Shift DOWNWARD as far as possible, tracking merges & other-side pairings!
+            var dn_g = 0usize;
+            while dn_g < len {
+                invariant dn_g <= len && chg != 0usize
+                decreases len - dn_g
+                dn_g = dn_g + 1usize;
+                if end >= len || start >= end { break; }
+                if dd_read_u32(ids, start) != dd_read_u32(ids, end) { break; }
+                prove start < len && end < len && chg != 0usize;
+                // SAFETY:
+                // Validity/Bounds: start < end < len inside chg array.
+                // Alignment: 1-byte U8 stores.
+                // Aliasing: Exclusive diff output buffer.
+                // Context: Shifting changed run downward by 1 equal line.
+                // Proof: start < len && end < len proved above.
+                unsafe {
+                    raw_write::<U8>(chg + start, 0u8);
+                    raw_write::<U8>(chg + end, 1u8);
+                }
+                start = start + 1usize;
+                end = dd_skip_chg_u8(chg, end + 1usize, len);
+                if end > len { end = len; }
+                if start > end { start = end; }
+                if j_cur < other_len { j_cur = j_cur + 1usize; }
+                let j_next = dd_skip_chg_u8(other_chg, j_cur, other_len);
+                if j_next > j_cur {
+                    has_best_paired = true;
+                    best_start = start;
+                    best_end = end;
+                    best_j = if j_next <= other_len { j_next } else { other_len };
+                }
+                j_cur = if j_next <= other_len { j_next } else { other_len };
+                if end - start != runlength { break; }
+            }
+            if end > len { end = len; }
+            if start > end { start = end; }
+
+            // If we merged with an adjacent run (up or down), repeat coalescing!
+            if end - start != runlength { continue; }
+
+            // Phase 3: If no merge occurred, prefer the latest position paired with other_chg!
+            if has_best_paired && start > best_start && best_start <= best_end && best_end <= len {
+                var bk_g = 0usize;
+                while bk_g < len {
+                    invariant bk_g <= len && chg != 0usize
+                    decreases len - bk_g
+                    bk_g = bk_g + 1usize;
+                    if start <= best_start || start == 0usize || end == 0usize || start >= end || end > len { break; }
+                    start = start - 1usize;
+                    end = end - 1usize;
+                    if start >= len || end >= len { break; }
+                    prove start < len && end < len && chg != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: start < end < len inside chg array.
+                    // Alignment: 1-byte U8 stores.
+                    // Aliasing: Exclusive diff output buffer.
+                    // Context: Restoring paired hunk position for clean replacement grouping.
+                    // Proof: start < len && end < len proved above.
+                    unsafe {
+                        raw_write::<U8>(chg + start, 1u8);
+                        raw_write::<U8>(chg + end, 0u8);
+                    }
+                }
+                j_cur = if best_j <= other_len { best_j } else { other_len };
+            }
+            break;
+        }
+        if end > len { end = len; }
+        i = end;
+        j = if j_cur <= other_len { j_cur } else { other_len };
+    }
+}
+
+// Only shifts runs within [0..limit_a) and [0..limit_b) so protected trailing context lines
+// before a byte-trimmed suffix are never consumed by downward hunk shifting.
+pub fn dd_shift_boundaries(
+    a_ids: USize,
+    chg_a: USize,
+    limit_a: USize,
+    b_ids: USize,
+    chg_b: USize,
+    limit_b: USize,
+) -> Unit {
+    returns(_ => true)
+    dd_shift_one_side(a_ids, chg_a, limit_a, chg_b, limit_b);
+    dd_shift_one_side(b_ids, chg_b, limit_b, chg_a, limit_a);
+}

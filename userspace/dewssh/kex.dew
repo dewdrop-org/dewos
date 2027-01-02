@@ -1,0 +1,270 @@
+// DewSSH Cryptography: OpenSSH `chacha20-poly1305@openssh.com` AEAD, RFC 4253 §7.2 Key Derivation,
+// RFC 8731 `curve25519-sha256` Exchange Hash `H`, and `ssh-ed25519` Host Signature Verification
+// (`userspace/dewssh/kex.dew`).
+// 100% pure Dew, zero libc, zero heap allocations, --prove-strict verified, 0 assume.
+// Reuses DewOS's formally verified `userspace/dewcrypto/*.dew` primitives (including AVX2 ChaCha20
+// and 2-way hardware-mulq Poly1305). Zero syscalls -> directly unit-testable in Tier-0 `dew test`!
+
+// Build 12-byte IETF ChaCha20 nonce matching OpenSSH's DJB ChaCha20 layout:
+//   nonce12[0..4]  = 0 (DJB 64-bit block counter high word = 0)
+//   nonce12[4..12] = big-endian 64-bit seqno (u32 wrapping seqnr zero-extended to u64, matching OpenSSH POKE_U64)
+#inline
+#constant_time
+pub fn ssh_chachapoly_make_nonce(seqno: U64, nonce12: USize) -> Unit {
+    returns(_ => true)
+    if nonce12 == 0usize { return; }
+    ct_store_le32(nonce12, 0u32);
+    ct_store_be64(nonce12 + 4usize, seqno & 0xFFFF_FFFFu64);
+}
+
+// Decrypt the 4-byte SSH packet length using `header_key` (key64[32..64]) at block counter 0.
+#constant_time
+#zeroed
+pub fn ssh_chachapoly_decrypt_len(key64: USize, seqno: U64, enc_len4: USize) -> U32 {
+    returns(_ => true)
+    if key64 == 0usize || enc_len4 == 0usize { return 0u32; }
+    var nonce12: [U8; 12] = zeroed;
+    var dec4: [U8; 4] = zeroed;
+    let np = addr_of_mut(nonce12);
+    let dp = addr_of_mut(dec4);
+    ssh_chachapoly_make_nonce(seqno, np);
+    dew_chacha20_xor(key64 + 32usize, 0u32, np, enc_len4, dp, 4u32);
+    let len = ct_load_be32(dp);
+    ct_secure_zero(dp, 4u32);
+    len
+}
+
+// OpenSSH `chacha20-poly1305@openssh.com` AEAD Seal:
+//   Input:  `key64` (K_1 main key @ 0..32, K_2 header key @ 32..64), `seqno`,
+//           `pt_pkt` (`pkt_len` bytes: `padding_length || payload || random_padding`).
+//   Output: `wire_out` (`4 + pkt_len + 16` bytes: `enc_len[4] || enc_pkt[pkt_len] || poly1305_tag[16]`).
+// Supports in-place `pt_pkt == wire_out + 4`.
+#constant_time
+#zeroed
+pub fn ssh_chachapoly_seal(key64: USize, seqno: U64, pt_pkt: USize, pkt_len: U32, wire_out: USize) -> Unit {
+    returns(_ => true)
+    if key64 == 0usize || pt_pkt == 0usize || wire_out == 0usize || pkt_len == 0u32 { return; }
+
+    var nonce12: [U8; 12] = zeroed;
+    var len_be: [U8; 4] = zeroed;
+    var zeros32: [U8; 32] = zeroed;
+    var poly_key: [U8; 32] = zeroed;
+    let np = addr_of_mut(nonce12);
+    let lp = addr_of_mut(len_be);
+    let pkp = addr_of_mut(poly_key);
+
+    ssh_chachapoly_make_nonce(seqno, np);
+    ct_store_be32(lp, pkt_len);
+
+    // 1. Encrypt 4-byte packet length with K_2 (key64 + 32) at counter 0 -> wire_out[0..4]
+    dew_chacha20_xor(key64 + 32usize, 0u32, np, lp, wire_out, 4u32);
+
+    // 2. Generate 32-byte Poly1305 one-time key with K_1 (key64) at counter 0
+    dew_chacha20_xor(key64, 0u32, np, addr_of(zeros32), pkp, 32u32);
+
+    // 3. Encrypt packet body with K_1 (key64) at counter 1 -> wire_out[4..4+pkt_len] using AVX2 6-block ChaCha20
+    dew_chacha20_avx2_xor(key64, 1u32, np, pt_pkt, wire_out + 4usize, pkt_len);
+
+    // 4. Compute raw RFC 8439 §2.5 Poly1305 tag over `enc_len || enc_pkt` (4 + pkt_len bytes) -> wire_out[4+pkt_len..]
+    dew_poly1305_mac(pkp, wire_out, 4u32 + pkt_len, wire_out + 4usize + usize_from_u32(pkt_len));
+
+    ct_secure_zero(pkp, 32u32);
+    ct_secure_zero(lp, 4u32);
+}
+
+// OpenSSH `chacha20-poly1305@openssh.com` AEAD Open (VERIFY-THEN-DECRYPT):
+//   Input:  `key64`, `seqno`, `wire_in` (`enc_len[4] || enc_pkt[pkt_len] || tag[16]`), `pkt_len`.
+//   Output: `pt_out` (`pkt_len` bytes). Returns 1u32 iff Poly1305 tag is valid; 0u32 on forgery (wipes `pt_out`).
+// Supports in-place `pt_out == wire_in + 4`.
+#constant_time
+#zeroed
+pub fn ssh_chachapoly_open(key64: USize, seqno: U64, wire_in: USize, pkt_len: U32, pt_out: USize) -> U32 {
+    returns(r => r <= 1u32)
+    if key64 == 0usize || wire_in == 0usize || pt_out == 0usize || pkt_len == 0u32 { return 0u32; }
+
+    var nonce12: [U8; 12] = zeroed;
+    var zeros32: [U8; 32] = zeroed;
+    var poly_key: [U8; 32] = zeroed;
+    var expected_tag: [U8; 16] = zeroed;
+    let np = addr_of_mut(nonce12);
+    let pkp = addr_of_mut(poly_key);
+    let etp = addr_of_mut(expected_tag);
+
+    ssh_chachapoly_make_nonce(seqno, np);
+
+    // 1. Derive Poly1305 one-time key with K_1 (key64) at counter 0
+    dew_chacha20_xor(key64, 0u32, np, addr_of(zeros32), pkp, 32u32);
+
+    // 2. Compute expected Poly1305 tag over `enc_len || enc_pkt` (4 + pkt_len bytes)
+    dew_poly1305_mac(pkp, wire_in, 4u32 + pkt_len, etp);
+
+    // 3. Constant-time tag verification BEFORE decrypting any payload byte!
+    let wire_tag = wire_in + 4usize + usize_from_u32(pkt_len);
+    let ok = ct_mem_eq(etp, wire_tag, 16u32);
+    ct_secure_zero(pkp, 32u32);
+    ct_secure_zero(etp, 16u32);
+
+    if ok == 0u32 {
+        speculation_barrier();
+        ct_secure_zero(pt_out, pkt_len);
+        return 0u32;
+    }
+    speculation_barrier();
+
+    // 4. Tag verified -> decrypt payload with K_1 (key64) at counter 1 using AVX2 6-block ChaCha20
+    dew_chacha20_avx2_xor(key64, 1u32, np, wire_in + 4usize, pt_out, pkt_len);
+    1u32
+}
+
+// ============================================================================
+// Streaming SHA-256 Helpers for Exchange Hash `H` and RFC 4253 §7.2 KDF
+// ============================================================================
+
+#constant_time
+local fn ssh_sha256_put_str(ctx: USize, data: USize, len: U32) -> Unit {
+    returns(_ => true)
+    var len_be: [U8; 4] = zeroed;
+    ct_store_be32(addr_of_mut(len_be), len);
+    dew_sha256_update(ctx, addr_of(len_be), 4u32);
+    if len > 0u32 && data != 0usize {
+        dew_sha256_update(ctx, data, len);
+    }
+}
+
+#zeroed
+local fn ssh_sha256_put_mpint32(ctx: USize, k32: USize) -> Unit {
+    returns(_ => true)
+    var mp: [U8; 40] = zeroed;
+    var pos = 0u32;
+    let mpp = addr_of_mut(mp);
+    if ssh_put_mpint(mpp, 40u32, addr_of_mut(pos), k32, 32u32) {
+        dew_sha256_update(ctx, mpp, pos);
+    }
+    ct_secure_zero(mpp, 40u32);
+}
+
+// Compute RFC 8731 `curve25519-sha256` exchange hash:
+//   H = SHA256(str(V_C) || str(V_S) || str(I_C) || str(I_S) || str(K_S) || str(Q_C) || str(Q_S) || mpint(K))
+// Uses a parameter descriptor array `[U64; 14]` to stay well within <= 6 parameters!
+// Descriptor layout (`desc_u64`):
+//   [0]=vc_ptr, [1]=vc_len, [2]=vs_ptr, [3]=vs_len,
+//   [4]=ic_ptr, [5]=ic_len, [6]=is_ptr, [7]=is_len,
+//   [8]=ks_ptr, [9]=ks_len, [10]=qc_ptr, [11]=qs_ptr, [12]=k_ptr, [13]=out_h32
+#zeroed
+pub fn ssh_compute_exchange_hash(desc_u64: USize) -> Unit {
+    returns(_ => true)
+    if desc_u64 == 0usize { return; }
+    prove desc_u64 != 0usize;
+    var vc_p = 0usize; var vc_l = 0u32;
+    var vs_p = 0usize; var vs_l = 0u32;
+    var ic_p = 0usize; var ic_l = 0u32;
+    var is_p = 0usize; var is_l = 0u32;
+    var ks_p = 0usize; var ks_l = 0u32;
+    var qc_p = 0usize; var qs_p = 0usize;
+    var k_p = 0usize; var out_h = 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides [U64; 14] (112 B) exchange hash parameter block; offsets 0..104 in-bounds.
+    // Alignment: 8-byte aligned U64 descriptor loads.
+    // Aliasing: Read-only parameter descriptor.
+    // Context: Computing RFC 8731 curve25519-sha256 exchange hash H.
+    // Proof: desc_u64 != 0usize proved above.
+    unsafe {
+        vc_p = usize_from_u64(raw_read::<U64>(desc_u64 + 0usize));
+        vc_l = u32_from_u64_trunc(raw_read::<U64>(desc_u64 + 8usize));
+        vs_p = usize_from_u64(raw_read::<U64>(desc_u64 + 16usize));
+        vs_l = u32_from_u64_trunc(raw_read::<U64>(desc_u64 + 24usize));
+        ic_p = usize_from_u64(raw_read::<U64>(desc_u64 + 32usize));
+        ic_l = u32_from_u64_trunc(raw_read::<U64>(desc_u64 + 40usize));
+        is_p = usize_from_u64(raw_read::<U64>(desc_u64 + 48usize));
+        is_l = u32_from_u64_trunc(raw_read::<U64>(desc_u64 + 56usize));
+        ks_p = usize_from_u64(raw_read::<U64>(desc_u64 + 64usize));
+        ks_l = u32_from_u64_trunc(raw_read::<U64>(desc_u64 + 72usize));
+        qc_p = usize_from_u64(raw_read::<U64>(desc_u64 + 80usize));
+        qs_p = usize_from_u64(raw_read::<U64>(desc_u64 + 88usize));
+        k_p = usize_from_u64(raw_read::<U64>(desc_u64 + 96usize));
+        out_h = usize_from_u64(raw_read::<U64>(desc_u64 + 104usize));
+    }
+    if out_h == 0usize { return; }
+
+    var ctx: [U32; 28] = zeroed;
+    let cp = addr_of_mut(ctx);
+    dew_sha256_init(cp);
+    ssh_sha256_put_str(cp, vc_p, vc_l);
+    ssh_sha256_put_str(cp, vs_p, vs_l);
+    ssh_sha256_put_str(cp, ic_p, ic_l);
+    ssh_sha256_put_str(cp, is_p, is_l);
+    ssh_sha256_put_str(cp, ks_p, ks_l);
+    ssh_sha256_put_str(cp, qc_p, 32u32);
+    ssh_sha256_put_str(cp, qs_p, 32u32);
+    ssh_sha256_put_mpint32(cp, k_p);
+    dew_sha256_final(cp, out_h);
+}
+
+// RFC 4253 §7.2 Key Derivation (SHA-256, 64-byte expanded output for chacha20-poly1305@openssh.com):
+//   K1 = SHA256(mpint(K) || H || letter || session_id)
+//   K2 = SHA256(mpint(K) || H || K1)
+//   out64 = K1 || K2
+#zeroed
+pub fn ssh_kdf_sha256_64(k32: USize, h32: USize, letter: U8, sid32: USize, out64: USize) -> Unit {
+    returns(_ => true)
+    if k32 == 0usize || h32 == 0usize || sid32 == 0usize || out64 == 0usize { return; }
+    var ctx: [U32; 28] = zeroed;
+    var let_b: [U8; 1] = zeroed;
+    let cp = addr_of_mut(ctx);
+    let lp = addr_of_mut(let_b);
+    prove 0u32 < 1u32;
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 1 == let_b.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive local let_b.
+    // Context: RFC 4253 §7.2 key derivation letter byte.
+    // Proof: 0 < 1.
+    unsafe { raw_write::<U8>(lp, letter); }
+
+    // K1 = SHA256(mpint(K) || H || letter || session_id) -> out64[0..32]
+    dew_sha256_init(cp);
+    ssh_sha256_put_mpint32(cp, k32);
+    dew_sha256_update(cp, h32, 32u32);
+    dew_sha256_update(cp, lp, 1u32);
+    dew_sha256_update(cp, sid32, 32u32);
+    dew_sha256_final(cp, out64);
+
+    // K2 = SHA256(mpint(K) || H || K1) -> out64[32..64]
+    dew_sha256_init(cp);
+    ssh_sha256_put_mpint32(cp, k32);
+    dew_sha256_update(cp, h32, 32u32);
+    dew_sha256_update(cp, out64, 32u32);
+    dew_sha256_final(cp, out64 + 32usize);
+}
+
+// Verify server's `ssh-ed25519` KEX host signature over 32-byte exchange hash `h32`.
+// Also extracts server's 32-byte Ed25519 public key into `out_srv_pub32`.
+// Returns 1u32 iff K_S and sig_blob are well-formed `ssh-ed25519` and signature verifies!
+pub fn ssh_verify_kex_host_sig(
+    ks_blob: USize,
+    ks_len: U32,
+    h32: USize,
+    sig_blob: USize,
+    sig_len: U32,
+    out_srv_pub32: USize
+) -> U32 {
+    returns(r => r <= 1u32)
+    if ks_blob == 0usize || h32 == 0usize || sig_blob == 0usize || out_srv_pub32 == 0usize {
+        return 0u32;
+    }
+    if !ssh_parse_ed25519_pubkey_blob(ks_blob, ks_len, out_srv_pub32) {
+        return 0u32;
+    }
+    var pos = 0u32;
+    let pp = addr_of_mut(pos);
+    var alg_p = 0usize; var alg_l = 0u32;
+    var raw_sig_p = 0usize; var raw_sig_l = 0u32;
+    if !ssh_get_str(sig_blob, sig_len, pp, addr_of_mut(alg_p), addr_of_mut(alg_l)) ||
+       !ssh_get_str(sig_blob, sig_len, pp, addr_of_mut(raw_sig_p), addr_of_mut(raw_sig_l)) {
+        return 0u32;
+    }
+    if pos != sig_len || raw_sig_l != 64u32 || !ssh_bytes_eq(alg_p, alg_l, bytes_ptr(b"ssh-ed25519"), 11u32) {
+        return 0u32;
+    }
+    dew_ed25519_verify(raw_sig_p, h32, 32u32, out_srv_pub32)
+}

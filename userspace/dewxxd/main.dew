@@ -1,0 +1,1798 @@
+// DewXxd CLI Driver — Full `xxd`-Compatible Hex Dump & Reverse Tool
+// (`userspace/dewxxd/main.dew`).
+// Pure Dew, zero libc, zero heap allocs in hot path, --prove-strict verified, 0 assume.
+// Supports: -p/-ps/-plain, -r/-revert (normal + -r -p), -c cols, -g bytes, -l len,
+// -s [+|-]seek, -u, -i, -b, -a, -e, -o offset, [infile [outfile]], stdin/stdout.
+
+#align(64)
+static mut XXD_IN_BUF: [U8; 262144] = zeroed
+// Intermediate hex buffer for -p plain mode (128 KiB input -> 256 KiB hex)
+#align(64)
+static mut XXD_HEX_BUF: [U8; 262144] = zeroed
+// Line buffer for formatted output & revert line parsing
+#align(64)
+static mut XXD_LINE_BUF: [U8; 4096] = zeroed
+#align(16)
+static mut XXD_ARG_TMP: [U8; 4096] = zeroed
+#align(16)
+static mut XXD_IN_PATH: [U8; 4096] = zeroed
+#align(16)
+static mut XXD_OUT_PATH: [U8; 4096] = zeroed
+// Config slots (U64 array):
+// [0]=mode (0=normal, 1=plain -p, 2=include -i, 3=bits -b)
+// [1]=revert (-r), [2]=upper (-u), [3]=autoskip (-a), [4]=little_endian (-e)
+// [5]=cols, [6]=cols_explicit, [7]=groupsize, [8]=group_explicit
+// [9]=has_len, [10]=max_len, [11]=has_seek, [12]=seek_neg, [13]=seek_abs, [14]=seek_rel_end
+// [15]=disp_offset (-o), [16]=has_in, [17]=in_len, [18]=has_out, [19]=out_seekable
+#align(16)
+static mut XXD_CFG: [U64; 24] = zeroed
+
+local const XC_MODE: USize = 0usize
+local const XC_REVERT: USize = 1usize
+local const XC_UPPER: USize = 2usize
+local const XC_AUTOSKIP: USize = 3usize
+local const XC_LE: USize = 4usize
+local const XC_COLS: USize = 5usize
+local const XC_COLS_SET: USize = 6usize
+local const XC_GROUP: USize = 7usize
+local const XC_GROUP_SET: USize = 8usize
+local const XC_HAS_LEN: USize = 9usize
+local const XC_MAX_LEN: USize = 10usize
+local const XC_HAS_SEEK: USize = 11usize
+local const XC_SEEK_NEG: USize = 12usize
+local const XC_SEEK_ABS: USize = 13usize
+local const XC_SEEK_REL: USize = 14usize
+local const XC_DISP_OFF: USize = 15usize
+local const XC_HAS_IN: USize = 16usize
+local const XC_IN_PLEN: USize = 17usize
+local const XC_HAS_OUT: USize = 18usize
+local const XC_OUT_SEEKABLE: USize = 19usize
+local const XC_OUT_BASE_OFF: USize = 20usize
+
+local const XM_NORMAL: U64 = 0u64
+local const XM_PLAIN: U64 = 1u64
+local const XM_INCLUDE: U64 = 2u64
+local const XM_BITS: U64 = 3u64
+
+#inline
+local fn xcfg_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 24usize { return 0u64; }
+    prove idx < 24usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 24 == XXD_CFG.len.
+    // Alignment: #align(16) [U64; 24].
+    // Aliasing: Single-threaded CLI config.
+    // Context: Reading xxd option slot.
+    // Proof: idx < 24 proved above.
+    unsafe { raw_read::<U64>(addr_of(XXD_CFG) + (idx << 3usize)) }
+}
+
+#inline
+local fn xcfg_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 24usize { return; }
+    prove idx < 24usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 24 == XXD_CFG.len.
+    // Alignment: #align(16) [U64; 24].
+    // Aliasing: Single-threaded CLI config.
+    // Context: Updating xxd option slot.
+    // Proof: idx < 24 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(XXD_CFG) + (idx << 3usize), val); }
+}
+
+local fn xxd_streq(a: USize, alen: USize, b: USize, blen: USize) -> Bool {
+    returns(_ => true)
+    if alen != blen { return false; }
+    if alen == 0usize { return true; }
+    if a == 0usize || b == 0usize { return false; }
+    var i = 0usize;
+    while i < alen {
+        invariant i <= alen && a != 0usize && b != 0usize
+        decreases alen - i
+        prove i < alen && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < alen == blen inside live strings.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only comparison.
+        // Context: Matching CLI option names.
+        // Proof: i < alen proved above.
+        if unsafe { raw_read::<U8>(a + i) != raw_read::<U8>(b + i) } { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+// Parse unsigned integer accepting decimal, 0x/0X hex, and 0 octal (matching xxd strtoul base 0)
+local fn xxd_parse_u64_base0(ptr: USize, len: USize, out_val: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || out_val == 0usize || len == 0usize { return false; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside CLI argument string.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only string.
+        // Context: Skipping leading whitespace in numeric option argument.
+        // Proof: i < len proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch != b' ' && ch != b'\t' { break; }
+        i = i + 1usize;
+    }
+    if i >= len { return false; }
+
+    var base = 10u64;
+    let lim_p = len - 1usize;
+    if i < lim_p && unsafe { raw_read::<U8>(ptr + i) } == b'0' {
+        prove i < lim_p && ptr != 0usize;
+        let c1 = unsafe { raw_read::<U8>(ptr + i + 1usize) };
+        if c1 == b'x' || c1 == b'X' {
+            base = 16u64;
+            i = i + 2usize;
+        } else if c1 >= b'0' && c1 <= b'7' {
+            base = 8u64;
+            i = i + 1usize;
+        }
+    }
+    if i >= len { return false; }
+
+    let max_prev: U64 = if base == 16u64 { 0x0FFF_FFFF_FFFF_FFFFu64 }
+        else if base == 8u64 { 0x1FFF_FFFF_FFFF_FFFFu64 }
+        else { 1844674407370955161u64 };
+    let max_last: U64 = if base == 10u64 { 5u64 } else { 15u64 };
+    var val = 0u64;
+    var digits = 0u32;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside CLI argument string.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only string.
+        // Context: Parsing numeric option value with overflow rejection.
+        // Proof: i < len proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        let hv = xxd_hex_val_pure(ch);
+        let d = u64_from_u32(u32_from_u8(hv));
+        if d >= base { return false; }
+        if val > max_prev || (val == max_prev && d > max_last) { return false; }
+        val = val * base + d;
+        digits = digits + 1u32;
+        i = i + 1usize;
+    }
+    if digits == 0u32 { return false; }
+    prove out_val != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller-supplied U64 out parameter.
+    // Alignment: Natural U64 alignment.
+    // Aliasing: Exclusive out pointer.
+    // Context: Storing parsed numeric argument.
+    // Proof: out_val != 0usize proved above.
+    unsafe { raw_write::<U64>(out_val, val); }
+    true
+}
+
+// Parse -s [+|-]seek (supports N, +N, -N, +-N, -+N)
+local fn xxd_parse_seek(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || len == 0usize { return false; }
+    var i = 0usize;
+    var is_neg = false;
+    var is_rel = false;
+    while i < len && i < 2usize {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside seek argument string.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only string.
+        // Context: Parsing optional +/- prefix on -s seek offset.
+        // Proof: i < len proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch == b'+' && !is_rel {
+            is_rel = true;
+            i = i + 1usize;
+        } else if ch == b'-' && !is_neg {
+            is_neg = true;
+            i = i + 1usize;
+        } else {
+            break;
+        }
+    }
+    if i >= len { return false; }
+    var mag = 0u64;
+    if !xxd_parse_u64_base0(ptr + i, len - i, addr_of_mut(mag)) { return false; }
+    let m = mag;
+    if m > 0x7FFF_FFFF_FFFF_FFFFu64 { return false; }
+    xcfg_set(XC_HAS_SEEK, 1u64);
+    xcfg_set(XC_SEEK_NEG, if is_neg { 1u64 } else { 0u64 });
+    xcfg_set(XC_SEEK_REL, if is_rel { 1u64 } else { 0u64 });
+    xcfg_set(XC_SEEK_ABS, m);
+    true
+}
+
+// Read up to `want` bytes from `fd` into `buf` (looping on short reads & EINTR)
+local fn xxd_read_full(fd: I64, buf: USize, want: USize) -> I64 {
+    returns(_ => true)
+    if buf == 0usize || want == 0usize { return 0i64; }
+    var got = 0usize;
+    var rounds = 0u32;
+    while got < want && rounds < 1048576u32 {
+        invariant got <= want && rounds <= 1048576u32
+        decreases 1048576u32 - rounds
+        rounds = rounds + 1u32;
+        let rem = want - got;
+        let rc = xxd_read(fd, buf + got, u64_from_usize(rem));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { return rc; }
+        if rc == 0i64 { break; }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        if n > rem { return -5i64; }
+        got = got + n;
+    }
+    i64_from_u64_bits(u64_from_usize(got))
+}
+
+// Emit 8+ lowercase hex digits for address + ": "
+local fn xxd_emit_addr(addr: U64) -> Unit {
+    returns(_ => true)
+    var buf: [U8; 18] = zeroed;
+    let bp = addr_of_mut(buf);
+    var pos = 0usize;
+    if addr > 0xFFFF_FFFFu64 {
+        var sh = 60u64;
+        var started = false;
+        var si = 0u32;
+        while si < 8u32 && pos < 8usize {
+            invariant si <= 8u32 && pos <= 8usize
+            decreases 8u32 - si
+            let nib = u32_from_u64_trunc((addr >> sh) & 0xFu64);
+            if nib != 0u32 || started {
+                started = true;
+                prove pos < 8usize;
+                // SAFETY:
+                // Validity/Bounds: pos < 8 < 18 == buf.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive local stack buffer.
+                // Context: Formatting upper address digits.
+                // Proof: pos < 8 proved above.
+                unsafe { raw_write::<U8>(bp + pos, xxd_hex_digit_pure(nib, false)); }
+                pos = pos + 1usize;
+            }
+            if sh >= 4u64 { sh = sh - 4u64; }
+            si = si + 1u32;
+        }
+    }
+    if pos > 8usize { pos = 8usize; }
+    var li = 0u32;
+    while li < 8u32 && pos < 16usize {
+        invariant li <= 8u32 && pos <= 16usize
+        decreases 8u32 - li
+        let sh = u64_from_u32((7u32 - li) * 4u32);
+        let nib = u32_from_u64_trunc((addr >> sh) & 0xFu64);
+        prove pos < 16usize;
+        // SAFETY:
+        // Validity/Bounds: pos < 16 < 18 == buf.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Formatting lower 8 hex address digits.
+        // Proof: pos < 16 proved above.
+        unsafe { raw_write::<U8>(bp + pos, xxd_hex_digit_pure(nib, false)); }
+        pos = pos + 1usize;
+        li = li + 1u32;
+    }
+    if pos <= 16usize {
+        prove pos <= 16usize;
+        // SAFETY:
+        // Validity/Bounds: pos + 1 <= 17 < 18 == buf.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Appending ": " separator after hex address.
+        // Proof: pos <= 16 proved above.
+        unsafe {
+            raw_write::<U8>(bp + pos, b':');
+            raw_write::<U8>(bp + pos + 1usize, b' ');
+        }
+        pos = pos + 2usize;
+    }
+    xxd_out_bytes(bp, pos);
+}
+
+// Emit one general xxd line (handles any cols 1..256, any group 0..256, -u, -e little-endian, -b bits)
+local fn xxd_emit_line_general(
+    line_p: USize,
+    line_len: USize,
+    addr: U64,
+    cols: USize,
+    grp: USize,
+    flags: U32,
+) -> Unit {
+    returns(_ => true)
+    // flags: bit0=upper, bit1=le (-e), bit2=bits (-b)
+    if line_p == 0usize || line_len == 0usize || cols == 0usize { return; }
+    let upper = (flags & 1u32) != 0u32;
+    let is_le = (flags & 2u32) != 0u32;
+    let is_bits = (flags & 4u32) != 0u32;
+
+    // Ultra-fast SIMD+SWAR path for standard full 16-byte line!
+    if !is_le && !is_bits && cols == 16usize && grp == 2usize && line_len == 16usize {
+        let cur = xxd_out_get_len();
+        if cur > XXD_OUT_CAP - 96usize { xxd_out_flush(); }
+        let c1 = xxd_out_get_len();
+        let wrote = xxd_format_line16_simd_swar(line_p, xxd_out_buf_ptr() + c1, addr, upper);
+        xxd_out_set_len(c1 + wrote);
+        return;
+    }
+
+    xxd_emit_addr(addr);
+    let out_l = addr_of_mut(XXD_LINE_BUF);
+    var pos = 0usize;
+
+    if is_bits {
+        // Binary bits mode (-b): 8 bits per byte, separated by space every `grp` bytes
+        var i = 0usize;
+        while i < cols && pos <= 3800usize {
+            invariant i <= cols
+            decreases cols - i
+            if i < line_len {
+                prove i < line_len && pos <= 3800usize;
+                // SAFETY:
+                // Validity/Bounds: i < line_len readable; pos + 8 <= 3808 < 4096 == XXD_LINE_BUF.len.
+                // Alignment: 1-byte U8 loads/stores.
+                // Aliasing: Disjoint input and static line buffer.
+                // Context: Formatting 8 binary bit characters for -b mode.
+                // Proof: i < line_len && pos <= 3800 proved above.
+                let b = unsafe { raw_read::<U8>(line_p + i) };
+                var bit = 0u32;
+                while bit < 8u32 {
+                    invariant bit <= 8u32
+                    decreases 8u32 - bit
+                    let sh = 7u32 - bit;
+                    let ch: U8 = if ((u32_from_u8(b) >> sh) & 1u32) != 0u32 { b'1' } else { b'0' };
+                    if pos < 4000usize {
+                        prove pos < 4000usize;
+                        unsafe { raw_write::<U8>(out_l + pos, ch); }
+                        pos = pos + 1usize;
+                    }
+                    bit = bit + 1u32;
+                }
+            } else {
+                var sp = 0u32;
+                while sp < 8u32 && pos < 4000usize {
+                    invariant sp <= 8u32
+                    decreases 8u32 - sp
+                    prove pos < 4000usize;
+                    // SAFETY:
+                    // Validity/Bounds: pos < 4000 < 4096 == XXD_LINE_BUF.len.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Single-threaded line buffer.
+                    // Context: Padding short final line in -b mode.
+                    // Proof: pos < 4000 proved above.
+                    unsafe { raw_write::<U8>(out_l + pos, b' '); }
+                    pos = pos + 1usize;
+                    sp = sp + 1u32;
+                }
+            }
+            if grp > 0usize && ((i + 1usize) % grp == 0usize) && (i + 1usize < cols) && pos < 4000usize {
+                prove pos < 4000usize;
+                unsafe { raw_write::<U8>(out_l + pos, b' '); }
+                pos = pos + 1usize;
+            }
+            i = i + 1usize;
+        }
+    } else if is_le {
+        // Little-endian grouped hex dump (-e):
+        // - If grp == 0: full-line single group of `cols` bytes (no spaces)
+        // - If grp > 0: full `grp`-byte groups (padding partial trailing group on the left, matching Vim xxd -e -c 6!)
+        let eff_grp = if grp > 0usize { grp } else { cols };
+        var gstart = 0usize;
+        while gstart < cols && pos <= 3800usize {
+            invariant gstart <= cols
+            decreases cols - gstart
+            let gsz = eff_grp;
+            if gsz == 0usize { break; }
+            var j = gsz;
+            while j > 0usize && pos <= 3900usize {
+                invariant j <= gsz
+                decreases j
+                j = j - 1usize;
+                let idx = gstart + j;
+                prove pos <= 3900usize;
+                // SAFETY:
+                // Validity/Bounds: idx < line_len checked; pos + 1 < 4096 == XXD_LINE_BUF.len.
+                // Alignment: 1-byte U8 loads/stores.
+                // Aliasing: Disjoint input and static line buffer.
+                // Context: Formatting little-endian hex byte pair.
+                // Proof: pos <= 3900 proved above.
+                if idx < line_len && idx < cols {
+                    let b = u32_from_u8(unsafe { raw_read::<U8>(line_p + idx) });
+                    unsafe {
+                        raw_write::<U8>(out_l + pos, xxd_hex_digit_pure(b >> 4u32, upper));
+                        raw_write::<U8>(out_l + pos + 1usize, xxd_hex_digit_pure(b & 15u32, upper));
+                    }
+                } else {
+                    unsafe {
+                        raw_write::<U8>(out_l + pos, b' ');
+                        raw_write::<U8>(out_l + pos + 1usize, b' ');
+                    }
+                }
+                pos = pos + 2usize;
+            }
+            let next_g = if gsz <= cols - gstart { gstart + gsz } else { cols };
+            if next_g < cols && pos < 4000usize {
+                prove pos < 4000usize;
+                unsafe { raw_write::<U8>(out_l + pos, b' '); }
+                pos = pos + 1usize;
+            }
+            if next_g <= gstart || next_g > cols { break; }
+            gstart = next_g;
+        }
+    } else {
+        // Normal big-endian hex dump
+        var i = 0usize;
+        while i < cols && pos <= 3800usize {
+            invariant i <= cols
+            decreases cols - i
+            prove pos <= 3800usize;
+            // SAFETY:
+            // Validity/Bounds: i < line_len checked; pos + 2 < 4096 == XXD_LINE_BUF.len.
+            // Alignment: 1-byte U8 loads/stores.
+            // Aliasing: Disjoint input and line buffer.
+            // Context: Formatting general-cols hex bytes.
+            // Proof: pos <= 3800 proved above.
+            if i < line_len {
+                let b = u32_from_u8(unsafe { raw_read::<U8>(line_p + i) });
+                unsafe {
+                    raw_write::<U8>(out_l + pos, xxd_hex_digit_pure(b >> 4u32, upper));
+                    raw_write::<U8>(out_l + pos + 1usize, xxd_hex_digit_pure(b & 15u32, upper));
+                }
+            } else {
+                unsafe {
+                    raw_write::<U8>(out_l + pos, b' ');
+                    raw_write::<U8>(out_l + pos + 1usize, b' ');
+                }
+            }
+            pos = pos + 2usize;
+            if grp > 0usize && ((i + 1usize) % grp == 0usize) && (i + 1usize < cols) && pos < 4000usize {
+                prove pos < 4000usize;
+                unsafe { raw_write::<U8>(out_l + pos, b' '); }
+                pos = pos + 1usize;
+            }
+            i = i + 1usize;
+        }
+    }
+
+    // Two separator spaces + printable ASCII column + '\n'
+    if pos <= 3800usize {
+        prove pos <= 3800usize;
+        // SAFETY:
+        // Validity/Bounds: pos + 2 + line_len + 1 <= 4059 < 4096 == XXD_LINE_BUF.len.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Disjoint input and line buffer.
+        // Context: Appending ASCII column and newline.
+        // Proof: pos <= 3800 proved above.
+        unsafe {
+            raw_write::<U8>(out_l + pos, b' ');
+            raw_write::<U8>(out_l + pos + 1usize, b' ');
+        }
+        pos = pos + 2usize;
+        var ai = 0usize;
+        while ai < line_len && pos < 4090usize {
+            invariant ai <= line_len
+            decreases line_len - ai
+            prove ai < line_len && pos < 4090usize;
+            let ch = unsafe { raw_read::<U8>(line_p + ai) };
+            let pr = if ch >= 0x20u8 && ch <= 0x7Eu8 { ch } else { b'.' };
+            unsafe { raw_write::<U8>(out_l + pos, pr); }
+            pos = pos + 1usize;
+            ai = ai + 1usize;
+        }
+        if pos < 4095usize {
+            prove pos < 4095usize;
+            unsafe { raw_write::<U8>(out_l + pos, b'\n'); }
+            pos = pos + 1usize;
+        }
+    }
+    xxd_out_bytes(out_l, pos);
+}
+
+// ============================================================================
+// Mode 1: Plain Continuous Hex Dump (`-p` / `-ps` / `-plain`)
+// Uses fused SIMD `vpshufb` + 64-bit SWAR bulk hex encode!
+// ============================================================================
+local fn xxd_run_plain(in_fd: I64, has_len: Bool, max_len: U64, cols: USize, upper: Bool) -> Bool {
+    returns(_ => true)
+    let in_p = addr_of_mut(XXD_IN_BUF);
+    let hex_p = addr_of_mut(XXD_HEX_BUF);
+    var rem_limit = max_len;
+    var col_bytes = 0usize;
+    var any_out = false;
+
+    var rounds = 0u64;
+    while rounds < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant rounds <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        if xxd_out_get_err() != 0u32 { return false; }
+        if has_len && rem_limit == 0u64 { break; }
+        var want = 131072usize; // 128 KiB -> 256 KiB hex
+        if has_len && rem_limit < u64_from_usize(want) {
+            want = usize_from_u64(rem_limit);
+        }
+        if want == 0usize { break; }
+        let rc = xxd_read(in_fd, in_p, u64_from_usize(want));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { return false; }
+        if rc == 0i64 { break; }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got == 0usize || got > 131072usize { break; }
+        if has_len {
+            let g64 = u64_from_usize(got);
+            rem_limit = if g64 < rem_limit { rem_limit - g64 } else { 0u64 };
+        }
+        any_out = true;
+
+        // Bulk SIMD+SWAR hex encode entire read chunk at once!
+        let hlen = xxd_hex_encode_buf_simd_swar(in_p, got, hex_p, upper);
+        if cols == 0usize {
+            xxd_out_bytes(hex_p, hlen);
+        } else {
+            let line_hex = cols << 1usize;
+            if line_hex == 0usize { break; }
+            var off = 0usize;
+            while off < hlen && xxd_out_get_err() == 0u32 {
+                invariant off <= hlen && line_hex > 0usize
+                decreases hlen - off
+                if (col_bytes << 1usize) >= line_hex {
+                    xxd_out_byte(b'\n');
+                    col_bytes = 0usize;
+                }
+                let col_hex = col_bytes << 1usize;
+                let room = if col_hex < line_hex { line_hex - col_hex } else { line_hex };
+                let rem_h = hlen - off;
+                let take = if room < rem_h { room } else { rem_h };
+                if take == 0usize { break; }
+                xxd_out_bytes(hex_p + off, take);
+                off = off + take;
+                col_bytes = col_bytes + (take >> 1usize);
+                if (col_bytes << 1usize) >= line_hex {
+                    xxd_out_byte(b'\n');
+                    col_bytes = 0usize;
+                }
+            }
+        }
+    }
+    if any_out && (cols == 0usize || col_bytes > 0usize) {
+        xxd_out_byte(b'\n');
+    }
+    xxd_out_get_err() == 0u32
+}
+
+// ============================================================================
+// Mode 2: C Include Array Output (`-i`)
+// ============================================================================
+local fn xxd_emit_c_ident(path_p: USize, path_len: USize) -> Unit {
+    returns(_ => true)
+    if path_p == 0usize || path_len == 0usize { return; }
+    prove path_len > 0usize && path_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: path_len > 0 guarantees path_p readable.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only path string.
+    // Context: Checking if C identifier starts with a digit.
+    // Proof: path_len > 0 proved above.
+    let c0 = unsafe { raw_read::<U8>(path_p) };
+    if c0 >= b'0' && c0 <= b'9' {
+        xxd_out_bytes(bytes_ptr(b"__"), 2usize);
+    }
+    var i = 0usize;
+    while i < path_len {
+        invariant i <= path_len && path_p != 0usize
+        decreases path_len - i
+        prove i < path_len && path_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < path_len inside path string.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only string.
+        // Context: Sanitizing filename into valid C identifier.
+        // Proof: i < path_len proved above.
+        let ch = unsafe { raw_read::<U8>(path_p + i) };
+        let ok = (ch >= b'0' && ch <= b'9') || (ch >= b'A' && ch <= b'Z') || (ch >= b'a' && ch <= b'z');
+        xxd_out_byte(if ok { ch } else { b'_' });
+        i = i + 1usize;
+    }
+}
+
+local fn xxd_run_include(in_fd: I64, has_len: Bool, max_len: U64, cols: USize, upper: Bool) -> Bool {
+    returns(_ => true)
+    let has_in = xcfg_get(XC_HAS_IN) != 0u64;
+    let in_plen = usize_from_u64(xcfg_get(XC_IN_PLEN));
+    let in_path = addr_of(XXD_IN_PATH);
+    if has_in && in_plen > 0usize {
+        xxd_out_bytes(bytes_ptr(b"unsigned char "), 14usize);
+        xxd_emit_c_ident(in_path, in_plen);
+        xxd_out_bytes(bytes_ptr(b"[] = {\n"), 7usize);
+    }
+
+    let in_p = addr_of_mut(XXD_IN_BUF);
+    var rem_limit = max_len;
+    var total_bytes = 0u64;
+    var col = 0usize;
+    var first_elem = true;
+
+    var rounds = 0u64;
+    while rounds < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant rounds <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        if xxd_out_get_err() != 0u32 { return false; }
+        if has_len && rem_limit == 0u64 { break; }
+        var want = 65536usize;
+        if has_len && rem_limit < u64_from_usize(want) { want = usize_from_u64(rem_limit); }
+        if want == 0usize { break; }
+        let rc = xxd_read(in_fd, in_p, u64_from_usize(want));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { return false; }
+        if rc == 0i64 { break; }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got == 0usize || got > 65536usize { break; }
+        if has_len {
+            let g64 = u64_from_usize(got);
+            rem_limit = if g64 < rem_limit { rem_limit - g64 } else { 0u64 };
+        }
+
+        var i = 0usize;
+        while i < got && xxd_out_get_err() == 0u32 {
+            invariant i <= got && got <= 65536usize
+            decreases got - i
+            prove i < got && i < 65536usize;
+            // SAFETY:
+            // Validity/Bounds: i < got <= 65536 <= XXD_IN_BUF.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only input chunk.
+            // Context: Emitting C hex literal element for -i mode.
+            // Proof: i < 65536 proved above.
+            let b = u32_from_u8(unsafe { raw_read::<U8>(in_p + i) });
+            if !first_elem {
+                xxd_out_byte(b',');
+                if col == 0usize {
+                    xxd_out_byte(b'\n');
+                } else {
+                    xxd_out_byte(b' ');
+                }
+            }
+            if col == 0usize {
+                xxd_out_bytes(bytes_ptr(b"  "), 2usize);
+            }
+            xxd_out_byte(b'0');
+            xxd_out_byte(if upper { b'X' } else { b'x' });
+            xxd_out_byte(xxd_hex_digit_pure(b >> 4u32, upper));
+            xxd_out_byte(xxd_hex_digit_pure(b & 15u32, upper));
+            first_elem = false;
+            total_bytes = total_bytes + 1u64;
+            col = col + 1usize;
+            if col >= cols { col = 0usize; }
+            i = i + 1usize;
+        }
+    }
+
+    if total_bytes > 0u64 {
+        xxd_out_byte(b'\n');
+    }
+    if has_in && in_plen > 0usize {
+        xxd_out_bytes(bytes_ptr(b"};\nunsigned int "), 16usize);
+        xxd_emit_c_ident(in_path, in_plen);
+        xxd_out_bytes(bytes_ptr(b"_len = "), 7usize);
+        xxd_out_u64_dec(total_bytes);
+        xxd_out_bytes(bytes_ptr(b";\n"), 2usize);
+    }
+    xxd_out_get_err() == 0u32
+}
+
+// ============================================================================
+// Mode 0 / 3: Standard Hex Dump & Bits Dump (`-b`, `-a`, `-e`, `-u`, `-c`, `-g`, `-o`)
+// ============================================================================
+local fn xxd_run_dump(
+    in_fd: I64,
+    start_addr: U64,
+    cols: USize,
+    grp: USize,
+    flags: U32,
+) -> Bool {
+    returns(_ => true)
+    let has_len = xcfg_get(XC_HAS_LEN) != 0u64;
+    let max_len = xcfg_get(XC_MAX_LEN);
+    let autoskip = xcfg_get(XC_AUTOSKIP) != 0u64;
+    let is_fast16 = (flags & 6u32) == 0u32 && cols == 16usize && grp == 2usize && !autoskip;
+    let upper = (flags & 1u32) != 0u32;
+
+    let in_p = addr_of_mut(XXD_IN_BUF);
+    var rem_limit = max_len;
+    var addr = start_addr;
+    var nul_cnt = 0u64;
+    var second_zero_addr = 0u64;
+    var last_zero_addr = 0u64;
+    var carry = 0usize;
+
+    // Choose read chunk size as a multiple of `cols` <= 256 KiB
+    let chunk_cap = if cols > 0usize && cols <= 256usize { (XXD_IO_CAP / cols) * cols } else { XXD_IO_CAP };
+    let eff_cap = if chunk_cap > 0usize && chunk_cap <= XXD_IO_CAP { chunk_cap } else { XXD_IO_CAP };
+
+    var zline: [U8; 256] = zeroed;
+    var rounds = 0u64;
+    while rounds < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant rounds <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        if xxd_out_get_err() != 0u32 { return false; }
+        if has_len && rem_limit == 0u64 { break; }
+        var want = if carry < eff_cap { eff_cap - carry } else { 0usize };
+        if has_len && rem_limit < u64_from_usize(want) {
+            want = usize_from_u64(rem_limit);
+        }
+        if want == 0usize { break; }
+        let rc = xxd_read(in_fd, in_p + carry, u64_from_usize(want));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { return false; }
+        if rc == 0i64 { break; }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got > want { return false; }
+        if has_len {
+            let g64 = u64_from_usize(got);
+            rem_limit = if g64 < rem_limit { rem_limit - g64 } else { 0u64 };
+        }
+        let filled = carry + got;
+        if filled > eff_cap { return false; }
+
+        // Process all full lines of `cols` bytes
+        var off = 0usize;
+        if is_fast16 {
+            // Ultra-fast direct SIMD+SWAR 16-byte line loop straight into XXD_OUT_BUF!
+            while filled - off >= 16usize && xxd_out_get_err() == 0u32 {
+                invariant off <= filled && filled <= eff_cap
+                decreases filled - off
+                let c0 = xxd_out_get_len();
+                if c0 > XXD_OUT_CAP - 96usize {
+                    xxd_out_flush();
+                    if xxd_out_get_err() != 0u32 { return false; }
+                }
+                let c1 = xxd_out_get_len();
+                let w = xxd_format_line16_simd_swar(in_p + off, xxd_out_buf_ptr() + c1, addr, upper);
+                xxd_out_set_len(c1 + w);
+                off = off + 16usize;
+                addr = addr + 16u64;
+            }
+        } else {
+            while cols > 0usize && filled - off >= cols && xxd_out_get_err() == 0u32 {
+                invariant off <= filled && filled <= eff_cap
+                decreases filled - off
+                if autoskip && xxd_is_all_zero(in_p + off, cols) {
+                    nul_cnt = nul_cnt + 1u64;
+                    last_zero_addr = addr;
+                    if nul_cnt == 1u64 {
+                        xxd_emit_line_general(in_p + off, cols, addr, cols, grp, flags);
+                    } else if nul_cnt == 2u64 {
+                        second_zero_addr = addr;
+                    }
+                } else {
+                    if autoskip && nul_cnt == 2u64 && cols <= 256usize {
+                        xxd_emit_line_general(addr_of(zline), cols, second_zero_addr, cols, grp, flags);
+                    } else if autoskip && nul_cnt > 2u64 {
+                        xxd_out_bytes(bytes_ptr(b"*\n"), 2usize);
+                    }
+                    nul_cnt = 0u64;
+                    xxd_emit_line_general(in_p + off, cols, addr, cols, grp, flags);
+                }
+                off = off + cols;
+                addr = addr + u64_from_usize(cols);
+            }
+        }
+
+        let rem_c = filled - off;
+        if rem_c > 0usize && rem_c <= eff_cap && off <= filled {
+            prove rem_c <= eff_cap && off <= filled;
+            // SAFETY:
+            // Validity/Bounds: off + rem_c == filled <= eff_cap <= XXD_IN_BUF.len.
+            // Alignment: Overlap-safe raw_mem_move.
+            // Aliasing: Single static input buffer.
+            // Context: Carrying partial trailing line (< cols bytes) across read boundary.
+            // Proof: Bounds proved above.
+            unsafe { raw_mem_move(in_p, in_p + off, rem_c); }
+        }
+        carry = if rem_c <= eff_cap { rem_c } else { 0usize };
+    }
+
+    if xxd_out_get_err() != 0u32 { return false; }
+
+    // Flush trailing partial line or deferred autoskip zero lines (exact Vim xxdline semantics!)
+    if carry > 0usize {
+        if autoskip && nul_cnt == 2u64 && cols <= 256usize {
+            xxd_emit_line_general(addr_of(zline), cols, second_zero_addr, cols, grp, flags);
+        } else if autoskip && nul_cnt > 2u64 {
+            xxd_out_bytes(bytes_ptr(b"*\n"), 2usize);
+        }
+        xxd_emit_line_general(in_p, carry, addr, cols, grp, flags);
+    } else if autoskip && nul_cnt >= 2u64 && cols <= 256usize {
+        if nul_cnt == 3u64 {
+            xxd_emit_line_general(addr_of(zline), cols, second_zero_addr, cols, grp, flags);
+        } else if nul_cnt > 3u64 {
+            xxd_out_bytes(bytes_ptr(b"*\n"), 2usize);
+        }
+        xxd_emit_line_general(addr_of(zline), cols, last_zero_addr, cols, grp, flags);
+    }
+    xxd_out_get_err() == 0u32
+}
+
+// ============================================================================
+// Seek or zero-fill output fd during -r revert (relative to initial base_out_off!).
+// Returns 0 on success, 1 on write error, 5 on backward/failed seek (matching Vim xxd).
+// ============================================================================
+local fn xxd_revert_seek_to(out_fd: I64, target: U64, cur_pos_p: USize) -> U32 {
+    returns(_ => true)
+    if cur_pos_p == 0usize { return 1u32; }
+    prove cur_pos_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller-supplied U64 slot tracking output byte offset.
+    // Alignment: Natural U64 alignment.
+    // Aliasing: Exclusive state pointer.
+    // Context: Seeking or zero-filling output stream in -r mode.
+    // Proof: cur_pos_p != 0usize proved above.
+    let cur_pos = unsafe { raw_read::<U64>(cur_pos_p) };
+    if target > 0x7FFF_FFFF_FFFF_FFFFu64 {
+        xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek.\n"), 28usize);
+        return 5u32;
+    }
+    if target == cur_pos { return 0u32; }
+
+    if xcfg_get(XC_OUT_SEEKABLE) != 0u64 {
+        xxd_out_flush();
+        if xxd_out_get_err() != 0u32 { return 1u32; }
+        let base_off = xcfg_get(XC_OUT_BASE_OFF);
+        if base_off > 0x7FFF_FFFF_FFFF_FFFFu64 - target {
+            xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek.\n"), 28usize);
+            return 5u32;
+        }
+        let abs_off = base_off + target;
+        let sr = xxd_lseek(out_fd, i64_from_u64_bits(abs_off), XXD_SEEK_SET);
+        if sr < 0i64 {
+            xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek.\n"), 28usize);
+            return 5u32;
+        }
+        unsafe { raw_write::<U64>(cur_pos_p, target); }
+        return 0u32;
+    }
+
+    if target < cur_pos {
+        xxd_out_flush();
+        xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek backwards.\n"), 38usize);
+        return 5u32;
+    }
+    xxd_out_zeros(target - cur_pos);
+    if xxd_out_get_err() != 0u32 { return 1u32; }
+    unsafe { raw_write::<U64>(cur_pos_p, target); }
+    0u32
+}
+
+// ============================================================================
+// Mode -r -p: Plain Hex Revert using Fused SIMD (`U8x16` `vpshufb`) + SWAR!
+// Defers `-s N` output offset until the first byte is actually decoded (empty input -> 0 bytes).
+// Returns exit code (0 = ok, 1 = io error, 5 = seek error).
+// ============================================================================
+local fn xxd_run_revert_plain(in_fd: I64, out_fd: I64) -> U32 {
+    returns(_ => true)
+    var cur_pos = 0u64;
+    var need_seek = xcfg_get(XC_HAS_SEEK) != 0u64;
+
+    let in_p = addr_of_mut(XXD_IN_BUF);
+    let out_buf = xxd_out_buf_ptr();
+    var have_hi = false;
+    var hi_nib = 0u32;
+
+    var rounds = 0u64;
+    while rounds < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant rounds <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        if xxd_out_get_err() != 0u32 { return 1u32; }
+        let rc = xxd_read(in_fd, in_p, u64_from_usize(XXD_IO_CAP));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { return 1u32; }
+        if rc == 0i64 { break; }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got > XXD_IO_CAP { return 1u32; }
+
+        var off = 0usize;
+        while off < got && xxd_out_get_err() == 0u32 {
+            invariant off <= got && got <= XXD_IO_CAP
+            decreases got - off
+            // Fast fused SIMD+SWAR path whenever nibble-aligned and initial seek already applied!
+            if !need_seek && !have_hi && got - off >= 8usize {
+                let c0 = xxd_out_get_len();
+                if c0 > XXD_OUT_CAP - 64usize {
+                    xxd_out_flush();
+                    if xxd_out_get_err() != 0u32 { return 1u32; }
+                }
+                let c1 = xxd_out_get_len();
+                let avail = if c1 < XXD_OUT_CAP { XXD_OUT_CAP - c1 } else { 0usize };
+                if avail >= 8usize {
+                    var fcons = 0usize;
+                    let fwrote = xxd_hex_decode_fast_run(in_p + off, got - off, out_buf + c1, avail, addr_of_mut(fcons));
+                    let fc = fcons;
+                    if fc > 0usize && fc <= got - off {
+                        xxd_out_set_len(c1 + fwrote);
+                        off = off + fc;
+                        continue;
+                    }
+                }
+            }
+            prove off < got && off < XXD_IO_CAP;
+            // SAFETY:
+            // Validity/Bounds: off < got <= XXD_IO_CAP == XXD_IN_BUF.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only input buffer.
+            // Context: Scalar hex revert fallback (whitespace/newlines/malformed chars).
+            // Proof: off < XXD_IO_CAP proved above.
+            let ch = unsafe { raw_read::<U8>(in_p + off) };
+            off = off + 1usize;
+            let hv = xxd_hex_val_pure(ch);
+            if hv < 16u8 {
+                if need_seek {
+                    let smag = xcfg_get(XC_SEEK_ABS);
+                    if xcfg_get(XC_SEEK_NEG) != 0u64 && smag > 0u64 {
+                        xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek backwards.\n"), 38usize);
+                        return 5u32;
+                    }
+                    let s_rc = xxd_revert_seek_to(out_fd, smag, addr_of_mut(cur_pos));
+                    if s_rc != 0u32 { return s_rc; }
+                    need_seek = false;
+                }
+                if !have_hi {
+                    hi_nib = u32_from_u8(hv);
+                    have_hi = true;
+                } else {
+                    xxd_out_byte(u8_from_u32_trunc((hi_nib << 4u32) | u32_from_u8(hv)));
+                    have_hi = false;
+                }
+            } else if ch != b' ' && ch != b'\t' && ch != b'\n' && ch != b'\r' {
+                // Non-hex, non-whitespace garbage resets any pending partial nibble (e.g. "4!1" != 'A')
+                have_hi = false;
+            }
+        }
+    }
+    if xxd_out_get_err() != 0u32 { return 1u32; }
+    0u32
+}
+
+// ============================================================================
+// Mode -r: Standard `xxd` Format Revert (honors hex addresses, -s offset, -c cols, autoskip *)
+// Returns exit code (0 = ok, 1 = write error, 5 = seek error).
+// ============================================================================
+local fn xxd_revert_normal_line(
+    line_p: USize,
+    line_len: USize,
+    out_fd: I64,
+    cur_pos_p: USize,
+    max_cols: USize,
+) -> U32 {
+    returns(_ => true)
+    if line_p == 0usize || line_len == 0usize || cur_pos_p == 0usize { return 0u32; }
+
+    // Skip leading whitespace
+    var i = 0usize;
+    while i < line_len {
+        invariant i <= line_len && line_p != 0usize
+        decreases line_len - i
+        prove i < line_len && line_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < line_len inside line buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line buffer.
+        // Context: Skipping leading spaces on revert input line.
+        // Proof: i < line_len proved above.
+        let ch = unsafe { raw_read::<U8>(line_p + i) };
+        if ch != b' ' && ch != b'\t' { break; }
+        i = i + 1usize;
+    }
+    if i >= line_len { return 0u32; }
+
+    // Check for `<hex_addr>:` prefix (reject overflowing / negative-signed offsets > I64_MAX)
+    var scan = i;
+    var addr = 0u64;
+    var addr_ovf = false;
+    var has_addr = false;
+    var adigits = 0u32;
+    while scan < line_len {
+        invariant scan <= line_len && line_p != 0usize
+        decreases line_len - scan
+        prove scan < line_len && line_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: scan < line_len inside line buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line buffer.
+        // Context: Scanning optional hex offset prefix before ':'.
+        // Proof: scan < line_len proved above.
+        let ch = unsafe { raw_read::<U8>(line_p + scan) };
+        if ch == b':' {
+            if adigits > 0u32 { has_addr = true; }
+            scan = scan + 1usize;
+            break;
+        }
+        let hv = xxd_hex_val_pure(ch);
+        if hv >= 16u8 { break; }
+        if addr > 0x07FF_FFFF_FFFF_FFFFu64 { addr_ovf = true; }
+        addr = (addr << 4u64) | u64_from_u32(u32_from_u8(hv));
+        adigits = adigits + 1u32;
+        scan = scan + 1usize;
+    }
+
+    if has_addr {
+        i = scan;
+        if addr_ovf || addr > 0x7FFF_FFFF_FFFF_FFFFu64 {
+            xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek.\n"), 28usize);
+            return 5u32;
+        }
+        // Apply -s offset to target output position (fail exit 5 on negative/overflowing target!)
+        var target = addr;
+        if xcfg_get(XC_HAS_SEEK) != 0u64 {
+            let smag = xcfg_get(XC_SEEK_ABS);
+            if xcfg_get(XC_SEEK_NEG) != 0u64 {
+                if target < smag {
+                    xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek backwards.\n"), 38usize);
+                    return 5u32;
+                }
+                target = target - smag;
+            } else {
+                if target > 0x7FFF_FFFF_FFFF_FFFFu64 - smag {
+                    xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek.\n"), 28usize);
+                    return 5u32;
+                }
+                target = target + smag;
+            }
+        }
+        let s_rc = xxd_revert_seek_to(out_fd, target, cur_pos_p);
+        if s_rc != 0u32 { return s_rc; }
+    }
+
+    // Fast SIMD+SWAR path for standard 16-byte grouped xxd line:
+    // `xxxxxxxx: aaaa bbbb cccc dddd eeee ffff gggg hhhh  ...`
+    // Note: do NOT pre-skip spaces after ':' — Vim's `huntype` (n3, n2, n1) state machine
+    // starts immediately after ':' so `0: #deadbeef` sees ' ' + '#' as two non-hex chars!
+    if has_addr && max_cols == 16usize && i < line_len && line_len - i >= 42usize {
+        prove i < line_len && line_p != 0usize;
+        if unsafe { raw_read::<U8>(line_p + i) } == b' ' {
+            let hp = line_p + i + 1usize;
+            prove line_len - i >= 42usize && line_p != 0usize;
+            // SAFETY:
+            // Validity/Bounds: line_len - i >= 42 guarantees [hp..hp+41) is readable inside line buffer.
+            // Alignment: Unaligned U32 loads/stores into stack scratch buffer.
+            // Aliasing: Disjoint line buffer and local hex32/dec16 stack buffers.
+            // Context: Fast SIMD+SWAR decode of standard 16-byte xxd revert line.
+            // Proof: line_len - i >= 42 proved above.
+            let is_std16 = unsafe {
+                raw_read::<U8>(hp + 4usize) == b' ' &&
+                raw_read::<U8>(hp + 9usize) == b' ' &&
+                raw_read::<U8>(hp + 14usize) == b' ' &&
+                raw_read::<U8>(hp + 19usize) == b' ' &&
+                raw_read::<U8>(hp + 24usize) == b' ' &&
+                raw_read::<U8>(hp + 29usize) == b' ' &&
+                raw_read::<U8>(hp + 34usize) == b' ' &&
+                raw_read::<U8>(hp + 39usize) == b' ' &&
+                raw_read::<U8>(hp + 40usize) == b' '
+            };
+            if is_std16 {
+                var hex32: [U8; 32] = zeroed;
+                var dec16: [U8; 16] = zeroed;
+                let h32p = addr_of_mut(hex32);
+                let d16p = addr_of_mut(dec16);
+                unsafe {
+                    raw_write_unaligned::<U32>(h32p + 0usize, raw_read_unaligned::<U32>(hp + 0usize));
+                    raw_write_unaligned::<U32>(h32p + 4usize, raw_read_unaligned::<U32>(hp + 5usize));
+                    raw_write_unaligned::<U32>(h32p + 8usize, raw_read_unaligned::<U32>(hp + 10usize));
+                    raw_write_unaligned::<U32>(h32p + 12usize, raw_read_unaligned::<U32>(hp + 15usize));
+                    raw_write_unaligned::<U32>(h32p + 16usize, raw_read_unaligned::<U32>(hp + 20usize));
+                    raw_write_unaligned::<U32>(h32p + 20usize, raw_read_unaligned::<U32>(hp + 25usize));
+                    raw_write_unaligned::<U32>(h32p + 24usize, raw_read_unaligned::<U32>(hp + 30usize));
+                    raw_write_unaligned::<U32>(h32p + 28usize, raw_read_unaligned::<U32>(hp + 35usize));
+                }
+                var cons = 0usize;
+                let dec_n = xxd_hex_decode_fast_run(h32p, 32usize, d16p, 16usize, addr_of_mut(cons));
+                if cons == 32usize && dec_n == 16usize {
+                    xxd_out_bytes(d16p, 16usize);
+                    if xxd_out_get_err() != 0u32 { return 1u32; }
+                    prove cur_pos_p != 0usize;
+                    let cp = unsafe { raw_read::<U64>(cur_pos_p) };
+                    unsafe { raw_write::<U64>(cur_pos_p, cp + 16u64); }
+                    return 0u32;
+                }
+            }
+        }
+    }
+
+    // Exact Vim `xxd.c` `huntype()` (n3, n2, n1) sliding-window state machine!
+    // Right after `:`, n2 = 0 (>= 0) and n1 = -1 (the `:` itself).
+    // - `0: #deadbeef`: ' ' -> (0,-1,-1), '#' -> (-1,-1,-1) => BREAK (untouched!)
+    // - `0: 41 # deadbeef`: '41' -> emit A (n2=4,n1=-1), ' ' -> (4,-1,-1), '#' -> (-1,-1,-1) => BREAK (`A`!)
+    // - `0: 41!42`: '41' -> emit A, '!' -> (4,-1,-1), '42' -> emit B (`AB`!)
+    // - `0: 41 4, 42`: '4' -> (-1,-1,4), ',' -> (-1,4,-1), ' ' -> (4,-1,-1), '42' -> emit B (`AB`!)
+    // - `0: 41  42`: '41' -> emit A, ' ' -> (4,-1,-1), ' ' -> (-1,-1,-1) => BREAK (`A`!)
+    var decoded = 0usize;
+    var n1: I32 = -1i32;
+    var n2: I32 = if has_addr { 0i32 } else { -1i32 };
+    var n3: I32 = 0i32;
+
+    if i > line_len { return 0u32; }
+    while i < line_len {
+        invariant i <= line_len && line_p != 0usize
+        decreases line_len - i
+        if max_cols > 0usize && decoded >= max_cols { break; }
+        prove i < line_len && line_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < line_len inside line buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line buffer.
+        // Context: Decoding hex bytes in normal xxd -r line via Vim huntype state machine.
+        // Proof: i < line_len proved above.
+        let ch = unsafe { raw_read::<U8>(line_p + i) };
+        i = i + 1usize;
+        let hv = xxd_hex_val_pure(ch);
+        n3 = n2;
+        n2 = n1;
+        n1 = if hv < 16u8 { i32_from_u32_bits(u32_from_u8(hv)) } else { -1i32 };
+        if n1 < 0i32 && n2 < 0i32 && n3 < 0i32 { break; }
+        if n1 >= 0i32 && n2 >= 0i32 {
+            let bval = u8_from_u32_trunc((u32_from_i32_bits(n2) << 4u32) | u32_from_i32_bits(n1));
+            xxd_out_byte(bval);
+            if xxd_out_get_err() != 0u32 { return 1u32; }
+            n1 = -1i32;
+            decoded = decoded + 1usize;
+            prove cur_pos_p != 0usize;
+            let cp = unsafe { raw_read::<U64>(cur_pos_p) };
+            unsafe { raw_write::<U64>(cur_pos_p, cp + 1u64); }
+        }
+    }
+    0u32
+}
+
+// ============================================================================
+// Mode -r -b: Binary Bits Revert (e.g. `00000000: 01000001 01000010  AB`)
+// ============================================================================
+local fn xxd_revert_bits_line(
+    line_p: USize,
+    line_len: USize,
+    out_fd: I64,
+    cur_pos_p: USize,
+    max_cols: USize,
+) -> U32 {
+    returns(_ => true)
+    if line_p == 0usize || line_len == 0usize || cur_pos_p == 0usize { return 0u32; }
+
+    var i = 0usize;
+    while i < line_len {
+        invariant i <= line_len && line_p != 0usize
+        decreases line_len - i
+        prove i < line_len && line_p != 0usize;
+        let ch = unsafe { raw_read::<U8>(line_p + i) };
+        if ch != b' ' && ch != b'\t' { break; }
+        i = i + 1usize;
+    }
+    if i >= line_len { return 0u32; }
+
+    // Optional `<hex_addr>:` prefix (reject overflowing / negative-signed offsets > I64_MAX)
+    var scan = i;
+    var addr = 0u64;
+    var addr_ovf = false;
+    var has_addr = false;
+    var adigits = 0u32;
+    while scan < line_len {
+        invariant scan <= line_len && line_p != 0usize
+        decreases line_len - scan
+        prove scan < line_len && line_p != 0usize;
+        let ch = unsafe { raw_read::<U8>(line_p + scan) };
+        if ch == b':' {
+            if adigits > 0u32 { has_addr = true; }
+            scan = scan + 1usize;
+            break;
+        }
+        let hv = xxd_hex_val_pure(ch);
+        if hv >= 16u8 { break; }
+        if addr > 0x07FF_FFFF_FFFF_FFFFu64 { addr_ovf = true; }
+        addr = (addr << 4u64) | u64_from_u32(u32_from_u8(hv));
+        adigits = adigits + 1u32;
+        scan = scan + 1usize;
+    }
+
+    if has_addr {
+        i = scan;
+        if addr_ovf || addr > 0x7FFF_FFFF_FFFF_FFFFu64 {
+            xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek.\n"), 28usize);
+            return 5u32;
+        }
+        var target = addr;
+        if xcfg_get(XC_HAS_SEEK) != 0u64 {
+            let smag = xcfg_get(XC_SEEK_ABS);
+            if xcfg_get(XC_SEEK_NEG) != 0u64 {
+                if target < smag {
+                    xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek backwards.\n"), 38usize);
+                    return 5u32;
+                }
+                target = target - smag;
+            } else {
+                if target > 0x7FFF_FFFF_FFFF_FFFFu64 - smag {
+                    xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek.\n"), 28usize);
+                    return 5u32;
+                }
+                target = target + smag;
+            }
+        }
+        let s_rc = xxd_revert_seek_to(out_fd, target, cur_pos_p);
+        if s_rc != 0u32 { return s_rc; }
+    }
+
+    // Accumulate 8 bits per byte matching Vim `xxd -r -b`:
+    // Ignores leading spaces before the first bit (`0:          01000001`), allows separated
+    // bit groups & mixed separators (`0100 0001`, `0100    0001`, `01000001   01000010`,
+    // `01000001 !01000010`), and stops on short-line ASCII column padding (>= 10 spaces after bits)
+    // or `max_cols`!
+    var decoded = 0usize;
+    var seen_bit = false;
+    var sp_run = 0u32;
+    var acc = 0u32;
+    var nbits = 0u32;
+    if i > line_len { return 0u32; }
+    while i < line_len {
+        invariant i <= line_len && line_p != 0usize
+        decreases line_len - i
+        if max_cols > 0usize && decoded >= max_cols { break; }
+        prove i < line_len && line_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < line_len inside line buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line buffer.
+        // Context: Decoding binary bit stream in xxd -r -b line.
+        // Proof: i < line_len proved above.
+        let ch = unsafe { raw_read::<U8>(line_p + i) };
+        i = i + 1usize;
+        if ch == b' ' || ch == b'\t' {
+            if seen_bit {
+                sp_run = sp_run + 1u32;
+                if sp_run >= 10u32 { break; } // short-line missing-byte padding before ASCII column!
+            }
+            continue;
+        }
+        if ch != b'0' && ch != b'1' {
+            sp_run = 0u32;
+            continue;
+        }
+        seen_bit = true;
+        sp_run = 0u32;
+        acc = (acc << 1u32) | (if ch == b'1' { 1u32 } else { 0u32 });
+        nbits = nbits + 1u32;
+        if nbits == 8u32 {
+            xxd_out_byte(u8_from_u32_trunc(acc));
+            if xxd_out_get_err() != 0u32 { return 1u32; }
+            acc = 0u32;
+            nbits = 0u32;
+            decoded = decoded + 1usize;
+            prove cur_pos_p != 0usize;
+            let cp = unsafe { raw_read::<U64>(cur_pos_p) };
+            unsafe { raw_write::<U64>(cur_pos_p, cp + 1u64); }
+        }
+    }
+    0u32
+}
+
+local fn xxd_run_revert_bits(in_fd: I64, out_fd: I64, max_cols: USize) -> U32 {
+    returns(_ => true)
+    let in_p = addr_of_mut(XXD_IN_BUF);
+    let line_p = addr_of_mut(XXD_LINE_BUF);
+    var line_len = 0usize;
+    var cur_pos = 0u64;
+
+    var rounds = 0u64;
+    while rounds < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant rounds <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        if xxd_out_get_err() != 0u32 { return 1u32; }
+        let rc = xxd_read(in_fd, in_p, u64_from_usize(XXD_IO_CAP));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { return 1u32; }
+        if rc == 0i64 { break; }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got > XXD_IO_CAP { return 1u32; }
+
+        var i = 0usize;
+        while i < got {
+            invariant i <= got && got <= XXD_IO_CAP
+            decreases got - i
+            prove i < got && i < XXD_IO_CAP;
+            // SAFETY:
+            // Validity/Bounds: i < got <= XXD_IO_CAP; line_len < 4096 checked before write.
+            // Alignment: 1-byte U8 load/store.
+            // Aliasing: Disjoint input and line buffers.
+            // Context: Splitting -r -b input stream into lines.
+            // Proof: i < XXD_IO_CAP proved above.
+            let ch = unsafe { raw_read::<U8>(in_p + i) };
+            i = i + 1usize;
+            if ch == b'\n' {
+                let lrc = xxd_revert_bits_line(line_p, line_len, out_fd, addr_of_mut(cur_pos), max_cols);
+                if lrc != 0u32 { return lrc; }
+                line_len = 0usize;
+            } else if ch != b'\r' {
+                if line_len < 4096usize {
+                    prove line_len < 4096usize;
+                    unsafe { raw_write::<U8>(line_p + line_len, ch); }
+                    line_len = line_len + 1usize;
+                }
+            }
+        }
+        if line_len > 4096usize { line_len = 4096usize; }
+    }
+    if line_len > 0usize {
+        let lrc = xxd_revert_bits_line(line_p, line_len, out_fd, addr_of_mut(cur_pos), max_cols);
+        if lrc != 0u32 { return lrc; }
+    }
+    if xxd_out_get_err() != 0u32 { return 1u32; }
+    0u32
+}
+
+#inline
+local fn xxd_has_nl_67(p: USize) -> Bool {
+    returns(_ => true)
+    if p == 0usize { return true; }
+    let vnl = simd_splat::<U8x16>(b'\n');
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees [p..p+67) is readable (64B at 0..64 + overlapping 16B at 51..67).
+    // Alignment: Unaligned 16B loads.
+    // Aliasing: Read-only input buffer.
+    // Context: Verifying no embedded newline inside candidate 67-byte revert line.
+    // Proof: p != 0usize proved above.
+    unsafe {
+        let c0 = simd_cmpeq(raw_read_unaligned::<U8x16>(p), vnl);
+        let c1 = simd_cmpeq(raw_read_unaligned::<U8x16>(p + 16usize), vnl);
+        let c2 = simd_cmpeq(raw_read_unaligned::<U8x16>(p + 32usize), vnl);
+        let c3 = simd_cmpeq(raw_read_unaligned::<U8x16>(p + 48usize), vnl);
+        let c4 = simd_cmpeq(raw_read_unaligned::<U8x16>(p + 51usize), vnl);
+        let any = simd_or(simd_or(simd_or(c0, c1), simd_or(c2, c3)), c4);
+        simd_movemask(any) != 0u32
+    }
+}
+
+local fn xxd_run_revert_normal(in_fd: I64, out_fd: I64, max_cols: USize) -> U32 {
+    returns(_ => true)
+    let in_p = addr_of_mut(XXD_IN_BUF);
+    let line_p = addr_of_mut(XXD_LINE_BUF);
+    var line_len = 0usize;
+    var cur_pos = 0u64;
+
+    var rounds = 0u64;
+    while rounds < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant rounds <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        if xxd_out_get_err() != 0u32 { return 1u32; }
+        let rc = xxd_read(in_fd, in_p, u64_from_usize(XXD_IO_CAP));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { return 1u32; }
+        if rc == 0i64 { break; }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got > XXD_IO_CAP { return 1u32; }
+
+        var i = 0usize;
+        while i < got {
+            invariant i <= got && got <= XXD_IO_CAP
+            decreases got - i
+            // Zero-copy fast path for standard 68-byte xxd lines in-place!
+            if line_len == 0usize && max_cols == 16usize && got - i >= 68usize {
+                prove got - i >= 68usize && got <= XXD_IO_CAP;
+                // SAFETY:
+                // Validity/Bounds: got <= XXD_IO_CAP and got - i >= 68 => i + 67 < XXD_IO_CAP.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only input buffer.
+                // Context: Peeking newline of standard 68-byte xxd revert line.
+                // Proof: got - i >= 68 && got <= XXD_IO_CAP proved above.
+                if unsafe { raw_read::<U8>(in_p + i + 67usize) } == b'\n' && !xxd_has_nl_67(in_p + i) {
+                    let lrc = xxd_revert_normal_line(in_p + i, 67usize, out_fd, addr_of_mut(cur_pos), max_cols);
+                    if lrc != 0u32 { return lrc; }
+                    i = i + 68usize;
+                    continue;
+                }
+            }
+            prove i < got && i < XXD_IO_CAP;
+            // SAFETY:
+            // Validity/Bounds: i < got <= XXD_IO_CAP; line_len < 4096 checked before write.
+            // Alignment: 1-byte U8 load/store.
+            // Aliasing: Disjoint input and line buffers.
+            // Context: Splitting revert input stream into lines.
+            // Proof: i < XXD_IO_CAP proved above.
+            let ch = unsafe { raw_read::<U8>(in_p + i) };
+            i = i + 1usize;
+            if ch == b'\n' {
+                let lrc = xxd_revert_normal_line(line_p, line_len, out_fd, addr_of_mut(cur_pos), max_cols);
+                if lrc != 0u32 { return lrc; }
+                line_len = 0usize;
+            } else if ch != b'\r' {
+                if line_len < 4096usize {
+                    prove line_len < 4096usize;
+                    unsafe { raw_write::<U8>(line_p + line_len, ch); }
+                    line_len = line_len + 1usize;
+                }
+            }
+        }
+        if line_len > 4096usize { line_len = 4096usize; }
+    }
+    if line_len > 0usize {
+        let lrc = xxd_revert_normal_line(line_p, line_len, out_fd, addr_of_mut(cur_pos), max_cols);
+        if lrc != 0u32 { return lrc; }
+    }
+    if xxd_out_get_err() != 0u32 { return 1u32; }
+    0u32
+}
+
+// Skip `skip_bytes` bytes on a non-seekable input fd (stdin).
+// Returns true iff ALL `skip_bytes` were successfully skipped (false on premature EOF or read error!).
+local fn xxd_skip_stdin(fd: I64, skip_bytes: U64) -> Bool {
+    returns(_ => true)
+    let buf = addr_of_mut(XXD_IN_BUF);
+    var rem = skip_bytes;
+    var rounds = 0u64;
+    while rem > 0u64 && rounds < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant rounds <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        let want = if rem > u64_from_usize(XXD_IO_CAP) { XXD_IO_CAP } else { usize_from_u64(rem) };
+        if want == 0usize { break; }
+        let rc = xxd_read(fd, buf, u64_from_usize(want));
+        if rc == -4i64 { continue; }
+        if rc <= 0i64 { return false; } // premature EOF or error -> seek failed!
+        let n = u64_from_i64_bits(rc);
+        if n >= rem { rem = 0u64; } else { rem = rem - n; }
+    }
+    rem == 0u64
+}
+
+pub fn main() -> U32 {
+    returns(_ => true)
+    let argc = xxd_args_count();
+    let arg_p = addr_of_mut(XXD_ARG_TMP);
+    let in_path_p = addr_of_mut(XXD_IN_PATH);
+    let out_path_p = addr_of_mut(XXD_OUT_PATH);
+
+    var end_opts = false;
+    var expect_val = 0u32; // 1=-c, 2=-g, 3=-l, 4=-s, 5=-o
+    var pos_cnt = 0u32;
+
+    if argc > 1u32 {
+        var ai = 1u32;
+        while ai < argc {
+            invariant ai <= argc
+            decreases argc - ai
+            var alen_raw = 0usize;
+            if !xxd_args_copy_exact(ai, arg_p, 4096usize, addr_of_mut(alen_raw)) {
+                xxd_err_lit(bytes_ptr(b"dewxxd: File name too long\n"), 27usize);
+                return 1u32;
+            }
+            let ar = alen_raw;
+            let alen = if ar < 4096usize { ar } else { 4095usize };
+
+            if expect_val != 0u32 {
+                if expect_val == 4u32 {
+                    if !xxd_parse_seek(arg_p, alen) {
+                        xxd_err_lit(bytes_ptr(b"dewxxd: invalid seek value\n"), 27usize);
+                        return 1u32;
+                    }
+                } else {
+                    var v = 0u64;
+                    if !xxd_parse_u64_base0(arg_p, alen, addr_of_mut(v)) {
+                        xxd_err_lit(bytes_ptr(b"dewxxd: invalid numeric argument\n"), 33usize);
+                        return 1u32;
+                    }
+                    if expect_val == 1u32 { xcfg_set(XC_COLS, v); xcfg_set(XC_COLS_SET, 1u64); }
+                    else if expect_val == 2u32 { xcfg_set(XC_GROUP, v); xcfg_set(XC_GROUP_SET, 1u64); }
+                    else if expect_val == 3u32 { xcfg_set(XC_HAS_LEN, 1u64); xcfg_set(XC_MAX_LEN, v); }
+                    else if expect_val == 5u32 { xcfg_set(XC_DISP_OFF, v); }
+                }
+                expect_val = 0u32;
+            } else if !end_opts && alen >= 2usize && unsafe { raw_read::<U8>(arg_p) } == b'-' {
+                if xxd_streq(arg_p, alen, bytes_ptr(b"--"), 2usize) {
+                    end_opts = true;
+                } else if xxd_streq(arg_p, alen, bytes_ptr(b"-ps"), 3usize) ||
+                          xxd_streq(arg_p, alen, bytes_ptr(b"-plain"), 6usize) ||
+                          xxd_streq(arg_p, alen, bytes_ptr(b"-postscript"), 11usize) {
+                    xcfg_set(XC_MODE, XM_PLAIN);
+                } else if xxd_streq(arg_p, alen, bytes_ptr(b"-revert"), 7usize) {
+                    xcfg_set(XC_REVERT, 1u64);
+                } else if xxd_streq(arg_p, alen, bytes_ptr(b"-include"), 8usize) {
+                    xcfg_set(XC_MODE, XM_INCLUDE);
+                } else if xxd_streq(arg_p, alen, bytes_ptr(b"-bits"), 5usize) {
+                    xcfg_set(XC_MODE, XM_BITS);
+                } else if xxd_streq(arg_p, alen, bytes_ptr(b"-autoskip"), 9usize) {
+                    xcfg_set(XC_AUTOSKIP, if xcfg_get(XC_AUTOSKIP) == 0u64 { 1u64 } else { 0u64 });
+                } else if xxd_streq(arg_p, alen, bytes_ptr(b"-cols"), 5usize) {
+                    expect_val = 1u32;
+                } else if xxd_streq(arg_p, alen, bytes_ptr(b"-groupsize"), 10usize) {
+                    expect_val = 2u32;
+                } else if xxd_streq(arg_p, alen, bytes_ptr(b"-len"), 4usize) {
+                    expect_val = 3u32;
+                } else if xxd_streq(arg_p, alen, bytes_ptr(b"-seek"), 5usize) {
+                    expect_val = 4u32;
+                } else if xxd_streq(arg_p, alen, bytes_ptr(b"-h"), 2usize) ||
+                          xxd_streq(arg_p, alen, bytes_ptr(b"--help"), 6usize) {
+                    let _ = xxd_write_all_fd(1i64, bytes_ptr(b"Usage: dewxxd [-abiepru] [-c cols] [-g bytes] [-l len] [-o off] [-s seek] [in [out]]\n"), 85usize);
+                    return 0u32;
+                } else {
+                    var fi = 1usize;
+                    while fi < alen {
+                        invariant fi <= alen && alen < 4096usize
+                        decreases alen - fi
+                        prove fi < alen && fi < 4096usize;
+                        // SAFETY:
+                        // Validity/Bounds: fi < alen < 4096 == XXD_ARG_TMP.len.
+                        // Alignment: 1-byte U8 load.
+                        // Aliasing: Read-only argument string.
+                        // Context: Parsing short option cluster.
+                        // Proof: fi < 4096 proved above.
+                        let fl = unsafe { raw_read::<U8>(arg_p + fi) };
+                        if fl == b'p' { xcfg_set(XC_MODE, XM_PLAIN); }
+                        else if fl == b'r' { xcfg_set(XC_REVERT, 1u64); }
+                        else if fl == b'u' { xcfg_set(XC_UPPER, 1u64); }
+                        else if fl == b'i' { xcfg_set(XC_MODE, XM_INCLUDE); }
+                        else if fl == b'b' { xcfg_set(XC_MODE, XM_BITS); }
+                        else if fl == b'a' { xcfg_set(XC_AUTOSKIP, if xcfg_get(XC_AUTOSKIP) == 0u64 { 1u64 } else { 0u64 }); }
+                        else if fl == b'e' { xcfg_set(XC_LE, 1u64); }
+                        else if fl == b'c' || fl == b'g' || fl == b'l' || fl == b's' || fl == b'o' {
+                            let ev: U32 = if fl == b'c' { 1u32 }
+                                else if fl == b'g' { 2u32 }
+                                else if fl == b'l' { 3u32 }
+                                else if fl == b's' { 4u32 }
+                                else { 5u32 };
+                            if fi + 1usize < alen {
+                                let vp = arg_p + fi + 1usize;
+                                let vl = alen - (fi + 1usize);
+                                if ev == 4u32 {
+                                    if !xxd_parse_seek(vp, vl) {
+                                        xxd_err_lit(bytes_ptr(b"dewxxd: invalid seek value\n"), 27usize);
+                                        return 1u32;
+                                    }
+                                } else {
+                                    var v = 0u64;
+                                    if !xxd_parse_u64_base0(vp, vl, addr_of_mut(v)) {
+                                        xxd_err_lit(bytes_ptr(b"dewxxd: invalid numeric argument\n"), 33usize);
+                                        return 1u32;
+                                    }
+                                    if ev == 1u32 { xcfg_set(XC_COLS, v); xcfg_set(XC_COLS_SET, 1u64); }
+                                    else if ev == 2u32 { xcfg_set(XC_GROUP, v); xcfg_set(XC_GROUP_SET, 1u64); }
+                                    else if ev == 3u32 { xcfg_set(XC_HAS_LEN, 1u64); xcfg_set(XC_MAX_LEN, v); }
+                                    else { xcfg_set(XC_DISP_OFF, v); }
+                                }
+                                break;
+                            } else {
+                                expect_val = ev;
+                                break;
+                            }
+                        } else {
+                            xxd_err_lit(bytes_ptr(b"dewxxd: invalid option\n"), 23usize);
+                            return 1u32;
+                        }
+                        fi = fi + 1usize;
+                    }
+                }
+            } else {
+                if pos_cnt == 0u32 {
+                    if !(alen == 1usize && unsafe { raw_read::<U8>(arg_p) } == b'-') {
+                        prove alen < 4096usize;
+                        // SAFETY:
+                        // Validity/Bounds: alen + 1 <= 4096 == XXD_IN_PATH.len.
+                        // Alignment: Byte copy.
+                        // Aliasing: Disjoint buffers.
+                        // Context: Saving input path.
+                        // Proof: alen < 4096 proved above.
+                        unsafe {
+                            if alen > 0usize { raw_mem_copy(in_path_p, arg_p, alen); }
+                            raw_write::<U8>(in_path_p + alen, 0u8);
+                        }
+                        xcfg_set(XC_HAS_IN, 1u64);
+                        xcfg_set(XC_IN_PLEN, u64_from_usize(alen));
+                    }
+                    pos_cnt = 1u32;
+                } else if pos_cnt == 1u32 {
+                    if !(alen == 1usize && unsafe { raw_read::<U8>(arg_p) } == b'-') {
+                        prove alen < 4096usize;
+                        // SAFETY:
+                        // Validity/Bounds: alen + 1 <= 4096 == XXD_OUT_PATH.len.
+                        // Alignment: Byte copy.
+                        // Aliasing: Disjoint buffers.
+                        // Context: Saving output path.
+                        // Proof: alen < 4096 proved above.
+                        unsafe {
+                            if alen > 0usize { raw_mem_copy(out_path_p, arg_p, alen); }
+                            raw_write::<U8>(out_path_p + alen, 0u8);
+                        }
+                        xcfg_set(XC_HAS_OUT, 1u64);
+                    }
+                    pos_cnt = 2u32;
+                } else {
+                    xxd_err_lit(bytes_ptr(b"dewxxd: too many arguments\n"), 27usize);
+                    return 1u32;
+                }
+            }
+            ai = ai + 1u32;
+        }
+    }
+
+    if expect_val != 0u32 {
+        xxd_err_lit(bytes_ptr(b"dewxxd: option requires an argument\n"), 36usize);
+        return 1u32;
+    }
+
+    // Resolve mode, cols, and groupsize defaults
+    let mode = xcfg_get(XC_MODE);
+    let is_revert = xcfg_get(XC_REVERT) != 0u64;
+    let is_le = xcfg_get(XC_LE) != 0u64;
+    let upper = xcfg_get(XC_UPPER) != 0u64;
+
+    var cols = 16usize;
+    if xcfg_get(XC_COLS_SET) != 0u64 {
+        let c64 = xcfg_get(XC_COLS);
+        if mode == XM_PLAIN && c64 == 0u64 {
+            cols = 0usize; // infinite line in -p -c 0
+        } else if c64 == 0u64 {
+            cols = if mode == XM_INCLUDE { 12usize } else if mode == XM_BITS { 6usize } else { 16usize };
+        } else if c64 > 256u64 {
+            xxd_err_lit(bytes_ptr(b"dewxxd: invalid number of columns (max 256)\n"), 44usize);
+            return 1u32;
+        } else {
+            cols = usize_from_u64(c64);
+        }
+    } else {
+        if mode == XM_PLAIN { cols = 30usize; }
+        else if mode == XM_INCLUDE { cols = 12usize; }
+        else if mode == XM_BITS { cols = 6usize; }
+        else { cols = 16usize; }
+    }
+
+    var grp = 2usize;
+    if xcfg_get(XC_GROUP_SET) != 0u64 {
+        let g64 = xcfg_get(XC_GROUP);
+        if g64 > 256u64 {
+            xxd_err_lit(bytes_ptr(b"dewxxd: invalid group size\n"), 27usize);
+            return 1u32;
+        }
+        grp = usize_from_u64(g64);
+    } else {
+        if mode == XM_BITS { grp = 1usize; }
+        else if is_le { grp = 4usize; }
+        else { grp = 2usize; }
+    }
+
+    if is_le && !is_revert && mode == XM_NORMAL {
+        if grp > 0usize && (grp & (grp - 1usize)) != 0usize {
+            xxd_err_lit(bytes_ptr(b"dewxxd: number of octets per group must be a power of 2 with -e\n"), 64usize);
+            return 1u32;
+        }
+    }
+
+    if is_revert && (is_le || mode == XM_INCLUDE) {
+        xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot revert this type of hexdump\n"), 50usize);
+        return 1u32;
+    }
+
+    // Open input fd
+    var in_fd = 0i64;
+    if xcfg_get(XC_HAS_IN) != 0u64 {
+        in_fd = xxd_openat(in_path_p, XXD_O_RDONLY | XXD_O_CLOEXEC, 0u64);
+        if in_fd < 0i64 {
+            xxd_err_lit(bytes_ptr(b"dewxxd: cannot open input file\n"), 31usize);
+            return 1u32;
+        }
+    }
+
+    // Open output fd: NEVER use O_TRUNC in -r mode so patching existing files preserves untouched bytes!
+    var out_fd = 1i64;
+    if xcfg_get(XC_HAS_OUT) != 0u64 {
+        let oflags = if is_revert {
+            XXD_O_WRONLY | XXD_O_CREAT | XXD_O_CLOEXEC
+        } else {
+            XXD_O_WRONLY | XXD_O_CREAT | XXD_O_TRUNC | XXD_O_CLOEXEC
+        };
+        out_fd = xxd_openat(out_path_p, oflags, 438u64);
+        if out_fd < 0i64 {
+            if in_fd != 0i64 { let _ = xxd_close(in_fd); }
+            xxd_err_lit(bytes_ptr(b"dewxxd: cannot open output file\n"), 32usize);
+            return 1u32;
+        }
+    }
+    // Probe output seekability AND capture initial base offset (preserves prior content on >out!)
+    let out_cur = xxd_lseek(out_fd, 0i64, XXD_SEEK_CUR);
+    if out_cur >= 0i64 {
+        xcfg_set(XC_OUT_SEEKABLE, 1u64);
+        xcfg_set(XC_OUT_BASE_OFF, u64_from_i64_bits(out_cur));
+    } else {
+        xcfg_set(XC_OUT_SEEKABLE, 0u64);
+        xcfg_set(XC_OUT_BASE_OFF, 0u64);
+    }
+    xxd_out_init(out_fd);
+
+    // Execute revert or dump!
+    var exit_rc = 0u32;
+    if is_revert {
+        if mode == XM_PLAIN {
+            exit_rc = xxd_run_revert_plain(in_fd, out_fd);
+        } else if mode == XM_BITS {
+            exit_rc = xxd_run_revert_bits(in_fd, out_fd, cols);
+        } else {
+            exit_rc = xxd_run_revert_normal(in_fd, out_fd, cols);
+        }
+    } else {
+        // Apply input seek (-s) for dump modes (supports N, +N relative, -N from EOF, +-N relative back)
+        var file_pos = 0u64;
+        var seek_ok = true;
+        if xcfg_get(XC_HAS_SEEK) != 0u64 {
+            let smag = xcfg_get(XC_SEEK_ABS);
+            let is_neg = xcfg_get(XC_SEEK_NEG) != 0u64;
+            let is_rel = xcfg_get(XC_SEEK_REL) != 0u64;
+            let in_cur = xxd_lseek(in_fd, 0i64, XXD_SEEK_CUR);
+            if in_cur >= 0i64 {
+                // Seekable input (regular file OR pre-positioned stdin)
+                let soff = if is_neg { 0i64 - i64_from_u64_bits(smag) } else { i64_from_u64_bits(smag) };
+                let whence = if is_rel { XXD_SEEK_CUR } else if is_neg { XXD_SEEK_END } else { XXD_SEEK_SET };
+                let res = xxd_lseek(in_fd, soff, whence);
+                if res < 0i64 {
+                    xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek.\n"), 28usize);
+                    seek_ok = false;
+                    exit_rc = 1u32;
+                } else {
+                    file_pos = u64_from_i64_bits(res);
+                }
+            } else {
+                // Non-seekable input (pipe/FIFO)
+                if is_neg {
+                    xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek.\n"), 28usize);
+                    seek_ok = false;
+                    exit_rc = 1u32;
+                } else if !xxd_skip_stdin(in_fd, smag) {
+                    xxd_err_lit(bytes_ptr(b"dewxxd: sorry, cannot seek.\n"), 28usize);
+                    seek_ok = false;
+                    exit_rc = 1u32;
+                } else {
+                    file_pos = smag;
+                }
+            }
+        }
+
+        if seek_ok {
+            let has_len = xcfg_get(XC_HAS_LEN) != 0u64;
+            let max_len = xcfg_get(XC_MAX_LEN);
+            let start_addr = file_pos + xcfg_get(XC_DISP_OFF);
+            var ok = true;
+            if mode == XM_PLAIN {
+                ok = xxd_run_plain(in_fd, has_len, max_len, cols, upper);
+            } else if mode == XM_INCLUDE {
+                ok = xxd_run_include(in_fd, has_len, max_len, cols, upper);
+            } else {
+                var dflags = 0u32;
+                if upper { dflags = dflags | 1u32; }
+                if is_le { dflags = dflags | 2u32; }
+                if mode == XM_BITS { dflags = dflags | 4u32; }
+                ok = xxd_run_dump(in_fd, start_addr, cols, grp, dflags);
+            }
+            if !ok { exit_rc = 1u32; }
+        }
+    }
+
+    xxd_out_flush();
+    if in_fd != 0i64 { let _ = xxd_close(in_fd); }
+    if out_fd != 1i64 { let _ = xxd_close(out_fd); }
+    if xxd_out_get_err() != 0u32 {
+        xxd_err_lit(bytes_ptr(b"dewxxd: write error\n"), 20usize);
+        return 1u32;
+    }
+    exit_rc
+}

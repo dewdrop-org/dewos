@@ -1,0 +1,1685 @@
+// DewGrep Fused AVX2 SIMD + 64-bit SWAR Scan Kernels (`userspace/dewgrep/simd_scan.dew`).
+// Pure Dew, zero libc, --cpu=x86-64-v3 AVX2 `U8x32` + `U64` SWAR combined in the SAME functions
+// for dual-pipe ALU+VPU throughput (144 B/iter!), 8-byte SWAR tails, and branchless SWAR CI verify.
+// Hot loops use break-to-cleanup / split-prefilter architecture for tiny uop-cache-hot loops
+// with zero cold-path register pressure or dead `lea` hoisting.
+// Verified under `--prove-strict` with 0 `assume`.
+
+local const SWAR_ONES: U64 = 0x0101_0101_0101_0101u64
+local const SWAR_HIGHS: U64 = 0x8080_8080_8080_8080u64
+local const SWAR_LO7: U64 = 0x7F7F_7F7F_7F7F_7F7Fu64
+local const SWAR_ALL1: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// ============================================================================
+// Hardware-lifted 32-bit & 64-bit bit operations (popcnt, tzcnt, lzcnt)
+// ============================================================================
+#inline
+pub fn dg_popcnt32(v: U32) -> U32 {
+    returns(r => r <= 255u32)
+    let b = v - ((v >> 1u32) & 1431655765u32);
+    let c = (b & 858993459u32) + ((b >> 2u32) & 858993459u32);
+    let d = (c + (c >> 4u32)) & 252645135u32;
+    (d * 16843009u32) >> 24u32
+}
+
+#inline
+pub fn dg_ctz32(x: U32) -> U32 {
+    returns(r => r <= 255u32)
+    let v = (x & (0u32 - x)) - 1u32;
+    let b = v - ((v >> 1u32) & 1431655765u32);
+    let c = (b & 858993459u32) + ((b >> 2u32) & 858993459u32);
+    let d = (c + (c >> 4u32)) & 252645135u32;
+    (d * 16843009u32) >> 24u32
+}
+
+#inline
+pub fn dg_clz32(x: U32) -> U32 {
+    returns(r => r <= 255u32)
+    let s1 = x | (x >> 1u32);
+    let s2 = s1 | (s1 >> 2u32);
+    let s4 = s2 | (s2 >> 4u32);
+    let s8 = s4 | (s4 >> 8u32);
+    let s16 = s8 | (s8 >> 16u32);
+    let v = s16 ^ 0xFFFF_FFFFu32;
+    let b = v - ((v >> 1u32) & 1431655765u32);
+    let c = (b & 858993459u32) + ((b >> 2u32) & 858993459u32);
+    let d = (c + (c >> 4u32)) & 252645135u32;
+    (d * 16843009u32) >> 24u32
+}
+
+#inline
+pub fn dg_popcnt64(v: U64) -> U64 {
+    returns(r => r <= 255u64)
+    let b = v - ((v >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    let d = (c + (c >> 4u64)) & 1085102592571150095u64;
+    (d * 72340172838076673u64) >> 56u64
+}
+
+#inline
+pub fn dg_ctz64(x: U64) -> U64 {
+    returns(r => r <= 255u64)
+    let v = (x & (0u64 - x)) - 1u64;
+    let b = v - ((v >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    let d = (c + (c >> 4u64)) & 1085102592571150095u64;
+    (d * 72340172838076673u64) >> 56u64
+}
+
+#inline
+pub fn dg_clz64(x: U64) -> U64 {
+    returns(r => r <= 255u64)
+    let s1 = x | (x >> 1u64);
+    let s2 = s1 | (s1 >> 2u64);
+    let s4 = s2 | (s2 >> 4u64);
+    let s8 = s4 | (s4 >> 8u64);
+    let s16 = s8 | (s8 >> 16u64);
+    let s32 = s16 | (s16 >> 32u64);
+    let v = s32 ^ SWAR_ALL1;
+    let b = v - ((v >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    let d = (c + (c >> 4u64)) & 1085102592571150095u64;
+    (d * 72340172838076673u64) >> 56u64
+}
+
+// ============================================================================
+// 64-bit SWAR Lane Primitives (8 bytes per GP register!)
+// ============================================================================
+#inline
+local fn dg_swar_splat(b: U8) -> U64 {
+    returns(_ => true)
+    u64_from_u32(u32_from_u8(b)) * SWAR_ONES
+}
+
+#inline
+local fn dg_swar_eq_mask(word: U64, splat: U64) -> U64 {
+    returns(_ => true)
+    // Carry/borrow-free exact per-byte equality mask:
+    // Bit 7 of byte i is 1 iff byte i of (word ^ splat) == 0, with zero inter-byte borrow!
+    let x = word ^ splat;
+    let t = (x & SWAR_LO7) + SWAR_LO7;
+    ((t | x) ^ SWAR_ALL1) & SWAR_HIGHS
+}
+
+// Branchless 8-byte parallel ASCII lowercase (sets 0x20 ONLY on 'A'..'Z', UTF-8 safe!).
+#inline
+local fn dg_swar_ascii_lower(w: U64) -> U64 {
+    returns(_ => true)
+    let lo = w & SWAR_LO7;
+    let ge_a = lo + 0x3F3F_3F3F_3F3F_3F3Fu64;
+    let gt_z = lo + 0x2525_2525_2525_2525u64;
+    let upper_msb = ge_a & (gt_z ^ SWAR_ALL1) & (w ^ SWAR_ALL1) & SWAR_HIGHS;
+    w | (upper_msb >> 2u64)
+}
+
+#inline
+local fn dg_swar_sum_highs(m: U64) -> U64 {
+    returns(_ => true)
+    ((m >> 7u64) * SWAR_ONES) >> 56u64
+}
+
+// ============================================================================
+// Fast Exact & SWAR Case-Insensitive Memory Equality
+// ============================================================================
+#inline
+pub fn dg_memeq_fast(a: USize, b: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if len == 0usize { return true; }
+    if a == 0usize || b == 0usize { return false; }
+    if len >= 8usize {
+        var i = 0usize;
+        while len - i >= 8usize {
+            invariant i <= len && a != 0usize && b != 0usize
+            decreases len - i
+            prove len - i >= 8usize && a != 0usize && b != 0usize;
+            // SAFETY:
+            // Validity/Bounds: i + 8 <= len inside live caller buffers a and b.
+            // Alignment: Unaligned 8-byte U64 load.
+            // Aliasing: Read-only comparison.
+            // Context: Candidate needle verification.
+            // Proof: len - i >= 8 proved above.
+            if unsafe { raw_read_unaligned::<U64>(a + i) != raw_read_unaligned::<U64>(b + i) } { return false; }
+            i = i + 8usize;
+        }
+        let tail = len - 8usize;
+        prove len >= 8usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: tail = len - 8 >= 0, tail + 8 == len inside buffers a and b.
+        // Alignment: Unaligned 8-byte U64 load.
+        // Aliasing: Read-only comparison.
+        // Context: Branchless overlapping tail verification for len >= 8.
+        // Proof: len >= 8 proved above.
+        return unsafe { raw_read_unaligned::<U64>(a + tail) == raw_read_unaligned::<U64>(b + tail) };
+    }
+    if len >= 4usize {
+        prove len >= 4usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: [0..4) and [len-4..len) are within [0..len) for len >= 4.
+        // Alignment: Unaligned 4-byte U32 load.
+        // Aliasing: Read-only comparison.
+        // Context: Overlapping 2-load verification for 4..7 byte needles.
+        // Proof: len >= 4 proved above.
+        if unsafe { raw_read_unaligned::<U32>(a) != raw_read_unaligned::<U32>(b) } { return false; }
+        let tail = len - 4usize;
+        return unsafe { raw_read_unaligned::<U32>(a + tail) == raw_read_unaligned::<U32>(b + tail) };
+    }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && a != 0usize && b != 0usize
+        decreases len - i
+        prove i < len && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside live buffers a and b.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only comparison.
+        // Context: Short (1..3 byte) needle verification.
+        // Proof: i < len proved above.
+        if unsafe { raw_read::<U8>(a + i) != raw_read::<U8>(b + i) } { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+// Branchless 8-byte SWAR ASCII case-insensitive equality (`needle_lo` is already lowercased).
+#inline
+pub fn dg_memeq_ci_fast(hay: USize, needle_lo: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if len == 0usize { return true; }
+    if hay == 0usize || needle_lo == 0usize { return false; }
+    if len >= 8usize {
+        var i = 0usize;
+        while len - i >= 8usize {
+            invariant i <= len && hay != 0usize && needle_lo != 0usize
+            decreases len - i
+            prove len - i >= 8usize && hay != 0usize && needle_lo != 0usize;
+            // SAFETY:
+            // Validity/Bounds: i + 8 <= len inside live caller buffers.
+            // Alignment: Unaligned 8-byte U64 loads.
+            // Aliasing: Read-only comparison.
+            // Context: 8-byte SWAR case-insensitive candidate verification.
+            // Proof: len - i >= 8 proved above.
+            let wh = dg_swar_ascii_lower(unsafe { raw_read_unaligned::<U64>(hay + i) });
+            let wn = unsafe { raw_read_unaligned::<U64>(needle_lo + i) };
+            if wh != wn { return false; }
+            i = i + 8usize;
+        }
+        let tail = len - 8usize;
+        prove len >= 8usize && hay != 0usize && needle_lo != 0usize;
+        // SAFETY:
+        // Validity/Bounds: tail + 8 == len inside live caller buffers.
+        // Alignment: Unaligned 8-byte U64 loads.
+        // Aliasing: Read-only comparison.
+        // Context: Overlapping 8-byte SWAR CI tail verification.
+        // Proof: len >= 8 proved above.
+        let wh = dg_swar_ascii_lower(unsafe { raw_read_unaligned::<U64>(hay + tail) });
+        let wn = unsafe { raw_read_unaligned::<U64>(needle_lo + tail) };
+        return wh == wn;
+    }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && hay != 0usize && needle_lo != 0usize
+        decreases len - i
+        prove i < len && hay != 0usize && needle_lo != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside live caller buffers.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only comparison.
+        // Context: Short (< 8B) case-insensitive verification.
+        // Proof: i < len proved above.
+        let hc = unsafe { raw_read::<U8>(hay + i) };
+        let nc = unsafe { raw_read::<U8>(needle_lo + i) };
+        let h_lo = if hc >= b'A' && hc <= b'Z' { hc | 32u8 } else { hc };
+        if h_lo != nc { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+// ============================================================================
+// 1. Fused AVX2 SIMD + 64-bit SWAR Single-Byte Forward Scan (`memchr`)
+//    - Hot dual-pipe loop: 144 bytes/iter (128B AVX2 U8x32 + 16B SWAR U64!)
+//    - On hit, breaks immediately to the 32B AVX2 -> 8B SWAR -> scalar decoders!
+//      Eliminates ALL cold-path code & dead `lea` instructions from the hot loop!
+// ============================================================================
+#noinline
+pub fn dg_memchr_avx2(ptr: USize, end: USize, needle: U8) -> USize {
+    returns(_ => true)
+    if ptr == 0usize || ptr >= end { return end; }
+    let vn = simd_splat::<U8x32>(needle);
+    let sn = dg_swar_splat(needle);
+    let total = end - ptr;
+    var p = ptr;
+    var rem = total;
+
+    // Fast first-32B AVX2 probe (hits short lines immediately without 144B loop setup)
+    if rem >= 32usize {
+        prove rem >= 32usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [p, p+32) is within [ptr, end).
+        // Alignment: Unaligned AVX2 vmovdqu load.
+        // Aliasing: Read-only haystack scan.
+        // Context: Short-distance memchr fast path.
+        // Proof: rem >= 32 proved above.
+        let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vn));
+        if m != 0u32 {
+            let off = usize_from_u32(dg_ctz32(m));
+            if off < 32usize { return p + off; }
+        }
+        p = p + 32usize;
+        rem = rem - 32usize;
+    }
+
+    // Ultra-tight dual-pipe SIMD (128B AVX2) + SWAR (16B U64) = 144 bytes/iter!
+    let rem_after_probe = rem;
+    while rem >= 144usize {
+        invariant rem <= rem_after_probe && ptr != 0usize
+        decreases rem
+        prove rem >= 144usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 144 guarantees [p, p+144) is strictly within [ptr, end).
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: Dual-pipe 144-byte/iter AVX2 SIMD + SWAR memchr hot loop.
+        // Proof: rem >= 144 proved above.
+        let c0 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vn);
+        let c1 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 32usize) }, vn);
+        let c2 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 64usize) }, vn);
+        let c3 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 96usize) }, vn);
+        let s0 = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + 128usize) }, sn);
+        let s1 = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + 136usize) }, sn);
+        let any_v = simd_movemask(simd_or(simd_or(c0, c1), simd_or(c2, c3)));
+        if (u64_from_u32(any_v) | s0 | s1) != 0u64 { break; }
+        p = p + 144usize;
+        rem = rem - 144usize;
+    }
+
+    // 32-byte AVX2 decoder / tail (also decodes hits from 144B loop!)
+    let rem_after_144 = rem;
+    while rem >= 32usize {
+        invariant rem <= rem_after_144 && ptr != 0usize
+        decreases rem
+        prove rem >= 32usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [p, p+32) is within [ptr, end).
+        // Alignment: Unaligned AVX2 vmovdqu load.
+        // Aliasing: Read-only haystack scan.
+        // Context: 32-byte AVX2 decoder/tail memchr loop.
+        // Proof: rem >= 32 proved above.
+        let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vn));
+        if m != 0u32 {
+            let off = usize_from_u32(dg_ctz32(m));
+            if off < 32usize { return p + off; }
+        }
+        p = p + 32usize;
+        rem = rem - 32usize;
+    }
+
+    // 8-byte SWAR decoder / tail
+    while rem >= 8usize {
+        invariant rem < 32usize && ptr != 0usize
+        decreases rem
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p, p+8) is within [ptr, end).
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only haystack scan.
+        // Context: 8-byte SWAR decoder/tail memchr loop.
+        // Proof: rem >= 8 proved above.
+        let sm = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p) }, sn);
+        if sm != 0u64 {
+            let off = usize_from_u64(dg_ctz64(sm) >> 3u64);
+            if off < 8usize { return p + off; }
+        }
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    // Scalar tail (< 8 bytes)
+    while rem > 0usize {
+        invariant rem < 8usize && ptr != 0usize
+        decreases rem
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees p < end within live haystack.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only haystack scan.
+        // Context: Scalar memchr tail (< 8B).
+        // Proof: rem > 0 proved above.
+        if unsafe { raw_read::<U8>(p) } == needle { return p; }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    end
+}
+
+// ============================================================================
+// 2. Fused AVX2 SIMD + 64-bit SWAR Backward Line-Start Scan (`memrchr '\n'`)
+// ============================================================================
+#noinline
+pub fn dg_find_line_start_avx2(base: USize, hit: USize) -> USize {
+    returns(_ => true)
+    if base == 0usize || hit <= base { return base; }
+    let vnl = simd_splat::<U8x32>(b'\n');
+    let snl = dg_swar_splat(b'\n');
+    let total = hit - base;
+    var p = hit;
+    var rem = total;
+
+    while rem >= 32usize {
+        invariant rem <= total && base != 0usize
+        decreases rem
+        p = p - 32usize;
+        rem = rem - 32usize;
+        prove base != 0usize && rem <= total;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 before decrement => [p, p+32) inside [base, hit).
+        // Alignment: Unaligned AVX2 vmovdqu load.
+        // Aliasing: Read-only backward line-start scan.
+        // Context: 32-byte AVX2 backward newline search.
+        // Proof: rem <= total && base != 0usize proved above.
+        let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vnl));
+        if m != 0u32 {
+            let lz = dg_clz32(m);
+            let idx = if lz <= 31u32 { 31u32 - lz } else { 0u32 };
+            return p + usize_from_u32(idx) + 1usize;
+        }
+    }
+
+    while rem >= 8usize {
+        invariant rem < 32usize && base != 0usize
+        decreases rem
+        p = p - 8usize;
+        rem = rem - 8usize;
+        prove base != 0usize && rem < 32usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 before decrement => [p, p+8) inside [base, hit).
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only backward line-start scan.
+        // Context: 8-byte SWAR backward newline search.
+        // Proof: rem < 32 && base != 0usize proved above.
+        let sm = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p) }, snl);
+        if sm != 0u64 {
+            let lz = dg_clz64(sm);
+            let byte_from_hi = lz >> 3u64;
+            let idx = if byte_from_hi <= 7u64 { 7u64 - byte_from_hi } else { 0u64 };
+            return p + usize_from_u64(idx) + 1usize;
+        }
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && base != 0usize
+        decreases rem
+        p = p - 1usize;
+        rem = rem - 1usize;
+        prove base != 0usize && rem < 8usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 before decrement => p in [base, hit).
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only backward scan.
+        // Context: Scalar tail for line-start scan.
+        // Proof: rem < 8 && base != 0usize proved above.
+        if unsafe { raw_read::<U8>(p) } == b'\n' { return p + 1usize; }
+    }
+    base
+}
+
+// ============================================================================
+// 3. Fused AVX2 SIMD + 64-bit SWAR Byte Counter — 144 bytes/iter dual-pipe!
+//    Uses AVX2 `vpsubb` byte-lane accumulation (flushed every 60 iters = 8.6 KiB,
+//    zero vpmovmskb/popcnt in inner loop!) + parallel 16B SWAR `popcnt64` on ALU!
+// ============================================================================
+#inline
+local fn dg_hsum_u8x32(v: U8x32) -> U64 {
+    returns(_ => true)
+    // Horizontal sum of 32 U8 lanes via U64x4 SWAR byte-summation (4 lanes x 8 bytes)!
+    let q = reinterpret::<U64x4>(v);
+    let w0 = simd_extract(q, 0);
+    let w1 = simd_extract(q, 1);
+    let w2 = simd_extract(q, 2);
+    let w3 = simd_extract(q, 3);
+    // Sum low/high nibbles or pairwise bytes without overflow (each byte <= 240; mask even/odd bytes)
+    let lo_mask = 0x00FF_00FF_00FF_00FFu64;
+    let s0 = ((w0 & lo_mask) + ((w0 >> 8u64) & lo_mask)) + ((w1 & lo_mask) + ((w1 >> 8u64) & lo_mask));
+    let s1 = ((w2 & lo_mask) + ((w2 >> 8u64) & lo_mask)) + ((w3 & lo_mask) + ((w3 >> 8u64) & lo_mask));
+    let sum16 = s0 + s1; // four U16 lanes, each <= 4 * 2 * 240 = 1920 < 65535
+    let sum32 = (sum16 & 0x0000_FFFF_0000_FFFFu64) + ((sum16 >> 16u64) & 0x0000_FFFF_0000_FFFFu64);
+    (sum32 & 0xFFFF_FFFFu64) + (sum32 >> 32u64)
+}
+
+// Single-loop 16320B leaf batch counter (60 x 272B = 256B AVX2 + 16B SWAR):
+// Balances Zen 4's 4 vector pipes against 4 scalar ALU pipes (~1:1 port saturation!)
+// and lets Dewdrop hoist SWAR_ONES/SWAR_HIGHS into GP regs (zero RIP-rel loads!).
+#noinline
+local fn dg_count_byte_batch16320(p_in: USize, needle: U8) -> U64 {
+    returns(_ => true)
+    if p_in == 0usize { return 0u64; }
+    let vn = simd_splat::<U8x32>(needle);
+    let sn = dg_swar_splat(needle);
+    var p = p_in;
+    var acc0 = simd_splat::<U8x32>(0u8);
+    var acc1 = simd_splat::<U8x32>(0u8);
+    var swar_acc = 0u64;
+    var b = 60u32;
+    while b > 0u32 {
+        invariant b <= 60u32 && p_in != 0usize
+        decreases b
+        prove b > 0u32 && p_in != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees [p_in, p_in + 16320) is live; 60 * 272 == 16320.
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: Port-balanced 272B/iter AVX2 dual-acc vpsubb + fused 16B SWAR popcnt64 counter.
+        // Proof: b > 0 && b <= 60 && p_in != 0usize proved above.
+        let c0 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vn);
+        let c1 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 32usize) }, vn);
+        let c2 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 64usize) }, vn);
+        let c3 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 96usize) }, vn);
+        acc0 = simd_sub(acc0, simd_add(simd_add(c0, c1), simd_add(c2, c3)));
+        let c4 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 128usize) }, vn);
+        let c5 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 160usize) }, vn);
+        let c6 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 192usize) }, vn);
+        let c7 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 224usize) }, vn);
+        acc1 = simd_sub(acc1, simd_add(simd_add(c4, c5), simd_add(c6, c7)));
+        let s0 = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + 256usize) }, sn);
+        let s1 = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + 264usize) }, sn);
+        swar_acc = swar_acc + dg_popcnt64(s0 | (s1 >> 1u64));
+        p = p + 272usize;
+        b = b - 1u32;
+    }
+    dg_hsum_u8x32(acc0) + dg_hsum_u8x32(acc1) + swar_acc
+}
+
+#noinline
+pub fn dg_count_byte_avx2(ptr: USize, end: USize, needle: U8) -> U64 {
+    returns(_ => true)
+    if ptr == 0usize { return 0u64; }
+    if ptr >= end { return 0u64; }
+    let vn = simd_splat::<U8x32>(needle);
+    let sn = dg_swar_splat(needle);
+    let total_len = end - ptr;
+    var p = ptr;
+    var rem = total_len;
+    var total = 0u64;
+
+    // Outer batch loop: 60 iterations * 272B = 16320B per leaf call (240 max/lane < 255).
+    while rem >= 16320usize {
+        invariant rem <= total_len && ptr != 0usize
+        decreases rem
+        prove rem >= 16320usize && ptr != 0usize;
+        total = total + dg_count_byte_batch16320(p, needle);
+        p = p + 16320usize;
+        rem = rem - 16320usize;
+    }
+
+    // Remaining 144B blocks in batches of up to 60 (rem < 16320 => at most 113 iters; do 2 batches max)
+    if rem >= 8640usize {
+        var b_acc = simd_splat::<U8x32>(0u8);
+        var b_swar = 0u64;
+        var bi = 60u32;
+        while bi > 0u32 {
+            invariant bi <= 60u32 && rem >= 8640usize && ptr != 0usize
+            decreases bi
+            prove rem >= 8640usize && ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 8640 and 60 * 144 == 8640 guarantees [p, p+144) in [ptr, end).
+            // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+            // Aliasing: Read-only haystack scan.
+            // Context: 8640B mid-tail AVX2 vpsubb + SWAR counter.
+            // Proof: rem >= 8640 && bi <= 60 proved above.
+            let c0 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vn);
+            let c1 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 32usize) }, vn);
+            let c2 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 64usize) }, vn);
+            let c3 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 96usize) }, vn);
+            b_acc = simd_sub(b_acc, simd_add(simd_add(c0, c1), simd_add(c2, c3)));
+            let s0 = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + 128usize) }, sn);
+            let s1 = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + 136usize) }, sn);
+            b_swar = b_swar + dg_popcnt64(s0 | (s1 >> 1u64));
+            p = p + 144usize;
+            bi = bi - 1u32;
+        }
+        total = total + dg_hsum_u8x32(b_acc) + b_swar;
+        rem = rem - 8640usize;
+    }
+
+    // Remaining 144B blocks: rem < 8640 => at most 59 iters => <= 236 per U8x32 lane (zero overflow!).
+    let rem_144 = rem;
+    var tail_acc = simd_splat::<U8x32>(0u8);
+    var tail_swar = 0u64;
+    while rem >= 144usize {
+        invariant rem <= rem_144 && ptr != 0usize
+        decreases rem
+        prove rem >= 144usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 144 guarantees [p, p+144) is within [ptr, end).
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: 144B/iter AVX2 vpsubb + SWAR tail counter (< 60 iterations).
+        // Proof: rem >= 144 && ptr != 0usize proved above.
+        let c0 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vn);
+        let c1 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 32usize) }, vn);
+        let c2 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 64usize) }, vn);
+        let c3 = simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + 96usize) }, vn);
+        tail_acc = simd_sub(tail_acc, simd_add(simd_add(c0, c1), simd_add(c2, c3)));
+        let s0 = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + 128usize) }, sn);
+        let s1 = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + 136usize) }, sn);
+        tail_swar = tail_swar + dg_popcnt64(s0 | (s1 >> 1u64));
+        p = p + 144usize;
+        rem = rem - 144usize;
+    }
+    total = total + dg_hsum_u8x32(tail_acc) + tail_swar;
+
+    while rem >= 32usize {
+        invariant rem < 144usize && ptr != 0usize
+        decreases rem
+        prove rem >= 32usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [p, p+32) is within [ptr, end).
+        // Alignment: Unaligned AVX2 vmovdqu load.
+        // Aliasing: Read-only haystack scan.
+        // Context: 32-byte AVX2 tail newline counter.
+        // Proof: rem >= 32 proved above.
+        let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vn));
+        total = total + u64_from_u32(dg_popcnt32(m));
+        p = p + 32usize;
+        rem = rem - 32usize;
+    }
+
+    while rem >= 8usize {
+        invariant rem < 32usize && ptr != 0usize
+        decreases rem
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p, p+8) is within [ptr, end).
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only haystack scan.
+        // Context: 8-byte SWAR tail newline counter.
+        // Proof: rem >= 8 proved above.
+        let sm = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p) }, sn);
+        total = total + dg_swar_sum_highs(sm);
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && ptr != 0usize
+        decreases rem
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees p < end inside live haystack.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only haystack scan.
+        // Context: Scalar tail newline counter.
+        // Proof: rem > 0 proved above.
+        if unsafe { raw_read::<U8>(p) } == needle { total = total + 1u64; }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    total
+}
+
+// ============================================================================
+// 4. Fused AVX2 SIMD + 64-bit SWAR Two-Rare-Byte Literal Finder (`memmem`)
+//    Split-prefilter architecture: `dg_memmem_scan136` is a tiny leaf scanner
+//    with ZERO nested loops, ZERO verification code, and ZERO register spills!
+// ============================================================================
+#noinline
+local fn dg_memmem_scan136(
+    p_in: USize,
+    rem_in: USize,
+    r0_off: USize,
+    r1_off: USize,
+    b0: U8,
+    b1: U8,
+) -> USize {
+    returns(_ => true)
+    if p_in == 0usize { return 0usize; }
+    let v0 = simd_splat::<U8x32>(b0);
+    let v1 = simd_splat::<U8x32>(b1);
+    let s0 = dg_swar_splat(b0);
+    let s1 = dg_swar_splat(b1);
+    var p0 = p_in + r0_off;
+    var p1 = p_in + r1_off;
+    var rem = rem_in;
+
+    // Tiny leaf 136B/iter loop: p0, p1, rem, s0, s1 ALL stay in registers!
+    while rem >= 136usize {
+        invariant rem <= rem_in && p_in != 0usize
+        decreases rem
+        prove rem >= 136usize && p_in != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees rem_in <= (end - nlen + 1 - p_in) and r0_off, r1_off < nlen,
+        //   so [p0..p0+136) and [p1..p1+136) lie strictly within [ptr, end).
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: Ultra-tight leaf 136B/iter AVX2 SIMD + SWAR two-rare-byte prefilter.
+        // Proof: rem >= 136 proved above.
+        let m0 = simd_and(
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p0) }, v0),
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p1) }, v1)
+        );
+        let m1 = simd_and(
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p0 + 32usize) }, v0),
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p1 + 32usize) }, v1)
+        );
+        let m2 = simd_and(
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p0 + 64usize) }, v0),
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p1 + 64usize) }, v1)
+        );
+        let m3 = simd_and(
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p0 + 96usize) }, v0),
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p1 + 96usize) }, v1)
+        );
+        let sm = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p0 + 128usize) }, s0) &
+                 dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p1 + 128usize) }, s1);
+        let any_v = simd_movemask(simd_or(simd_or(m0, m1), simd_or(m2, m3)));
+        if (u64_from_u32(any_v) | sm) != 0u64 {
+            return p0 - r0_off;
+        }
+        p0 = p0 + 136usize;
+        p1 = p1 + 136usize;
+        rem = rem - 136usize;
+    }
+    p0 - r0_off
+}
+
+#noinline
+pub fn dg_memmem_avx2(
+    ptr: USize,
+    end: USize,
+    needle: USize,
+    nlen: USize,
+    r0_off: USize,
+    r1_off: USize,
+) -> USize {
+    returns(_ => true)
+    if ptr == 0usize || needle == 0usize || nlen < 2usize || ptr >= end { return end; }
+    let total_len = end - ptr;
+    if total_len < nlen || r0_off >= nlen || r1_off >= nlen { return end; }
+
+    prove r0_off < nlen && r1_off < nlen && needle != 0usize;
+    // SAFETY:
+    // Validity/Bounds: r0_off < nlen and r1_off < nlen inside live needle buffer.
+    // Alignment: 1-byte U8 loads.
+    // Aliasing: Read-only needle pattern.
+    // Context: Loading the two rarest bytes of the needle.
+    // Proof: r0_off < nlen && r1_off < nlen proved above.
+    let b0 = unsafe { raw_read::<U8>(needle + r0_off) };
+    let b1 = unsafe { raw_read::<U8>(needle + r1_off) };
+    let v0 = simd_splat::<U8x32>(b0);
+    let v1 = simd_splat::<U8x32>(b1);
+    let s0 = dg_swar_splat(b0);
+    let s1 = dg_swar_splat(b1);
+
+    let last_start = end - nlen;
+    let total_starts = total_len - nlen + 1usize;
+    var p = ptr;
+    var rem = total_starts;
+
+    // Outer driver over ultra-fast leaf 136B scanner; only enters verify on rare candidate hits!
+    while rem >= 136usize {
+        invariant rem <= total_starts && ptr != 0usize && needle != 0usize
+        decreases rem
+        let cand_blk = dg_memmem_scan136(p, rem, r0_off, r1_off, b0, b1);
+        if cand_blk < p { break; }
+        let adv = cand_blk - p;
+        if adv > rem { break; }
+        p = cand_blk;
+        rem = rem - adv;
+        if rem < 136usize { break; }
+
+        // Verify the 136-byte candidate window (4 x 32B AVX2 + 1 x 8B SWAR)
+        let p0 = p + r0_off;
+        let p1 = p + r1_off;
+        var ci = 0u32;
+        while ci < 4u32 {
+            invariant ci <= 4u32 && rem >= 136usize && r0_off < nlen && r1_off < nlen
+            decreases 4u32 - ci
+            let chunk = usize_from_u32(ci) << 5usize;
+            prove ci < 4u32 && rem >= 136usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 136 and ci < 4 => chunk <= 96 => [p0+chunk..p0+chunk+32) in-bounds.
+            // Alignment: Unaligned AVX2 loads.
+            // Aliasing: Read-only verification.
+            // Context: Decoding 32B candidate chunk after 136B leaf prefilter hit.
+            // Proof: ci < 4 && rem >= 136 proved above.
+            let m = simd_and(
+                simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p0 + chunk) }, v0),
+                simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p1 + chunk) }, v1)
+            );
+            var km = simd_movemask(m);
+            var gk = 0u32;
+            while km != 0u32 && gk < 32u32 {
+                invariant gk <= 32u32
+                decreases 32u32 - gk
+                gk = gk + 1u32;
+                let cand = p + chunk + usize_from_u32(dg_ctz32(km));
+                if cand <= last_start && dg_memeq_fast(cand, needle, nlen) { return cand; }
+                km = km & (km - 1u32);
+            }
+            ci = ci + 1u32;
+        }
+        prove rem >= 136usize && r0_off < nlen && r1_off < nlen;
+        // SAFETY:
+        // Validity/Bounds: rem >= 136 => [p0+128..p0+136) and [p1+128..p1+136) in-bounds.
+        // Alignment: Unaligned U64 loads.
+        // Aliasing: Read-only verification.
+        // Context: Decoding 8B SWAR slice of 136B candidate window.
+        // Proof: rem >= 136 proved above.
+        var ks = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p0 + 128usize) }, s0) &
+                 dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p1 + 128usize) }, s1);
+        var gs = 0u32;
+        while ks != 0u64 && gs < 8u32 {
+            invariant gs <= 8u32
+            decreases 8u32 - gs
+            gs = gs + 1u32;
+            let cand = p + 128usize + usize_from_u64(dg_ctz64(ks) >> 3u64);
+            if cand <= last_start && dg_memeq_fast(cand, needle, nlen) { return cand; }
+            ks = ks & (ks - 1u64);
+        }
+        p = p + 136usize;
+        rem = rem - 136usize;
+    }
+
+    // 32-byte AVX2 cleanup
+    let rem_32 = rem;
+    while rem >= 32usize {
+        invariant rem <= rem_32 && ptr != 0usize && needle != 0usize
+        decreases rem
+        prove rem >= 32usize && r0_off < nlen && r1_off < nlen;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 => p + 31 + nlen <= end and r0_off, r1_off < nlen.
+        // Alignment: Unaligned AVX2 vmovdqu loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: 32-byte AVX2 tail two-rare-byte prefilter.
+        // Proof: Bounds proved above.
+        let m = simd_and(
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + r0_off) }, v0),
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p + r1_off) }, v1)
+        );
+        var km = simd_movemask(m);
+        var gk = 0u32;
+        while km != 0u32 && gk < 32u32 {
+            invariant gk <= 32u32
+            decreases 32u32 - gk
+            gk = gk + 1u32;
+            let cand = p + usize_from_u32(dg_ctz32(km));
+            if cand <= last_start && dg_memeq_fast(cand, needle, nlen) { return cand; }
+            km = km & (km - 1u32);
+        }
+        p = p + 32usize;
+        rem = rem - 32usize;
+    }
+
+    // 8-byte SWAR two-rare-byte cleanup
+    while rem >= 8usize {
+        invariant rem < 32usize && ptr != 0usize && needle != 0usize
+        decreases rem
+        prove rem >= 8usize && r0_off < nlen && r1_off < nlen;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 => p + 7 + nlen <= end and r0_off, r1_off < nlen.
+        // Alignment: Unaligned U64 loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: 8-byte SWAR tail two-rare-byte prefilter.
+        // Proof: Bounds proved above.
+        var ks = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + r0_off) }, s0) &
+                 dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + r1_off) }, s1);
+        var gs = 0u32;
+        while ks != 0u64 && gs < 8u32 {
+            invariant gs <= 8u32
+            decreases 8u32 - gs
+            gs = gs + 1u32;
+            let cand = p + usize_from_u64(dg_ctz64(ks) >> 3u64);
+            if cand <= last_start && dg_memeq_fast(cand, needle, nlen) { return cand; }
+            ks = ks & (ks - 1u64);
+        }
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    // Scalar tail (< 8 start positions)
+    while rem > 0usize {
+        invariant rem < 8usize && ptr != 0usize && needle != 0usize
+        decreases rem
+        prove rem > 0usize && r0_off < nlen && r1_off < nlen;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 => p + nlen <= end and r0_off, r1_off < nlen.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: Scalar tail memmem.
+        // Proof: Bounds proved above.
+        if unsafe { raw_read::<U8>(p + r0_off) } == b0 && unsafe { raw_read::<U8>(p + r1_off) } == b1 {
+            if dg_memeq_fast(p, needle, nlen) { return p; }
+        }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    end
+}
+
+// ============================================================================
+// 4b. Fused AVX2 SIMD + 64-bit SWAR Literal Line Counter (`-c` fast path)
+//     Zero function calls and zero `vzeroupper` across the entire file!
+//     Broadcasts v0, v1, vnl ONCE and skips to `\n` inline with already-splat vnl!
+// ============================================================================
+#noinline
+pub fn dg_count_lines_memmem_avx2(
+    ptr: USize,
+    end: USize,
+    needle: USize,
+    nlen: USize,
+    r0_off: USize,
+    r1_off: USize,
+) -> U64 {
+    returns(_ => true)
+    if ptr == 0usize { return 0u64; }
+    if needle == 0usize { return 0u64; }
+    if nlen < 2usize { return 0u64; }
+    if ptr >= end { return 0u64; }
+    let total_len = end - ptr;
+    if total_len < nlen { return 0u64; }
+    if r0_off >= nlen { return 0u64; }
+    if r1_off >= nlen { return 0u64; }
+
+    prove r0_off < nlen && r1_off < nlen && needle != 0usize;
+    // SAFETY:
+    // Validity/Bounds: r0_off < nlen and r1_off < nlen inside live needle buffer.
+    // Alignment: 1-byte U8 loads.
+    // Aliasing: Read-only needle pattern.
+    // Context: Loading the two rarest bytes of the needle once for the entire file.
+    // Proof: r0_off < nlen && r1_off < nlen proved above.
+    let b0 = unsafe { raw_read::<U8>(needle + r0_off) };
+    let b1 = unsafe { raw_read::<U8>(needle + r1_off) };
+    let v0 = simd_splat::<U8x32>(b0);
+    let v1 = simd_splat::<U8x32>(b1);
+    let vnl = simd_splat::<U8x32>(b'\n');
+    let s0 = dg_swar_splat(b0);
+    let s1 = dg_swar_splat(b1);
+    let snl = dg_swar_splat(b'\n');
+
+    let last_start = end - nlen;
+    let total_starts = total_len - nlen + 1usize;
+    var p = ptr;
+    var rem = total_starts;
+    var matches = 0u64;
+
+    while rem >= 136usize {
+        invariant rem <= total_starts && ptr != 0usize && needle != 0usize && r0_off < nlen && r1_off < nlen
+        decreases rem
+        prove rem >= 136usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 136 => p + 135 + nlen <= end, and r0_off, r1_off < nlen.
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: Fused zero-call 136B/iter AVX2 + SWAR literal line counter.
+        // Proof: rem >= 136 && r0_off < nlen && r1_off < nlen proved above.
+        let p0 = p + r0_off;
+        let p1 = p + r1_off;
+        let m0 = simd_and(
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p0) }, v0),
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p1) }, v1)
+        );
+        let m1 = simd_and(
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p0 + 32usize) }, v0),
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p1 + 32usize) }, v1)
+        );
+        let m2 = simd_and(
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p0 + 64usize) }, v0),
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p1 + 64usize) }, v1)
+        );
+        let m3 = simd_and(
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p0 + 96usize) }, v0),
+            simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p1 + 96usize) }, v1)
+        );
+        let sm = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p0 + 128usize) }, s0) &
+                 dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p1 + 128usize) }, s1);
+        let any_v = simd_movemask(simd_or(simd_or(m0, m1), simd_or(m2, m3)));
+        if (u64_from_u32(any_v) | sm) == 0u64 {
+            p = p + 136usize;
+            rem = rem - 136usize;
+            continue;
+        }
+
+        // Candidate hit in [p, p+136): decode first confirmed match
+        var hit = end;
+        var ci = 0u32;
+        while ci < 4u32 && hit == end {
+            invariant ci <= 4u32 && rem >= 136usize && r0_off < nlen && r1_off < nlen
+            decreases 4u32 - ci
+            let chunk = usize_from_u32(ci) << 5usize;
+            prove ci < 4u32 && rem >= 136usize;
+            // SAFETY:
+            // Validity/Bounds: ci < 4 && rem >= 136 => [p0+chunk..p0+chunk+32) in-bounds.
+            // Alignment: Unaligned AVX2 loads.
+            // Aliasing: Read-only verification.
+            // Context: Decoding 32B candidate chunk in fused line counter.
+            // Proof: ci < 4 && rem >= 136 proved above.
+            let m = simd_and(
+                simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p0 + chunk) }, v0),
+                simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p1 + chunk) }, v1)
+            );
+            var km = simd_movemask(m);
+            var gk = 0u32;
+            while km != 0u32 && gk < 32u32 {
+                invariant gk <= 32u32
+                decreases 32u32 - gk
+                gk = gk + 1u32;
+                let cand = p + chunk + usize_from_u32(dg_ctz32(km));
+                if cand <= last_start && dg_memeq_fast(cand, needle, nlen) {
+                    hit = cand;
+                    break;
+                }
+                km = km & (km - 1u32);
+            }
+            ci = ci + 1u32;
+        }
+        if hit == end && sm != 0u64 {
+            var ks = sm;
+            var gs = 0u32;
+            while ks != 0u64 && gs < 8u32 {
+                invariant gs <= 8u32
+                decreases 8u32 - gs
+                gs = gs + 1u32;
+                let cand = p + 128usize + usize_from_u64(dg_ctz64(ks) >> 3u64);
+                if cand <= last_start && dg_memeq_fast(cand, needle, nlen) {
+                    hit = cand;
+                    break;
+                }
+                ks = ks & (ks - 1u64);
+            }
+        }
+
+        if hit >= end {
+            p = p + 136usize;
+            rem = rem - 136usize;
+            continue;
+        }
+
+        // Confirmed match at `hit`: count line and skip past next '\n' inline using vnl/snl!
+        matches = matches + 1u64;
+        var sp = if nlen <= end - hit { hit + nlen } else { end };
+        let srem0 = end - sp;
+        var srem = srem0;
+        var found_nl = false;
+        while srem >= 32usize && !found_nl {
+            invariant srem <= srem0 && ptr != 0usize
+            decreases srem
+            prove srem >= 32usize && ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: srem >= 32 => [sp, sp+32) is within [ptr, end).
+            // Alignment: Unaligned AVX2 load.
+            // Aliasing: Read-only newline skip.
+            // Context: Inline 32B AVX2 newline skip using already-splat vnl (zero call!).
+            // Proof: srem >= 32 proved above.
+            let nm = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(sp) }, vnl));
+            if nm != 0u32 {
+                sp = sp + usize_from_u32(dg_ctz32(nm)) + 1usize;
+                found_nl = true;
+                break;
+            }
+            sp = sp + 32usize;
+            srem = srem - 32usize;
+        }
+        if !found_nl {
+            let srem8 = srem;
+            while srem >= 8usize && !found_nl {
+                invariant srem <= srem8 && ptr != 0usize
+                decreases srem
+                prove srem >= 8usize && ptr != 0usize;
+                // SAFETY:
+                // Validity/Bounds: srem >= 8 => [sp, sp+8) within [ptr, end).
+                // Alignment: Unaligned U64 load.
+                // Aliasing: Read-only newline skip.
+                // Context: Inline 8B SWAR newline skip.
+                // Proof: srem >= 8 proved above.
+                let nsm = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(sp) }, snl);
+                if nsm != 0u64 {
+                    sp = sp + usize_from_u64(dg_ctz64(nsm) >> 3u64) + 1usize;
+                    found_nl = true;
+                    break;
+                }
+                sp = sp + 8usize;
+                srem = srem - 8usize;
+            }
+        }
+        if !found_nl {
+            let srem1 = srem;
+            while srem > 0usize {
+                invariant srem <= srem1 && ptr != 0usize
+                decreases srem
+                prove srem > 0usize && ptr != 0usize;
+                // SAFETY:
+                // Validity/Bounds: srem > 0 => sp < end.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only newline skip.
+                // Context: Inline scalar newline skip.
+                // Proof: srem > 0 proved above.
+                if unsafe { raw_read::<U8>(sp) } == b'\n' {
+                    sp = sp + 1usize;
+                    found_nl = true;
+                    break;
+                }
+                sp = sp + 1usize;
+                srem = srem - 1usize;
+            }
+        }
+        if !found_nl || sp <= p || sp > last_start { return matches; }
+        let adv = sp - p;
+        p = sp;
+        if adv >= rem { return matches; }
+        rem = rem - adv;
+    }
+
+    // 100% leaf inline tail (< 136 start positions) — ZERO calls in entire function so YMM regs stay live!
+    if p > end { return matches; }
+    var tp = p;
+    let trem0 = rem;
+    var trem = trem0;
+    while trem > 0usize {
+        invariant trem <= trem0 && ptr != 0usize && needle != 0usize && r0_off < nlen && r1_off < nlen
+        decreases trem
+        prove trem > 0usize && r0_off < nlen && r1_off < nlen;
+        // SAFETY:
+        // Validity/Bounds: trem > 0 => tp + nlen <= end and r0_off, r1_off < nlen.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only haystack tail scan.
+        // Context: Leaf scalar tail of fused literal line counter.
+        // Proof: Bounds proved above.
+        if unsafe { raw_read::<U8>(tp + r0_off) } == b0 && unsafe { raw_read::<U8>(tp + r1_off) } == b1 {
+            if dg_memeq_fast(tp, needle, nlen) {
+                matches = matches + 1u64;
+                var sp = if nlen <= end - tp { tp + nlen } else { end };
+                let srem0 = end - sp;
+                var srem = srem0;
+                var found_nl = false;
+                while srem > 0usize {
+                    invariant srem <= srem0 && ptr != 0usize
+                    decreases srem
+                    prove srem > 0usize && ptr != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: srem > 0 => sp < end.
+                    // Alignment: 1-byte U8 load.
+                    // Aliasing: Read-only newline skip.
+                    // Context: Tail scalar newline skip.
+                    // Proof: srem > 0 proved above.
+                    if unsafe { raw_read::<U8>(sp) } == b'\n' {
+                        sp = sp + 1usize;
+                        found_nl = true;
+                        break;
+                    }
+                    sp = sp + 1usize;
+                    srem = srem - 1usize;
+                }
+                if !found_nl || sp <= tp || sp > last_start { return matches; }
+                let adv = sp - tp;
+                tp = sp;
+                if adv >= trem { return matches; }
+                trem = trem - adv;
+                continue;
+            }
+        }
+        tp = tp + 1usize;
+        trem = trem - 1usize;
+    }
+    matches
+}
+
+// ============================================================================
+// 5. Fused AVX2 SIMD + 64-bit SWAR Case-Insensitive Two-Rare-Byte Finder
+//    Split-prefilter architecture: `dg_memmem_ci_scan136` runs 136B/iter (4x AVX2 + 8B SWAR)
+//    as a tiny zero-spill leaf function!
+// ============================================================================
+#noinline
+local fn dg_memmem_ci_scan136(
+    p_in: USize,
+    rem_in: USize,
+    r0_off: USize,
+    r1_off: USize,
+    bm_pack: U32,
+) -> USize {
+    returns(_ => true)
+    if p_in == 0usize { return 0usize; }
+    let b0 = u8_from_u32_trunc(bm_pack);
+    let b1 = u8_from_u32_trunc(bm_pack >> 8u32);
+    let m0_byte = u8_from_u32_trunc(bm_pack >> 16u32);
+    let m1_byte = u8_from_u32_trunc(bm_pack >> 24u32);
+    let v0 = simd_splat::<U8x32>(b0);
+    let v1 = simd_splat::<U8x32>(b1);
+    let vm0 = simd_splat::<U8x32>(m0_byte);
+    let vm1 = simd_splat::<U8x32>(m1_byte);
+    let s0 = dg_swar_splat(b0);
+    let s1 = dg_swar_splat(b1);
+    let sm0 = dg_swar_splat(m0_byte);
+    let sm1 = dg_swar_splat(m1_byte);
+    var p0 = p_in + r0_off;
+    var p1 = p_in + r1_off;
+    var rem = rem_in;
+
+    // Tiny leaf 136B/iter loop: 128B AVX2 CI + 8B SWAR CI!
+    while rem >= 136usize {
+        invariant rem <= rem_in && p_in != 0usize
+        decreases rem
+        prove rem >= 136usize && p_in != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees rem_in <= (end - nlen + 1 - p_in) and r0_off, r1_off < nlen.
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: Ultra-tight leaf 136B/iter CI AVX2 + SWAR prefilter.
+        // Proof: rem >= 136 proved above.
+        let m0 = simd_and(
+            simd_cmpeq(simd_or(unsafe { raw_read_unaligned::<U8x32>(p0) }, vm0), v0),
+            simd_cmpeq(simd_or(unsafe { raw_read_unaligned::<U8x32>(p1) }, vm1), v1)
+        );
+        let m1 = simd_and(
+            simd_cmpeq(simd_or(unsafe { raw_read_unaligned::<U8x32>(p0 + 32usize) }, vm0), v0),
+            simd_cmpeq(simd_or(unsafe { raw_read_unaligned::<U8x32>(p1 + 32usize) }, vm1), v1)
+        );
+        let m2 = simd_and(
+            simd_cmpeq(simd_or(unsafe { raw_read_unaligned::<U8x32>(p0 + 64usize) }, vm0), v0),
+            simd_cmpeq(simd_or(unsafe { raw_read_unaligned::<U8x32>(p1 + 64usize) }, vm1), v1)
+        );
+        let m3 = simd_and(
+            simd_cmpeq(simd_or(unsafe { raw_read_unaligned::<U8x32>(p0 + 96usize) }, vm0), v0),
+            simd_cmpeq(simd_or(unsafe { raw_read_unaligned::<U8x32>(p1 + 96usize) }, vm1), v1)
+        );
+        let sm = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p0 + 128usize) } | sm0, s0) &
+                 dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p1 + 128usize) } | sm1, s1);
+        let any_v = simd_movemask(simd_or(simd_or(m0, m1), simd_or(m2, m3)));
+        if (u64_from_u32(any_v) | sm) != 0u64 {
+            return p0 - r0_off;
+        }
+        p0 = p0 + 136usize;
+        p1 = p1 + 136usize;
+        rem = rem - 136usize;
+    }
+    p0 - r0_off
+}
+
+#noinline
+pub fn dg_memmem_ci_avx2(
+    ptr: USize,
+    end: USize,
+    needle_lo: USize,
+    nlen: USize,
+    r0_off: USize,
+    r1_off: USize,
+) -> USize {
+    returns(_ => true)
+    if ptr == 0usize || needle_lo == 0usize || nlen == 0usize || ptr >= end { return end; }
+    let total_len = end - ptr;
+    if total_len < nlen || r0_off >= nlen || r1_off >= nlen { return end; }
+
+    prove r0_off < nlen && r1_off < nlen && needle_lo != 0usize;
+    // SAFETY:
+    // Validity/Bounds: r0_off < nlen and r1_off < nlen inside live needle_lo.
+    // Alignment: 1-byte U8 loads.
+    // Aliasing: Read-only pattern.
+    // Context: Loading rare bytes for case-insensitive SIMD+SWAR prefilter.
+    // Proof: Bounds proved above.
+    let b0 = unsafe { raw_read::<U8>(needle_lo + r0_off) };
+    let b1 = unsafe { raw_read::<U8>(needle_lo + r1_off) };
+    let m0_byte = if b0 >= b'a' && b0 <= b'z' { 0x20u8 } else { 0u8 };
+    let m1_byte = if b1 >= b'a' && b1 <= b'z' { 0x20u8 } else { 0u8 };
+    let bm_pack = u32_from_u8(b0) | (u32_from_u8(b1) << 8u32) |
+                  (u32_from_u8(m0_byte) << 16u32) | (u32_from_u8(m1_byte) << 24u32);
+    let v0 = simd_splat::<U8x32>(b0);
+    let v1 = simd_splat::<U8x32>(b1);
+    let vm0 = simd_splat::<U8x32>(m0_byte);
+    let vm1 = simd_splat::<U8x32>(m1_byte);
+    let s0 = dg_swar_splat(b0);
+    let s1 = dg_swar_splat(b1);
+    let sm0 = dg_swar_splat(m0_byte);
+    let sm1 = dg_swar_splat(m1_byte);
+
+    let last_start = end - nlen;
+    let total_starts = total_len - nlen + 1usize;
+    var p = ptr;
+    var rem = total_starts;
+
+    while rem >= 136usize {
+        invariant rem <= total_starts && ptr != 0usize && needle_lo != 0usize
+        decreases rem
+        let cand_blk = dg_memmem_ci_scan136(p, rem, r0_off, r1_off, bm_pack);
+        if cand_blk < p { break; }
+        let adv = cand_blk - p;
+        if adv > rem { break; }
+        p = cand_blk;
+        rem = rem - adv;
+        if rem < 136usize { break; }
+
+        let p0 = p + r0_off;
+        let p1 = p + r1_off;
+        var ci = 0u32;
+        while ci < 4u32 {
+            invariant ci <= 4u32 && rem >= 136usize && r0_off < nlen && r1_off < nlen
+            decreases 4u32 - ci
+            let chunk = usize_from_u32(ci) << 5usize;
+            prove ci < 4u32 && rem >= 136usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 136 and ci < 4 => chunk <= 96 => [p0+chunk..p0+chunk+32) in-bounds.
+            // Alignment: Unaligned AVX2 loads.
+            // Aliasing: Read-only verification.
+            // Context: Decoding 32B CI candidate chunk.
+            // Proof: ci < 4 && rem >= 136 proved above.
+            let m = simd_and(
+                simd_cmpeq(simd_or(unsafe { raw_read_unaligned::<U8x32>(p0 + chunk) }, vm0), v0),
+                simd_cmpeq(simd_or(unsafe { raw_read_unaligned::<U8x32>(p1 + chunk) }, vm1), v1)
+            );
+            var km = simd_movemask(m);
+            var gk = 0u32;
+            while km != 0u32 && gk < 32u32 {
+                invariant gk <= 32u32
+                decreases 32u32 - gk
+                gk = gk + 1u32;
+                let cand = p + chunk + usize_from_u32(dg_ctz32(km));
+                if cand <= last_start && dg_memeq_ci_fast(cand, needle_lo, nlen) { return cand; }
+                km = km & (km - 1u32);
+            }
+            ci = ci + 1u32;
+        }
+        prove rem >= 136usize && r0_off < nlen && r1_off < nlen;
+        // SAFETY:
+        // Validity/Bounds: rem >= 136 => [p0+128..p0+136) and [p1+128..p1+136) in-bounds.
+        // Alignment: Unaligned U64 loads.
+        // Aliasing: Read-only verification.
+        // Context: Decoding 8B SWAR CI slice.
+        // Proof: rem >= 136 proved above.
+        var ks = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p0 + 128usize) } | sm0, s0) &
+                 dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p1 + 128usize) } | sm1, s1);
+        var gs = 0u32;
+        while ks != 0u64 && gs < 8u32 {
+            invariant gs <= 8u32
+            decreases 8u32 - gs
+            gs = gs + 1u32;
+            let cand = p + 128usize + usize_from_u64(dg_ctz64(ks) >> 3u64);
+            if cand <= last_start && dg_memeq_ci_fast(cand, needle_lo, nlen) { return cand; }
+            ks = ks & (ks - 1u64);
+        }
+        p = p + 136usize;
+        rem = rem - 136usize;
+    }
+
+    let rem_8 = rem;
+    while rem >= 8usize {
+        invariant rem <= rem_8 && ptr != 0usize && needle_lo != 0usize
+        decreases rem
+        prove rem >= 8usize && r0_off < nlen && r1_off < nlen;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 => p + 7 + nlen <= end, r0_off, r1_off < nlen.
+        // Alignment: Unaligned U64 loads.
+        // Aliasing: Read-only scan.
+        // Context: 8-byte SWAR CI tail prefilter.
+        // Proof: Bounds proved above.
+        var ks = dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + r0_off) } | sm0, s0) &
+                 dg_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p + r1_off) } | sm1, s1);
+        var gs = 0u32;
+        while ks != 0u64 && gs < 8u32 {
+            invariant gs <= 8u32
+            decreases 8u32 - gs
+            gs = gs + 1u32;
+            let cand = p + usize_from_u64(dg_ctz64(ks) >> 3u64);
+            if cand <= last_start && dg_memeq_ci_fast(cand, needle_lo, nlen) { return cand; }
+            ks = ks & (ks - 1u64);
+        }
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && ptr != 0usize && needle_lo != 0usize
+        decreases rem
+        prove rem > 0usize && r0_off < nlen && r1_off < nlen;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 => p + nlen <= end, r0_off, r1_off < nlen.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only scan.
+        // Context: Scalar tail for case-insensitive search.
+        // Proof: Bounds proved above.
+        let h0 = unsafe { raw_read::<U8>(p + r0_off) } | m0_byte;
+        let h1 = unsafe { raw_read::<U8>(p + r1_off) } | m1_byte;
+        if h0 == b0 && h1 == b1 {
+            if dg_memeq_ci_fast(p, needle_lo, nlen) { return p; }
+        }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    end
+}
+
+// ============================================================================
+// 6. Fused AVX2 SIMD + 64-bit SWAR 3-Byte Forward Scan — 72 bytes/iter!
+// ============================================================================
+#noinline
+pub fn dg_memchr3_avx2(ptr: USize, end: USize, b0: U8, b1: U8, b2: U8) -> USize {
+    returns(_ => true)
+    if ptr == 0usize || ptr >= end { return end; }
+    let v0 = simd_splat::<U8x32>(b0);
+    let v1 = simd_splat::<U8x32>(b1);
+    let v2 = simd_splat::<U8x32>(b2);
+    let s0 = dg_swar_splat(b0);
+    let s1 = dg_swar_splat(b1);
+    let s2 = dg_swar_splat(b2);
+    let total = end - ptr;
+    var p = ptr;
+    var rem = total;
+
+    while rem >= 72usize {
+        invariant rem <= total && ptr != 0usize
+        decreases rem
+        prove rem >= 72usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 72 guarantees [p, p+72) is within [ptr, end).
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: Dual-pipe 72B/iter 3-byte AVX2 + SWAR prefilter.
+        // Proof: rem >= 72 proved above.
+        let x0 = unsafe { raw_read_unaligned::<U8x32>(p) };
+        let c0 = simd_or(simd_or(simd_cmpeq(x0, v0), simd_cmpeq(x0, v1)), simd_cmpeq(x0, v2));
+        let x1 = unsafe { raw_read_unaligned::<U8x32>(p + 32usize) };
+        let c1 = simd_or(simd_or(simd_cmpeq(x1, v0), simd_cmpeq(x1, v1)), simd_cmpeq(x1, v2));
+        let w = unsafe { raw_read_unaligned::<U64>(p + 64usize) };
+        let sm = dg_swar_eq_mask(w, s0) | dg_swar_eq_mask(w, s1) | dg_swar_eq_mask(w, s2);
+        let any_v = simd_movemask(simd_or(c0, c1));
+        if (u64_from_u32(any_v) | sm) != 0u64 { break; }
+        p = p + 72usize;
+        rem = rem - 72usize;
+    }
+
+    let rem_8 = rem;
+    while rem >= 8usize {
+        invariant rem <= rem_8 && ptr != 0usize
+        decreases rem
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p, p+8) is within [ptr, end).
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only scan.
+        // Context: 8-byte SWAR 3-byte decoder/tail.
+        // Proof: rem >= 8 proved above.
+        let w = unsafe { raw_read_unaligned::<U64>(p) };
+        let sm = dg_swar_eq_mask(w, s0) | dg_swar_eq_mask(w, s1) | dg_swar_eq_mask(w, s2);
+        if sm != 0u64 {
+            let off = usize_from_u64(dg_ctz64(sm) >> 3u64);
+            if off < 8usize { return p + off; }
+        }
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && ptr != 0usize
+        decreases rem
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 implies p < end within live haystack.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only scan.
+        // Context: Scalar tail for 3-byte prefilter.
+        // Proof: rem > 0 proved above.
+        let ch = unsafe { raw_read::<U8>(p) };
+        if ch == b0 || ch == b1 || ch == b2 { return p; }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    end
+}
+
+// ============================================================================
+// 7. Fused AVX2 SIMD + 64-bit SWAR 2-Byte Multi-Literal Pair Scan (up to 3 branches)
+//    64B AVX2 hot loop (zero GP spills!) + 8B SWAR pair decoder/tail!
+// ============================================================================
+#noinline
+pub fn dg_memchr3_pair_avx2(ptr: USize, end: USize, pair_pack: U64) -> USize {
+    returns(_ => true)
+    if ptr == 0usize || ptr >= end { return end; }
+    let total_bytes = end - ptr;
+    if total_bytes < 2usize { return end; }
+
+    let a0 = u8_from_u32_trunc(u32_from_u64_trunc(pair_pack));
+    let b0 = u8_from_u32_trunc(u32_from_u64_trunc(pair_pack >> 8u64));
+    let a1 = u8_from_u32_trunc(u32_from_u64_trunc(pair_pack >> 16u64));
+    let b1 = u8_from_u32_trunc(u32_from_u64_trunc(pair_pack >> 24u64));
+    let a2 = u8_from_u32_trunc(u32_from_u64_trunc(pair_pack >> 32u64));
+    let b2 = u8_from_u32_trunc(u32_from_u64_trunc(pair_pack >> 40u64));
+
+    let va0 = simd_splat::<U8x32>(a0);
+    let vb0 = simd_splat::<U8x32>(b0);
+    let va1 = simd_splat::<U8x32>(a1);
+    let vb1 = simd_splat::<U8x32>(b1);
+    let va2 = simd_splat::<U8x32>(a2);
+    let vb2 = simd_splat::<U8x32>(b2);
+
+    let total_starts = total_bytes - 1usize;
+    var p = ptr;
+    var rem = total_starts;
+
+    // 64B/iter AVX2 pair loop with zero GP spills and break-to-SWAR decoder!
+    while rem >= 64usize {
+        invariant rem <= total_starts && ptr != 0usize
+        decreases rem
+        prove rem >= 64usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 64 => [p..p+64) and [p+1..p+65) lie inside [ptr, end).
+        // Alignment: Unaligned AVX2 (32B) loads.
+        // Aliasing: Read-only haystack scan.
+        // Context: 64B/iter 2-byte 3-branch multi-literal AVX2 prefilter.
+        // Proof: rem >= 64 proved above.
+        let x0 = unsafe { raw_read_unaligned::<U8x32>(p) };
+        let y0 = unsafe { raw_read_unaligned::<U8x32>(p + 1usize) };
+        let c0 = simd_or(
+            simd_or(
+                simd_and(simd_cmpeq(x0, va0), simd_cmpeq(y0, vb0)),
+                simd_and(simd_cmpeq(x0, va1), simd_cmpeq(y0, vb1))
+            ),
+            simd_and(simd_cmpeq(x0, va2), simd_cmpeq(y0, vb2))
+        );
+        let x1 = unsafe { raw_read_unaligned::<U8x32>(p + 32usize) };
+        let y1 = unsafe { raw_read_unaligned::<U8x32>(p + 33usize) };
+        let c1 = simd_or(
+            simd_or(
+                simd_and(simd_cmpeq(x1, va0), simd_cmpeq(y1, vb0)),
+                simd_and(simd_cmpeq(x1, va1), simd_cmpeq(y1, vb1))
+            ),
+            simd_and(simd_cmpeq(x1, va2), simd_cmpeq(y1, vb2))
+        );
+        if simd_movemask(simd_or(c0, c1)) != 0u32 { break; }
+        p = p + 64usize;
+        rem = rem - 64usize;
+    }
+
+    // 8-byte SWAR pair decoder / tail
+    let sa0 = dg_swar_splat(a0);
+    let sb0 = dg_swar_splat(b0);
+    let sa1 = dg_swar_splat(a1);
+    let sb1 = dg_swar_splat(b1);
+    let sa2 = dg_swar_splat(a2);
+    let sb2 = dg_swar_splat(b2);
+    let rem_8 = rem;
+    while rem >= 8usize {
+        invariant rem <= rem_8 && ptr != 0usize
+        decreases rem
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 => [p..p+8) and [p+1..p+9) inside [ptr, end).
+        // Alignment: Unaligned U64 loads.
+        // Aliasing: Read-only scan.
+        // Context: 8-byte SWAR pair decoder/tail.
+        // Proof: rem >= 8 proved above.
+        let wx = unsafe { raw_read_unaligned::<U64>(p) };
+        let wy = unsafe { raw_read_unaligned::<U64>(p + 1usize) };
+        let sm = (dg_swar_eq_mask(wx, sa0) & dg_swar_eq_mask(wy, sb0)) |
+                 (dg_swar_eq_mask(wx, sa1) & dg_swar_eq_mask(wy, sb1)) |
+                 (dg_swar_eq_mask(wx, sa2) & dg_swar_eq_mask(wy, sb2));
+        if sm != 0u64 {
+            let off = usize_from_u64(dg_ctz64(sm) >> 3u64);
+            if off < 8usize { return p + off; }
+        }
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && ptr != 0usize
+        decreases rem
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 => p + 1 < end inside live haystack.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only scan.
+        // Context: Scalar tail for 2-byte pair scan.
+        // Proof: rem > 0 proved above.
+        let c0 = unsafe { raw_read::<U8>(p) };
+        let c1 = unsafe { raw_read::<U8>(p + 1usize) };
+        if (c0 == a0 && c1 == b0) || (c0 == a1 && c1 == b1) || (c0 == a2 && c1 == b2) { return p; }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    end
+}
+
+// ============================================================================
+// 8. 2-Byte AVX2 SIMD Teddy (`U8x32` `vpshufb`) + SWAR Multi-Literal Prefilter (4..32 branches)
+//    Matches 2-byte prefixes of up to 8 buckets simultaneously at 128B/iter via `U8x32` `simd_swizzle`!
+//    `luts_ptr` points to 128 bytes = 4 x 32B duplicated 128-bit nibble tables (lo0, hi0, lo1, hi1).
+// ============================================================================
+#inline
+local fn dg_teddy2_chunk32(
+    p: USize,
+    lo0: U8x32,
+    hi0: U8x32,
+    lo1: U8x32,
+    hi1: U8x32,
+    m0f: U8x32,
+) -> U8x32 {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees [p, p+33) lies inside live haystack.
+    // Alignment: Unaligned 32B AVX2 loads.
+    // Aliasing: Read-only haystack scan.
+    // Context: 32-byte 2-byte Teddy nibble lookup via AVX2 in-lane vpshufb + vpsrld.
+    // Proof: Enforced by caller rem >= 32 / rem >= 128 checks.
+    let x = unsafe { raw_read_unaligned::<U8x32>(p) };
+    let y = unsafe { raw_read_unaligned::<U8x32>(p + 1usize) };
+    let x_lo = simd_and(x, m0f);
+    let x_hi = simd_and(reinterpret::<U8x32>(simd_shr(reinterpret::<U32x8>(x), 4)), m0f);
+    let y_lo = simd_and(y, m0f);
+    let y_hi = simd_and(reinterpret::<U8x32>(simd_shr(reinterpret::<U32x8>(y), 4)), m0f);
+    let c0 = simd_and(simd_swizzle(lo0, x_lo), simd_swizzle(hi0, x_hi));
+    let c1 = simd_and(simd_swizzle(lo1, y_lo), simd_swizzle(hi1, y_hi));
+    simd_and(c0, c1)
+}
+
+#noinline
+pub fn dg_teddy2_simd_swar(ptr: USize, end: USize, luts_ptr: USize) -> USize {
+    returns(_ => true)
+    if ptr == 0usize { return end; }
+    if luts_ptr == 0usize { return end; }
+    if ptr >= end { return end; }
+    let total_bytes = end - ptr;
+    if total_bytes < 2usize { return end; }
+
+    prove luts_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: luts_ptr points to #align(32) [U8; 128] DG_TEDDY_LUTS (4 x 32B duplicated tables).
+    // Alignment: 32-byte aligned static array.
+    // Aliasing: Read-only compiled Teddy tables.
+    // Context: Loading 2-byte AVX2 Teddy nibble lookup vectors once per scan.
+    // Proof: luts_ptr != 0usize proved above.
+    let lo0 = unsafe { raw_read_unaligned::<U8x32>(luts_ptr) };
+    let hi0 = unsafe { raw_read_unaligned::<U8x32>(luts_ptr + 32usize) };
+    let lo1 = unsafe { raw_read_unaligned::<U8x32>(luts_ptr + 64usize) };
+    let hi1 = unsafe { raw_read_unaligned::<U8x32>(luts_ptr + 96usize) };
+    let m0f = simd_splat::<U8x32>(0x0Fu8);
+    let vzero = simd_splat::<U8x32>(0u8);
+
+    let total_starts = total_bytes - 1usize;
+    var p = ptr;
+    var rem = total_starts;
+
+    // 128B/iter (4 x 32B AVX2 vpshufb) Teddy hot loop with break-to-32B decoder!
+    while rem >= 128usize {
+        invariant rem <= total_starts && ptr != 0usize && luts_ptr != 0usize
+        decreases rem
+        prove rem >= 128usize && ptr != 0usize;
+        let h0 = dg_teddy2_chunk32(p, lo0, hi0, lo1, hi1, m0f);
+        let h1 = dg_teddy2_chunk32(p + 32usize, lo0, hi0, lo1, hi1, m0f);
+        let h2 = dg_teddy2_chunk32(p + 64usize, lo0, hi0, lo1, hi1, m0f);
+        let h3 = dg_teddy2_chunk32(p + 96usize, lo0, hi0, lo1, hi1, m0f);
+        let any = simd_or(simd_or(h0, h1), simd_or(h2, h3));
+        if simd_movemask(simd_cmpeq(any, vzero)) != 0xFFFF_FFFFu32 { break; }
+        p = p + 128usize;
+        rem = rem - 128usize;
+    }
+
+    // 32B AVX2 Teddy decoder / tail
+    let rem_32 = rem;
+    while rem >= 32usize {
+        invariant rem <= rem_32 && ptr != 0usize && luts_ptr != 0usize
+        decreases rem
+        prove rem >= 32usize && ptr != 0usize;
+        let h = dg_teddy2_chunk32(p, lo0, hi0, lo1, hi1, m0f);
+        let non_zero = simd_movemask(simd_cmpeq(h, vzero)) ^ 0xFFFF_FFFFu32;
+        if non_zero != 0u32 {
+            let off = usize_from_u32(dg_ctz32(non_zero));
+            if off < 32usize { return p + off; }
+        }
+        p = p + 32usize;
+        rem = rem - 32usize;
+    }
+
+    // 8B SWAR word-batched Teddy tail (reads 2 U64 words instead of 16 byte loads)
+    while rem >= 8usize {
+        invariant rem < 32usize && ptr != 0usize && luts_ptr != 0usize
+        decreases rem
+        prove rem >= 8usize && ptr != 0usize && luts_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 => [p..p+9) inside live haystack; nibble offsets < 16 inside 128B LUT.
+        // Alignment: Unaligned U64 loads.
+        // Aliasing: Read-only haystack and Teddy LUT.
+        // Context: 8-byte SWAR-word Teddy tail.
+        // Proof: rem >= 8 && luts_ptr != 0usize proved above.
+        var w0 = unsafe { raw_read_unaligned::<U64>(p) };
+        var w1 = unsafe { raw_read_unaligned::<U64>(p + 1usize) };
+        var bi = 0usize;
+        while bi < 8usize {
+            invariant bi <= 8usize && luts_ptr != 0usize
+            decreases 8usize - bi
+            let c0 = u32_from_u64_trunc(w0 & 0xFFu64);
+            let c1 = u32_from_u64_trunc(w1 & 0xFFu64);
+            let m0 = unsafe { raw_read::<U8>(luts_ptr + usize_from_u32(c0 & 15u32)) } &
+                     unsafe { raw_read::<U8>(luts_ptr + 32usize + usize_from_u32((c0 >> 4u32) & 15u32)) };
+            if m0 != 0u8 {
+                let m1 = unsafe { raw_read::<U8>(luts_ptr + 64usize + usize_from_u32(c1 & 15u32)) } &
+                         unsafe { raw_read::<U8>(luts_ptr + 96usize + usize_from_u32((c1 >> 4u32) & 15u32)) };
+                if (m0 & m1) != 0u8 { return p + bi; }
+            }
+            w0 = w0 >> 8u64;
+            w1 = w1 >> 8u64;
+            bi = bi + 1usize;
+        }
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    // Scalar tail (< 8 start positions)
+    while rem > 0usize {
+        invariant rem < 8usize && ptr != 0usize && luts_ptr != 0usize
+        decreases rem
+        prove rem > 0usize && ptr != 0usize && luts_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 => p + 1 < end; nibble offsets < 16 inside 128B LUT.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only scan.
+        // Context: Scalar Teddy tail.
+        // Proof: rem > 0 && luts_ptr != 0usize proved above.
+        let c0 = u32_from_u8(unsafe { raw_read::<U8>(p) });
+        let c1 = u32_from_u8(unsafe { raw_read::<U8>(p + 1usize) });
+        let m0 = unsafe { raw_read::<U8>(luts_ptr + usize_from_u32(c0 & 15u32)) } &
+                 unsafe { raw_read::<U8>(luts_ptr + 32usize + usize_from_u32((c0 >> 4u32) & 15u32)) };
+        let m1 = unsafe { raw_read::<U8>(luts_ptr + 64usize + usize_from_u32(c1 & 15u32)) } &
+                 unsafe { raw_read::<U8>(luts_ptr + 96usize + usize_from_u32((c1 >> 4u32) & 15u32)) };
+        if (m0 & m1) != 0u8 { return p; }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    end
+}

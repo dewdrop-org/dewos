@@ -1,0 +1,1337 @@
+// DewSSH Connection Protocol (RFC 4254): Session Channel Open, `exec`/`shell`,
+// Deadlock-Free Non-Blocking Bidirectional `poll()` Duplex Loop (Socket + Stdin + Stdout + Stderr),
+// Coupled Window Flow Control, Strict Channel Lifecycle Verification, and Exact Exit Status Propagation
+// (`userspace/dewssh/channel.dew`).
+// 100% pure Dew, zero libc, zero heap allocations, --prove-strict verified, 0 assume.
+
+local const CH_LOCAL_ID: U32 = 0u32
+local const CH_LOCAL_WIN_INIT: U32 = 2097152u32     // 2 MiB receive window
+local const CH_LOCAL_WIN_REFILL: U32 = 524288u32    // Send WINDOW_ADJUST every 512 KiB flushed to FD 1/2
+local const CH_LOCAL_MAX_PKT: U32 = 32768u32        // 32 KiB max channel data packet
+local const CH_OUT_CAP: U32 = 2097152u32            // 2 MiB non-blocking pending stdout/stderr queue (= local window!)
+local const CH_DIAG_CAP: U32 = 65536u32             // 64 KiB dedicated local -v/diagnostic stderr queue (never steals remote window!)
+
+// Channel state metadata ([U64; 32]):
+//   [0]=remote_id, [1]=remote_win, [2]=remote_max_pkt, [3]=local_consumed,
+//   [4]=stdin_eof, [5]=sent_eof, [6]=remote_eof, [7]=sent_close, [8]=remote_close,
+//   [9]=got_exit_status, [10]=exit_status, [11]=out_head, [12]=out_tail, [13]=out_err,
+//   [14]=err_head, [15]=err_tail, [16]=err_err, [17]=in_err,
+//   [18]=exec_ok, [19]=exec_fail, [20]=orig_out_fl, [21]=orig_err_fl, [22]=set_out_nb, [23]=set_err_nb,
+//   [24]=duplex_active, [25]=sig_fd_enc, [26]=old_sigmask, [27]=got_sig, [28]=diag_head, [29]=sigmask_saved, [30]=diag_tail
+#align(16)
+static mut CH_META: [U64; 32] = zeroed
+#align(64)
+static mut CH_STDOUT_BUF: [U8; 2097152] = zeroed
+#align(64)
+static mut CH_STDERR_BUF: [U8; 2097152] = zeroed
+#align(64)
+static mut CH_DIAG_BUF: [U8; 65536] = zeroed
+#align(64)
+static mut CH_STDIN_BUF: [U8; 131072] = zeroed
+#align(64)
+static mut CH_MSG_BUF: [U8; 262144] = zeroed
+
+local const CHF_REM_ID: U32 = 0u32
+local const CHF_REM_WIN: U32 = 1u32
+local const CHF_REM_MAX_PKT: U32 = 2u32
+local const CHF_LOCAL_CONSUMED: U32 = 3u32
+local const CHF_STDIN_EOF: U32 = 4u32
+local const CHF_SENT_EOF: U32 = 5u32
+local const CHF_REM_EOF: U32 = 6u32
+local const CHF_SENT_CLOSE: U32 = 7u32
+local const CHF_REM_CLOSE: U32 = 8u32
+local const CHF_GOT_EXIT: U32 = 9u32
+local const CHF_EXIT_CODE: U32 = 10u32
+local const CHF_OUT_HEAD: U32 = 11u32
+local const CHF_OUT_TAIL: U32 = 12u32
+local const CHF_OUT_ERR: U32 = 13u32
+local const CHF_ERR_HEAD: U32 = 14u32
+local const CHF_ERR_TAIL: U32 = 15u32
+local const CHF_ERR_ERR: U32 = 16u32
+local const CHF_IN_ERR: U32 = 17u32
+local const CHF_EXEC_OK: U32 = 18u32
+local const CHF_EXEC_FAIL: U32 = 19u32
+local const CHF_ORIG_OUT_FL: U32 = 20u32
+local const CHF_ORIG_ERR_FL: U32 = 21u32
+local const CHF_SET_OUT_NB: U32 = 22u32
+local const CHF_SET_ERR_NB: U32 = 23u32
+local const CHF_DUPLEX_ACTIVE: U32 = 24u32
+local const CHF_SIG_FD_ENC: U32 = 25u32
+local const CHF_OLD_SIGMASK: U32 = 26u32
+local const CHF_GOT_SIG: U32 = 27u32
+local const CHF_DIAG_HEAD: U32 = 28u32
+local const CHF_SIGMASK_SAVED: U32 = 29u32
+local const CHF_DIAG_TAIL: U32 = 30u32
+
+#inline
+local fn ch_get(idx: U32) -> U64 {
+    returns(_ => true)
+    if idx >= 32u32 { return 0u64; }
+    prove idx < 32u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 32 == CH_META.len.
+    // Alignment: #align(16) U64 array.
+    // Aliasing: Single-threaded channel state.
+    // Context: Reading channel metadata slot.
+    // Proof: idx < 32 proved above.
+    unsafe { raw_read::<U64>(addr_of(CH_META) + usize_from_u32(idx << 3u32)) }
+}
+
+#inline
+local fn ch_set(idx: U32, v: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 32u32 { return; }
+    prove idx < 32u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 32 == CH_META.len.
+    // Alignment: #align(16) U64 array.
+    // Aliasing: Single-threaded channel state.
+    // Context: Writing channel metadata slot.
+    // Proof: idx < 32 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(CH_META) + usize_from_u32(idx << 3u32), v); }
+}
+
+local fn ch_out_pending() -> U32 {
+    returns(r => r <= CH_OUT_CAP)
+    let h = u32_from_u64_trunc(ch_get(CHF_OUT_HEAD));
+    let t = u32_from_u64_trunc(ch_get(CHF_OUT_TAIL));
+    if t >= h && t <= CH_OUT_CAP { t - h } else { 0u32 }
+}
+
+local fn ch_err_pending() -> U32 {
+    returns(r => r <= CH_OUT_CAP)
+    let h = u32_from_u64_trunc(ch_get(CHF_ERR_HEAD));
+    let t = u32_from_u64_trunc(ch_get(CHF_ERR_TAIL));
+    if t >= h && t <= CH_OUT_CAP { t - h } else { 0u32 }
+}
+
+local fn ch_diag_pending() -> U32 {
+    returns(r => r <= CH_DIAG_CAP)
+    let h = u32_from_u64_trunc(ch_get(CHF_DIAG_HEAD));
+    let t = u32_from_u64_trunc(ch_get(CHF_DIAG_TAIL));
+    if t >= h && t <= CH_DIAG_CAP { t - h } else { 0u32 }
+}
+
+local fn ch_send_window_adjust(add_bytes: U32) -> Bool {
+    returns(_ => true)
+    if add_bytes == 0u32 { return true; }
+    var pkt: [U8; 16] = zeroed;
+    var pos = 0u32;
+    let pp = addr_of_mut(pos);
+    let rid = u32_from_u64_trunc(ch_get(CHF_REM_ID));
+    if !ssh_put_u8(addr_of_mut(pkt), 16u32, pp, SSH_MSG_CHANNEL_WINDOW_ADJUST) ||
+       !ssh_put_u32(addr_of_mut(pkt), 16u32, pp, rid) ||
+       !ssh_put_u32(addr_of_mut(pkt), 16u32, pp, add_bytes) {
+        return false;
+    }
+    ssh_tr_queue_packet(addr_of(pkt), pos)
+}
+
+// Replenish server's send window ONLY for bytes actually flushed out to local FD 1 / FD 2!
+local fn ch_account_flushed_bytes(n: U32) -> Bool {
+    returns(_ => true)
+    if n == 0u32 { return true; }
+    let old_c = u32_from_u64_trunc(ch_get(CHF_LOCAL_CONSUMED));
+    let new_c = if old_c <= 0xFFFF_FFFFu32 - n { old_c + n } else { 0xFFFF_FFFFu32 };
+    if new_c >= CH_LOCAL_WIN_REFILL && ch_get(CHF_REM_EOF) == 0u64 && ch_get(CHF_REM_CLOSE) == 0u64 {
+        ch_set(CHF_LOCAL_CONSUMED, 0u64);
+        return ch_send_window_adjust(new_c);
+    }
+    ch_set(CHF_LOCAL_CONSUMED, u64_from_u32(new_c));
+    true
+}
+
+// Non-blocking flush of queued stdout bytes (FD 1). Returns false ONLY on hard write error (e.g. ENOSPC/EPIPE).
+local fn ch_flush_out_nb() -> Bool {
+    returns(_ => true)
+    if ch_get(CHF_OUT_ERR) != 0u64 { return false; }
+    var guard_n = 0u32;
+    while guard_n < 64u32 {
+        invariant guard_n <= 64u32
+        decreases 64u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let h = u32_from_u64_trunc(ch_get(CHF_OUT_HEAD));
+        let t = u32_from_u64_trunc(ch_get(CHF_OUT_TAIL));
+        if h >= t || t > CH_OUT_CAP {
+            ch_set(CHF_OUT_HEAD, 0u64);
+            ch_set(CHF_OUT_TAIL, 0u64);
+            return true;
+        }
+        let rem = t - h;
+        let rc = dssh_write(1i64, addr_of(CH_STDOUT_BUF) + usize_from_u32(h), u64_from_u32(rem));
+        if rc > 0i64 {
+            let n = u32_from_u64_trunc(u64_from_i64_bits(rc));
+            if n == 0u32 || n > rem { ch_set(CHF_OUT_ERR, 1u64); return false; }
+            let nh = h + n;
+            if nh == t {
+                ch_set(CHF_OUT_HEAD, 0u64);
+                ch_set(CHF_OUT_TAIL, 0u64);
+            } else {
+                ch_set(CHF_OUT_HEAD, u64_from_u32(nh));
+            }
+            let _ = ch_account_flushed_bytes(n);
+            if nh == t { return true; }
+        } else if rc == -4i64 {
+            // EINTR: retry
+        } else if rc == -11i64 {
+            // EAGAIN: local stdout pipe is full; poll(POLLOUT) will resume without blocking stdin/socket!
+            return true;
+        } else {
+            ch_set(CHF_OUT_ERR, 1u64);
+            return false;
+        }
+    }
+    true
+}
+
+// Non-blocking flush of queued stderr bytes (FD 2). Returns false ONLY on hard write error.
+local fn ch_flush_err_nb() -> Bool {
+    returns(_ => true)
+    if ch_get(CHF_ERR_ERR) != 0u64 { return false; }
+    var guard_n = 0u32;
+    while guard_n < 64u32 {
+        invariant guard_n <= 64u32
+        decreases 64u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let h = u32_from_u64_trunc(ch_get(CHF_ERR_HEAD));
+        let t = u32_from_u64_trunc(ch_get(CHF_ERR_TAIL));
+        if h >= t || t > CH_OUT_CAP {
+            ch_set(CHF_ERR_HEAD, 0u64);
+            ch_set(CHF_ERR_TAIL, 0u64);
+            return true;
+        }
+        let rem = t - h;
+        let rc = dssh_write(2i64, addr_of(CH_STDERR_BUF) + usize_from_u32(h), u64_from_u32(rem));
+        if rc > 0i64 {
+            let n = u32_from_u64_trunc(u64_from_i64_bits(rc));
+            if n == 0u32 || n > rem { ch_set(CHF_ERR_ERR, 1u64); return false; }
+            let nh = h + n;
+            if nh == t {
+                ch_set(CHF_ERR_HEAD, 0u64);
+                ch_set(CHF_ERR_TAIL, 0u64);
+            } else {
+                ch_set(CHF_ERR_HEAD, u64_from_u32(nh));
+            }
+            let _ = ch_account_flushed_bytes(n);
+            if nh == t { return true; }
+        } else if rc == -4i64 {
+            // EINTR: retry
+        } else if rc == -11i64 {
+            // EAGAIN: local stderr pipe is full; poll(POLLOUT) will resume!
+            return true;
+        } else {
+            ch_set(CHF_ERR_ERR, 1u64);
+            return false;
+        }
+    }
+    true
+}
+
+// Non-blocking flush of dedicated local diagnostic stderr queue (NEVER credits SSH channel window!).
+local fn ch_flush_diag_nb() -> Bool {
+    returns(_ => true)
+    if ch_get(CHF_ERR_ERR) != 0u64 { return false; }
+    var guard_n = 0u32;
+    while guard_n < 64u32 {
+        invariant guard_n <= 64u32
+        decreases 64u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let h = u32_from_u64_trunc(ch_get(CHF_DIAG_HEAD));
+        let t = u32_from_u64_trunc(ch_get(CHF_DIAG_TAIL));
+        if h >= t || t > CH_DIAG_CAP {
+            ch_set(CHF_DIAG_HEAD, 0u64);
+            ch_set(CHF_DIAG_TAIL, 0u64);
+            return true;
+        }
+        let rem = t - h;
+        let rc = dssh_write(2i64, addr_of(CH_DIAG_BUF) + usize_from_u32(h), u64_from_u32(rem));
+        if rc > 0i64 {
+            let n = u32_from_u64_trunc(u64_from_i64_bits(rc));
+            if n == 0u32 || n > rem { ch_set(CHF_ERR_ERR, 1u64); return false; }
+            let nh = h + n;
+            if nh == t {
+                ch_set(CHF_DIAG_HEAD, 0u64);
+                ch_set(CHF_DIAG_TAIL, 0u64);
+                return true;
+            }
+            ch_set(CHF_DIAG_HEAD, u64_from_u32(nh));
+        } else if rc == -4i64 {
+            // EINTR: retry
+        } else if rc == -11i64 {
+            return true;
+        } else {
+            ch_set(CHF_ERR_ERR, 1u64);
+            return false;
+        }
+    }
+    true
+}
+
+local fn ch_compact_diag() -> Unit {
+    returns(_ => true)
+    let h = u32_from_u64_trunc(ch_get(CHF_DIAG_HEAD));
+    let t = u32_from_u64_trunc(ch_get(CHF_DIAG_TAIL));
+    if h == 0u32 { return; }
+    if h >= t || t > CH_DIAG_CAP {
+        ch_set(CHF_DIAG_HEAD, 0u64);
+        ch_set(CHF_DIAG_TAIL, 0u64);
+        return;
+    }
+    let rem = t - h;
+    let buf = addr_of_mut(CH_DIAG_BUF);
+    var i = 0u32;
+    while i < rem {
+        invariant i <= rem && rem <= CH_DIAG_CAP && h <= CH_DIAG_CAP
+        decreases rem - i
+        let si = h + i;
+        if si < CH_DIAG_CAP && i < CH_DIAG_CAP {
+            prove i < CH_DIAG_CAP && si < CH_DIAG_CAP;
+            ssh_wr_u8(buf, usize_from_u32(i), ssh_rd_u8(buf, usize_from_u32(si)));
+        }
+        i = i + 1u32;
+    }
+    ch_set(CHF_DIAG_HEAD, 0u64);
+    ch_set(CHF_DIAG_TAIL, u64_from_u32(rem));
+}
+
+local fn ch_compact_buf(buf: USize, head_slot: U32, tail_slot: U32) -> Unit {
+    returns(_ => true)
+    let h = u32_from_u64_trunc(ch_get(head_slot));
+    let t = u32_from_u64_trunc(ch_get(tail_slot));
+    if h == 0u32 { return; }
+    if h >= t || t > CH_OUT_CAP {
+        ch_set(head_slot, 0u64);
+        ch_set(tail_slot, 0u64);
+        return;
+    }
+    let rem = t - h;
+    var i = 0u32;
+    while i < rem {
+        invariant i <= rem && rem <= CH_OUT_CAP && h <= CH_OUT_CAP
+        decreases rem - i
+        let si = h + i;
+        if si < CH_OUT_CAP && i < CH_OUT_CAP {
+            prove i < CH_OUT_CAP && si < CH_OUT_CAP;
+            ssh_wr_u8(buf, usize_from_u32(i), ssh_rd_u8(buf, usize_from_u32(si)));
+        }
+        i = i + 1u32;
+    }
+    ch_set(head_slot, 0u64);
+    ch_set(tail_slot, u64_from_u32(rem));
+}
+
+// Enqueue remote stdout bytes into non-blocking CH_STDOUT_BUF and attempt immediate non-blocking write.
+local fn ch_stdout_enqueue(src: USize, len: U32) -> Bool {
+    returns(_ => true)
+    if src == 0usize || len == 0u32 { return true; }
+    if ch_get(CHF_OUT_ERR) != 0u64 { return false; }
+    if len > CH_OUT_CAP { return false; }
+
+    // Fast path: if queue is empty, write directly to FD 1 non-blocking first (zero extra copy on bulk 32 MiB downloads!)
+    if ch_out_pending() == 0u32 {
+        var off = 0u32;
+        var tries = 0u32;
+        while off < len && tries < 8u32 {
+            invariant off <= len && tries <= 8u32
+            decreases 8u32 - tries
+            tries = tries + 1u32;
+            let rem = len - off;
+            let rc = dssh_write(1i64, src + usize_from_u32(off), u64_from_u32(rem));
+            if rc > 0i64 {
+                let n = u32_from_u64_trunc(u64_from_i64_bits(rc));
+                if n == 0u32 || n > rem { ch_set(CHF_OUT_ERR, 1u64); return false; }
+                off = off + n;
+                let _ = ch_account_flushed_bytes(n);
+            } else if rc == -4i64 {
+                // EINTR: retry
+            } else if rc == -11i64 {
+                break;
+            } else {
+                ch_set(CHF_OUT_ERR, 1u64);
+                return false;
+            }
+        }
+        if off == len { return true; }
+        let tail_rem = len - off;
+        if tail_rem > CH_OUT_CAP { return false; }
+        prove tail_rem <= CH_OUT_CAP;
+        // SAFETY:
+        // Validity/Bounds: Queue is empty and tail_rem <= CH_OUT_CAP == CH_STDOUT_BUF.len; src+off has tail_rem bytes.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint packet buffer and static CH_STDOUT_BUF.
+        // Context: Buffering EAGAIN stdout tail for poll(POLLOUT).
+        // Proof: tail_rem <= CH_OUT_CAP proved above.
+        unsafe { raw_mem_copy(addr_of_mut(CH_STDOUT_BUF), src + usize_from_u32(off), usize_from_u32(tail_rem)); }
+        ch_set(CHF_OUT_HEAD, 0u64);
+        ch_set(CHF_OUT_TAIL, u64_from_u32(tail_rem));
+        return true;
+    }
+
+    if !ch_flush_out_nb() { return false; }
+    let t0 = u32_from_u64_trunc(ch_get(CHF_OUT_TAIL));
+    if t0 > CH_OUT_CAP || CH_OUT_CAP - t0 < len {
+        ch_compact_buf(addr_of_mut(CH_STDOUT_BUF), CHF_OUT_HEAD, CHF_OUT_TAIL);
+    }
+    let t = u32_from_u64_trunc(ch_get(CHF_OUT_TAIL));
+    if t > CH_OUT_CAP { return false; }
+    let end_t = t + len;
+    if end_t > CH_OUT_CAP { return false; }
+    prove end_t <= CH_OUT_CAP && t <= CH_OUT_CAP;
+    // SAFETY:
+    // Validity/Bounds: t + len == end_t <= CH_OUT_CAP == CH_STDOUT_BUF.len.
+    // Alignment: Byte copy.
+    // Aliasing: Disjoint packet buffer and static CH_STDOUT_BUF.
+    // Context: Appending remote stdout data to non-blocking output ring.
+    // Proof: end_t <= CH_OUT_CAP && t <= CH_OUT_CAP proved above.
+    unsafe { raw_mem_copy(addr_of_mut(CH_STDOUT_BUF) + usize_from_u32(t), src, usize_from_u32(len)); }
+    ch_set(CHF_OUT_TAIL, u64_from_u32(end_t));
+    ch_flush_out_nb()
+}
+
+// Enqueue remote stderr bytes into non-blocking CH_STDERR_BUF and attempt immediate non-blocking write.
+local fn ch_stderr_enqueue(src: USize, len: U32) -> Bool {
+    returns(_ => true)
+    if src == 0usize || len == 0u32 { return true; }
+    if ch_get(CHF_ERR_ERR) != 0u64 { return false; }
+    if len > CH_OUT_CAP { return false; }
+
+    // Flush any pending stdout non-blocking first to preserve ordering when FD 1 is not stalled
+    let _ = ch_flush_out_nb();
+
+    if ch_err_pending() == 0u32 {
+        var off = 0u32;
+        var tries = 0u32;
+        while off < len && tries < 8u32 {
+            invariant off <= len && tries <= 8u32
+            decreases 8u32 - tries
+            tries = tries + 1u32;
+            let rem = len - off;
+            let rc = dssh_write(2i64, src + usize_from_u32(off), u64_from_u32(rem));
+            if rc > 0i64 {
+                let n = u32_from_u64_trunc(u64_from_i64_bits(rc));
+                if n == 0u32 || n > rem { ch_set(CHF_ERR_ERR, 1u64); return false; }
+                off = off + n;
+                let _ = ch_account_flushed_bytes(n);
+            } else if rc == -4i64 {
+                // EINTR: retry
+            } else if rc == -11i64 {
+                break;
+            } else {
+                ch_set(CHF_ERR_ERR, 1u64);
+                return false;
+            }
+        }
+        if off == len { return true; }
+        let tail_rem = len - off;
+        if tail_rem > CH_OUT_CAP { return false; }
+        prove tail_rem <= CH_OUT_CAP;
+        // SAFETY:
+        // Validity/Bounds: Queue is empty and tail_rem <= CH_OUT_CAP == CH_STDERR_BUF.len; src+off has tail_rem bytes.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint packet buffer and static CH_STDERR_BUF.
+        // Context: Buffering EAGAIN stderr tail for poll(POLLOUT).
+        // Proof: tail_rem <= CH_OUT_CAP proved above.
+        unsafe { raw_mem_copy(addr_of_mut(CH_STDERR_BUF), src + usize_from_u32(off), usize_from_u32(tail_rem)); }
+        ch_set(CHF_ERR_HEAD, 0u64);
+        ch_set(CHF_ERR_TAIL, u64_from_u32(tail_rem));
+        return true;
+    }
+
+    if !ch_flush_err_nb() { return false; }
+    let t0 = u32_from_u64_trunc(ch_get(CHF_ERR_TAIL));
+    if t0 > CH_OUT_CAP || CH_OUT_CAP - t0 < len {
+        ch_compact_buf(addr_of_mut(CH_STDERR_BUF), CHF_ERR_HEAD, CHF_ERR_TAIL);
+    }
+    let t = u32_from_u64_trunc(ch_get(CHF_ERR_TAIL));
+    if t > CH_OUT_CAP { return false; }
+    let end_t = t + len;
+    if end_t > CH_OUT_CAP { return false; }
+    prove end_t <= CH_OUT_CAP && t <= CH_OUT_CAP;
+    // SAFETY:
+    // Validity/Bounds: t + len == end_t <= CH_OUT_CAP == CH_STDERR_BUF.len.
+    // Alignment: Byte copy.
+    // Aliasing: Disjoint packet buffer and static CH_STDERR_BUF.
+    // Context: Appending remote stderr data to non-blocking output ring.
+    // Proof: end_t <= CH_OUT_CAP && t <= CH_OUT_CAP proved above.
+    unsafe { raw_mem_copy(addr_of_mut(CH_STDERR_BUF) + usize_from_u32(t), src, usize_from_u32(len)); }
+    ch_set(CHF_ERR_TAIL, u64_from_u32(end_t));
+    ch_flush_err_nb()
+}
+
+// Route local diagnostic / `-v` stderr writes through dedicated non-blocking `CH_DIAG_BUF`
+// whenever the channel duplex loop is active. NEVER consumes capacity in `CH_STDERR_BUF`,
+// NEVER blocks, and NEVER credits SSH channel window!
+pub fn ssh_ch_queue_diag_stderr(src: USize, len_sz: USize) -> Bool {
+    returns(_ => true)
+    if ch_get(CHF_DUPLEX_ACTIVE) == 0u64 { return false; }
+    if src == 0usize || len_sz == 0usize || ch_get(CHF_ERR_ERR) != 0u64 { return true; }
+    if len_sz > 65536usize { return true; }
+    let len = u32_from_u64_trunc(u64_from_usize(len_sz));
+
+    // Fast path: both stderr queues empty -> write directly non-blocking without window credit!
+    if ch_err_pending() == 0u32 && ch_diag_pending() == 0u32 {
+        var off = 0u32;
+        var tries = 0u32;
+        while off < len && tries < 4u32 {
+            invariant off <= len && tries <= 4u32
+            decreases 4u32 - tries
+            tries = tries + 1u32;
+            let rem = len - off;
+            let rc = dssh_write(2i64, src + usize_from_u32(off), u64_from_u32(rem));
+            if rc > 0i64 {
+                let n = u32_from_u64_trunc(u64_from_i64_bits(rc));
+                if n == 0u32 || n > rem { ch_set(CHF_ERR_ERR, 1u64); return true; }
+                off = off + n;
+            } else if rc == -4i64 {
+                // EINTR: retry
+            } else if rc == -11i64 {
+                break;
+            } else {
+                ch_set(CHF_ERR_ERR, 1u64);
+                return true;
+            }
+        }
+        if off == len { return true; }
+        let tail_rem = len - off;
+        if tail_rem > CH_DIAG_CAP { return true; }
+        prove tail_rem <= CH_DIAG_CAP;
+        // SAFETY:
+        // Validity/Bounds: CH_DIAG_BUF is empty and tail_rem <= CH_DIAG_CAP == CH_DIAG_BUF.len.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint diagnostic buffer and static CH_DIAG_BUF.
+        // Context: Buffering EAGAIN diagnostic stderr tail in dedicated CH_DIAG_BUF.
+        // Proof: tail_rem <= CH_DIAG_CAP proved above.
+        unsafe { raw_mem_copy(addr_of_mut(CH_DIAG_BUF), src + usize_from_u32(off), usize_from_u32(tail_rem)); }
+        ch_set(CHF_DIAG_HEAD, 0u64);
+        ch_set(CHF_DIAG_TAIL, u64_from_u32(tail_rem));
+        return true;
+    }
+
+    let t0 = u32_from_u64_trunc(ch_get(CHF_DIAG_TAIL));
+    if t0 > CH_DIAG_CAP || CH_DIAG_CAP - t0 < len {
+        ch_compact_diag();
+    }
+    let t = u32_from_u64_trunc(ch_get(CHF_DIAG_TAIL));
+    if t > CH_DIAG_CAP || CH_DIAG_CAP - t < len {
+        // Non-blocking best-effort: drop excess local verbose bytes rather than stealing remote window!
+        return true;
+    }
+    let end_t = t + len;
+    prove end_t <= CH_DIAG_CAP && t <= CH_DIAG_CAP;
+    // SAFETY:
+    // Validity/Bounds: t + len == end_t <= CH_DIAG_CAP == CH_DIAG_BUF.len.
+    // Alignment: Byte copy.
+    // Aliasing: Disjoint diagnostic buffer and static CH_DIAG_BUF.
+    // Context: Appending local verbose/diagnostic stderr bytes into dedicated CH_DIAG_BUF.
+    // Proof: end_t <= CH_DIAG_CAP && t <= CH_DIAG_CAP proved above.
+    unsafe { raw_mem_copy(addr_of_mut(CH_DIAG_BUF) + usize_from_u32(t), src, usize_from_u32(len)); }
+    ch_set(CHF_DIAG_TAIL, u64_from_u32(end_t));
+    if ch_err_pending() == 0u32 {
+        let _ = ch_flush_diag_nb();
+    }
+    true
+}
+
+local fn ch_send_eof() -> Bool {
+    returns(_ => true)
+    if ch_get(CHF_SENT_EOF) != 0u64 { return true; }
+    var pkt: [U8; 8] = zeroed;
+    var pos = 0u32;
+    let pp = addr_of_mut(pos);
+    let rid = u32_from_u64_trunc(ch_get(CHF_REM_ID));
+    if !ssh_put_u8(addr_of_mut(pkt), 8u32, pp, SSH_MSG_CHANNEL_EOF) ||
+       !ssh_put_u32(addr_of_mut(pkt), 8u32, pp, rid) {
+        return false;
+    }
+    ch_set(CHF_SENT_EOF, 1u64);
+    ssh_tr_queue_packet(addr_of(pkt), pos)
+}
+
+local fn ch_send_close() -> Bool {
+    returns(_ => true)
+    if ch_get(CHF_SENT_CLOSE) != 0u64 { return true; }
+    var pkt: [U8; 8] = zeroed;
+    var pos = 0u32;
+    let pp = addr_of_mut(pos);
+    let rid = u32_from_u64_trunc(ch_get(CHF_REM_ID));
+    if !ssh_put_u8(addr_of_mut(pkt), 8u32, pp, SSH_MSG_CHANNEL_CLOSE) ||
+       !ssh_put_u32(addr_of_mut(pkt), 8u32, pp, rid) {
+        return false;
+    }
+    ch_set(CHF_SENT_CLOSE, 1u64);
+    ssh_tr_queue_packet(addr_of(pkt), pos)
+}
+
+local fn ch_signal_exit_code(sig_p: USize, sig_l: U32) -> U32 {
+    returns(r => r <= 255u32)
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"HUP"), 3u32) { return 129u32; }
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"INT"), 3u32) { return 130u32; }
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"QUIT"), 4u32) { return 131u32; }
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"ILL"), 3u32) { return 132u32; }
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"ABRT"), 4u32) { return 134u32; }
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"FPE"), 3u32) { return 136u32; }
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"KILL"), 4u32) { return 137u32; }
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"SEGV"), 4u32) { return 139u32; }
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"PIPE"), 4u32) { return 141u32; }
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"ALRM"), 4u32) { return 142u32; }
+    if ssh_bytes_eq(sig_p, sig_l, bytes_ptr(b"TERM"), 4u32) { return 143u32; }
+    255u32
+}
+
+// Dispatch one decrypted SSH packet during an active session channel.
+// Returns true on normal handling, false on fatal protocol/transport/output error.
+local fn ch_handle_packet(pkt: USize, plen: U32) -> Bool {
+    returns(_ => true)
+    if pkt == 0usize || plen == 0u32 { return false; }
+    prove 0u32 < plen;
+    let mt = ssh_rd_u8(pkt, 0usize);
+
+    let tr = ssh_tr_handle_transport_msg(mt, pkt, plen);
+    if tr < 0i32 { return false; }
+    if tr == 1i32 { return true; }
+
+    var pos = 1u32;
+    let pp = addr_of_mut(pos);
+
+    if mt == SSH_MSG_CHANNEL_DATA {
+        var rch = 0u32;
+        var dp = 0usize; var dl = 0u32;
+        if !ssh_get_u32(pkt, plen, pp, addr_of_mut(rch)) ||
+           !ssh_get_str(pkt, plen, pp, addr_of_mut(dp), addr_of_mut(dl)) {
+            return false;
+        }
+        if rch == CH_LOCAL_ID && dl > 0u32 {
+            if !ch_stdout_enqueue(dp, dl) { return false; }
+        }
+        return true;
+    }
+
+    if mt == SSH_MSG_CHANNEL_EXTENDED_DATA {
+        var rch = 0u32;
+        var dtype = 0u32;
+        var dp = 0usize; var dl = 0u32;
+        if !ssh_get_u32(pkt, plen, pp, addr_of_mut(rch)) ||
+           !ssh_get_u32(pkt, plen, pp, addr_of_mut(dtype)) ||
+           !ssh_get_str(pkt, plen, pp, addr_of_mut(dp), addr_of_mut(dl)) {
+            return false;
+        }
+        if rch == CH_LOCAL_ID && dl > 0u32 {
+            if dtype == SSH_EXTENDED_DATA_STDERR {
+                if !ch_stderr_enqueue(dp, dl) { return false; }
+            } else {
+                // Unknown extended data type: discard safely and replenish window
+                let _ = ch_account_flushed_bytes(dl);
+            }
+        }
+        return true;
+    }
+
+    if mt == SSH_MSG_CHANNEL_WINDOW_ADJUST {
+        var rch = 0u32;
+        var add = 0u32;
+        if !ssh_get_u32(pkt, plen, pp, addr_of_mut(rch)) ||
+           !ssh_get_u32(pkt, plen, pp, addr_of_mut(add)) {
+            return false;
+        }
+        if rch == CH_LOCAL_ID {
+            let cur_w = u32_from_u64_trunc(ch_get(CHF_REM_WIN));
+            let new_w = if cur_w <= 0xFFFF_FFFFu32 - add { cur_w + add } else { 0xFFFF_FFFFu32 };
+            ch_set(CHF_REM_WIN, u64_from_u32(new_w));
+        }
+        return true;
+    }
+
+    if mt == SSH_MSG_CHANNEL_REQUEST {
+        var rch = 0u32;
+        var req_p = 0usize; var req_l = 0u32;
+        var want_reply = 0u8;
+        if !ssh_get_u32(pkt, plen, pp, addr_of_mut(rch)) ||
+           !ssh_get_str(pkt, plen, pp, addr_of_mut(req_p), addr_of_mut(req_l)) ||
+           !ssh_get_u8(pkt, plen, pp, addr_of_mut(want_reply)) {
+            return false;
+        }
+        if rch == CH_LOCAL_ID {
+            if ssh_bytes_eq(req_p, req_l, bytes_ptr(b"exit-status"), 11u32) {
+                var code = 0u32;
+                if ssh_get_u32(pkt, plen, pp, addr_of_mut(code)) {
+                    ch_set(CHF_GOT_EXIT, 1u64);
+                    ch_set(CHF_EXIT_CODE, u64_from_u32(code & 0xFFu32));
+                }
+            } else if ssh_bytes_eq(req_p, req_l, bytes_ptr(b"exit-signal"), 11u32) {
+                var sig_p = 0usize; var sig_l = 0u32;
+                if ssh_get_str(pkt, plen, pp, addr_of_mut(sig_p), addr_of_mut(sig_l)) {
+                    ch_set(CHF_GOT_EXIT, 1u64);
+                    ch_set(CHF_EXIT_CODE, u64_from_u32(ch_signal_exit_code(sig_p, sig_l)));
+                } else {
+                    ch_set(CHF_GOT_EXIT, 1u64);
+                    ch_set(CHF_EXIT_CODE, 255u64);
+                }
+            } else if want_reply != 0u8 {
+                var fail_pkt: [U8; 8] = zeroed;
+                var fpos = 0u32;
+                let rid = u32_from_u64_trunc(ch_get(CHF_REM_ID));
+                if ssh_put_u8(addr_of_mut(fail_pkt), 8u32, addr_of_mut(fpos), SSH_MSG_CHANNEL_FAILURE) &&
+                   ssh_put_u32(addr_of_mut(fail_pkt), 8u32, addr_of_mut(fpos), rid) {
+                    let _ = ssh_tr_queue_packet(addr_of(fail_pkt), fpos);
+                }
+            }
+        }
+        return true;
+    }
+
+    if mt == SSH_MSG_CHANNEL_EOF {
+        var rch = 0u32;
+        if !ssh_get_u32(pkt, plen, pp, addr_of_mut(rch)) { return false; }
+        if rch == CH_LOCAL_ID { ch_set(CHF_REM_EOF, 1u64); }
+        return true;
+    }
+
+    if mt == SSH_MSG_CHANNEL_CLOSE {
+        var rch = 0u32;
+        if !ssh_get_u32(pkt, plen, pp, addr_of_mut(rch)) { return false; }
+        if rch == CH_LOCAL_ID { ch_set(CHF_REM_CLOSE, 1u64); }
+        return true;
+    }
+
+    if mt == SSH_MSG_CHANNEL_SUCCESS {
+        var rch = 0u32;
+        if !ssh_get_u32(pkt, plen, pp, addr_of_mut(rch)) { return false; }
+        if rch == CH_LOCAL_ID { ch_set(CHF_EXEC_OK, 1u64); }
+        return true;
+    }
+
+    if mt == SSH_MSG_CHANNEL_FAILURE {
+        var rch = 0u32;
+        if !ssh_get_u32(pkt, plen, pp, addr_of_mut(rch)) { return false; }
+        if rch == CH_LOCAL_ID { ch_set(CHF_EXEC_FAIL, 1u64); }
+        return true;
+    }
+
+    if mt == SSH_MSG_CHANNEL_OPEN {
+        var ctype_p = 0usize; var ctype_l = 0u32;
+        var sender_ch = 0u32;
+        if ssh_get_str(pkt, plen, pp, addr_of_mut(ctype_p), addr_of_mut(ctype_l)) &&
+           ssh_get_u32(pkt, plen, pp, addr_of_mut(sender_ch)) {
+            var rej: [U8; 32] = zeroed;
+            var rpos = 0u32;
+            let rpp = addr_of_mut(rpos);
+            if ssh_put_u8(addr_of_mut(rej), 32u32, rpp, SSH_MSG_CHANNEL_OPEN_FAILURE) &&
+               ssh_put_u32(addr_of_mut(rej), 32u32, rpp, sender_ch) &&
+               ssh_put_u32(addr_of_mut(rej), 32u32, rpp, 1u32) &&
+               ssh_put_str(addr_of_mut(rej), 32u32, rpp, bytes_ptr(b"rejected"), 8u32) &&
+               ssh_put_str(addr_of_mut(rej), 32u32, rpp, bytes_ptr(b""), 0u32) {
+                let _ = ssh_tr_queue_packet(addr_of(rej), rpos);
+            }
+        }
+        return true;
+    }
+
+    true
+}
+
+// Queue one chunk of local stdin data as `SSH_MSG_CHANNEL_DATA` (splitting at `remote_max_pkt`).
+local fn ch_send_stdin_data(src: USize, len: U32) -> Bool {
+    returns(_ => true)
+    if src == 0usize || len == 0u32 { return true; }
+    let rid = u32_from_u64_trunc(ch_get(CHF_REM_ID));
+    let maxp0 = u32_from_u64_trunc(ch_get(CHF_REM_MAX_PKT));
+    let maxp = if maxp0 == 0u32 || maxp0 > CH_LOCAL_MAX_PKT { CH_LOCAL_MAX_PKT } else { maxp0 };
+    let mbuf = addr_of_mut(CH_MSG_BUF);
+
+    var off = 0u32;
+    while off < len {
+        invariant off <= len
+        decreases len - off
+        let rem = len - off;
+        let take = if rem < maxp { rem } else { maxp };
+        if take == 0u32 { break; }
+        var pos = 0u32;
+        let pp = addr_of_mut(pos);
+        if !ssh_put_u8(mbuf, 262144u32, pp, SSH_MSG_CHANNEL_DATA) ||
+           !ssh_put_u32(mbuf, 262144u32, pp, rid) ||
+           !ssh_put_str(mbuf, 262144u32, pp, src + usize_from_u32(off), take) {
+            return false;
+        }
+        if !ssh_tr_queue_packet(mbuf, pos) { return false; }
+        let cur_w = u32_from_u64_trunc(ch_get(CHF_REM_WIN));
+        ch_set(CHF_REM_WIN, u64_from_u32(if cur_w >= take { cur_w - take } else { 0u32 }));
+        off = off + take;
+    }
+    true
+}
+
+// Drain all complete packets currently in TR_RX_RAW. Returns true on ok, false on fatal error.
+local fn ch_drain_rx_packets() -> Bool {
+    returns(_ => true)
+    var guard_n = 0u32;
+    while guard_n < 256u32 {
+        invariant guard_n <= 256u32
+        decreases 256u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let pop = ssh_tr_try_pop_packet();
+        if pop < 0i32 { return false; }
+        if pop == 0i32 { return true; }
+        if !ch_handle_packet(ssh_tr_rx_pkt_ptr(), ssh_tr_rx_pkt_len()) {
+            return false;
+        }
+        if ch_get(CHF_REM_CLOSE) != 0u64 { return true; }
+    }
+    true
+}
+
+local fn ch_sig_fd() -> I64 {
+    returns(_ => true)
+    let enc = ch_get(CHF_SIG_FD_ENC);
+    if enc == 0u64 { -1i64 } else { i64_from_u64_bits(enc - 1u64) }
+}
+
+local fn ch_check_term_signal() -> Bool {
+    returns(_ => true)
+    if ch_get(CHF_GOT_SIG) != 0u64 { return true; }
+    let sfd = ch_sig_fd();
+    if sfd < 0i64 { return false; }
+    let signo = dssh_signalfd_read_signo(sfd);
+    if signo != 0u32 {
+        ch_set(CHF_GOT_SIG, u64_from_u32(signo));
+        return true;
+    }
+    false
+}
+
+local fn ch_enable_nb_outputs() -> Bool {
+    returns(_ => true)
+    // Intercept ONLY non-ignored, currently-unblocked signals among {SIGHUP, SIGINT, SIGTERM}
+    // via signalfd4 BEFORE setting O_NONBLOCK on inherited FD 1/2.
+    // If signalfd4 fails (e.g. EMFILE), restore original signal mask immediately and fail cleanly
+    // without modifying inherited FD 1/2 flags!
+    var old_mask: [U64; 1] = zeroed;
+    let imask_rc = dssh_sigmask_compute_intercept(addr_of_mut(old_mask));
+    if imask_rc < 0i64 { return false; }
+    let imask = u64_from_i64_bits(imask_rc);
+    if imask != 0u64 {
+        if !dssh_sigmask_block_set(imask, addr_of_mut(old_mask)) {
+            return false;
+        }
+        // SAFETY:
+        // Validity/Bounds: old_mask is [U64; 1] (8 bytes).
+        // Alignment: Local U64 array is 8-byte aligned.
+        // Aliasing: Exclusive local old_mask.
+        // Context: Saving pre-session signal mask for restoration.
+        // Proof: Index 0 < 1.
+        let om = unsafe { raw_read::<U64>(addr_of(old_mask)) };
+        let sfd = dssh_signalfd_mask(imask);
+        if sfd < 0i64 {
+            // Immediately restore inherited signal mask so termination signals are NEVER left blocked!
+            dssh_sigmask_restore(om);
+            return false;
+        }
+        ch_set(CHF_OLD_SIGMASK, om);
+        ch_set(CHF_SIGMASK_SAVED, 1u64);
+        ch_set(CHF_SIG_FD_ENC, u64_from_i64_bits(sfd) + 1u64);
+        dssh_set_active_sigfd(sfd);
+    }
+
+    let fl1 = dssh_fcntl(1i64, DSSH_F_GETFL, 0u64);
+    if fl1 >= 0i64 {
+        let u1 = u64_from_i64_bits(fl1);
+        ch_set(CHF_ORIG_OUT_FL, u1);
+        if (u1 & DSSH_O_NONBLOCK) == 0u64 {
+            if dssh_fcntl(1i64, DSSH_F_SETFL, u1 | DSSH_O_NONBLOCK) >= 0i64 {
+                ch_set(CHF_SET_OUT_NB, 1u64);
+            }
+        }
+    }
+    let fl2 = dssh_fcntl(2i64, DSSH_F_GETFL, 0u64);
+    if fl2 >= 0i64 {
+        let u2 = u64_from_i64_bits(fl2);
+        ch_set(CHF_ORIG_ERR_FL, u2);
+        if (u2 & DSSH_O_NONBLOCK) == 0u64 {
+            if dssh_fcntl(2i64, DSSH_F_SETFL, u2 | DSSH_O_NONBLOCK) >= 0i64 {
+                ch_set(CHF_SET_ERR_NB, 1u64);
+            }
+        }
+    }
+    ch_set(CHF_DUPLEX_ACTIVE, 1u64);
+    true
+}
+
+local fn ch_restore_fd_flags() -> Unit {
+    returns(_ => true)
+    let _ = ch_check_term_signal();
+    ch_set(CHF_DUPLEX_ACTIVE, 0u64);
+    if ch_get(CHF_SET_ERR_NB) != 0u64 {
+        let _ = dssh_fcntl(2i64, DSSH_F_SETFL, ch_get(CHF_ORIG_ERR_FL));
+        ch_set(CHF_SET_ERR_NB, 0u64);
+    }
+    if ch_get(CHF_SET_OUT_NB) != 0u64 {
+        let _ = dssh_fcntl(1i64, DSSH_F_SETFL, ch_get(CHF_ORIG_OUT_FL));
+        ch_set(CHF_SET_OUT_NB, 0u64);
+    }
+    let sfd = ch_sig_fd();
+    if sfd >= 0i64 {
+        dssh_set_active_sigfd(-1i64);
+        let _ = dssh_close(sfd);
+        ch_set(CHF_SIG_FD_ENC, 0u64);
+    }
+    if ch_get(CHF_SIGMASK_SAVED) != 0u64 {
+        ch_set(CHF_SIGMASK_SAVED, 0u64);
+        dssh_sigmask_restore(ch_get(CHF_OLD_SIGMASK));
+    }
+    let sig = u32_from_u64_trunc(ch_get(CHF_GOT_SIG));
+    if sig != 0u32 {
+        dssh_reraise_signal(sig);
+    }
+}
+
+// Drain remaining queued stdout/stderr after remote channel close (blocking via poll(POLLOUT),
+// waking immediately if SIGHUP/SIGINT/SIGTERM arrives).
+local fn ch_drain_outputs_final() -> Unit {
+    returns(_ => true)
+    var pfd: [U8; 24] = zeroed;
+    let pfdp = addr_of_mut(pfd);
+    let sfd = ch_sig_fd();
+    var g = 0u32;
+    while (ch_out_pending() > 0u32 || ch_err_pending() > 0u32 || ch_diag_pending() > 0u32) && g < 65536u32 {
+        invariant g <= 65536u32
+        decreases 65536u32 - g
+        g = g + 1u32;
+        if ch_check_term_signal() { break; }
+        if ch_out_pending() > 0u32 {
+            if !ch_flush_out_nb() { break; }
+        }
+        if ch_err_pending() > 0u32 {
+            if !ch_flush_err_nb() { break; }
+        }
+        if ch_err_pending() == 0u32 && ch_diag_pending() > 0u32 {
+            if !ch_flush_diag_nb() { break; }
+        }
+        let op = ch_out_pending() > 0u32 && ch_get(CHF_OUT_ERR) == 0u64;
+        let ep = (ch_err_pending() > 0u32 || ch_diag_pending() > 0u32) && ch_get(CHF_ERR_ERR) == 0u64;
+        if !op && !ep { break; }
+
+        var nfds = 0u64;
+        if op {
+            // SAFETY:
+            // Validity/Bounds: pfd is 24 bytes; writing pollfd[0] at offsets 0..7.
+            // Alignment: Unaligned struct pollfd stores.
+            // Aliasing: Exclusive local pfd.
+            // Context: Polling FD 1 for final stdout drain.
+            // Proof: 0 + 8 <= 24.
+            unsafe {
+                raw_write_unaligned::<I32>(pfdp + 0usize, 1i32);
+                raw_write_unaligned::<U16>(pfdp + 4usize, DSSH_POLLOUT);
+                raw_write_unaligned::<U16>(pfdp + 6usize, 0u16);
+            }
+            nfds = 1u64;
+        }
+        if ep {
+            let off = if nfds == 1u64 { 8usize } else { 0usize };
+            prove off + 8usize <= 24usize;
+            // SAFETY:
+            // Validity/Bounds: off is 0 or 8, so [off, off+8) is strictly within 24-byte pfd.
+            // Alignment: Unaligned struct pollfd stores.
+            // Aliasing: Exclusive local pfd.
+            // Context: Polling FD 2 for final stderr drain.
+            // Proof: off + 8 <= 24 proved above.
+            unsafe {
+                raw_write_unaligned::<I32>(pfdp + off, 2i32);
+                raw_write_unaligned::<U16>(pfdp + off + 4usize, DSSH_POLLOUT);
+                raw_write_unaligned::<U16>(pfdp + off + 6usize, 0u16);
+            }
+            nfds = nfds + 1u64;
+        }
+        if sfd >= 0i64 && nfds <= 2u64 {
+            let off = usize_from_u64(nfds * 8u64);
+            if off <= 16usize {
+                prove off + 8usize <= 24usize;
+                // SAFETY:
+                // Validity/Bounds: off <= 16 => [off, off+8) strictly within 24-byte pfd.
+                // Alignment: Unaligned struct pollfd stores.
+                // Aliasing: Exclusive local pfd.
+                // Context: Watching signalfd during final output drain.
+                // Proof: off + 8 <= 24 proved above.
+                unsafe {
+                    raw_write_unaligned::<I32>(pfdp + off, i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(sfd))));
+                    raw_write_unaligned::<U16>(pfdp + off + 4usize, DSSH_POLLIN);
+                    raw_write_unaligned::<U16>(pfdp + off + 6usize, 0u16);
+                }
+                nfds = nfds + 1u64;
+            }
+        }
+        let pr = dssh_poll(pfdp, nfds, -1i64);
+        if pr < 0i64 && pr != -4i64 { break; }
+        if ch_check_term_signal() { break; }
+    }
+}
+
+// Run SSH-2 session channel (`exec` if `has_cmd`, else `shell`) until remote close.
+// Returns exact remote exit code (`0..255`), or `255u32` on SSH channel/transport/lifecycle failure.
+pub fn ssh_channel_run(cmd_ptr: USize, cmd_len: U32, has_cmd: Bool, null_stdin: Bool) -> U32 {
+    returns(r => r <= 255u32)
+    // SAFETY:
+    // Validity/Bounds: CH_META is [U64; 32] (256 bytes).
+    // Alignment: #align(16) static array.
+    // Aliasing: Single-threaded channel init.
+    // Context: Resetting channel state.
+    // Proof: 256 == sizeof(CH_META).
+    unsafe { raw_mem_set(addr_of_mut(CH_META), 0u8, 256usize); }
+    // Default exit status to 255 until server explicitly delivers exit-status / exit-signal!
+    ch_set(CHF_EXIT_CODE, 255u64);
+
+    let mbuf = addr_of_mut(CH_MSG_BUF);
+
+    // 1. Send SSH_MSG_CHANNEL_OPEN ("session")
+    var pos = 0u32;
+    let pp = addr_of_mut(pos);
+    if !ssh_put_u8(mbuf, 262144u32, pp, SSH_MSG_CHANNEL_OPEN) ||
+       !ssh_put_str(mbuf, 262144u32, pp, bytes_ptr(b"session"), 7u32) ||
+       !ssh_put_u32(mbuf, 262144u32, pp, CH_LOCAL_ID) ||
+       !ssh_put_u32(mbuf, 262144u32, pp, CH_LOCAL_WIN_INIT) ||
+       !ssh_put_u32(mbuf, 262144u32, pp, CH_LOCAL_MAX_PKT) {
+        return 255u32;
+    }
+    if !ssh_tr_send_packet_blocking(mbuf, pos) { return 255u32; }
+
+    // 2. Receive SSH_MSG_CHANNEL_OPEN_CONFIRMATION (91)
+    if !ssh_tr_recv_packet_blocking() { return 255u32; }
+    let rp = ssh_tr_rx_pkt_ptr();
+    let rl = ssh_tr_rx_pkt_len();
+    if rl < 17u32 {
+        dssh_err_bytes(bytes_ptr(b"dewssh: server rejected session channel open\n"), 45usize);
+        return 255u32;
+    }
+    prove 0u32 < rl;
+    if ssh_rd_u8(rp, 0usize) != SSH_MSG_CHANNEL_OPEN_CONFIRMATION {
+        dssh_err_bytes(bytes_ptr(b"dewssh: server rejected session channel open\n"), 45usize);
+        return 255u32;
+    }
+    var rpos = 1u32;
+    let rpp = addr_of_mut(rpos);
+    var rec_ch = 0u32; var rem_ch = 0u32; var rem_win = 0u32; var rem_max = 0u32;
+    if !ssh_get_u32(rp, rl, rpp, addr_of_mut(rec_ch)) ||
+       !ssh_get_u32(rp, rl, rpp, addr_of_mut(rem_ch)) ||
+       !ssh_get_u32(rp, rl, rpp, addr_of_mut(rem_win)) ||
+       !ssh_get_u32(rp, rl, rpp, addr_of_mut(rem_max)) ||
+       rec_ch != CH_LOCAL_ID {
+        return 255u32;
+    }
+    if rem_max == 0u32 { return 255u32; }
+    let eff_max = if rem_max > CH_LOCAL_MAX_PKT { CH_LOCAL_MAX_PKT } else { rem_max };
+    ch_set(CHF_REM_ID, u64_from_u32(rem_ch));
+    ch_set(CHF_REM_WIN, u64_from_u32(rem_win));
+    ch_set(CHF_REM_MAX_PKT, u64_from_u32(eff_max));
+    dssh_verbose_bytes(bytes_ptr(b"debug1: Session channel opened\n"), 31usize);
+
+    // Enable non-blocking FD 1 / FD 2 BEFORE sending exec/shell so early output packets never block!
+    if !ch_enable_nb_outputs() {
+        dssh_err_always(bytes_ptr(b"dewssh: failed to initialize signal handling\n"), 45usize);
+        return 255u32;
+    }
+
+    // 3. Send SSH_MSG_CHANNEL_REQUEST ("exec" or "shell")
+    pos = 0u32;
+    if !ssh_put_u8(mbuf, 262144u32, pp, SSH_MSG_CHANNEL_REQUEST) ||
+       !ssh_put_u32(mbuf, 262144u32, pp, rem_ch) {
+        ch_restore_fd_flags();
+        return 255u32;
+    }
+    if has_cmd {
+        if cmd_len > 250000u32 {
+            ch_restore_fd_flags();
+            dssh_err_always(bytes_ptr(b"dewssh: command exceeds maximum SSH packet payload\n"), 51usize);
+            return 255u32;
+        }
+        if !ssh_put_str(mbuf, 262144u32, pp, bytes_ptr(b"exec"), 4u32) ||
+           !ssh_put_u8(mbuf, 262144u32, pp, 1u8) ||
+           !ssh_put_str(mbuf, 262144u32, pp, cmd_ptr, cmd_len) {
+            ch_restore_fd_flags();
+            return 255u32;
+        }
+    } else {
+        if !ssh_put_str(mbuf, 262144u32, pp, bytes_ptr(b"shell"), 5u32) ||
+           !ssh_put_u8(mbuf, 262144u32, pp, 1u8) {
+            ch_restore_fd_flags();
+            return 255u32;
+        }
+    }
+    if !ssh_tr_send_packet_blocking(mbuf, pos) {
+        ch_restore_fd_flags();
+        return 255u32;
+    }
+
+    // 4. Wait for SSH_MSG_CHANNEL_SUCCESS / FAILURE (processing any early channel packets non-blockingly!)
+    var cguard = 0u32;
+    while ch_get(CHF_EXEC_OK) == 0u64 && ch_get(CHF_EXEC_FAIL) == 0u64 && ch_get(CHF_REM_CLOSE) == 0u64 && cguard < 256u32 {
+        invariant cguard <= 256u32
+        decreases 256u32 - cguard
+        cguard = cguard + 1u32;
+        if !ssh_tr_recv_packet_blocking() {
+            ch_restore_fd_flags();
+            return 255u32;
+        }
+        if !ch_handle_packet(ssh_tr_rx_pkt_ptr(), ssh_tr_rx_pkt_len()) {
+            ch_restore_fd_flags();
+            if ch_get(CHF_OUT_ERR) != 0u64 {
+                dssh_err_always(bytes_ptr(b"dewssh: stdout write error\n"), 27usize);
+                return 1u32;
+            }
+            if ch_get(CHF_ERR_ERR) != 0u64 { return 1u32; }
+            return 255u32;
+        }
+        let _ = ssh_tr_tx_flush_nb();
+    }
+    if ch_get(CHF_EXEC_FAIL) != 0u64 {
+        ch_restore_fd_flags();
+        dssh_err_bytes(bytes_ptr(b"dewssh: remote exec/shell request failed\n"), 41usize);
+        return 255u32;
+    }
+
+    if null_stdin {
+        ch_set(CHF_STDIN_EOF, 1u64);
+        let _ = ch_send_eof();
+        let _ = ssh_tr_tx_flush_nb();
+    }
+
+    // 5. Deadlock-free 5-FD non-blocking duplex poll() loop (sock + stdin + stdout + stderr + signalfd)
+    let sock_fd = ssh_tr_get_sock();
+    let sfd = ch_sig_fd();
+    var pfd: [U8; 40] = zeroed; // up to 5 x struct pollfd (8 bytes each)
+    let pfdp = addr_of_mut(pfd);
+    var loop_guard = 0u64;
+    var fatal_err = false;
+    var exhausted = true;
+
+    while ch_get(CHF_REM_CLOSE) == 0u64 && !fatal_err && loop_guard < 100000000u64 {
+        invariant loop_guard <= 100000000u64
+        decreases 100000000u64 - loop_guard
+        loop_guard = loop_guard + 1u64;
+
+        if ch_check_term_signal() { fatal_err = true; break; }
+        if !ch_drain_rx_packets() { fatal_err = true; break; }
+        if !ch_flush_out_nb() { fatal_err = true; break; }
+        if !ch_flush_err_nb() { fatal_err = true; break; }
+        if ch_err_pending() == 0u32 && ch_diag_pending() > 0u32 {
+            if !ch_flush_diag_nb() { fatal_err = true; break; }
+        }
+        if ch_get(CHF_REM_CLOSE) != 0u64 { exhausted = false; break; }
+        if !ssh_tr_tx_flush_nb() { fatal_err = true; break; }
+
+        let tx_pend = ssh_tr_tx_pending();
+        let sock_ev = if tx_pend > 0u32 { DSSH_POLLIN | DSSH_POLLOUT } else { DSSH_POLLIN };
+        let cur_win = u32_from_u64_trunc(ch_get(CHF_REM_WIN));
+        let want_stdin = ch_get(CHF_STDIN_EOF) == 0u64 &&
+                         ch_get(CHF_SENT_EOF) == 0u64 &&
+                         cur_win > 0u32 &&
+                         ssh_tr_tx_can_accept(131072u32);
+        let want_out = ch_out_pending() > 0u32 && ch_get(CHF_OUT_ERR) == 0u64;
+        let want_err = (ch_err_pending() > 0u32 || ch_diag_pending() > 0u32) && ch_get(CHF_ERR_ERR) == 0u64;
+
+        var nfds = 1u64;
+        var idx_in = 5u64;
+        var idx_out = 5u64;
+        var idx_err = 5u64;
+        var idx_sig = 5u64;
+
+        // SAFETY:
+        // Validity/Bounds: pfd is 40 bytes (5 x struct pollfd); slot 0 is offsets 0..7.
+        // Alignment: Unaligned struct pollfd stores.
+        // Aliasing: Exclusive local pfd.
+        // Context: Registering socket FD in poll() array.
+        // Proof: 0 + 8 <= 40.
+        unsafe {
+            raw_write_unaligned::<I32>(pfdp + 0usize, i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(sock_fd))));
+            raw_write_unaligned::<U16>(pfdp + 4usize, sock_ev);
+            raw_write_unaligned::<U16>(pfdp + 6usize, 0u16);
+        }
+        if want_stdin {
+            idx_in = nfds;
+            let off = usize_from_u64(nfds << 3u64);
+            prove off + 8usize <= 40usize;
+            // SAFETY:
+            // Validity/Bounds: nfds == 1 => off == 8, [8..16) strictly within 40-byte pfd.
+            // Alignment: Unaligned struct pollfd stores.
+            // Aliasing: Exclusive local pfd.
+            // Context: Registering stdin FD 0 in poll() array.
+            // Proof: off + 8 <= 40 proved above.
+            unsafe {
+                raw_write_unaligned::<I32>(pfdp + off, 0i32);
+                raw_write_unaligned::<U16>(pfdp + off + 4usize, DSSH_POLLIN);
+                raw_write_unaligned::<U16>(pfdp + off + 6usize, 0u16);
+            }
+            nfds = nfds + 1u64;
+        }
+        if want_out {
+            idx_out = nfds;
+            let off = usize_from_u64(nfds << 3u64);
+            if off <= 32usize {
+                prove off + 8usize <= 40usize;
+                // SAFETY:
+                // Validity/Bounds: off <= 32 => [off, off+8) strictly within 40-byte pfd.
+                // Alignment: Unaligned struct pollfd stores.
+                // Aliasing: Exclusive local pfd.
+                // Context: Registering stdout FD 1 POLLOUT in poll() array.
+                // Proof: off + 8 <= 40 proved above.
+                unsafe {
+                    raw_write_unaligned::<I32>(pfdp + off, 1i32);
+                    raw_write_unaligned::<U16>(pfdp + off + 4usize, DSSH_POLLOUT);
+                    raw_write_unaligned::<U16>(pfdp + off + 6usize, 0u16);
+                }
+                nfds = nfds + 1u64;
+            }
+        }
+        if want_err {
+            idx_err = nfds;
+            let off = usize_from_u64(nfds << 3u64);
+            if off <= 32usize {
+                prove off + 8usize <= 40usize;
+                // SAFETY:
+                // Validity/Bounds: off <= 32 => [off, off+8) strictly within 40-byte pfd.
+                // Alignment: Unaligned struct pollfd stores.
+                // Aliasing: Exclusive local pfd.
+                // Context: Registering stderr FD 2 POLLOUT in poll() array.
+                // Proof: off + 8 <= 40 proved above.
+                unsafe {
+                    raw_write_unaligned::<I32>(pfdp + off, 2i32);
+                    raw_write_unaligned::<U16>(pfdp + off + 4usize, DSSH_POLLOUT);
+                    raw_write_unaligned::<U16>(pfdp + off + 6usize, 0u16);
+                }
+                nfds = nfds + 1u64;
+            }
+        }
+        if sfd >= 0i64 {
+            idx_sig = nfds;
+            let off = usize_from_u64(nfds << 3u64);
+            if off <= 32usize {
+                prove off + 8usize <= 40usize;
+                // SAFETY:
+                // Validity/Bounds: off <= 32 => [off, off+8) strictly within 40-byte pfd.
+                // Alignment: Unaligned struct pollfd stores.
+                // Aliasing: Exclusive local pfd.
+                // Context: Registering signalfd POLLIN in poll() array.
+                // Proof: off + 8 <= 40 proved above.
+                unsafe {
+                    raw_write_unaligned::<I32>(pfdp + off, i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(sfd))));
+                    raw_write_unaligned::<U16>(pfdp + off + 4usize, DSSH_POLLIN);
+                    raw_write_unaligned::<U16>(pfdp + off + 6usize, 0u16);
+                }
+                nfds = nfds + 1u64;
+            }
+        }
+
+        let pr = dssh_poll(pfdp, nfds, -1i64);
+        if pr == -4i64 { continue; }
+        if pr < 0i64 { fatal_err = true; break; }
+
+        var sock_rev = 0u16;
+        var stdin_rev = 0u16;
+        var out_rev = 0u16;
+        var err_rev = 0u16;
+        var sig_rev = 0u16;
+        // SAFETY:
+        // Validity/Bounds: pfd is 40 bytes; slot indices guarded < 5 so offset*8 + 6 + 2 <= 40.
+        // Alignment: Unaligned 2-byte U16 loads.
+        // Aliasing: Exclusive local pfd array.
+        // Context: Reading poll() revents for socket, stdin, stdout, stderr, and signalfd.
+        // Proof: Slot indices < 5 guarantee offsets 6, 14, 22, 30, 38 are < 40.
+        unsafe {
+            sock_rev = raw_read_unaligned::<U16>(pfdp + 6usize);
+            if idx_in < 5u64 { stdin_rev = raw_read_unaligned::<U16>(pfdp + usize_from_u64((idx_in << 3u64) + 6u64)); }
+            if idx_out < 5u64 { out_rev = raw_read_unaligned::<U16>(pfdp + usize_from_u64((idx_out << 3u64) + 6u64)); }
+            if idx_err < 5u64 { err_rev = raw_read_unaligned::<U16>(pfdp + usize_from_u64((idx_err << 3u64) + 6u64)); }
+            if idx_sig < 5u64 { sig_rev = raw_read_unaligned::<U16>(pfdp + usize_from_u64((idx_sig << 3u64) + 6u64)); }
+        }
+        if sig_rev != 0u16 && ch_check_term_signal() { fatal_err = true; break; }
+
+        // Flush local stdout / stderr immediately when writable (releases receive window backpressure!)
+        if out_rev != 0u16 {
+            if !ch_flush_out_nb() { fatal_err = true; break; }
+        }
+        if err_rev != 0u16 {
+            if !ch_flush_err_nb() { fatal_err = true; break; }
+            if ch_err_pending() == 0u32 && ch_diag_pending() > 0u32 {
+                if !ch_flush_diag_nb() { fatal_err = true; break; }
+            }
+        }
+
+        // Socket writable -> flush pending TX packets
+        if (sock_rev & DSSH_POLLOUT) != 0u16 {
+            if !ssh_tr_tx_flush_nb() { fatal_err = true; break; }
+        }
+
+        // Socket readable / hangup -> fill RX buffer & drain all complete SSH packets
+        if (sock_rev & (DSSH_POLLIN | DSSH_POLLHUP | DSSH_POLLERR)) != 0u16 {
+            var rburst = 0u32;
+            while rburst < 16u32 && ch_get(CHF_REM_CLOSE) == 0u64 {
+                invariant rburst <= 16u32
+                decreases 16u32 - rburst
+                rburst = rburst + 1u32;
+                let rf = ssh_tr_rx_fill_nb();
+                if rf == -2i32 { fatal_err = true; break; }
+                if !ch_drain_rx_packets() { fatal_err = true; break; }
+                if rf <= 0i32 {
+                    if rf == -1i32 && ch_get(CHF_REM_CLOSE) == 0u64 {
+                        // Premature transport EOF without SSH_MSG_CHANNEL_CLOSE -> MUST fail with 255!
+                        fatal_err = true;
+                    }
+                    break;
+                }
+            }
+            if fatal_err { break; }
+            if !ssh_tr_tx_flush_nb() { fatal_err = true; break; }
+        }
+
+        // Stdin readable / EOF -> read ONE chunk up to min(remote_win, 131072) and queue CHANNEL_DATA
+        if want_stdin && (stdin_rev & (DSSH_POLLIN | DSSH_POLLHUP | DSSH_POLLERR | DSSH_POLLNVAL)) != 0u16 {
+            let win_now = u32_from_u64_trunc(ch_get(CHF_REM_WIN));
+            let want_r = if win_now < 131072u32 { win_now } else { 131072u32 };
+            if want_r > 0u32 {
+                let sbuf = addr_of_mut(CH_STDIN_BUF);
+                let nr = dssh_read(0i64, sbuf, u64_from_u32(want_r));
+                if nr > 0i64 {
+                    let got = u32_from_u64_trunc(u64_from_i64_bits(nr));
+                    if got > want_r { fatal_err = true; break; }
+                    if !ch_send_stdin_data(sbuf, got) { fatal_err = true; break; }
+                    if !ssh_tr_tx_flush_nb() { fatal_err = true; break; }
+                } else if nr == 0i64 {
+                    ch_set(CHF_STDIN_EOF, 1u64);
+                    let _ = ch_send_eof();
+                    let _ = ssh_tr_tx_flush_nb();
+                } else if nr != -4i64 && nr != -11i64 {
+                    // Non-retryable stdin read error (e.g. EISDIR, EIO) -> report & abort cleanly!
+                    ch_set(CHF_IN_ERR, 1u64);
+                    fatal_err = true;
+                    break;
+                }
+            }
+        }
+    }
+    if ch_get(CHF_REM_CLOSE) != 0u64 { exhausted = false; }
+
+    // 6. Drain any remaining buffered stdout/stderr & complete CHANNEL_CLOSE handshake
+    if !fatal_err {
+        ch_drain_outputs_final();
+    }
+    if !fatal_err && !exhausted && ch_get(CHF_SENT_CLOSE) == 0u64 {
+        let _ = ch_send_close();
+        let _ = ssh_tr_tx_flush_blocking();
+    }
+    ch_restore_fd_flags();
+
+    if ch_get(CHF_OUT_ERR) != 0u64 {
+        dssh_err_always(bytes_ptr(b"dewssh: stdout write error\n"), 27usize);
+        return 1u32;
+    }
+    if ch_get(CHF_ERR_ERR) != 0u64 {
+        return 1u32;
+    }
+    if ch_get(CHF_IN_ERR) != 0u64 {
+        dssh_err_always(bytes_ptr(b"dewssh: stdin read error\n"), 25usize);
+        return 1u32;
+    }
+    // Strict channel lifecycle check: require BOTH SSH_MSG_CHANNEL_CLOSE AND exit-status/exit-signal!
+    if fatal_err || exhausted || ch_get(CHF_REM_CLOSE) == 0u64 || ch_get(CHF_GOT_EXIT) == 0u64 {
+        return 255u32;
+    }
+    let code = u32_from_u64_trunc(ch_get(CHF_EXIT_CODE));
+    if code <= 255u32 { code } else { 255u32 }
+}

@@ -1,0 +1,2737 @@
+// DewEdit Terminal UI, Raw Termios, SIGWINCH, Diffed VT100/ANSI Renderer,
+// and Deterministic Headless Batch Engine (`userspace/dewedit/tui.dew`).
+// Pure Dew, zero libc, AVX2+SWAR dirty-row diffing, --prove-strict verified, 0 assume.
+
+// Packed cell style IDs (stored in bits 24..31 of U64 cell)
+local const STY_NORMAL: U8 = 0u8
+local const STY_KEYWORD: U8 = 1u8
+local const STY_TYPE: U8 = 2u8
+local const STY_STRING: U8 = 3u8
+local const STY_NUMBER: U8 = 4u8
+local const STY_COMMENT: U8 = 5u8
+local const STY_OP: U8 = 6u8
+local const STY_PREPROC: U8 = 7u8
+local const STY_CONST: U8 = 8u8
+local const STY_GUTTER: U8 = 9u8
+local const STY_STATUS: U8 = 10u8
+local const STY_MSG: U8 = 11u8
+local const STY_MATCH: U8 = 12u8
+local const STY_CUR_MATCH: U8 = 13u8
+local const STY_TILDE: U8 = 14u8
+
+local const CELL_WIDE_CONT: U32 = 0x1FFFFFu32
+
+// Prompt / UI modes
+local const MODE_EDIT: U64 = 0u64
+local const MODE_FIND: U64 = 1u64
+local const MODE_REPL_FIND: U64 = 2u64
+local const MODE_REPL_WITH: U64 = 3u64
+local const MODE_GOTO: U64 = 4u64
+local const MODE_QUIT_CONFIRM: U64 = 5u64
+local const MODE_SAVE_AS: U64 = 6u64
+
+// Key event codes
+local const KEY_NONE: U32 = 0u32
+local const KEY_CHAR: U32 = 1u32
+local const KEY_UP: U32 = 1001u32
+local const KEY_DOWN: U32 = 1002u32
+local const KEY_LEFT: U32 = 1003u32
+local const KEY_RIGHT: U32 = 1004u32
+local const KEY_HOME: U32 = 1005u32
+local const KEY_END: U32 = 1006u32
+local const KEY_PGUP: U32 = 1007u32
+local const KEY_PGDN: U32 = 1008u32
+local const KEY_DEL: U32 = 1009u32
+local const KEY_CTRL_LEFT: U32 = 1010u32
+local const KEY_CTRL_RIGHT: U32 = 1011u32
+local const KEY_ESC: U32 = 1012u32
+local const KEY_MOUSE_UP: U32 = 1013u32
+local const KEY_MOUSE_DOWN: U32 = 1014u32
+local const KEY_EOF: U32 = 1015u32
+
+// TUI state slots in DETUI_ST: [U64; 32]
+local const T_ROWS: USize = 0usize
+local const T_COLS: USize = 1usize
+local const T_TOP_LINE: USize = 2usize
+local const T_SCROLL_COL: USize = 3usize
+local const T_FRONT_PTR: USize = 4usize
+local const T_BACK_PTR: USize = 5usize
+local const T_GRID_CAP: USize = 6usize // byte capacity of each grid
+local const T_RAW_ACTIVE: USize = 7usize
+local const T_COLOR: USize = 8usize
+local const T_LINE_NUMS: USize = 9usize
+local const T_TAB_WIDTH: USize = 10usize
+local const T_LANG: USize = 11usize
+local const T_MODE: USize = 12usize
+local const T_QUIT: USize = 13usize
+local const T_PROMPT_LEN: USize = 14usize
+local const T_FIND_LEN: USize = 15usize
+local const T_REPL_LEN: USize = 16usize
+local const T_MSG_LEN: USize = 17usize
+local const T_MATCH_CNT: USize = 18usize
+local const T_MATCH_CUR: USize = 19usize
+local const T_FIND_ACTIVE: USize = 20usize
+local const T_IN_LEN: USize = 21usize
+local const T_IN_POS: USize = 22usize
+local const T_FORCE_FULL: USize = 23usize
+local const T_BENCH_OVERLAY: USize = 24usize
+local const T_LANG_FORCED: USize = 25usize
+local const T_PROMPT_OVERFLOW_CNT: USize = 26usize
+local const T_COMB_USED: USize = 27usize
+local const T_COMB_PARITY: USize = 28usize
+
+local const COMB_POOL_INIT_CAP: USize = 4096usize
+local const COMB_POOL_MAX_CAP: USize = 1048576usize
+local const COMB_MAX_PER_CELL: USize = 8usize
+
+#align(8)
+static mut DETUI_ST: [U64; 32] = zeroed
+#align(8)
+static mut DETUI_ORIG_TIO: [U8; 64] = zeroed
+#align(8)
+static mut DETUI_PROMPT_BUF: [U8; 4096] = zeroed
+#align(8)
+static mut DETUI_FIND_BUF: [U8; 4096] = zeroed
+#align(8)
+static mut DETUI_REPL_BUF: [U8; 4096] = zeroed
+#align(8)
+static mut DETUI_MSG_BUF: [U8; 512] = zeroed
+#align(8)
+static mut DETUI_IN_BUF: [U8; 256] = zeroed
+// Dynamically growable multi-combining-mark pool: [0]=marks_ptr ([U32; cap*8]), [1]=len_ptr ([U8; cap]), [2]=cap_slots
+#align(8)
+static mut DETUI_COMB_META: [U64; 3] = zeroed
+// Reusable per-line scratch (4096B for visible text/tokens; grows dynamically via mmap if line > 4096)
+#align(8)
+static mut DETUI_LINE_SCR: [U64; 4] = zeroed // [0]=text_ptr, [1]=text_cap, [2]=tok_ptr, [3]=tok_cap
+
+// ============================================================================
+// TUI State Accessors
+// ============================================================================
+#inline
+local fn tui_get(idx: USize) -> U64 {
+    if idx >= 32usize { return 0u64; }
+    prove idx < 32usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 32 == DETUI_ST.len.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded TUI state.
+    // Context: Reading TUI state slot.
+    // Proof: idx < 32 proved above.
+    unsafe { raw_read::<U64>(addr_of(DETUI_ST) + (idx << 3usize)) }
+}
+
+#inline
+local fn tui_set(idx: USize, v: U64) -> Unit {
+    if idx >= 32usize { return; }
+    prove idx < 32usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 32 == DETUI_ST.len.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded TUI state.
+    // Context: Updating TUI state slot.
+    // Proof: idx < 32 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DETUI_ST) + (idx << 3usize), v); }
+}
+
+#inline
+local fn tui_get_u(idx: USize) -> USize {
+    if idx >= 32usize { return 0usize; }
+    prove idx < 32usize;
+    usize_from_u64(tui_get(idx))
+}
+
+#inline
+local fn tui_set_u(idx: USize, v: USize) -> Unit {
+    if idx >= 32usize { return; }
+    prove idx < 32usize;
+    tui_set(idx, u64_from_usize(v));
+}
+
+pub fn detui_configure(color: Bool, line_nums: Bool, tab_width: USize, lang: U32) -> Unit {
+    tui_set(T_COLOR, if color { 1u64 } else { 0u64 });
+    tui_set(T_LINE_NUMS, if line_nums { 1u64 } else { 0u64 });
+    let tw = if tab_width >= 1usize && tab_width <= 16usize { tab_width } else { 4usize };
+    deb_set_tab_width(tw);
+    tui_set_u(T_TAB_WIDTH, tw);
+    tui_set(T_LANG, u64_from_u32(lang));
+    tui_set(T_MODE, MODE_EDIT);
+    tui_set(T_QUIT, 0u64);
+    tui_set(T_TOP_LINE, 0u64);
+    tui_set(T_SCROLL_COL, 0u64);
+    tui_set(T_FIND_ACTIVE, 0u64);
+    tui_set(T_MSG_LEN, 0u64);
+    tui_set(T_FORCE_FULL, 1u64);
+    tui_set(T_BENCH_OVERLAY, 0u64);
+    tui_set(T_LANG_FORCED, 0u64);
+    prove T_BENCH_OVERLAY < 32usize;
+}
+
+pub fn detui_set_lang_forced(forced: Bool) -> Unit {
+    let v = if forced { 1u64 } else { 0u64 };
+    prove T_LANG_FORCED < 32usize;
+    tui_set(T_LANG_FORCED, v);
+}
+
+local fn tui_set_msg(ptr: USize, len: USize) -> Unit {
+    if ptr == 0usize || len == 0usize {
+        tui_set_u(T_MSG_LEN, 0usize);
+        return;
+    }
+    let eff = if len < 512usize { len } else { 511usize };
+    prove eff < 512usize;
+    de_memcpy_fast(addr_of_mut(DETUI_MSG_BUF), ptr, eff);
+    tui_set_u(T_MSG_LEN, eff);
+}
+
+local fn tui_set_msg_errno(pfx_ptr: USize, pfx_len: USize, err_neg: I64) -> Unit {
+    let dst = addr_of_mut(DETUI_MSG_BUF);
+    var pos = 0usize;
+    let peff = if pfx_len < 400usize { pfx_len } else { 400usize };
+    if pfx_ptr != 0usize && peff > 0usize {
+        de_memcpy_fast(dst, pfx_ptr, peff);
+        pos = peff;
+    }
+    var e = 5i64;
+    if err_neg < 0i64 && err_neg > -4096i64 { e = 0i64 - err_neg; }
+    else if err_neg >= 0i64 && err_neg < 4096i64 { e = err_neg; }
+    var ep = bytes_ptr(b"I/O error");
+    var el = 9usize;
+    if e == 13i64 { ep = bytes_ptr(b"Permission denied"); el = 17usize; }
+    else if e == 21i64 { ep = bytes_ptr(b"Is a directory"); el = 14usize; }
+    else if e == 28i64 { ep = bytes_ptr(b"No space left on device"); el = 23usize; }
+    else if e == 30i64 { ep = bytes_ptr(b"Read-only mode"); el = 14usize; }
+    else if e == 36i64 { ep = bytes_ptr(b"File name too long"); el = 18usize; }
+    else if e == 40i64 { ep = bytes_ptr(b"Too many levels of symbolic links"); el = 33usize; }
+    else if e == 2i64 { ep = bytes_ptr(b"No such file or directory"); el = 25usize; }
+    if pos + el < 512usize {
+        prove pos + el < 512usize;
+        de_memcpy_fast(dst + pos, ep, el);
+        pos = pos + el;
+    }
+    tui_set_u(T_MSG_LEN, pos);
+}
+
+// ============================================================================
+// Raw Termios & Screen Grid Management
+// ============================================================================
+local fn tui_lscr_get(idx: USize) -> USize {
+    if idx >= 4usize { return 0usize; }
+    prove idx < 4usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 4 == DETUI_LINE_SCR.len (32 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded TUI renderer.
+    // Context: Reading line text/token scratch descriptor slot.
+    // Proof: idx < 4 proved above.
+    usize_from_u64(unsafe { raw_read::<U64>(addr_of(DETUI_LINE_SCR) + (idx << 3usize)) })
+}
+
+local fn tui_lscr_set(tp: U64, tc: U64, kp: U64, kc: U64) -> Unit {
+    let p = addr_of_mut(DETUI_LINE_SCR);
+    if p == 0usize { return; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: DETUI_LINE_SCR is [U64; 4] (32 bytes); offsets 0,8,16,24 in bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded TUI renderer.
+    // Context: Updating reusable line text and syntax-token buffers.
+    // Proof: p != 0 proved above; offsets 0..24 + 8 <= 32.
+    unsafe {
+        raw_write::<U64>(p + 0usize, tp);
+        raw_write::<U64>(p + 8usize, tc);
+        raw_write::<U64>(p + 16usize, kp);
+        raw_write::<U64>(p + 24usize, kc);
+    }
+}
+
+local fn tui_ensure_line_scratch(need: USize) -> Bool {
+    if need > 0x0FFF_FFFF_FFFF_F000usize { return false; }
+    let req = if need < 4096usize { 4096usize } else { ((need + 4095usize) & 0xFFFF_FFFF_FFFF_F000usize) };
+    if req < need { return false; }
+    prove req >= need;
+    let tp = tui_lscr_get(0usize);
+    let tc = tui_lscr_get(1usize);
+    let kp = tui_lscr_get(2usize);
+    let kc = tui_lscr_get(3usize);
+    if tp != 0usize && tc >= req && kp != 0usize && kc >= req { return true; }
+
+    let m1 = de_mmap_anon(u64_from_usize(req));
+    if m1 <= 0i64 { return false; }
+    let m2 = de_mmap_anon(u64_from_usize(req));
+    if m2 <= 0i64 {
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(m1)), u64_from_usize(req));
+        return false;
+    }
+    if tp != 0usize && tc > 0usize { let _ = de_munmap(tp, u64_from_usize(tc)); }
+    if kp != 0usize && kc > 0usize { let _ = de_munmap(kp, u64_from_usize(kc)); }
+    tui_lscr_set(u64_from_i64_bits(m1), u64_from_usize(req), u64_from_i64_bits(m2), u64_from_usize(req));
+    true
+}
+
+local fn tui_ensure_grid(rows: USize, cols: USize) -> Bool {
+    if rows == 0usize || cols == 0usize || rows > 512usize || cols > 1024usize { return false; }
+    let cells = rows * cols;
+    let bytes = cells << 3usize;
+    let need = ((bytes + 4095usize) & 0xFFFF_FFFF_FFFF_F000usize);
+    prove rows <= 512usize && cols <= 1024usize;
+    let fp = tui_get_u(T_FRONT_PTR);
+    let bp = tui_get_u(T_BACK_PTR);
+    let cap = tui_get_u(T_GRID_CAP);
+    if fp != 0usize && bp != 0usize && cap >= need {
+        tui_set_u(T_ROWS, rows);
+        tui_set_u(T_COLS, cols);
+        return true;
+    }
+    let m1 = de_mmap_anon(u64_from_usize(need));
+    if m1 <= 0i64 { return false; }
+    let m2 = de_mmap_anon(u64_from_usize(need));
+    if m2 <= 0i64 {
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(m1)), u64_from_usize(need));
+        return false;
+    }
+    if fp != 0usize && cap > 0usize { let _ = de_munmap(fp, u64_from_usize(cap)); }
+    if bp != 0usize && cap > 0usize { let _ = de_munmap(bp, u64_from_usize(cap)); }
+    let nfp = usize_from_u64(u64_from_i64_bits(m1));
+    let nbp = usize_from_u64(u64_from_i64_bits(m2));
+    // Fill front buffer with 0xFF sentinel so initial frame diffs every cell cleanly
+    de_memset_safe(nfp, 0xFFu8, bytes);
+    tui_set_u(T_FRONT_PTR, nfp);
+    tui_set_u(T_BACK_PTR, nbp);
+    tui_set_u(T_GRID_CAP, need);
+    tui_set_u(T_ROWS, rows);
+    tui_set_u(T_COLS, cols);
+    tui_set(T_FORCE_FULL, 1u64);
+    true
+}
+
+local fn tui_free_buffers() -> Unit {
+    prove T_FRONT_PTR < 32usize;
+    let fp = tui_get_u(T_FRONT_PTR);
+    let bp = tui_get_u(T_BACK_PTR);
+    let cap = tui_get_u(T_GRID_CAP);
+    if fp != 0usize && cap > 0usize { let _ = de_munmap(fp, u64_from_usize(cap)); }
+    if bp != 0usize && cap > 0usize { let _ = de_munmap(bp, u64_from_usize(cap)); }
+    tui_set_u(T_FRONT_PTR, 0usize);
+    tui_set_u(T_BACK_PTR, 0usize);
+    tui_set_u(T_GRID_CAP, 0usize);
+
+    let tp = tui_lscr_get(0usize);
+    let tc = tui_lscr_get(1usize);
+    let kp = tui_lscr_get(2usize);
+    let kc = tui_lscr_get(3usize);
+    if tp != 0usize && tc > 0usize { let _ = de_munmap(tp, u64_from_usize(tc)); }
+    if kp != 0usize && kc > 0usize { let _ = de_munmap(kp, u64_from_usize(kc)); }
+    tui_lscr_set(0u64, 0u64, 0u64, 0u64);
+
+    let cmp = tui_comb_meta_get(0usize);
+    let clp = tui_comb_meta_get(1usize);
+    let ccap = tui_comb_meta_get(2usize);
+    if ccap > 0usize && ccap <= COMB_POOL_MAX_CAP {
+        if cmp != 0usize { let _ = de_munmap(cmp, u64_from_usize(ccap * 32usize)); }
+        if clp != 0usize { let _ = de_munmap(clp, u64_from_usize(ccap)); }
+    }
+    tui_comb_meta_set(0usize, 0usize, 0usize);
+}
+
+local fn tui_query_winsize() -> Bool {
+    var ws: [U16; 4] = zeroed;
+    let wp = addr_of_mut(ws);
+    if wp == 0usize { return false; }
+    prove wp != 0usize;
+    var rc = de_ioctl(1i64, DE_TIOCGWINSZ, wp);
+    if rc < 0i64 { rc = de_ioctl(0i64, DE_TIOCGWINSZ, wp); }
+    var rows = 24usize;
+    var cols = 80usize;
+    if rc == 0i64 {
+        var r16: U16 = 0u16;
+        var c16: U16 = 0u16;
+        // SAFETY:
+        // Validity/Bounds: ws is [U16; 4] (8 bytes); offsets 0 and 2 are in bounds.
+        // Alignment: 2-byte aligned U16 slots.
+        // Aliasing: Exclusive local winsize struct.
+        // Context: Reading terminal dimensions after TIOCGWINSZ.
+        // Proof: 0+2<=8 and 2+2<=8.
+        unsafe {
+            r16 = raw_read::<U16>(wp + 0usize);
+            c16 = raw_read::<U16>(wp + 2usize);
+        }
+        if r16 >= 3u16 { rows = usize_from_u32(u32_from_u16(r16)); }
+        if c16 >= 10u16 { cols = usize_from_u32(u32_from_u16(c16)); }
+    }
+    if rows < 3usize { rows = 3usize; }
+    if cols < 10usize { cols = 10usize; }
+    if rows > 512usize { rows = 512usize; }
+    if cols > 1024usize { cols = 1024usize; }
+    let ok = tui_ensure_grid(rows, cols);
+    if ok {
+        let fp = tui_get_u(T_FRONT_PTR);
+        de_memset_safe(fp, 0xFFu8, (rows * cols) << 3usize);
+        tui_set(T_FORCE_FULL, 1u64);
+    }
+    ok
+}
+
+local fn tui_enter_raw() -> Bool {
+    let orig = addr_of_mut(DETUI_ORIG_TIO);
+    if de_ioctl(0i64, DE_TCGETS, orig) < 0i64 { return false; }
+
+    var raw_tio: [U8; 64] = zeroed;
+    let rp = addr_of_mut(raw_tio);
+    if rp == 0usize { return false; }
+    prove rp != 0usize;
+    de_memcpy_fast(rp, orig, 64usize);
+
+    // SAFETY:
+    // Validity/Bounds: raw_tio is [U8; 64]; Linux x86_64 struct termios fields are
+    //   c_iflag@0 (U32), c_oflag@4 (U32), c_cflag@8 (U32), c_lflag@12 (U32), c_cc[5]@22, c_cc[6]@23.
+    // Alignment: Local 8-byte aligned buffer, 4-byte aligned U32 offsets.
+    // Aliasing: Exclusive local termios copy.
+    // Context: Configuring raw terminal mode (cfmakeraw equivalent).
+    // Proof: rp != 0 proved above; all constant offsets 0..23 < 64.
+    unsafe {
+        let iflag = raw_read_unaligned::<U32>(rp + 0usize);
+        let oflag = raw_read_unaligned::<U32>(rp + 4usize);
+        let cflag = raw_read_unaligned::<U32>(rp + 8usize);
+        let lflag = raw_read_unaligned::<U32>(rp + 12usize);
+        // Clear IGNBRK|BRKINT|PARMRK|ISTRIP|INLCR|IGNCR|ICRNL|IXON (0x05EB)
+        raw_write_unaligned::<U32>(rp + 0usize, iflag & (0x0000_05EBu32 ^ 0xFFFF_FFFFu32));
+        // Clear OPOST (0x0001)
+        raw_write_unaligned::<U32>(rp + 4usize, oflag & (0x0000_0001u32 ^ 0xFFFF_FFFFu32));
+        // Set CS8 (0x0030)
+        raw_write_unaligned::<U32>(rp + 8usize, cflag | 0x0000_0030u32);
+        // Clear ISIG|ICANON|ECHO|ECHONL|IEXTEN (0x804B)
+        raw_write_unaligned::<U32>(rp + 12usize, lflag & (0x0000_804Bu32 ^ 0xFFFF_FFFFu32));
+        // VTIME = 0, VMIN = 0 (non-blocking reads driven by poll)
+        raw_write::<U8>(rp + 22usize, 0u8);
+        raw_write::<U8>(rp + 23usize, 0u8);
+    }
+
+    if de_ioctl(0i64, DE_TCSETSW, rp) < 0i64 { return false; }
+    tui_set(T_RAW_ACTIVE, 1u64);
+    let _ = de_sig_init();
+    // Alternate screen buffer + reset attributes + clear + home (exact 19 bytes!)
+    de_out_bytes(bytes_ptr(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H"), 19usize);
+    let _ = de_out_flush();
+    true
+}
+
+local fn tui_leave_raw() -> Unit {
+    prove T_RAW_ACTIVE < 32usize;
+    if tui_get(T_RAW_ACTIVE) != 0u64 {
+        // Restore normal screen, show cursor, reset SGR
+        de_out_bytes(bytes_ptr(b"\x1b[0m\x1b[?25h\x1b[?1049l"), 18usize);
+        let _ = de_out_flush();
+        let _ = de_ioctl(0i64, DE_TCSETSW, addr_of(DETUI_ORIG_TIO));
+        tui_set(T_RAW_ACTIVE, 0u64);
+        de_sig_cleanup();
+    }
+    tui_free_buffers();
+}
+
+// ============================================================================
+// Cell Packing & Double-Buffered Diffed ANSI Renderer
+// Cell U64 layout:
+//   bits  0..20 : base Unicode codepoint (21 bits, 0..0x1FFFFF)
+//   bits 24..31 : style ID (8 bits)
+//   bits 32..52 : attached combining mark codepoint (21 bits, 0 = none)
+// ============================================================================
+#inline
+local fn tui_pack_cell(cp: U32, sty: U8) -> U64 {
+    let base = u64_from_u32(cp) & 0x1F_FFFFu64;
+    prove base <= 0x1F_FFFFu64;
+    base | (u64_from_u32(u32_from_u8(sty)) << 24u64)
+}
+
+#inline
+local fn tui_set_cell(row: USize, col: USize, cp: U32, sty: U8) -> Unit {
+    let rows = tui_get_u(T_ROWS);
+    let cols = tui_get_u(T_COLS);
+    let bp = tui_get_u(T_BACK_PTR);
+    if bp == 0usize || row >= rows || col >= cols { return; }
+    let idx = row * cols + col;
+    let max_cells = tui_get_u(T_GRID_CAP) >> 3usize;
+    if idx >= max_cells { return; }
+    prove idx < max_cells && bp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < max_cells == grid byte cap / 8.
+    // Alignment: Page-aligned mmap base, idx << 3 is 8-byte aligned.
+    // Aliasing: Single-threaded back-buffer composition.
+    // Context: Writing packed cell to back buffer.
+    // Proof: idx < max_cells proved above.
+    unsafe { raw_write::<U64>(bp + (idx << 3usize), tui_pack_cell(cp, sty)); }
+}
+
+#inline
+local fn tui_comb_meta_get(idx: USize) -> USize {
+    if idx >= 3usize { return 0usize; }
+    prove idx < 3usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 3 == DETUI_COMB_META.len.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded TUI combining pool state.
+    // Context: Reading combining pool pointer/capacity.
+    // Proof: idx < 3 proved above.
+    usize_from_u64(unsafe { raw_read::<U64>(addr_of(DETUI_COMB_META) + (idx << 3usize)) })
+}
+
+local fn tui_comb_meta_set(mp: USize, lp: USize, cap: USize) -> Unit {
+    let p = addr_of_mut(DETUI_COMB_META);
+    if p == 0usize { return; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: DETUI_COMB_META is [U64; 3] (24 bytes); offsets 0, 8, 16 in bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded TUI combining pool state.
+    // Context: Updating combining pool pointers and slot capacity.
+    // Proof: p != 0 proved above; 0+8, 8+8, 16+8 <= 24.
+    unsafe {
+        raw_write::<U64>(p + 0usize, u64_from_usize(mp));
+        raw_write::<U64>(p + 8usize, u64_from_usize(lp));
+        raw_write::<U64>(p + 16usize, u64_from_usize(cap));
+    }
+}
+
+local fn tui_comb_ensure(need_slots: USize) -> Bool {
+    if need_slots == 0usize || need_slots > COMB_POOL_MAX_CAP { return false; }
+    let mp = tui_comb_meta_get(0usize);
+    let lp = tui_comb_meta_get(1usize);
+    let cap = tui_comb_meta_get(2usize);
+    if mp != 0usize && lp != 0usize && cap >= need_slots && cap <= COMB_POOL_MAX_CAP { return true; }
+
+    var ncap = COMB_POOL_INIT_CAP;
+    if cap > ncap {
+        if cap <= COMB_POOL_MAX_CAP { ncap = cap; } else { ncap = COMB_POOL_MAX_CAP; }
+    }
+    var steps = 0u32;
+    while ncap < need_slots && ncap < COMB_POOL_MAX_CAP && steps < 16u32 {
+        invariant steps <= 16u32 && ncap <= COMB_POOL_MAX_CAP
+        decreases 16u32 - steps
+        steps = steps + 1u32;
+        if ncap <= 524288usize {
+            let next_cap = ncap + ncap;
+            if next_cap <= COMB_POOL_MAX_CAP { ncap = next_cap; } else { ncap = COMB_POOL_MAX_CAP; }
+        } else {
+            ncap = COMB_POOL_MAX_CAP;
+        }
+    }
+    if ncap < need_slots || ncap > COMB_POOL_MAX_CAP { return false; }
+    prove ncap >= need_slots && ncap <= COMB_POOL_MAX_CAP;
+    let mbytes = ncap * 32usize;
+    let lbytes = ncap;
+    let m1 = de_mmap_anon(u64_from_usize(mbytes));
+    if m1 <= 0i64 { return false; }
+    let m2 = de_mmap_anon(u64_from_usize(lbytes));
+    if m2 <= 0i64 {
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(m1)), u64_from_usize(mbytes));
+        return false;
+    }
+    let nmp = usize_from_u64(u64_from_i64_bits(m1));
+    let nlp = usize_from_u64(u64_from_i64_bits(m2));
+    if mp != 0usize && lp != 0usize && cap > 0usize && cap <= ncap {
+        de_memcpy_fast(nmp, mp, cap * 32usize);
+        de_memcpy_fast(nlp, lp, cap);
+        let _ = de_munmap(mp, u64_from_usize(cap * 32usize));
+        let _ = de_munmap(lp, u64_from_usize(cap));
+    }
+    tui_comb_meta_set(nmp, nlp, ncap);
+    true
+}
+
+// Attach zero-width combining codepoints (e.g. U+0323 + U+0302) to the cell at (row, col).
+// Cell upper 32 bits:
+//   bit 63 == 0: inline single combining mark in bits 32..52 (0 if none; exact, zero collisions)
+//   bit 63 == 1: dynamically pooled multi-combining marks;
+//                bit 62 = per-frame parity toggle (guarantees ZERO diff collisions across frames!),
+//                bits 32..55 = 24-bit pool slot ID (1..COMB_POOL_MAX_CAP - 1)
+local fn tui_attach_comb(row: USize, col: USize, comb_cp: U32) -> Unit {
+    let rows = tui_get_u(T_ROWS);
+    let cols = tui_get_u(T_COLS);
+    let bp = tui_get_u(T_BACK_PTR);
+    if bp == 0usize || row >= rows || col >= cols || comb_cp == 0u32 { return; }
+    let idx = row * cols + col;
+    let max_cells = tui_get_u(T_GRID_CAP) >> 3usize;
+    if idx >= max_cells { return; }
+    prove idx < max_cells && bp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < max_cells == grid byte cap / 8.
+    // Alignment: Page-aligned mmap base, idx << 3 is 8-byte aligned.
+    // Aliasing: Single-threaded back-buffer composition.
+    // Context: Reading existing cell to attach combining mark.
+    // Proof: idx < max_cells proved above.
+    let old = unsafe { raw_read::<U64>(bp + (idx << 3usize)) };
+    let is_pooled = (old >> 63u64) != 0u64;
+    if !is_pooled {
+        let c1 = u32_from_u64_trunc((old >> 32u64) & 0x1F_FFFFu64);
+        if c1 == 0u32 {
+            let updated = old | ((u64_from_u32(comb_cp) & 0x1F_FFFFu64) << 32u64);
+            // SAFETY:
+            // Validity/Bounds: idx < max_cells == grid byte cap / 8.
+            // Alignment: 8-byte aligned U64 cell slot.
+            // Aliasing: Single-threaded back-buffer composition.
+            // Context: Writing single inline combining mark to cell bits 32..52.
+            // Proof: idx < max_cells && bp != 0 proved above.
+            unsafe { raw_write::<U64>(bp + (idx << 3usize), updated); }
+            return;
+        }
+        // Promote cell from 1 inline combining mark to a dynamically pooled multi-mark slot!
+        let used = tui_get_u(T_COMB_USED);
+        let sid = used + 1usize;
+        if sid >= COMB_POOL_MAX_CAP { return; }
+        if !tui_comb_ensure(sid + 1usize) { return; }
+        let mp = tui_comb_meta_get(0usize);
+        let lp = tui_comb_meta_get(1usize);
+        let cap = tui_comb_meta_get(2usize);
+        if mp == 0usize || lp == 0usize || sid >= cap || cap > COMB_POOL_MAX_CAP { return; }
+        tui_set_u(T_COMB_USED, sid);
+        let base_off = sid * 32usize;
+        prove sid < cap && mp != 0usize && lp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: sid < cap implies base_off + 8 <= cap * 32 (marks) and sid < cap (lens).
+        // Alignment: Page-aligned mmap base; base_off and base_off + 4 are 4-byte aligned.
+        // Aliasing: Single-threaded per-frame combining mark pool.
+        // Context: Initializing pooled multi-combining-mark entry with first two marks.
+        // Proof: sid < cap && mp != 0 && lp != 0 proved above.
+        unsafe {
+            raw_write::<U32>(mp + base_off, c1);
+            raw_write::<U32>(mp + base_off + 4usize, comb_cp);
+            raw_write::<U8>(lp + sid, 2u8);
+        }
+        let parity = (tui_get(T_COMB_PARITY) & 1u64) << 62u64;
+        let updated = (old & 0x0000_0000_FFFF_FFFFu64) | ((u64_from_usize(sid) & 0x00FF_FFFFu64) << 32u64) | parity | (1u64 << 63u64);
+        // SAFETY:
+        // Validity/Bounds: idx < max_cells == grid byte cap / 8.
+        // Alignment: 8-byte aligned U64 cell slot.
+        // Aliasing: Single-threaded back-buffer composition.
+        // Context: Updating cell to pooled multi-combining-mark descriptor with parity bit.
+        // Proof: idx < max_cells && bp != 0 proved above.
+        unsafe { raw_write::<U64>(bp + (idx << 3usize), updated); }
+        return;
+    }
+
+    let sid = usize_from_u64((old >> 32u64) & 0x00FF_FFFFu64);
+    let mp = tui_comb_meta_get(0usize);
+    let lp = tui_comb_meta_get(1usize);
+    let cap = tui_comb_meta_get(2usize);
+    if mp == 0usize || lp == 0usize || sid == 0usize || sid >= cap || cap > COMB_POOL_MAX_CAP { return; }
+    prove sid < cap && lp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: sid < cap inside live len_ptr array.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded per-frame combining mark pool.
+    // Context: Reading current combining mark count for pooled cell.
+    // Proof: sid < cap && lp != 0 proved above.
+    let cnt = usize_from_u32(u32_from_u8(unsafe { raw_read::<U8>(lp + sid) }));
+    if cnt >= COMB_MAX_PER_CELL { return; }
+    let byte_off = sid * 32usize + cnt * 4usize;
+    prove cnt < 8usize && sid < cap && mp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: sid < cap and cnt < 8 guarantee byte_off + 4 <= cap * 32.
+    // Alignment: 4-byte aligned U32 store and 1-byte U8 store.
+    // Aliasing: Single-threaded per-frame combining mark pool.
+    // Context: Appending additional combining mark to pooled cell.
+    // Proof: cnt < 8 && sid < cap && mp != 0 proved above.
+    unsafe {
+        raw_write::<U32>(mp + byte_off, comb_cp);
+        raw_write::<U8>(lp + sid, u8_from_u32_trunc(u32_from_usize(cnt + 1usize)));
+    }
+}
+
+local fn tui_emit_comb_pool(sid: USize) -> Unit {
+    let mp = tui_comb_meta_get(0usize);
+    let lp = tui_comb_meta_get(1usize);
+    let cap = tui_comb_meta_get(2usize);
+    if mp == 0usize || lp == 0usize || sid == 0usize || sid >= cap || cap > COMB_POOL_MAX_CAP { return; }
+    prove sid < cap && lp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: sid < cap inside live len_ptr array.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only frame emission.
+    // Context: Reading pooled combining-mark count for cell emission.
+    // Proof: sid < cap && lp != 0 proved above.
+    let raw_cnt = usize_from_u32(u32_from_u8(unsafe { raw_read::<U8>(lp + sid) }));
+    let cnt = if raw_cnt <= COMB_MAX_PER_CELL { raw_cnt } else { COMB_MAX_PER_CELL };
+    let base_off = sid * 32usize;
+    var k = 0usize;
+    while k < cnt {
+        invariant k <= cnt && cnt <= COMB_MAX_PER_CELL && mp != 0usize
+        decreases cnt - k
+        prove k < 8usize && mp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: sid < cap and k < 8 guarantee base_off + k*4 + 4 <= cap * 32.
+        // Alignment: 4-byte aligned U32 load.
+        // Aliasing: Read-only frame emission.
+        // Context: Emitting pooled combining codepoint.
+        // Proof: k < 8 && mp != 0 proved above.
+        let mcp = unsafe { raw_read::<U32>(mp + base_off + (k << 2usize)) };
+        if mcp != 0u32 { de_out_utf8_cp(mcp); }
+        k = k + 1usize;
+    }
+}
+
+local fn tui_fill_row(row: USize, start_col: USize, end_col: USize, cp: U32, sty: U8) -> Unit {
+    let cols = tui_get_u(T_COLS);
+    let lim = if end_col <= cols { end_col } else { cols };
+    if start_col >= lim { return; }
+    var c = start_col;
+    while c < lim {
+        invariant c <= lim
+        decreases lim - c
+        tui_set_cell(row, c, cp, sty);
+        c = c + 1usize;
+    }
+}
+
+local fn tui_draw_str(row: USize, col_in: USize, ptr: USize, len: USize, sty: U8) -> USize {
+    let cols = tui_get_u(T_COLS);
+    var c = col_in;
+    var last_base_c = cols;
+    var i = 0usize;
+    var steps = len;
+    while i < len && c < cols && steps > 0usize {
+        invariant steps <= len
+        decreases steps
+        steps = steps - 1usize;
+        var cp: U32 = 0u32;
+        let step = det_utf8_decode(ptr, len, i, addr_of_mut(cp));
+        let adv = if step > 0usize { step } else { 1usize };
+        let w = if cp < 0x20u32 || cp == 0x7Fu32 { 1usize } else { usize_from_u32(det_wcwidth(cp)) };
+        let draw_cp = if cp < 0x20u32 || cp == 0x7Fu32 { 0x3Fu32 } else { cp };
+        if w == 2usize {
+            if c + 1usize < cols {
+                tui_set_cell(row, c, draw_cp, sty);
+                tui_set_cell(row, c + 1usize, CELL_WIDE_CONT, sty);
+                last_base_c = c;
+                c = c + 2usize;
+            } else {
+                tui_set_cell(row, c, 0x20u32, sty);
+                last_base_c = cols;
+                c = cols;
+            }
+        } else if w == 1usize {
+            tui_set_cell(row, c, draw_cp, sty);
+            last_base_c = c;
+            c = c + 1usize;
+        } else if w == 0usize && last_base_c < cols {
+            tui_attach_comb(row, last_base_c, draw_cp);
+        }
+        i = if i + adv <= len { i + adv } else { len };
+    }
+    c
+}
+
+local fn tui_draw_u64(row: USize, col_in: USize, val_in: U64, sty: U8) -> USize {
+    var tmp: [U8; 24] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var pos = 24usize;
+    if val_in == 0u64 {
+        pos = 23usize;
+        // SAFETY:
+        // Validity/Bounds: Offset 23 < 24 == tmp.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Formatting zero into decimal buffer.
+        // Proof: 23 < 24.
+        unsafe { raw_write::<U8>(tp + 23usize, b'0'); }
+    } else {
+        var v = val_in;
+        while v > 0u64 && pos > 0usize {
+            invariant pos <= 24usize
+            decreases pos
+            let q = v / 10u64;
+            let rem = v - q * 10u64;
+            pos = pos - 1usize;
+            prove pos < 24usize;
+            // SAFETY:
+            // Validity/Bounds: pos < 24 == tmp.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive local stack buffer.
+            // Context: Formatting decimal number into cell buffer.
+            // Proof: pos < 24 proved above.
+            unsafe { raw_write::<U8>(tp + pos, 48u8 + u8_from_u32_trunc(u32_from_u64_trunc(rem))); }
+            v = q;
+        }
+    }
+    tui_draw_str(row, col_in, tp + pos, 24usize - pos, sty)
+}
+
+local fn tui_gutter_width() -> USize {
+    returns(r => r <= 12usize)
+    if tui_get(T_LINE_NUMS) == 0u64 { return 0usize; }
+    let lcnt = deb_line_count();
+    var digits = 3usize;
+    var thresh = 1000usize;
+    var steps = 0u32;
+    while lcnt >= thresh && digits < 9usize && steps < 8u32 {
+        invariant digits <= 9usize && steps <= 8u32
+        decreases 8u32 - steps
+        steps = steps + 1u32;
+        digits = digits + 1usize;
+        thresh = thresh * 10usize;
+    }
+    digits + 2usize // e.g. " 123 " (1 leading space + digits + 1 separator space)
+}
+
+local fn tui_adjust_viewport() -> Unit {
+    let rows = tui_get_u(T_ROWS);
+    let cols = tui_get_u(T_COLS);
+    let text_rows = if rows > 2usize { rows - 2usize } else { 1usize };
+    let gw = tui_gutter_width();
+    let text_cols = if cols > gw { cols - gw } else { 1usize };
+    if text_rows == 0usize || text_cols == 0usize { return; }
+    prove text_rows >= 1usize;
+
+    let cur = deb_cursor();
+    let cur_line = deb_offset_to_line(cur);
+    let tw = tui_get_u(T_TAB_WIDTH);
+    let cur_vcol = deb_line_visual_col_at(cur_line, cur, tw);
+
+    var top = tui_get_u(T_TOP_LINE);
+    if cur_line < top { top = cur_line; }
+    if cur_line >= top + text_rows { top = cur_line - text_rows + 1usize; }
+    tui_set_u(T_TOP_LINE, top);
+
+    var scol = tui_get_u(T_SCROLL_COL);
+    if cur_vcol < scol { scol = cur_vcol; }
+    if cur_vcol >= scol + text_cols { scol = cur_vcol - text_cols + 1usize; }
+    tui_set_u(T_SCROLL_COL, scol);
+}
+
+local fn tui_emit_sgr(sty: U8, color: Bool) -> Unit {
+    prove STY_TILDE == 14u8;
+    if !color {
+        if sty == STY_STATUS || sty == STY_CUR_MATCH || sty == STY_MATCH {
+            de_out_bytes(bytes_ptr(b"\x1b[0;7m"), 6usize);
+        } else {
+            de_out_bytes(bytes_ptr(b"\x1b[0m"), 4usize);
+        }
+        return;
+    }
+    if sty == STY_NORMAL { de_out_bytes(bytes_ptr(b"\x1b[0m"), 4usize); }
+    else if sty == STY_KEYWORD { de_out_bytes(bytes_ptr(b"\x1b[0;1;35m"), 9usize); }
+    else if sty == STY_TYPE { de_out_bytes(bytes_ptr(b"\x1b[0;36m"), 7usize); }
+    else if sty == STY_STRING { de_out_bytes(bytes_ptr(b"\x1b[0;32m"), 7usize); }
+    else if sty == STY_NUMBER { de_out_bytes(bytes_ptr(b"\x1b[0;33m"), 7usize); }
+    else if sty == STY_COMMENT { de_out_bytes(bytes_ptr(b"\x1b[0;90m"), 7usize); }
+    else if sty == STY_OP { de_out_bytes(bytes_ptr(b"\x1b[0;37m"), 7usize); }
+    else if sty == STY_PREPROC { de_out_bytes(bytes_ptr(b"\x1b[0;1;34m"), 9usize); }
+    else if sty == STY_CONST { de_out_bytes(bytes_ptr(b"\x1b[0;93m"), 7usize); }
+    else if sty == STY_GUTTER { de_out_bytes(bytes_ptr(b"\x1b[0;90m"), 7usize); }
+    else if sty == STY_STATUS { de_out_bytes(bytes_ptr(b"\x1b[0;7;1m"), 8usize); }
+    else if sty == STY_MSG { de_out_bytes(bytes_ptr(b"\x1b[0;33m"), 7usize); }
+    else if sty == STY_MATCH { de_out_bytes(bytes_ptr(b"\x1b[0;43;30m"), 10usize); }
+    else if sty == STY_CUR_MATCH { de_out_bytes(bytes_ptr(b"\x1b[0;46;30;1m"), 12usize); }
+    else if sty == STY_TILDE { de_out_bytes(bytes_ptr(b"\x1b[0;34m"), 7usize); }
+    else { de_out_bytes(bytes_ptr(b"\x1b[0m"), 4usize); }
+}
+
+local fn tui_compose_line(row: USize, line_idx: USize, gw: USize, scol: USize, hl_st: U8) -> U8 {
+    returns(r => r <= DEH_ST_MD_FENCE)
+    let cols = tui_get_u(T_COLS);
+    let tw = tui_get_u(T_TAB_WIDTH);
+    let lang = u32_from_u64_trunc(tui_get(T_LANG));
+    let safe_st = if hl_st <= DEH_ST_MD_FENCE { hl_st } else { DEH_ST_NORMAL };
+
+    // Draw line-number gutter
+    if gw > 0usize {
+        tui_fill_row(row, 0usize, gw, 0x20u32, STY_GUTTER);
+        var tmp: [U8; 24] = zeroed;
+        let tp = addr_of_mut(tmp);
+        var v = u64_from_usize(line_idx + 1usize);
+        var pos = 24usize;
+        while v > 0u64 && pos > 0usize {
+            invariant pos <= 24usize
+            decreases pos
+            let q = v / 10u64;
+            let rem = v - q * 10u64;
+            pos = pos - 1usize;
+            prove pos < 24usize;
+            // SAFETY:
+            // Validity/Bounds: pos < 24 == tmp.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive local stack buffer.
+            // Context: Formatting gutter line number.
+            // Proof: pos < 24 proved above.
+            unsafe { raw_write::<U8>(tp + pos, 48u8 + u8_from_u32_trunc(u32_from_u64_trunc(rem))); }
+            v = q;
+        }
+        let dlen = 24usize - pos;
+        let num_col = if gw > dlen + 1usize { gw - 1usize - dlen } else { 0usize };
+        let _ = tui_draw_str(row, num_col, tp + pos, dlen, STY_GUTTER);
+    }
+
+    let ls = deb_line_start(line_idx);
+    let le = deb_line_content_end(line_idx);
+    let llen = if le >= ls { le - ls } else { 0usize };
+
+    // Non-mutating render-time benchmark overlay (used ONLY by RENDER bench; never touches buffer!)
+    let bench_ch = tui_get(T_BENCH_OVERLAY);
+    let cur_off = deb_cursor();
+    let is_bench_line = bench_ch != 0u64 && line_idx == deb_offset_to_line(cur_off);
+
+    if llen == 0usize {
+        tui_fill_row(row, gw, cols, 0x20u32, STY_NORMAL);
+        if is_bench_line && scol == 0usize && gw < cols {
+            tui_set_cell(row, gw, u32_from_u64_trunc(bench_ch & 0x7Fu64), STY_NORMAL);
+        }
+        return safe_st;
+    }
+
+    // Dynamically size line scratch to cover the ENTIRE line (no 65,536-byte cutoff!)
+    // so horizontal scrolling past 64 KiB and multiline lexical state stay 100% accurate.
+    if !tui_ensure_line_scratch(llen) {
+        tui_fill_row(row, gw, cols, 0x20u32, STY_NORMAL);
+        return safe_st;
+    }
+    let tptr = tui_lscr_get(0usize);
+    let kptr = tui_lscr_get(2usize);
+    if tptr == 0usize { return safe_st; }
+    if kptr == 0usize { return safe_st; }
+    let got = deb_copy_range(ls, llen, tptr);
+    if is_bench_line && got > 0usize {
+        let rel = if cur_off >= ls && cur_off - ls < got { cur_off - ls } else { 0usize };
+        if rel < got {
+            prove rel < got && tptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rel < got <= llen <= scratch cap.
+            // Alignment: 1-byte U8 load/store.
+            // Aliasing: Exclusive TUI render scratch copy (real document untouched).
+            // Context: Perturbing 1 byte in render scratch for non-mutating diff-frame benchmark.
+            // Proof: rel < got proved above.
+            unsafe {
+                let orig_b = raw_read::<U8>(tptr + rel);
+                let repl_b = u8_from_u32_trunc(u32_from_u64_trunc(bench_ch & 0x7Fu64));
+                raw_write::<U8>(tptr + rel, if orig_b == repl_b { b'y' } else { repl_b });
+            }
+        }
+    }
+    let next_st = deh_highlight_line(lang, tptr, got, safe_st, kptr, got);
+
+    // Overlay search match highlights if find is active
+    let find_active = tui_get(T_FIND_ACTIVE) != 0u64;
+    let flen = tui_get_u(T_FIND_LEN);
+    let fptr = addr_of(DETUI_FIND_BUF);
+    if find_active && flen > 0usize && flen <= got {
+        var sp = 0usize;
+        var msteps = got;
+        while sp <= got - flen && msteps > 0usize {
+            invariant msteps <= got && kptr != 0usize
+            decreases msteps
+            msteps = msteps - 1usize;
+            let hit = det_find_fwd(tptr, got, sp, fptr, flen, true);
+            if hit >= got { break; }
+            let msty = if ls + hit == cur_off { STY_CUR_MATCH } else { STY_MATCH };
+            var j = 0usize;
+            while j < flen && hit + j < got {
+                invariant j <= flen && kptr != 0usize
+                decreases flen - j
+                let idx = hit + j;
+                if idx < got {
+                    prove idx < got && kptr != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: idx < got <= scratch cap.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Single-threaded line token scratch.
+                    // Context: Highlighting search match span.
+                    // Proof: idx < got proved above.
+                    unsafe { raw_write::<U8>(kptr + idx, msty); }
+                }
+                j = j + 1usize;
+            }
+            sp = hit + flen;
+        }
+    }
+
+    // Render characters with tab expansion, UTF-8 wcwidth, combining marks, and horizontal scrolling
+    var vcol = 0usize;
+    var scr_col = gw;
+    var last_base_col = cols;
+    var i = 0usize;
+    var steps = got;
+    while i < got && steps > 0usize {
+        invariant steps <= got && kptr != 0usize
+        decreases steps
+        steps = steps - 1usize;
+        var cp: U32 = 0u32;
+        let step = det_utf8_decode(tptr, got, i, addr_of_mut(cp));
+        let adv = if step > 0usize { step } else { 1usize };
+        prove i < got && kptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < got <= token buffer cap.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only token lookup.
+        // Context: Reading syntax/search style for character at byte i.
+        // Proof: i < got proved above.
+        let sty = unsafe { raw_read::<U8>(kptr + i) };
+
+        if cp == 9u32 {
+            if scr_col >= cols { break; }
+            let tab_adv = tw - (vcol % tw);
+            var t = 0usize;
+            while t < tab_adv && scr_col < cols {
+                invariant t <= tab_adv
+                decreases tab_adv - t
+                if vcol >= scol {
+                    tui_set_cell(row, scr_col, 0x20u32, sty);
+                    last_base_col = scr_col;
+                    scr_col = scr_col + 1usize;
+                }
+                vcol = vcol + 1usize;
+                t = t + 1usize;
+            }
+        } else if cp < 0x20u32 || cp == 0x7Fu32 {
+            if scr_col >= cols { break; }
+            let c2 = if cp == 0x7Fu32 { 0x3Fu32 } else { cp + 64u32 };
+            if vcol >= scol && scr_col < cols {
+                tui_set_cell(row, scr_col, 0x5Eu32, STY_OP);
+                last_base_col = scr_col;
+                scr_col = scr_col + 1usize;
+            }
+            vcol = vcol + 1usize;
+            if vcol >= scol && scr_col < cols {
+                tui_set_cell(row, scr_col, c2, STY_OP);
+                last_base_col = scr_col;
+                scr_col = scr_col + 1usize;
+            }
+            vcol = vcol + 1usize;
+        } else {
+            let w = usize_from_u32(det_wcwidth(cp));
+            if w == 0usize {
+                // Attach combining mark (e.g. U+0301) to the preceding rendered base cell!
+                if last_base_col < cols {
+                    tui_attach_comb(row, last_base_col, cp);
+                }
+            } else if w == 2usize {
+                if scr_col >= cols { break; }
+                if vcol >= scol {
+                    if scr_col + 1usize < cols {
+                        tui_set_cell(row, scr_col, cp, sty);
+                        tui_set_cell(row, scr_col + 1usize, CELL_WIDE_CONT, sty);
+                        last_base_col = scr_col;
+                        scr_col = scr_col + 2usize;
+                    } else {
+                        tui_set_cell(row, scr_col, 0x20u32, STY_NORMAL);
+                        last_base_col = cols;
+                        scr_col = cols;
+                    }
+                } else if vcol + 1usize == scol {
+                    // Right half of wide char visible after horizontal scroll
+                    tui_set_cell(row, scr_col, 0x20u32, STY_NORMAL);
+                    last_base_col = cols;
+                    scr_col = scr_col + 1usize;
+                }
+                vcol = vcol + 2usize;
+            } else {
+                if scr_col >= cols { break; }
+                if vcol >= scol {
+                    tui_set_cell(row, scr_col, cp, sty);
+                    last_base_col = scr_col;
+                    scr_col = scr_col + 1usize;
+                }
+                vcol = vcol + 1usize;
+            }
+        }
+        i = if i + adv <= got { i + adv } else { got };
+    }
+    tui_fill_row(row, scr_col, cols, 0x20u32, STY_NORMAL);
+    next_st
+}
+
+local fn tui_compose_status_and_prompt() -> USize {
+    let rows = tui_get_u(T_ROWS);
+    let cols = tui_get_u(T_COLS);
+    let status_row = if rows >= 2usize { rows - 2usize } else { 0usize };
+    let msg_row = if rows >= 1usize { rows - 1usize } else { 0usize };
+    if status_row > rows || msg_row > rows { return 0usize; }
+    prove status_row <= rows;
+
+    // Status bar
+    tui_fill_row(status_row, 0usize, cols, 0x20u32, STY_STATUS);
+    var c = 1usize;
+    let plen = deb_path_len();
+    if plen > 0usize {
+        c = tui_draw_str(status_row, c, deb_path_ptr(), plen, STY_STATUS);
+    } else {
+        c = tui_draw_str(status_row, c, bytes_ptr(b"[No Name]"), 9usize, STY_STATUS);
+    }
+    if deb_is_modified() {
+        c = tui_draw_str(status_row, c, bytes_ptr(b" [+]"), 4usize, STY_STATUS);
+    }
+    if deb_is_read_only() {
+        c = tui_draw_str(status_row, c, bytes_ptr(b" [RO]"), 5usize, STY_STATUS);
+    }
+    let cur = deb_cursor();
+    let cur_line = deb_offset_to_line(cur);
+    let cur_col = deb_line_visual_col_at(cur_line, cur, tui_get_u(T_TAB_WIDTH));
+    c = tui_draw_str(status_row, c, bytes_ptr(b" | Ln "), 6usize, STY_STATUS);
+    c = tui_draw_u64(status_row, c, u64_from_usize(cur_line + 1usize), STY_STATUS);
+    c = tui_draw_str(status_row, c, bytes_ptr(b", Col "), 6usize, STY_STATUS);
+    c = tui_draw_u64(status_row, c, u64_from_usize(cur_col + 1usize), STY_STATUS);
+    c = tui_draw_str(status_row, c, bytes_ptr(b" | "), 3usize, STY_STATUS);
+    if deb_is_crlf() {
+        c = tui_draw_str(status_row, c, bytes_ptr(b"CRLF"), 4usize, STY_STATUS);
+    } else {
+        c = tui_draw_str(status_row, c, bytes_ptr(b"LF"), 2usize, STY_STATUS);
+    }
+    c = tui_draw_str(status_row, c, bytes_ptr(b" UTF-8 "), 7usize, STY_STATUS);
+    let lang = u32_from_u64_trunc(tui_get(T_LANG));
+    c = tui_draw_str(status_row, c, deh_lang_name_ptr(lang), deh_lang_name_len(lang), STY_STATUS);
+    if tui_get(T_FIND_ACTIVE) != 0u64 {
+        c = tui_draw_str(status_row, c, bytes_ptr(b" | Matches: "), 12usize, STY_STATUS);
+        c = tui_draw_u64(status_row, c, tui_get(T_MATCH_CNT), STY_STATUS);
+    }
+
+    // Message / prompt bar on bottom row
+    tui_fill_row(msg_row, 0usize, cols, 0x20u32, STY_NORMAL);
+    let mode = tui_get(T_MODE);
+    var pcur_col = 0usize;
+    if mode == MODE_FIND {
+        pcur_col = tui_draw_str(msg_row, 0usize, bytes_ptr(b"Find: "), 6usize, STY_MSG);
+        pcur_col = tui_draw_str(msg_row, pcur_col, addr_of(DETUI_PROMPT_BUF), tui_get_u(T_PROMPT_LEN), STY_NORMAL);
+    } else if mode == MODE_REPL_FIND {
+        pcur_col = tui_draw_str(msg_row, 0usize, bytes_ptr(b"Replace find: "), 14usize, STY_MSG);
+        pcur_col = tui_draw_str(msg_row, pcur_col, addr_of(DETUI_PROMPT_BUF), tui_get_u(T_PROMPT_LEN), STY_NORMAL);
+    } else if mode == MODE_REPL_WITH {
+        pcur_col = tui_draw_str(msg_row, 0usize, bytes_ptr(b"Replace with (Enter=one, Ctrl-A=all): "), 38usize, STY_MSG);
+        pcur_col = tui_draw_str(msg_row, pcur_col, addr_of(DETUI_PROMPT_BUF), tui_get_u(T_PROMPT_LEN), STY_NORMAL);
+    } else if mode == MODE_GOTO {
+        pcur_col = tui_draw_str(msg_row, 0usize, bytes_ptr(b"Go to line[:col]: "), 18usize, STY_MSG);
+        pcur_col = tui_draw_str(msg_row, pcur_col, addr_of(DETUI_PROMPT_BUF), tui_get_u(T_PROMPT_LEN), STY_NORMAL);
+    } else if mode == MODE_SAVE_AS {
+        pcur_col = tui_draw_str(msg_row, 0usize, bytes_ptr(b"Save as: "), 9usize, STY_MSG);
+        pcur_col = tui_draw_str(msg_row, pcur_col, addr_of(DETUI_PROMPT_BUF), tui_get_u(T_PROMPT_LEN), STY_NORMAL);
+    } else if mode == MODE_QUIT_CONFIRM {
+        pcur_col = tui_draw_str(
+            msg_row,
+            0usize,
+            bytes_ptr(b"Unsaved changes! Press Ctrl-Q again to quit, Ctrl-S to save, Esc to cancel"),
+            74usize,
+            STY_MSG
+        );
+    } else {
+        let mlen = tui_get_u(T_MSG_LEN);
+        if mlen > 0usize {
+            let _ = tui_draw_str(msg_row, 0usize, addr_of(DETUI_MSG_BUF), mlen, STY_MSG);
+        } else {
+            let _ = tui_draw_str(
+                msg_row,
+                0usize,
+                bytes_ptr(b"^S Save  ^Q Quit  ^F Find  ^R Replace  ^G Goto  ^Z Undo  ^Y Redo  ^K Cut  ^U Paste"),
+                82usize,
+                STY_GUTTER
+            );
+        }
+    }
+    pcur_col
+}
+
+// Diff `back_cells` against `front_cells` using AVX2+SWAR `det_first_diff`/`det_last_diff_end`
+// and emit ONLY changed spans wrapped in synchronized output `\x1b[?2026h` .. `\x1b[?2026l`!
+pub fn detui_render_frame() -> Unit {
+    let rows = tui_get_u(T_ROWS);
+    let cols = tui_get_u(T_COLS);
+    let fp = tui_get_u(T_FRONT_PTR);
+    let bp = tui_get_u(T_BACK_PTR);
+    if rows < 3usize || cols < 10usize || fp == 0usize || bp == 0usize { return; }
+
+    tui_set(T_COMB_PARITY, 1u64 - (tui_get(T_COMB_PARITY) & 1u64));
+    tui_set_u(T_COMB_USED, 0usize);
+    tui_adjust_viewport();
+    let text_rows = rows - 2usize;
+    let gw = tui_gutter_width();
+    let top = tui_get_u(T_TOP_LINE);
+    let scol = tui_get_u(T_SCROLL_COL);
+    let lcnt = deb_line_count();
+    let lang = u32_from_u64_trunc(tui_get(T_LANG));
+
+    var hl_st = deb_hl_start_state(top, lang);
+    var r = 0usize;
+    while r < text_rows {
+        invariant r <= text_rows
+        decreases text_rows - r
+        let li = top + r;
+        if li < lcnt {
+            hl_st = tui_compose_line(r, li, gw, scol, hl_st);
+        } else {
+            tui_fill_row(r, 0usize, cols, 0x20u32, STY_NORMAL);
+            tui_set_cell(r, 0usize, 0x7Eu32, STY_TILDE);
+        }
+        r = r + 1usize;
+    }
+    let prompt_col = tui_compose_status_and_prompt();
+
+    if tui_get(T_FORCE_FULL) != 0u64 {
+        de_memset_safe(fp, 0xFFu8, (rows * cols) << 3usize);
+        tui_set(T_FORCE_FULL, 0u64);
+    }
+
+    // Begin synchronized output & hide cursor during update
+    de_out_bytes(bytes_ptr(b"\x1b[?2026h\x1b[?25l"), 14usize);
+    let color = tui_get(T_COLOR) != 0u64;
+    let row_bytes = cols << 3usize;
+    var active_sty: U8 = 255u8;
+
+    var rr = 0usize;
+    while rr < rows {
+        invariant rr <= rows
+        decreases rows - rr
+        let row_off = rr * row_bytes;
+        let f_row = fp + row_off;
+        let b_row = bp + row_off;
+        if b_row == 0usize || f_row == 0usize {
+            rr = rr + 1usize;
+            continue;
+        }
+        let fd = det_first_diff(f_row, b_row, row_bytes);
+        if fd < row_bytes {
+            let ld = det_last_diff_end(f_row, b_row, row_bytes);
+            var c0 = fd >> 3usize;
+            var c1 = (ld + 7usize) >> 3usize;
+            if c1 > cols { c1 = cols; }
+            // Never start mid-wide-char
+            if c0 > 0usize && c0 < cols {
+                prove c0 < cols && b_row != 0usize;
+                // SAFETY:
+                // Validity/Bounds: c0 < cols inside live back row buffer.
+                // Alignment: 8-byte aligned U64 cell slot.
+                // Aliasing: Read-only frame diff check.
+                // Context: Checking whether dirty span starts on wide-char continuation cell.
+                // Proof: c0 < cols && b_row != 0 proved above.
+                let cell0 = unsafe { raw_read::<U64>(b_row + (c0 << 3usize)) };
+                if u32_from_u64_trunc(cell0 & 0x1F_FFFFu64) == CELL_WIDE_CONT {
+                    c0 = c0 - 1usize;
+                }
+            }
+            if c0 < c1 {
+                de_out_ansi_move(rr + 1usize, c0 + 1usize);
+                var c = c0;
+                while c < c1 {
+                    invariant c <= c1 && c1 <= cols && b_row != 0usize
+                    decreases c1 - c
+                    prove c < cols && b_row != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: c < c1 <= cols within live back row buffer.
+                    // Alignment: 8-byte aligned U64 cell slot.
+                    // Aliasing: Read-only frame diff emission.
+                    // Context: Emitting changed cell to buffered ANSI output.
+                    // Proof: c < cols proved above.
+                    let cell = unsafe { raw_read::<U64>(b_row + (c << 3usize)) };
+                    let cp = u32_from_u64_trunc(cell & 0x1F_FFFFu64);
+                    let sty = u8_from_u32_trunc(u32_from_u64_trunc((cell >> 24u64) & 0xFFu64));
+                    let comb = u32_from_u64_trunc((cell >> 32u64) & 0x1F_FFFFu64);
+                    if cp != CELL_WIDE_CONT {
+                        if sty != active_sty {
+                            tui_emit_sgr(sty, color);
+                            active_sty = sty;
+                        }
+                        de_out_utf8_cp(if cp == 0u32 { 0x20u32 } else { cp });
+                        if (cell >> 63u64) != 0u64 {
+                            let sid = usize_from_u64((cell >> 32u64) & 0x00FF_FFFFu64);
+                            tui_emit_comb_pool(sid);
+                        } else if comb != 0u32 {
+                            de_out_utf8_cp(comb);
+                        }
+                    }
+                    c = c + 1usize;
+                }
+                de_memcpy_fast(f_row + (c0 << 3usize), b_row + (c0 << 3usize), (c1 - c0) << 3usize);
+            }
+        }
+        rr = rr + 1usize;
+    }
+
+    if active_sty != STY_NORMAL {
+        de_out_bytes(bytes_ptr(b"\x1b[0m"), 4usize);
+    }
+
+    // Position terminal cursor
+    let mode = tui_get(T_MODE);
+    if mode == MODE_FIND || mode == MODE_REPL_FIND || mode == MODE_REPL_WITH || mode == MODE_GOTO || mode == MODE_SAVE_AS {
+        let pc = if prompt_col < cols { prompt_col + 1usize } else { cols };
+        de_out_ansi_move(rows, pc);
+    } else {
+        let cur = deb_cursor();
+        let cl = deb_offset_to_line(cur);
+        let cv = deb_line_visual_col_at(cl, cur, tui_get_u(T_TAB_WIDTH));
+        let sr = if cl >= top && cl - top < text_rows { (cl - top) + 1usize } else { 1usize };
+        let sc_raw = if cv >= scol { gw + (cv - scol) + 1usize } else { gw + 1usize };
+        let sc = if sc_raw <= cols { sc_raw } else { cols };
+        de_out_ansi_move(sr, sc);
+    }
+    de_out_bytes(bytes_ptr(b"\x1b[?25h\x1b[?2026l"), 14usize);
+    let _ = de_out_flush();
+}
+
+// ============================================================================
+// Input Reader & VT100/xterm/UTF-8 Key Decoder
+// Returns:
+//   1i64 : byte available in `*out_b`
+//   0i64 : timeout or EINTR (no byte yet)
+//  -1i64 : EOF / POLLHUP / POLLERR / read error (peer closed)
+// ============================================================================
+local fn tui_in_peek(timeout_ms: I64, out_b: USize) -> I64 {
+    returns(r => r >= -1i64 && r <= 1i64)
+    let pos = tui_get_u(T_IN_POS);
+    let len = tui_get_u(T_IN_LEN);
+    if pos < len && pos < 256usize {
+        if out_b != 0usize {
+            prove pos < 256usize && out_b != 0usize;
+            // SAFETY:
+            // Validity/Bounds: pos < 256 == DETUI_IN_BUF.len; out_b non-null.
+            // Alignment: 1-byte U8 load/store.
+            // Aliasing: Single-threaded input buffer.
+            // Context: Peeking buffered input byte.
+            // Proof: pos < 256 proved above.
+            unsafe { raw_write::<U8>(out_b, raw_read::<U8>(addr_of(DETUI_IN_BUF) + pos)); }
+        }
+        return 1i64;
+    }
+    let prc = de_poll_in(0i64, timeout_ms);
+    if prc == 0i64 || prc == -4i64 { return 0i64; }
+    if prc < 0i64 { return -1i64; }
+    let rrc = de_read(0i64, addr_of_mut(DETUI_IN_BUF), 256u64);
+    if rrc == -4i64 { return 0i64; }
+    if rrc <= 0i64 { return -1i64; }
+    let got = usize_from_u64(u64_from_i64_bits(rrc));
+    let eff = if got <= 256usize { got } else { 256usize };
+    tui_set_u(T_IN_POS, 0usize);
+    tui_set_u(T_IN_LEN, eff);
+    if eff == 0usize { return -1i64; }
+    if out_b != 0usize {
+        prove out_b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: eff > 0 => index 0 < 256.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Single-threaded input buffer.
+        // Context: Returning first newly read byte.
+        // Proof: out_b != 0 proved above.
+        unsafe { raw_write::<U8>(out_b, raw_read::<U8>(addr_of(DETUI_IN_BUF))); }
+    }
+    1i64
+}
+
+local fn tui_in_next(timeout_ms: I64, out_b: USize) -> I64 {
+    returns(r => r >= -1i64 && r <= 1i64)
+    let rc = tui_in_peek(timeout_ms, out_b);
+    if rc <= 0i64 { return rc; }
+    tui_set_u(T_IN_POS, tui_get_u(T_IN_POS) + 1usize);
+    1i64
+}
+
+// Read one decoded key event. Writes UTF-8 bytes to `out_utf8[0..4]` and length to `*out_ulen` when KEY_CHAR.
+local fn tui_read_key(out_utf8: USize, out_ulen: USize) -> U32 {
+    var b0: U8 = 0u8;
+    let rc0 = tui_in_next(50i64, addr_of_mut(b0));
+    if rc0 < 0i64 { return KEY_EOF; }
+    if rc0 == 0i64 { return KEY_NONE; }
+
+    if b0 == 27u8 {
+        var b1: U8 = 0u8;
+        let rc1 = tui_in_next(25i64, addr_of_mut(b1));
+        if rc1 < 0i64 { return KEY_EOF; }
+        if rc1 == 0i64 { return KEY_ESC; }
+        if b1 == b'[' {
+            var seq: [U8; 32] = zeroed;
+            let sp = addr_of_mut(seq);
+            var slen = 0usize;
+            while slen < 31usize {
+                invariant slen <= 31usize
+                decreases 31usize - slen
+                var ch: U8 = 0u8;
+                let rch = tui_in_next(25i64, addr_of_mut(ch));
+                if rch <= 0i64 { break; }
+                prove slen < 32usize;
+                // SAFETY:
+                // Validity/Bounds: slen < 31 < 32 == seq.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive local CSI buffer.
+                // Context: Accumulating CSI escape sequence bytes.
+                // Proof: slen < 32 proved above.
+                unsafe { raw_write::<U8>(sp + slen, ch); }
+                slen = slen + 1usize;
+                if ch >= 0x40u8 && ch <= 0x7Eu8 { break; }
+            }
+            if slen == 0usize || slen > 31usize { return KEY_ESC; }
+
+            // Parse COMPLETE CSI parameters (e.g. `3~` vs `31~`, `1;5C`, `<64;10;5M`)!
+            var last: U8 = 0u8;
+            var priv_ch: U8 = 0u8;
+            var idx = 0usize;
+            prove slen >= 1usize && slen <= 31usize;
+            // SAFETY:
+            // Validity/Bounds: seq is [U8; 32]; indices 0 and slen-1 are < 32.
+            // Alignment: 1-byte U8 loads.
+            // Aliasing: Exclusive local CSI sequence buffer.
+            // Context: Reading CSI final byte and optional private prefix byte.
+            // Proof: slen >= 1 && slen <= 31 proved above.
+            unsafe {
+                last = raw_read::<U8>(sp + slen - 1usize);
+                let first_b = raw_read::<U8>(sp);
+                if first_b == b'<' || first_b == b'?' || first_b == b'>' {
+                    priv_ch = first_b;
+                    idx = 1usize;
+                }
+            }
+            if last < 0x40u8 || last > 0x7Eu8 { return KEY_NONE; }
+            let param_end = slen - 1usize;
+            if param_end > 30usize || idx > param_end { return KEY_NONE; }
+            var p1: U32 = 0u32;
+            var p2: U32 = 0u32;
+            var has_p1 = false;
+            var has_p2 = false;
+            var param_idx = 0u32;
+            var invalid_param = false;
+            while idx < param_end {
+                invariant idx <= param_end && param_end <= 30usize
+                decreases param_end - idx
+                prove idx < 32usize;
+                // SAFETY:
+                // Validity/Bounds: idx < param_end <= 30 < 32 == seq.len.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Exclusive local CSI sequence buffer.
+                // Context: Parsing numeric CSI parameters.
+                // Proof: idx < 32 proved above.
+                let pb = unsafe { raw_read::<U8>(sp + idx) };
+                if pb >= b'0' && pb <= b'9' {
+                    let d = u32_from_u8(pb - b'0');
+                    if param_idx == 0u32 {
+                        has_p1 = true;
+                        if p1 < 100000u32 { p1 = p1 * 10u32 + d; }
+                    } else if param_idx == 1u32 {
+                        has_p2 = true;
+                        if p2 < 100000u32 { p2 = p2 * 10u32 + d; }
+                    }
+                } else if pb == b';' {
+                    param_idx = param_idx + 1u32;
+                } else {
+                    invalid_param = true;
+                    break;
+                }
+                idx = idx + 1usize;
+            }
+            if invalid_param { return KEY_NONE; }
+
+            if priv_ch == 0u8 {
+                if !has_p1 && param_idx == 0u32 {
+                    if last == b'A' { return KEY_UP; }
+                    if last == b'B' { return KEY_DOWN; }
+                    if last == b'C' { return KEY_RIGHT; }
+                    if last == b'D' { return KEY_LEFT; }
+                    if last == b'H' { return KEY_HOME; }
+                    if last == b'F' { return KEY_END; }
+                } else if last == b'~' && has_p1 {
+                    if p1 == 1u32 || p1 == 7u32 { return KEY_HOME; }
+                    if p1 == 3u32 { return KEY_DEL; }
+                    if p1 == 4u32 || p1 == 8u32 { return KEY_END; }
+                    if p1 == 5u32 { return KEY_PGUP; }
+                    if p1 == 6u32 { return KEY_PGDN; }
+                } else if has_p1 && p1 == 1u32 && has_p2 {
+                    if p2 == 5u32 {
+                        if last == b'C' { return KEY_CTRL_RIGHT; }
+                        if last == b'D' { return KEY_CTRL_LEFT; }
+                    }
+                    if last == b'A' { return KEY_UP; }
+                    if last == b'B' { return KEY_DOWN; }
+                    if last == b'C' { return KEY_RIGHT; }
+                    if last == b'D' { return KEY_LEFT; }
+                    if last == b'H' { return KEY_HOME; }
+                    if last == b'F' { return KEY_END; }
+                }
+            } else if priv_ch == b'<' && has_p1 && (last == b'M' || last == b'm') {
+                // SGR mouse wheel: \x1b[<64;...M (up) / \x1b[<65;...M (down)
+                if p1 == 64u32 { return KEY_MOUSE_UP; }
+                if p1 == 65u32 { return KEY_MOUSE_DOWN; }
+            }
+            return KEY_NONE;
+        } else if b1 == b'O' {
+            var b2: U8 = 0u8;
+            let rc2 = tui_in_next(25i64, addr_of_mut(b2));
+            if rc2 <= 0i64 { return KEY_ESC; }
+            if b2 == b'A' { return KEY_UP; }
+            if b2 == b'B' { return KEY_DOWN; }
+            if b2 == b'C' { return KEY_RIGHT; }
+            if b2 == b'D' { return KEY_LEFT; }
+            if b2 == b'H' { return KEY_HOME; }
+            if b2 == b'F' { return KEY_END; }
+            return KEY_NONE;
+        }
+        return KEY_ESC;
+    }
+
+    // Plain ASCII or UTF-8 multi-byte character
+    if out_utf8 == 0usize || out_ulen == 0usize { return KEY_NONE; }
+    // Reject stray continuation bytes or invalid UTF-8 lead bytes (0x80..0xC1, 0xF5..0xFF)
+    if b0 >= 0x80u8 && (b0 < 0xC2u8 || b0 > 0xF4u8) { return KEY_NONE; }
+
+    prove out_utf8 != 0usize && out_ulen != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides 4-byte out_utf8 and USize out_ulen.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive out-parameters.
+    // Context: Storing lead byte of keyboard input.
+    // Proof: Non-null proved above.
+    unsafe { raw_write::<U8>(out_utf8, b0); }
+    var ulen = 1usize;
+    var need = 0usize;
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 { need = 1usize; }
+    else if b0 >= 0xE0u8 && b0 <= 0xEFu8 { need = 2usize; }
+    else if b0 >= 0xF0u8 && b0 <= 0xF4u8 { need = 3usize; }
+    var bad_utf8 = false;
+    var k = 0usize;
+    while k < need && ulen < 4usize {
+        invariant k <= need && need <= 3usize && ulen <= 4usize && out_utf8 != 0usize
+        decreases need - k
+        var cb: U8 = 0u8;
+        // Peek BEFORE consuming so a non-continuation byte (e.g. Ctrl-S 0x13) is NEVER swallowed!
+        let pr = tui_in_peek(25i64, addr_of_mut(cb));
+        if pr <= 0i64 || !det_utf8_is_cont(cb) {
+            bad_utf8 = true;
+            break;
+        }
+        let _ = tui_in_next(0i64, addr_of_mut(cb));
+        prove ulen < 4usize && out_utf8 != 0usize;
+        // SAFETY:
+        // Validity/Bounds: ulen = 1 + k < 4 inside caller's 4-byte UTF-8 buffer.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive out-parameter.
+        // Context: Accumulating verified UTF-8 continuation bytes from keyboard.
+        // Proof: ulen < 4 proved above.
+        unsafe { raw_write::<U8>(out_utf8 + ulen, cb); }
+        ulen = ulen + 1usize;
+        k = k + 1usize;
+    }
+    if bad_utf8 { return KEY_NONE; }
+    if need > 0usize {
+        let dec_len = det_utf8_decode(out_utf8, ulen, 0usize, 0usize);
+        if dec_len != ulen { return KEY_NONE; }
+    }
+    prove out_ulen != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides valid USize out_ulen slot.
+    // Alignment: 8-byte aligned local variable.
+    // Aliasing: Exclusive out-parameter.
+    // Context: Writing decoded UTF-8 keyboard byte count.
+    // Proof: out_ulen != 0 proved above.
+    unsafe { raw_write::<USize>(out_ulen, ulen); }
+    KEY_CHAR
+}
+
+// ============================================================================
+// Interactive Prompt & Editor Key Handling
+// ============================================================================
+local fn tui_prompt_clear() -> Unit {
+    prove T_PROMPT_LEN < 32usize && T_PROMPT_OVERFLOW_CNT < 32usize;
+    tui_set_u(T_PROMPT_LEN, 0usize);
+    tui_set_u(T_PROMPT_OVERFLOW_CNT, 0usize);
+}
+
+local fn tui_prompt_append(src: USize, len: USize) -> Unit {
+    let cur = tui_get_u(T_PROMPT_LEN);
+    if src == 0usize || len == 0usize { return; }
+    let ov = tui_get_u(T_PROMPT_OVERFLOW_CNT);
+    if ov > 0usize {
+        if ov < 0xFFFF_FFFFusize {
+            tui_set_u(T_PROMPT_OVERFLOW_CNT, ov + 1usize);
+        }
+        return;
+    }
+    if cur >= 4095usize {
+        tui_set_u(T_PROMPT_OVERFLOW_CNT, 1usize);
+        return;
+    }
+    if len > 4095usize - cur {
+        tui_set_u(T_PROMPT_OVERFLOW_CNT, 1usize);
+        return;
+    }
+    let next_len = cur + len;
+    if next_len > 4095usize {
+        tui_set_u(T_PROMPT_OVERFLOW_CNT, 1usize);
+        return;
+    }
+    prove cur < 4095usize && next_len <= 4095usize;
+    de_memcpy_fast(addr_of_mut(DETUI_PROMPT_BUF) + cur, src, len);
+    tui_set_u(T_PROMPT_LEN, next_len);
+}
+
+local fn tui_prompt_backspace() -> Unit {
+    let ov = tui_get_u(T_PROMPT_OVERFLOW_CNT);
+    if ov > 0usize {
+        prove ov >= 1usize;
+        tui_set_u(T_PROMPT_OVERFLOW_CNT, ov - 1usize);
+        return;
+    }
+    let cur = tui_get_u(T_PROMPT_LEN);
+    if cur == 0usize { return; }
+    let prev = det_utf8_prev_char(addr_of(DETUI_PROMPT_BUF), cur);
+    if prev > cur { return; }
+    prove prev <= cur;
+    tui_set_u(T_PROMPT_LEN, prev);
+}
+
+local fn tui_parse_u64_slice(ptr: USize, len: USize) -> USize {
+    if ptr == 0usize { return 0usize; }
+    var val = 0usize;
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside live prompt/batch slice.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only decimal parse.
+        // Context: Parsing unsigned decimal integer.
+        // Proof: i < len && ptr != 0 proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch < b'0' || ch > b'9' { break; }
+        val = val * 10usize + usize_from_u32(u32_from_u8(ch - b'0'));
+        i = i + 1usize;
+    }
+    val
+}
+
+local fn tui_do_save() -> Unit {
+    prove T_MODE < 32usize;
+    if deb_is_read_only() {
+        tui_set_msg(bytes_ptr(b"Save failed: Read-only mode"), 27usize);
+        return;
+    }
+    if deb_path_len() == 0usize {
+        tui_prompt_clear();
+        tui_set(T_MODE, MODE_SAVE_AS);
+        return;
+    }
+    let rc = deb_save_file(0usize, 0usize);
+    if rc == 0i64 {
+        tui_set_msg(bytes_ptr(b"Saved successfully"), 18usize);
+    } else {
+        tui_set_msg_errno(bytes_ptr(b"Save failed: "), 13usize, rc);
+    }
+}
+
+local fn tui_update_live_find(advance_from_cur: Bool) -> Unit {
+    let plen = tui_get_u(T_PROMPT_LEN);
+    prove T_FIND_LEN < 32usize;
+    if tui_get_u(T_PROMPT_OVERFLOW_CNT) > 0usize {
+        tui_set(T_FIND_ACTIVE, 0u64);
+        tui_set_u(T_FIND_LEN, 0usize);
+        tui_set(T_MATCH_CNT, 0u64);
+        tui_set_msg(bytes_ptr(b"Find failed: Pattern too long"), 29usize);
+        return;
+    }
+    if plen == 0usize || plen > 4095usize {
+        tui_set(T_FIND_ACTIVE, 0u64);
+        tui_set_u(T_FIND_LEN, 0usize);
+        tui_set(T_MATCH_CNT, 0u64);
+        return;
+    }
+    de_memcpy_fast(addr_of_mut(DETUI_FIND_BUF), addr_of(DETUI_PROMPT_BUF), plen);
+    tui_set_u(T_FIND_LEN, plen);
+    tui_set(T_FIND_ACTIVE, 1u64);
+    let cnt = deb_count_matches(addr_of(DETUI_FIND_BUF), plen, true);
+    tui_set_u(T_MATCH_CNT, cnt);
+    var m: USize = 0usize;
+    // Navigate non-overlapping match positions so Ctrl-N matches highlight spans & displayed count 100%!
+    if deb_find_next_nonoverlap(addr_of(DETUI_FIND_BUF), plen, deb_cursor(), advance_from_cur, true, addr_of_mut(m)) {
+        deb_set_cursor_sync(m);
+    }
+}
+
+local fn tui_handle_prompt_key(key: U32, u8_ptr: USize, ulen: USize) -> Unit {
+    let mode = tui_get(T_MODE);
+    let tw = tui_get_u(T_TAB_WIDTH);
+    var ch: U8 = 0u8;
+    if key == KEY_CHAR && ulen == 1usize && u8_ptr != 0usize {
+        prove u8_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: ulen == 1 guarantees offset 0 of u8_ptr is valid.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only key byte inspection.
+        // Context: Reading single-byte key in prompt mode.
+        // Proof: u8_ptr != 0 proved above.
+        ch = unsafe { raw_read::<U8>(u8_ptr) };
+    }
+
+    if mode == MODE_QUIT_CONFIRM {
+        if key == KEY_CHAR && ch == 0x11u8 {
+            // Second Ctrl-Q force-quits
+            tui_set(T_QUIT, 1u64);
+        } else if key == KEY_CHAR && ch == 0x13u8 {
+            // Ctrl-S saves (or opens Save-As prompt if unnamed) & returns to edit
+            tui_set(T_MODE, MODE_EDIT);
+            tui_do_save();
+        } else if key == KEY_ESC {
+            tui_set(T_MODE, MODE_EDIT);
+            tui_set_msg(bytes_ptr(b"Quit cancelled"), 14usize);
+        }
+        return;
+    }
+
+    if key == KEY_ESC {
+        tui_prompt_clear();
+        tui_set(T_MODE, MODE_EDIT);
+        tui_set_msg(bytes_ptr(b"Cancelled"), 9usize);
+        return;
+    }
+
+    if mode == MODE_SAVE_AS {
+        if key == KEY_CHAR && (ch == 13u8 || ch == 10u8) {
+            let overflowed = tui_get_u(T_PROMPT_OVERFLOW_CNT) > 0usize;
+            let plen = tui_get_u(T_PROMPT_LEN);
+            tui_set(T_MODE, MODE_EDIT);
+            tui_prompt_clear();
+            if overflowed || plen >= DE_PATH_MAX {
+                tui_set_msg(bytes_ptr(b"Save failed: Filename too long"), 30usize);
+                return;
+            }
+            if plen == 0usize {
+                tui_set_msg(bytes_ptr(b"Save cancelled (empty filename)"), 31usize);
+                return;
+            }
+            var ptmp: [U8; 4096] = zeroed;
+            let pp = addr_of_mut(ptmp);
+            de_memcpy_fast(pp, addr_of(DETUI_PROMPT_BUF), plen);
+            prove plen < 4096usize;
+            // SAFETY:
+            // Validity/Bounds: plen < 4096 == ptmp.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive local filename buffer.
+            // Context: NUL-terminating Save-As filename.
+            // Proof: plen < 4096 proved above.
+            unsafe { raw_write::<U8>(pp + plen, 0u8); }
+            let rc = deb_save_file(pp, plen);
+            if rc == 0i64 {
+                if tui_get(T_LANG_FORCED) == 0u64 {
+                    tui_set(T_LANG, u64_from_u32(deh_detect_lang(pp, plen)));
+                }
+                tui_set_msg(bytes_ptr(b"Saved successfully"), 18usize);
+            } else {
+                tui_set_msg_errno(bytes_ptr(b"Save failed: "), 13usize, rc);
+            }
+            return;
+        }
+        if key == KEY_CHAR && (ch == 0x7Fu8 || ch == 0x08u8) {
+            tui_prompt_backspace();
+            return;
+        }
+        if key == KEY_CHAR && (ch >= 0x20u8 || ulen > 1usize) {
+            tui_prompt_append(u8_ptr, ulen);
+        }
+        return;
+    }
+
+    if mode == MODE_FIND {
+        if key == KEY_CHAR && (ch == 13u8 || ch == 10u8 || ch == 0x0Eu8) {
+            if tui_get_u(T_PROMPT_OVERFLOW_CNT) > 0usize {
+                tui_set(T_MODE, MODE_EDIT);
+                tui_prompt_clear();
+                tui_set_msg(bytes_ptr(b"Find failed: Pattern too long"), 29usize);
+                return;
+            }
+            // Enter or Ctrl-N: next non-overlapping match
+            tui_update_live_find(true);
+            return;
+        }
+        if key == KEY_CHAR && ch == 0x10u8 {
+            if tui_get_u(T_PROMPT_OVERFLOW_CNT) > 0usize {
+                tui_set(T_MODE, MODE_EDIT);
+                tui_prompt_clear();
+                tui_set_msg(bytes_ptr(b"Find failed: Pattern too long"), 29usize);
+                return;
+            }
+            // Ctrl-P: previous non-overlapping match (exact match set as displayed count & highlights!)
+            let flen = tui_get_u(T_FIND_LEN);
+            if flen > 0usize && flen <= 4095usize {
+                var m: USize = 0usize;
+                if deb_find_prev_nonoverlap(addr_of(DETUI_FIND_BUF), flen, deb_cursor(), true, addr_of_mut(m)) {
+                    deb_set_cursor_sync(m);
+                }
+            }
+            return;
+        }
+        if key == KEY_CHAR && (ch == 0x7Fu8 || ch == 0x08u8) {
+            tui_prompt_backspace();
+            tui_update_live_find(false);
+            return;
+        }
+        if key == KEY_CHAR && (ch >= 0x20u8 || ulen > 1usize) {
+            tui_prompt_append(u8_ptr, ulen);
+            tui_update_live_find(false);
+        }
+        return;
+    }
+
+    if mode == MODE_REPL_FIND {
+        if key == KEY_CHAR && (ch == 13u8 || ch == 10u8) {
+            if tui_get_u(T_PROMPT_OVERFLOW_CNT) > 0usize {
+                tui_set(T_MODE, MODE_EDIT);
+                tui_prompt_clear();
+                tui_set_msg(bytes_ptr(b"Replace failed: Pattern too long"), 32usize);
+                return;
+            }
+            let plen = tui_get_u(T_PROMPT_LEN);
+            if plen == 0usize {
+                tui_set(T_MODE, MODE_EDIT);
+                return;
+            }
+            de_memcpy_fast(addr_of_mut(DETUI_FIND_BUF), addr_of(DETUI_PROMPT_BUF), plen);
+            tui_set_u(T_FIND_LEN, plen);
+            tui_set(T_FIND_ACTIVE, 1u64);
+            tui_prompt_clear();
+            tui_set(T_MODE, MODE_REPL_WITH);
+            return;
+        }
+        if key == KEY_CHAR && (ch == 0x7Fu8 || ch == 0x08u8) {
+            tui_prompt_backspace();
+            return;
+        }
+        if key == KEY_CHAR && (ch >= 0x20u8 || ulen > 1usize) {
+            tui_prompt_append(u8_ptr, ulen);
+        }
+        return;
+    }
+
+    if mode == MODE_REPL_WITH {
+        if key == KEY_CHAR && (ch == 13u8 || ch == 10u8) {
+            let overflowed = tui_get_u(T_PROMPT_OVERFLOW_CNT) > 0usize;
+            let rlen = tui_get_u(T_PROMPT_LEN);
+            let flen = tui_get_u(T_FIND_LEN);
+            tui_set(T_MODE, MODE_EDIT);
+            tui_prompt_clear();
+            if overflowed {
+                tui_set_msg(bytes_ptr(b"Replace failed: Replacement too long"), 36usize);
+                return;
+            }
+            let rc = deb_replace_one(addr_of(DETUI_FIND_BUF), flen, addr_of(DETUI_PROMPT_BUF), rlen, false);
+            if rc > 0i64 { tui_set_msg(bytes_ptr(b"Replaced 1 occurrence"), 21usize); }
+            else if rc == 0i64 { tui_set_msg(bytes_ptr(b"Pattern not found"), 17usize); }
+            else { tui_set_msg(bytes_ptr(b"Replace failed (out of memory or read-only)"), 43usize); }
+            return;
+        }
+        if key == KEY_CHAR && ch == 0x01u8 {
+            // Ctrl-A: replace all!
+            let overflowed = tui_get_u(T_PROMPT_OVERFLOW_CNT) > 0usize;
+            let rlen = tui_get_u(T_PROMPT_LEN);
+            let flen = tui_get_u(T_FIND_LEN);
+            tui_set(T_MODE, MODE_EDIT);
+            tui_prompt_clear();
+            if overflowed {
+                tui_set_msg(bytes_ptr(b"Replace failed: Replacement too long"), 36usize);
+                return;
+            }
+            let n = deb_replace_all(addr_of(DETUI_FIND_BUF), flen, addr_of(DETUI_PROMPT_BUF), rlen, false);
+            if n > 0i64 { tui_set_msg(bytes_ptr(b"Replaced all occurrences"), 24usize); }
+            else if n == 0i64 { tui_set_msg(bytes_ptr(b"Pattern not found"), 17usize); }
+            else { tui_set_msg(bytes_ptr(b"Replace failed (out of memory or read-only)"), 43usize); }
+            return;
+        }
+        if key == KEY_CHAR && (ch == 0x7Fu8 || ch == 0x08u8) {
+            tui_prompt_backspace();
+            return;
+        }
+        if key == KEY_CHAR && (ch >= 0x20u8 || ulen > 1usize) {
+            tui_prompt_append(u8_ptr, ulen);
+        }
+        return;
+    }
+
+    if mode == MODE_GOTO {
+        if key == KEY_CHAR && (ch == 13u8 || ch == 10u8) {
+            let overflowed = tui_get_u(T_PROMPT_OVERFLOW_CNT) > 0usize;
+            let plen = tui_get_u(T_PROMPT_LEN);
+            tui_set(T_MODE, MODE_EDIT);
+            tui_prompt_clear();
+            if overflowed {
+                tui_set_msg(bytes_ptr(b"Goto failed: Input too long"), 27usize);
+                return;
+            }
+            let pbuf = addr_of(DETUI_PROMPT_BUF);
+            if plen > 0usize {
+                let colon = det_memchr(pbuf, plen, b':');
+                let l1 = tui_parse_u64_slice(pbuf, colon);
+                let c1 = if colon + 1usize < plen {
+                    tui_parse_u64_slice(pbuf + colon + 1usize, plen - colon - 1usize)
+                } else {
+                    1usize
+                };
+                deb_goto_line_col(l1, c1, tw);
+            }
+            tui_set_u(T_MSG_LEN, 0usize);
+            return;
+        }
+        if key == KEY_CHAR && (ch == 0x7Fu8 || ch == 0x08u8) {
+            tui_prompt_backspace();
+            return;
+        }
+        if key == KEY_CHAR && ((ch >= b'0' && ch <= b'9') || ch == b':') {
+            tui_prompt_append(u8_ptr, 1usize);
+        }
+    }
+}
+
+local fn tui_handle_edit_key(key: U32, u8_ptr: USize, ulen: USize) -> Unit {
+    let tw = tui_get_u(T_TAB_WIDTH);
+    let rows = tui_get_u(T_ROWS);
+    let page = if rows > 3usize { rows - 3usize } else { 1usize };
+
+    if key == KEY_UP || key == KEY_MOUSE_UP { deb_move_up(tw); return; }
+    if key == KEY_DOWN || key == KEY_MOUSE_DOWN { deb_move_down(tw); return; }
+    if key == KEY_LEFT { deb_move_left(tw); return; }
+    if key == KEY_RIGHT { deb_move_right(tw); return; }
+    if key == KEY_CTRL_LEFT { deb_move_word_left(tw); return; }
+    if key == KEY_CTRL_RIGHT { deb_move_word_right(tw); return; }
+    if key == KEY_HOME { deb_move_home(tw); return; }
+    if key == KEY_END { deb_move_end(tw); return; }
+    if key == KEY_PGUP { deb_move_page_up(page, tw); return; }
+    if key == KEY_PGDN { deb_move_page_down(page, tw); return; }
+    if key == KEY_DEL {
+        if !deb_delete_fwd() && deb_is_read_only() { tui_set_msg(bytes_ptr(b"Buffer is read-only"), 19usize); }
+        return;
+    }
+    if key == KEY_ESC {
+        tui_set(T_FIND_ACTIVE, 0u64);
+        tui_set_u(T_MSG_LEN, 0usize);
+        return;
+    }
+    if key != KEY_CHAR || ulen == 0usize || u8_ptr == 0usize { return; }
+
+    prove u8_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: ulen > 0 guarantees offset 0 of u8_ptr is valid.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only key byte inspection.
+    // Context: Dispatching single-byte control or printable key in edit mode.
+    // Proof: u8_ptr != 0 proved above.
+    let ch = unsafe { raw_read::<U8>(u8_ptr) };
+    if ulen == 1usize {
+        if ch == 0x11u8 {
+            // Ctrl-Q
+            if deb_is_modified() {
+                tui_set(T_MODE, MODE_QUIT_CONFIRM);
+            } else {
+                tui_set(T_QUIT, 1u64);
+            }
+            return;
+        }
+        if ch == 0x13u8 { tui_do_save(); return; } // Ctrl-S
+        if ch == 0x06u8 { tui_prompt_clear(); tui_set(T_MODE, MODE_FIND); return; } // Ctrl-F
+        if ch == 0x12u8 {
+            if deb_is_read_only() { tui_set_msg(bytes_ptr(b"Buffer is read-only"), 19usize); return; }
+            tui_prompt_clear();
+            tui_set(T_MODE, MODE_REPL_FIND);
+            return;
+        }
+        if ch == 0x07u8 { tui_prompt_clear(); tui_set(T_MODE, MODE_GOTO); return; } // Ctrl-G
+        if ch == 0x1Au8 {
+            if !deb_undo() { tui_set_msg(bytes_ptr(b"Nothing to undo"), 15usize); }
+            return;
+        }
+        if ch == 0x19u8 {
+            if !deb_redo() { tui_set_msg(bytes_ptr(b"Nothing to redo"), 15usize); }
+            return;
+        }
+        if ch == 0x0Bu8 {
+            if !deb_delete_line() && deb_is_read_only() { tui_set_msg(bytes_ptr(b"Buffer is read-only"), 19usize); }
+            return;
+        }
+        if ch == 0x15u8 {
+            if !deb_paste_killbuf() && deb_is_read_only() { tui_set_msg(bytes_ptr(b"Buffer is read-only"), 19usize); }
+            return;
+        }
+        if ch == 0x01u8 { deb_move_home(tw); return; } // Ctrl-A
+        if ch == 0x05u8 { deb_move_end(tw); return; } // Ctrl-E
+        if ch == 0x0Cu8 { tui_set(T_FORCE_FULL, 1u64); return; } // Ctrl-L
+        if ch == 0x7Fu8 || ch == 0x08u8 {
+            if !deb_backspace() && deb_is_read_only() { tui_set_msg(bytes_ptr(b"Buffer is read-only"), 19usize); }
+            return;
+        }
+        if ch == 13u8 || ch == 10u8 {
+            if !deb_insert_newline(true) && deb_is_read_only() { tui_set_msg(bytes_ptr(b"Buffer is read-only"), 19usize); }
+            return;
+        }
+        if ch == 9u8 {
+            if !deb_insert_tab(false, tw) && deb_is_read_only() { tui_set_msg(bytes_ptr(b"Buffer is read-only"), 19usize); }
+            return;
+        }
+        if ch < 0x20u8 { return; }
+    }
+
+    if !deb_insert_at_cursor(u8_ptr, ulen) && deb_is_read_only() {
+        tui_set_msg(bytes_ptr(b"Buffer is read-only"), 19usize);
+    } else {
+        tui_set_u(T_MSG_LEN, 0usize);
+    }
+}
+
+pub fn detui_run_interactive() -> U32 {
+    returns(r => r <= 1u32)
+    if !tui_query_winsize() { return 1u32; }
+    if !tui_enter_raw() {
+        tui_free_buffers();
+        return 1u32;
+    }
+
+    var ubuf: [U8; 4] = zeroed;
+    var ulen: USize = 0usize;
+    var loops = 0u64;
+    detui_render_frame();
+
+    while tui_get(T_QUIT) == 0u64 && loops < 0xFFFF_FFFF_FFFF_FFFEu64 {
+        invariant loops <= 0xFFFF_FFFF_FFFF_FFFEu64
+        decreases 0xFFFF_FFFF_FFFF_FFFEu64 - loops
+        loops = loops + 1u64;
+
+        if de_sig_got_term() { break; }
+        if de_sig_take_winch() {
+            let _ = tui_query_winsize();
+            detui_render_frame();
+        }
+        let key = tui_read_key(addr_of_mut(ubuf), addr_of_mut(ulen));
+        if key == KEY_EOF { break; }
+        if de_sig_got_term() { break; }
+        if de_sig_take_winch() {
+            let _ = tui_query_winsize();
+            detui_render_frame();
+        }
+        if key != KEY_NONE {
+            if tui_get(T_MODE) == MODE_EDIT {
+                tui_handle_edit_key(key, addr_of(ubuf), ulen);
+            } else {
+                tui_handle_prompt_key(key, addr_of(ubuf), ulen);
+            }
+            if tui_get(T_QUIT) == 0u64 {
+                detui_render_frame();
+            }
+        }
+    }
+
+    tui_leave_raw();
+    0u32
+}
+
+// ============================================================================
+// Deterministic Headless Script / Batch Engine (`--batch` / `--script` / `-c`)
+// ============================================================================
+local fn batch_hex_val(ch: U8) -> U32 {
+    returns(r => r <= 16u32)
+    if ch >= b'0' && ch <= b'9' { return u32_from_u8(ch - b'0'); }
+    if ch >= b'a' && ch <= b'f' { return 10u32 + u32_from_u8(ch - b'a'); }
+    if ch >= b'A' && ch <= b'F' { return 10u32 + u32_from_u8(ch - b'A'); }
+    16u32
+}
+
+// Strict hex decoder: rejects odd lengths, ANY non-hex byte, or capacity overflow!
+// Deliberate empty input (`slen == 0`) succeeds with `*out_len = 0`.
+local fn batch_decode_hex_strict(
+    src: USize,
+    slen: USize,
+    dst: USize,
+    dcap: USize,
+    out_len: USize
+) -> Bool {
+    if out_len != 0usize {
+        prove out_len != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid USize out_len slot.
+        // Alignment: 8-byte aligned local variable.
+        // Aliasing: Exclusive out-parameter.
+        // Context: Zero-initializing strict hex decode output length.
+        // Proof: out_len != 0 proved above.
+        unsafe { raw_write::<USize>(out_len, 0usize); }
+    }
+    if slen == 0usize { return true; }
+    if src == 0usize || dst == 0usize { return false; }
+    if (slen & 1usize) != 0usize { return false; }
+    let pairs = slen >> 1usize;
+    if pairs > dcap { return false; }
+
+    var k = 0usize;
+    while k < pairs {
+        invariant k <= pairs && pairs <= dcap && src != 0usize && dst != 0usize
+        decreases pairs - k
+        let i = k << 1usize;
+        if i >= slen || slen - i < 2usize { return false; }
+        prove slen - i >= 2usize && k < dcap && src != 0usize && dst != 0usize;
+        var b_hi: U8 = 0u8;
+        var b_lo: U8 = 0u8;
+        // SAFETY:
+        // Validity/Bounds: slen - i >= 2 inside src; k < pairs <= dcap inside dst.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint input line and decoded byte buffer.
+        // Context: Strict hex decoding in headless batch mode.
+        // Proof: Bounds proved above.
+        unsafe {
+            b_hi = raw_read::<U8>(src + i);
+            b_lo = raw_read::<U8>(src + i + 1usize);
+        }
+        let hi = batch_hex_val(b_hi);
+        let lo = batch_hex_val(b_lo);
+        if hi >= 16u32 || lo >= 16u32 { return false; }
+        prove k < dcap && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: k < pairs <= dcap inside caller dst buffer.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive decoded output buffer.
+        // Context: Writing decoded hex byte.
+        // Proof: k < dcap && dst != 0 proved above.
+        unsafe { raw_write::<U8>(dst + k, u8_from_u32_trunc((hi << 4u32) | lo)); }
+        k = k + 1usize;
+    }
+    if out_len != 0usize {
+        prove out_len != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid USize out_len slot.
+        // Alignment: 8-byte aligned local variable.
+        // Aliasing: Exclusive out-parameter.
+        // Context: Reporting exact strict hex decoded length.
+        // Proof: out_len != 0 proved above.
+        unsafe { raw_write::<USize>(out_len, pairs); }
+    }
+    true
+}
+
+local fn batch_emit_hex_byte(b: U8) -> Unit {
+    let hex = bytes_ptr(b"0123456789abcdef");
+    let hi = usize_from_u32(u32_from_u8(b >> 4u8));
+    let lo = usize_from_u32(u32_from_u8(b & 0x0Fu8));
+    prove hi < 16usize && lo < 16usize;
+    var c_hi: U8 = 0u8;
+    var c_lo: U8 = 0u8;
+    // SAFETY:
+    // Validity/Bounds: hi < 16 and lo < 16 inside 16-byte hex table.
+    // Alignment: 1-byte U8 loads.
+    // Aliasing: Read-only static .rodata literal.
+    // Context: Reading hex nibble characters in DUMPHEX.
+    // Proof: hi < 16 && lo < 16 proved above.
+    unsafe {
+        c_hi = raw_read::<U8>(hex + hi);
+        c_lo = raw_read::<U8>(hex + lo);
+    }
+    de_out_byte(c_hi);
+    de_out_byte(c_lo);
+}
+
+local fn batch_cmd_eq(p: USize, n: USize, lit: USize, ln: USize) -> Bool {
+    returns(ok => !ok || n == ln)
+    if n != ln { return false; }
+    det_memeq(p, lit, n)
+}
+
+local fn batch_emit_err(code: I64) -> Unit {
+    prove DE_OUT_CAP > 0usize;
+    de_out_bytes(bytes_ptr(b"ERR "), 4usize);
+    de_out_i64(code);
+    de_out_byte(b'\n');
+}
+
+// Execute one batch command line `[line_ptr, line_ptr + line_len)`.
+// Returns:
+//   1i64 : continue processing batch commands
+//   0i64 : clean QUIT
+//  -1i64 : fatal error (e.g. OOM during edit/allocation) — abort batch with non-zero exit!
+pub fn detui_exec_batch_line(line_ptr: USize, line_len_in: USize) -> I64 {
+    returns(r => r >= -1i64 && r <= 1i64)
+    if line_ptr == 0usize || line_len_in == 0usize { return 1i64; }
+    var llen = line_len_in;
+    if llen > 0usize {
+        prove llen > 0usize && line_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: llen > 0 guarantees offset llen - 1 is within line_ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only batch command line.
+        // Context: Stripping optional trailing '\r' from batch line.
+        // Proof: llen > 0 && line_ptr != 0 proved above.
+        if unsafe { raw_read::<U8>(line_ptr + llen - 1usize) } == b'\r' {
+            llen = llen - 1usize;
+        }
+    }
+    if llen == 0usize { return 1i64; }
+    prove llen > 0usize && line_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: llen > 0 guarantees offset 0 is within line_ptr.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only batch command line.
+    // Context: Skipping '#' comment lines in batch script.
+    // Proof: llen > 0 && line_ptr != 0 proved above.
+    if unsafe { raw_read::<U8>(line_ptr) } == b'#' { return 1i64; }
+
+    // Split command word and argument tail at first space
+    let sp = det_memchr(line_ptr, llen, b' ');
+    let cmd_len = sp;
+    let arg_ptr = if sp + 1usize <= llen { line_ptr + sp + 1usize } else { line_ptr + llen };
+    let arg_len = if sp + 1usize <= llen { llen - sp - 1usize } else { 0usize };
+    let tw = tui_get_u(T_TAB_WIDTH);
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"QUIT"), 4usize) { return 0i64; }
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"INS"), 3usize) {
+        if arg_len == 0usize { return 1i64; }
+        if (arg_len & 1usize) != 0usize {
+            batch_emit_err(-22i64);
+            return 1i64;
+        }
+        let need = arg_len >> 1usize;
+        if !tui_ensure_line_scratch(need) {
+            batch_emit_err(-12i64);
+            return -1i64;
+        }
+        let dp = tui_lscr_get(0usize);
+        var n: USize = 0usize;
+        if !batch_decode_hex_strict(arg_ptr, arg_len, dp, need, addr_of_mut(n)) {
+            batch_emit_err(-22i64);
+            return 1i64;
+        }
+        if n > 0usize {
+            let ok = deb_insert_at_cursor(dp, n);
+            if !ok && deb_last_err() < 0i64 {
+                batch_emit_err(deb_last_err());
+                return -1i64;
+            }
+        }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"TYPE"), 4usize) {
+        if arg_len > 0usize {
+            let ok = deb_insert_at_cursor(arg_ptr, arg_len);
+            if !ok && deb_last_err() < 0i64 {
+                batch_emit_err(deb_last_err());
+                return -1i64;
+            }
+        }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"NL"), 2usize) {
+        if !deb_insert_newline(false) && deb_last_err() < 0i64 { batch_emit_err(deb_last_err()); return -1i64; }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"NLA"), 3usize) {
+        if !deb_insert_newline(true) && deb_last_err() < 0i64 { batch_emit_err(deb_last_err()); return -1i64; }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"TAB"), 3usize) {
+        if !deb_insert_tab(false, tw) && deb_last_err() < 0i64 { batch_emit_err(deb_last_err()); return -1i64; }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"BS"), 2usize) {
+        if !deb_backspace() && deb_last_err() < 0i64 { batch_emit_err(deb_last_err()); return -1i64; }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"DEL"), 3usize) {
+        if !deb_delete_fwd() && deb_last_err() < 0i64 { batch_emit_err(deb_last_err()); return -1i64; }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"CUT"), 3usize) {
+        if !deb_delete_line() && deb_last_err() < 0i64 { batch_emit_err(deb_last_err()); return -1i64; }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"KILL"), 4usize) {
+        if !deb_kill_to_eol() && deb_last_err() < 0i64 { batch_emit_err(deb_last_err()); return -1i64; }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"PASTE"), 5usize) {
+        if !deb_paste_killbuf() && deb_last_err() < 0i64 { batch_emit_err(deb_last_err()); return -1i64; }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"LEFT"), 4usize) { deb_move_left(tw); return 1i64; }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"RIGHT"), 5usize) { deb_move_right(tw); return 1i64; }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"UP"), 2usize) { deb_move_up(tw); return 1i64; }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"DOWN"), 4usize) { deb_move_down(tw); return 1i64; }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"HOME"), 4usize) { deb_move_home(tw); return 1i64; }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"END"), 3usize) { deb_move_end(tw); return 1i64; }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"PGUP"), 4usize) {
+        let n = if arg_len > 0usize { tui_parse_u64_slice(arg_ptr, arg_len) } else { 10usize };
+        deb_move_page_up(n, tw);
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"PGDN"), 4usize) {
+        let n = if arg_len > 0usize { tui_parse_u64_slice(arg_ptr, arg_len) } else { 10usize };
+        deb_move_page_down(n, tw);
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"GOTO"), 4usize) {
+        let sp2 = det_memchr(arg_ptr, arg_len, b' ');
+        let l1 = tui_parse_u64_slice(arg_ptr, sp2);
+        let c1 = if sp2 + 1usize < arg_len { tui_parse_u64_slice(arg_ptr + sp2 + 1usize, arg_len - sp2 - 1usize) } else { 1usize };
+        deb_goto_line_col(l1, c1, tw);
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"UNDO"), 4usize) {
+        if !deb_undo() && deb_last_err() < 0i64 { batch_emit_err(deb_last_err()); return -1i64; }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"REDO"), 4usize) {
+        if !deb_redo() && deb_last_err() < 0i64 { batch_emit_err(deb_last_err()); return -1i64; }
+        return 1i64;
+    }
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"BREAK"), 5usize) { deb_undo_break(); return 1i64; }
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"FIND"), 4usize) ||
+        batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"FINDI"), 5usize) ||
+        batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"FINDB"), 5usize) ||
+        batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"FINDBI"), 6usize)
+    {
+        let ci = batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"FINDI"), 5usize) ||
+            batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"FINDBI"), 6usize);
+        let bwd = batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"FINDB"), 5usize) ||
+            batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"FINDBI"), 6usize);
+        if (arg_len & 1usize) != 0usize {
+            batch_emit_err(-22i64);
+            return 1i64;
+        }
+        let need = arg_len >> 1usize;
+        if need > 0usize && !tui_ensure_line_scratch(need) {
+            batch_emit_err(-12i64);
+            return -1i64;
+        }
+        let nptr = if need > 0usize { tui_lscr_get(0usize) } else { 0usize };
+        var nlen: USize = 0usize;
+        if !batch_decode_hex_strict(arg_ptr, arg_len, nptr, need, addr_of_mut(nlen)) {
+            batch_emit_err(-22i64);
+            return 1i64;
+        }
+        var m: USize = 0usize;
+        let ok = if bwd {
+            deb_find_prev(nptr, nlen, deb_cursor(), ci, true, addr_of_mut(m))
+        } else {
+            deb_find_next(nptr, nlen, deb_cursor(), ci, true, addr_of_mut(m))
+        };
+        if ok {
+            deb_set_cursor_sync(m);
+            de_out_bytes(bytes_ptr(b"MATCH "), 6usize);
+            de_out_u64(u64_from_usize(m));
+            de_out_byte(b'\n');
+        } else {
+            de_out_bytes(bytes_ptr(b"NOMATCH\n"), 8usize);
+        }
+        return 1i64;
+    }
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"COUNT"), 5usize) ||
+        batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"COUNTI"), 6usize)
+    {
+        let ci = batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"COUNTI"), 6usize);
+        if (arg_len & 1usize) != 0usize {
+            batch_emit_err(-22i64);
+            return 1i64;
+        }
+        let need = arg_len >> 1usize;
+        if need > 0usize && !tui_ensure_line_scratch(need) {
+            batch_emit_err(-12i64);
+            return -1i64;
+        }
+        let nptr = if need > 0usize { tui_lscr_get(0usize) } else { 0usize };
+        var nlen: USize = 0usize;
+        if !batch_decode_hex_strict(arg_ptr, arg_len, nptr, need, addr_of_mut(nlen)) {
+            batch_emit_err(-22i64);
+            return 1i64;
+        }
+        let cnt = deb_count_matches(nptr, nlen, ci);
+        de_out_bytes(bytes_ptr(b"COUNT "), 6usize);
+        de_out_u64(u64_from_usize(cnt));
+        de_out_byte(b'\n');
+        return 1i64;
+    }
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"REPL"), 4usize) ||
+        batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"REPLA"), 5usize)
+    {
+        let is_all = batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"REPLA"), 5usize);
+        let sp2 = det_memchr(arg_ptr, arg_len, b' ');
+        let fhex_len = sp2;
+        let rhex_ptr = if sp2 + 1usize <= arg_len { arg_ptr + sp2 + 1usize } else { arg_ptr + arg_len };
+        let rhex_len = if sp2 + 1usize <= arg_len { arg_len - sp2 - 1usize } else { 0usize };
+        // Strictly validate BOTH hex operands before touching the buffer!
+        // Deliberate empty replacement (`REPL 61` or `REPL 61 `) is allowed; malformed hex or odd length is rejected!
+        if (fhex_len & 1usize) != 0usize || (rhex_len & 1usize) != 0usize {
+            batch_emit_err(-22i64);
+            return 1i64;
+        }
+        let fneed = fhex_len >> 1usize;
+        let rneed = rhex_len >> 1usize;
+        let scratch_need = if fneed >= rneed { fneed } else { rneed };
+        if scratch_need > 0usize && !tui_ensure_line_scratch(scratch_need) {
+            batch_emit_err(-12i64);
+            return -1i64;
+        }
+        let fptr = if fneed > 0usize { tui_lscr_get(0usize) } else { 0usize };
+        let rptr = if rneed > 0usize { tui_lscr_get(2usize) } else { 0usize };
+        var flen: USize = 0usize;
+        var rlen: USize = 0usize;
+        if !batch_decode_hex_strict(arg_ptr, fhex_len, fptr, fneed, addr_of_mut(flen)) ||
+            !batch_decode_hex_strict(rhex_ptr, rhex_len, rptr, rneed, addr_of_mut(rlen))
+        {
+            batch_emit_err(-22i64);
+            return 1i64;
+        }
+        if flen == 0usize {
+            de_out_bytes(bytes_ptr(b"REPLACED 0\n"), 11usize);
+            return 1i64;
+        }
+        let n_i = if is_all {
+            deb_replace_all(fptr, flen, rptr, rlen, false)
+        } else {
+            deb_replace_one(fptr, flen, rptr, rlen, false)
+        };
+        if n_i < 0i64 {
+            if deb_is_read_only() {
+                batch_emit_err(-30i64);
+                return 1i64;
+            }
+            batch_emit_err(-12i64);
+            return -1i64;
+        }
+        de_out_bytes(bytes_ptr(b"REPLACED "), 9usize);
+        de_out_u64(u64_from_i64_bits(n_i));
+        de_out_byte(b'\n');
+        return 1i64;
+    }
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"SAVE"), 4usize) {
+        var rc = 0i64;
+        if arg_len > 0usize {
+            if arg_len >= DE_PATH_MAX {
+                rc = -36i64;
+            } else if det_memchr(arg_ptr, arg_len, 0u8) < arg_len {
+                // Reject embedded NUL bytes inside SAVE path!
+                rc = -22i64;
+            } else {
+                var ptmp: [U8; 4096] = zeroed;
+                let pp = addr_of_mut(ptmp);
+                de_memcpy_fast(pp, arg_ptr, arg_len);
+                prove arg_len < 4096usize;
+                // SAFETY:
+                // Validity/Bounds: arg_len < 4096 == ptmp.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive local path buffer.
+                // Context: NUL-terminating SAVE path argument.
+                // Proof: arg_len < 4096 proved above.
+                unsafe { raw_write::<U8>(pp + arg_len, 0u8); }
+                rc = deb_save_file(pp, arg_len);
+            }
+        } else {
+            rc = deb_save_file(0usize, 0usize);
+        }
+        if rc == 0i64 {
+            de_out_bytes(bytes_ptr(b"SAVED 0\n"), 8usize);
+        } else {
+            batch_emit_err(rc);
+        }
+        return 1i64;
+    }
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"STATE"), 5usize) {
+        let cur = deb_cursor();
+        let line0 = deb_offset_to_line(cur);
+        let col0 = cur - deb_line_start(line0);
+        de_out_bytes(bytes_ptr(b"STATE len="), 10usize);
+        de_out_u64(u64_from_usize(deb_doc_len()));
+        de_out_bytes(bytes_ptr(b" lines="), 7usize);
+        de_out_u64(u64_from_usize(deb_line_count()));
+        de_out_bytes(bytes_ptr(b" cur="), 5usize);
+        de_out_u64(u64_from_usize(cur));
+        de_out_bytes(bytes_ptr(b" line="), 6usize);
+        de_out_u64(u64_from_usize(line0));
+        de_out_bytes(bytes_ptr(b" col="), 5usize);
+        de_out_u64(u64_from_usize(col0));
+        de_out_bytes(bytes_ptr(b" mod="), 5usize);
+        de_out_byte(if deb_is_modified() { b'1' } else { b'0' });
+        de_out_bytes(bytes_ptr(b" undo="), 6usize);
+        de_out_u64(u64_from_usize(deb_undo_cur()));
+        de_out_byte(b'/');
+        de_out_u64(u64_from_usize(deb_undo_len()));
+        de_out_byte(b'\n');
+        return 1i64;
+    }
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"DUMPHEX"), 7usize) {
+        let dlen = deb_doc_len();
+        de_out_bytes(bytes_ptr(b"HEX "), 4usize);
+        var i = 0usize;
+        while i < dlen {
+            invariant i <= dlen
+            decreases dlen - i
+            batch_emit_hex_byte(deb_byte_at(i));
+            i = i + 1usize;
+        }
+        de_out_byte(b'\n');
+        return 1i64;
+    }
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"RENDER"), 6usize) {
+        // RENDER <rows> <cols> [iters]
+        // Non-mutating: NEVER touches real document bytes, undo history, or modified flag!
+        // Always forces a fresh full frame before measuring diffed frames!
+        let sp2 = det_memchr(arg_ptr, arg_len, b' ');
+        let rows = tui_parse_u64_slice(arg_ptr, sp2);
+        var cols = 80usize;
+        var iters = 100usize;
+        if sp2 + 1usize < arg_len {
+            let p2 = arg_ptr + sp2 + 1usize;
+            let l2 = arg_len - sp2 - 1usize;
+            let sp3 = det_memchr(p2, l2, b' ');
+            cols = tui_parse_u64_slice(p2, sp3);
+            if sp3 + 1usize < l2 {
+                iters = tui_parse_u64_slice(p2 + sp3 + 1usize, l2 - sp3 - 1usize);
+            }
+        }
+        let eff_r = if rows >= 3usize && rows <= 512usize { rows } else { 60usize };
+        let eff_c = if cols >= 10usize && cols <= 1024usize { cols } else { 200usize };
+        let eff_it = if iters >= 1usize && iters <= 100000usize { iters } else { 100usize };
+        let _ = de_out_flush();
+        if !tui_ensure_grid(eff_r, eff_c) {
+            batch_emit_err(-12i64);
+            return -1i64;
+        }
+        // Force a genuine full-screen redraw every time RENDER is called
+        tui_set(T_FORCE_FULL, 1u64);
+        tui_set(T_BENCH_OVERLAY, 0u64);
+        de_out_set_discard(true);
+        let t0 = de_clock_ns();
+        detui_render_frame();
+        let t1 = de_clock_ns();
+        let full_bytes = de_out_get_discard_bytes();
+        let full_ns = if t1 >= t0 { t1 - t0 } else { 0u64 };
+
+        // Measure steady-state single-char edit diffed frames via non-mutating render overlay!
+        de_out_set_discard(true);
+        let t2 = de_clock_ns();
+        var k = 0usize;
+        while k < eff_it {
+            invariant k <= eff_it
+            decreases eff_it - k
+            tui_set(T_BENCH_OVERLAY, u64_from_u32(u32_from_u8(b'x')));
+            detui_render_frame();
+            tui_set(T_BENCH_OVERLAY, 0u64);
+            detui_render_frame();
+            k = k + 1usize;
+        }
+        let t3 = de_clock_ns();
+        let diff_bytes = de_out_get_discard_bytes();
+        let diff_ns = if t3 >= t2 { t3 - t2 } else { 0u64 };
+        tui_set(T_BENCH_OVERLAY, 0u64);
+        tui_set(T_FORCE_FULL, 1u64);
+        de_out_set_discard(false);
+
+        de_out_bytes(bytes_ptr(b"RENDER_NS full="), 15usize);
+        de_out_u64(full_ns);
+        de_out_bytes(bytes_ptr(b" full_bytes="), 12usize);
+        de_out_u64(full_bytes);
+        de_out_bytes(bytes_ptr(b" diff_total="), 12usize);
+        de_out_u64(diff_ns);
+        de_out_bytes(bytes_ptr(b" diff_frames="), 13usize);
+        de_out_u64(u64_from_usize(eff_it * 2usize));
+        de_out_bytes(bytes_ptr(b" diff_bytes="), 12usize);
+        de_out_u64(diff_bytes);
+        de_out_byte(b'\n');
+        return 1i64;
+    }
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"BENCH_SEARCH"), 12usize) {
+        let sp2 = det_memchr(arg_ptr, arg_len, b' ');
+        if (sp2 & 1usize) != 0usize {
+            batch_emit_err(-22i64);
+            return 1i64;
+        }
+        let need = sp2 >> 1usize;
+        if need > 0usize && !tui_ensure_line_scratch(need) {
+            batch_emit_err(-12i64);
+            return -1i64;
+        }
+        let nptr = if need > 0usize { tui_lscr_get(0usize) } else { 0usize };
+        var nlen: USize = 0usize;
+        if !batch_decode_hex_strict(arg_ptr, sp2, nptr, need, addr_of_mut(nlen)) {
+            batch_emit_err(-22i64);
+            return 1i64;
+        }
+        let iters = if sp2 + 1usize < arg_len {
+            tui_parse_u64_slice(arg_ptr + sp2 + 1usize, arg_len - sp2 - 1usize)
+        } else {
+            10usize
+        };
+        let eff_it = if iters >= 1usize && iters <= 10000usize { iters } else { 10usize };
+        let t0 = de_clock_ns();
+        var last_cnt = 0usize;
+        var k = 0usize;
+        while k < eff_it {
+            invariant k <= eff_it
+            decreases eff_it - k
+            last_cnt = deb_count_matches(nptr, nlen, false);
+            k = k + 1usize;
+        }
+        let t1 = de_clock_ns();
+        let ns = if t1 >= t0 { t1 - t0 } else { 0u64 };
+        de_out_bytes(bytes_ptr(b"SEARCH_NS total="), 16usize);
+        de_out_u64(ns);
+        de_out_bytes(bytes_ptr(b" iters="), 7usize);
+        de_out_u64(u64_from_usize(eff_it));
+        de_out_bytes(bytes_ptr(b" count="), 7usize);
+        de_out_u64(u64_from_usize(last_cnt));
+        de_out_byte(b'\n');
+        return 1i64;
+    }
+
+    if batch_cmd_eq(line_ptr, cmd_len, bytes_ptr(b"RESET"), 5usize) {
+        // Preserve session read-only and tab-width flags across RESET!
+        let saved_ro = deb_is_read_only();
+        let saved_tw = deb_tab_width();
+        if !deb_init() {
+            batch_emit_err(-12i64);
+            return -1i64;
+        }
+        deb_set_read_only(saved_ro);
+        deb_set_tab_width(saved_tw);
+        return 1i64;
+    }
+
+    1i64
+}
+
+// Execute newline-delimited batch commands from an in-memory buffer (used by `-c CMD`).
+pub fn detui_run_batch_buf(ptr: USize, len: USize) -> U32 {
+    returns(r => r <= 1u32)
+    if ptr == 0usize { return 1u32; }
+    var start = 0usize;
+    var keep_going = true;
+    var io_failed = false;
+    var steps = len;
+    while start < len && keep_going && !io_failed && steps > 0usize {
+        invariant start <= len && steps <= len
+        decreases steps
+        steps = steps - 1usize;
+        let rem = len - start;
+        let rel_nl = det_memchr(ptr + start, rem, b'\n');
+        let line_len = if rel_nl < rem { rel_nl } else { rem };
+        let rc_line = detui_exec_batch_line(ptr + start, line_len);
+        if rc_line < 0i64 {
+            io_failed = true;
+            keep_going = false;
+            break;
+        }
+        if rc_line == 0i64 {
+            keep_going = false;
+            break;
+        }
+        if line_len < rem {
+            let nxt = start + line_len + 1usize;
+            start = if nxt <= len { nxt } else { len };
+        } else {
+            start = len;
+        }
+    }
+    let flush_ok = de_out_flush();
+    tui_free_buffers();
+    if io_failed || !flush_ok || de_out_get_err() != 0u32 { return 1u32; }
+    0u32
+}
+
+// Stream newline-delimited batch commands from an open file descriptor (e.g. stdin or --script file).
+// Propagates read errors (e.g. EISDIR on --script=.), command buffer OOM, edit OOM, and stdout flush errors!
+pub fn detui_run_batch_fd(fd: I64) -> U32 {
+    returns(r => r <= 1u32)
+    let io_mp = de_mmap_anon(65536u64);
+    if io_mp <= 0i64 { return 1u32; }
+    let io_ptr = usize_from_u64(u64_from_i64_bits(io_mp));
+
+    var lcap = 65536usize;
+    let l_mp = de_mmap_anon(u64_from_usize(lcap));
+    if l_mp <= 0i64 {
+        let _ = de_munmap(io_ptr, 65536u64);
+        return 1u32;
+    }
+    var lptr = usize_from_u64(u64_from_i64_bits(l_mp));
+    var llen = 0usize;
+    var keep_going = true;
+    var io_failed = false;
+    var rounds = 0u64;
+
+    while keep_going && !io_failed && rounds < 0xFFFF_FFFFu64 {
+        invariant rounds <= 0xFFFF_FFFFu64
+        decreases 0xFFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        let rrc = de_read(fd, io_ptr, 65536u64);
+        if rrc == -4i64 { continue; }
+        if rrc < 0i64 {
+            de_err_lit(bytes_ptr(b"dewedit: batch read failed: "), 28usize);
+            de_err_errno(rrc);
+            de_err_lit(bytes_ptr(b"\n"), 1usize);
+            io_failed = true;
+            break;
+        }
+        if rrc == 0i64 { break; }
+        let got = usize_from_u64(u64_from_i64_bits(rrc));
+        if got > 65536usize {
+            io_failed = true;
+            break;
+        }
+
+        var i = 0usize;
+        while i < got && keep_going && !io_failed {
+            invariant i <= got && got <= 65536usize
+            decreases got - i
+            prove i < 65536usize && io_ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: i < got <= 65536 inside io_ptr.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Exclusive batch reader buffer.
+            // Context: Reading batch script byte.
+            // Proof: i < 65536 proved above.
+            let b = unsafe { raw_read::<U8>(io_ptr + i) };
+            if b == b'\n' {
+                let rc_line = detui_exec_batch_line(lptr, llen);
+                llen = 0usize;
+                if rc_line < 0i64 {
+                    io_failed = true;
+                    keep_going = false;
+                    break;
+                }
+                if rc_line == 0i64 {
+                    keep_going = false;
+                    break;
+                }
+            } else {
+                if llen >= lcap {
+                    if lcap > 0x07FF_FFFF_FFFF_F000usize {
+                        batch_emit_err(-12i64);
+                        io_failed = true;
+                        break;
+                    }
+                    let ncap = lcap + lcap;
+                    let nmp = de_mmap_anon(u64_from_usize(ncap));
+                    if nmp <= 0i64 {
+                        // Abort IMMEDIATELY on command-buffer OOM instead of waiting for '\n' or EOF on an open pipe!
+                        batch_emit_err(-12i64);
+                        io_failed = true;
+                        break;
+                    }
+                    let np = usize_from_u64(u64_from_i64_bits(nmp));
+                    de_memcpy_fast(np, lptr, llen);
+                    let _ = de_munmap(lptr, u64_from_usize(lcap));
+                    lptr = np;
+                    lcap = ncap;
+                }
+                if llen < lcap && lptr != 0usize {
+                    prove llen < lcap && lptr != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: llen < lcap inside live line buffer lptr.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Exclusive batch line accumulator.
+                    // Context: Appending command byte to line buffer.
+                    // Proof: llen < lcap proved above.
+                    unsafe { raw_write::<U8>(lptr + llen, b); }
+                    llen = llen + 1usize;
+                }
+            }
+            i = i + 1usize;
+        }
+    }
+    if !io_failed && keep_going && llen > 0usize {
+        let rc_tail = detui_exec_batch_line(lptr, llen);
+        if rc_tail < 0i64 { io_failed = true; }
+    }
+    let flush_ok = de_out_flush();
+    let _ = de_munmap(io_ptr, 65536u64);
+    let _ = de_munmap(lptr, u64_from_usize(lcap));
+    tui_free_buffers();
+    if io_failed || !flush_ok || de_out_get_err() != 0u32 { return 1u32; }
+    0u32
+}

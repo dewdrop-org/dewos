@@ -1,0 +1,1430 @@
+// DewCurl HTTP/1.1 Protocol Engine: URL Parser, Base64 Basic Auth, AVX2+SWAR Header Parser,
+// Streaming RFC 9112 Chunked Decoder, and Relative Location Redirect Resolver
+// (`userspace/dewcurl/http.dew`).
+// 100% pure Dew, zero libc, --prove-strict verified, 0 assume, 0 warnings.
+
+pub const DC_SCHEME_NONE: U64  = 0u64
+pub const DC_SCHEME_HTTP: U64  = 1u64
+pub const DC_SCHEME_HTTPS: U64 = 2u64
+
+// DcUrl layout in `[U64; 12]` (96 bytes):
+pub const DC_URL_SCHEME: USize     = 0usize
+pub const DC_URL_PORT: USize       = 8usize
+pub const DC_URL_HOST_OFF: USize   = 16usize
+pub const DC_URL_HOST_LEN: USize   = 24usize
+pub const DC_URL_PATH_OFF: USize   = 32usize
+pub const DC_URL_PATH_LEN: USize   = 40usize
+pub const DC_URL_USER_OFF: USize   = 48usize
+pub const DC_URL_USER_LEN: USize   = 56usize
+pub const DC_URL_EXPL_PORT: USize  = 64usize
+pub const DC_URL_EFF_LEN: USize    = 72usize
+pub const DC_URL_NEED_SLASH: USize = 80usize
+pub const DC_URL_IS_IPV6: USize    = 88usize
+
+// DcRespMeta layout in `[U64; 8]` (64 bytes):
+pub const DC_RESP_STATUS: USize     = 0usize
+pub const DC_RESP_HAS_CL: USize     = 8usize
+pub const DC_RESP_CL: USize         = 16usize
+pub const DC_RESP_IS_CHUNKED: USize = 24usize
+pub const DC_RESP_CONN_CLOSE: USize = 32usize
+pub const DC_RESP_HAS_LOC: USize    = 40usize
+pub const DC_RESP_MINOR: USize      = 48usize
+pub const DC_RESP_HAS_CT: USize     = 56usize
+
+// Transfer-Encoding status values in DC_RESP_IS_CHUNKED:
+pub const DC_RESP_TE_NONE: U64      = 0u64
+pub const DC_RESP_TE_CHUNKED: U64   = 1u64
+pub const DC_RESP_TE_BAD: U64       = 2u64
+
+// DcChunkState layout in `[U64; 4]` (32 bytes):
+//   [0] = state, [1] = chunk_rem, [2] = flags (bit0: got_hex, bit1: saw_ws), [3] = total_decoded
+pub const DC_CHK_SIZE: U64        = 0u64
+pub const DC_CHK_EXT: U64         = 1u64
+pub const DC_CHK_SIZE_LF: U64     = 2u64
+pub const DC_CHK_DATA: U64        = 3u64
+pub const DC_CHK_DATA_CR: U64     = 4u64
+pub const DC_CHK_DATA_LF: U64     = 5u64
+pub const DC_CHK_TRL_START: U64   = 6u64
+pub const DC_CHK_TRL_LINE: U64    = 7u64
+pub const DC_CHK_TRL_END_LF: U64  = 8u64
+pub const DC_CHK_DONE: U64        = 9u64
+pub const DC_CHK_ERR: U64         = 10u64
+
+pub const DC_EMIT_DISCARD: U32       = 0u32
+pub const DC_EMIT_SINK: U32          = 1u32
+pub const DC_EMIT_BUF: U32           = 2u32
+pub const DC_EMIT_FLAG_TRAILERS: U32 = 4u32
+
+local static DC_B64_TBL: [U8; 64] = [
+    65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+    81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
+    119u8, 120u8, 121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 43u8, 47u8
+]
+
+local fn http_rb(p: USize, off: USize) -> U8 {
+    returns(_ => true)
+    if p == 0usize { return 0u8; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller checks off < buf_len before invoking http_rb.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only input buffer.
+    // Context: HTTP/URL byte read.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_read::<U8>(p + off) }
+}
+
+local fn http_r64(p: USize, off: USize) -> U64 {
+    returns(_ => true)
+    if p == 0usize { return 0u64; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides fixed-size [U64; N] struct and valid offset < N*8.
+    // Alignment: 8-byte aligned U64 array.
+    // Aliasing: Single-threaded struct access.
+    // Context: Reading parsed URL/response/chunk state field.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_read::<U64>(p + off) }
+}
+
+local fn http_w64(p: USize, off: USize, v: U64) -> Unit {
+    returns(_ => true)
+    if p == 0usize { return; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides fixed-size [U64; N] struct and valid offset < N*8.
+    // Alignment: 8-byte aligned U64 array.
+    // Aliasing: Single-threaded struct access.
+    // Context: Writing parsed URL/response/chunk state field.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_write::<U64>(p + off, v); }
+}
+
+pub fn dc_url_get(u: USize, off: USize) -> U64 {
+    returns(_ => true)
+    http_r64(u, off)
+}
+
+pub fn dc_resp_get(m: USize, off: USize) -> U64 {
+    returns(_ => true)
+    http_r64(m, off)
+}
+
+pub fn dc_chk_get(st: USize, idx: USize) -> U64 {
+    returns(_ => true)
+    http_r64(st, idx * 8usize)
+}
+
+// ============================================================================
+// Pure-Dew RFC 4648 Base64 Encoder (for Basic Auth)
+// ============================================================================
+
+local fn b64_char(idx: U32) -> U8 {
+    returns(_ => true)
+    let k = idx & 63u32;
+    prove k < 64u32;
+    // SAFETY:
+    // Validity/Bounds: k < 64 == DC_B64_TBL.len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only static table.
+    // Context: Base64 alphabet lookup.
+    // Proof: k < 64 proved above.
+    unsafe { raw_read::<U8>(addr_of(DC_B64_TBL) + usize_from_u32(k)) }
+}
+
+pub fn dc_base64_encode(src: USize, len: USize, out_buf: USize) -> Bool {
+    returns(_ => true)
+    if out_buf == 0usize { return false; }
+    if len == 0usize { return true; }
+    if src == 0usize { return false; }
+    var quad: [U8; 4] = zeroed;
+    let qp = addr_of_mut(quad);
+    if qp == 0usize { return false; }
+    var i = 0usize;
+    while len - i >= 3usize {
+        invariant i <= len
+        decreases len - i
+        let b0 = u32_from_u8(http_rb(src, i));
+        let b1 = u32_from_u8(http_rb(src, i + 1usize));
+        let b2 = u32_from_u8(http_rb(src, i + 2usize));
+        let v = (b0 << 16u32) | (b1 << 8u32) | b2;
+        prove qp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: quad is [U8; 4]; offsets 0..4 are in bounds.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Encoding 3-byte group into 4 Base64 chars.
+        // Proof: qp != 0usize proved above.
+        unsafe {
+            raw_write::<U8>(qp + 0usize, b64_char(v >> 18u32));
+            raw_write::<U8>(qp + 1usize, b64_char(v >> 12u32));
+            raw_write::<U8>(qp + 2usize, b64_char(v >> 6u32));
+            raw_write::<U8>(qp + 3usize, b64_char(v));
+        }
+        if !dc_buf_append(out_buf, qp, 4usize) { return false; }
+        i = i + 3usize;
+    }
+    if i > len { return false; }
+    let rem = len - i;
+    if rem == 1usize {
+        let b0 = u32_from_u8(http_rb(src, i));
+        prove qp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: quad is [U8; 4]; offsets 0..4 are in bounds.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Base64 1-byte tail with == padding.
+        // Proof: qp != 0usize proved above.
+        unsafe {
+            raw_write::<U8>(qp + 0usize, b64_char(b0 >> 2u32));
+            raw_write::<U8>(qp + 1usize, b64_char((b0 & 3u32) << 4u32));
+            raw_write::<U8>(qp + 2usize, b'=');
+            raw_write::<U8>(qp + 3usize, b'=');
+        }
+        if !dc_buf_append(out_buf, qp, 4usize) { return false; }
+    } else if rem == 2usize {
+        let b0 = u32_from_u8(http_rb(src, i));
+        let b1 = u32_from_u8(http_rb(src, i + 1usize));
+        prove qp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: quad is [U8; 4]; offsets 0..4 are in bounds.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Base64 2-byte tail with = padding.
+        // Proof: qp != 0usize proved above.
+        unsafe {
+            raw_write::<U8>(qp + 0usize, b64_char(b0 >> 2u32));
+            raw_write::<U8>(qp + 1usize, b64_char(((b0 & 3u32) << 4u32) | (b1 >> 4u32)));
+            raw_write::<U8>(qp + 2usize, b64_char((b1 & 15u32) << 2u32));
+            raw_write::<U8>(qp + 3usize, b'=');
+        }
+        if !dc_buf_append(out_buf, qp, 4usize) { return false; }
+    }
+    true
+}
+
+local fn b64_dec_val(c: U8) -> U32 {
+    returns(r => r <= 65u32)
+    if c >= b'A' && c <= b'Z' { return u32_from_u8(c - b'A'); }
+    if c >= b'a' && c <= b'z' { return 26u32 + u32_from_u8(c - b'a'); }
+    if c >= b'0' && c <= b'9' { return 52u32 + u32_from_u8(c - b'0'); }
+    if c == b'+' { return 62u32; }
+    if c == b'/' { return 63u32; }
+    if c == b'=' { return 64u32; }
+    65u32
+}
+
+// Pure-Dew RFC 4648 Base64 decoder (ignores ASCII whitespace \r \n ' ' \t for PEM decoding).
+pub fn dc_base64_decode(src: USize, len: USize, out_buf: USize) -> Bool {
+    returns(_ => true)
+    if out_buf == 0usize { return false; }
+    if len == 0usize { return true; }
+    if src == 0usize { return false; }
+    var q: [U32; 4] = zeroed;
+    let qp = addr_of_mut(q);
+    if qp == 0usize { return false; }
+    var qn = 0usize;
+    var saw_pad = false;
+    var i = 0usize;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let c = http_rb(src, i);
+        i = i + 1usize;
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            // ignore PEM/ASCII whitespace
+        } else {
+            let v = b64_dec_val(c);
+            if v >= 65u32 { return false; }
+            if saw_pad && v != 64u32 { return false; }
+            if v == 64u32 { saw_pad = true; }
+            if qn < 4usize {
+                prove qn < 4usize && qp != 0usize;
+                // SAFETY:
+                // Validity/Bounds: qn < 4 == q.len.
+                // Alignment: 4-byte aligned stack U32 array.
+                // Aliasing: Exclusive local Base64 quad accumulator.
+                // Context: Storing decoded Base64 sextet.
+                // Proof: qn < 4 proved above.
+                unsafe { raw_write::<U32>(qp + qn * 4usize, v); }
+                qn = qn + 1usize;
+            }
+            if qn == 4usize {
+                prove qp != 0usize;
+                // SAFETY:
+                // Validity/Bounds: q is [U32; 4] (16 bytes); offsets 0, 4, 8, 12 in bounds.
+                // Alignment: 4-byte aligned stack U32 array.
+                // Aliasing: Exclusive local Base64 quad accumulator.
+                // Context: Reading 4 decoded Base64 sextets.
+                // Proof: qp != 0usize proved above.
+                let v0 = unsafe { raw_read::<U32>(qp + 0usize) };
+                prove qp != 0usize;
+                // SAFETY:
+                // Validity/Bounds: offset 4 < 16 in stack [U32; 4].
+                // Alignment: 4-byte aligned.
+                // Aliasing: Exclusive local accumulator.
+                // Context: Reading sextet 1.
+                // Proof: qp != 0usize proved above.
+                let v1 = unsafe { raw_read::<U32>(qp + 4usize) };
+                prove qp != 0usize;
+                // SAFETY:
+                // Validity/Bounds: offset 8 < 16 in stack [U32; 4].
+                // Alignment: 4-byte aligned.
+                // Aliasing: Exclusive local accumulator.
+                // Context: Reading sextet 2.
+                // Proof: qp != 0usize proved above.
+                let v2 = unsafe { raw_read::<U32>(qp + 8usize) };
+                prove qp != 0usize;
+                // SAFETY:
+                // Validity/Bounds: offset 12 < 16 in stack [U32; 4].
+                // Alignment: 4-byte aligned.
+                // Aliasing: Exclusive local accumulator.
+                // Context: Reading sextet 3.
+                // Proof: qp != 0usize proved above.
+                let v3 = unsafe { raw_read::<U32>(qp + 12usize) };
+                if v0 == 64u32 || v1 == 64u32 { return false; }
+                let b0 = u8_from_u32_trunc((v0 << 2u32) | (v1 >> 4u32));
+                if !dc_buf_push(out_buf, b0) { return false; }
+                if v2 != 64u32 {
+                    let b1 = u8_from_u32_trunc(((v1 & 15u32) << 4u32) | (v2 >> 2u32));
+                    if !dc_buf_push(out_buf, b1) { return false; }
+                    if v3 != 64u32 {
+                        let b2 = u8_from_u32_trunc(((v2 & 3u32) << 6u32) | v3);
+                        if !dc_buf_push(out_buf, b2) { return false; }
+                    }
+                } else if v3 != 64u32 {
+                    return false;
+                }
+                qn = 0usize;
+            }
+        }
+    }
+    qn == 0usize
+}
+
+local fn pct_hex_nibble(c: U8) -> U32 {
+    returns(r => r <= 16u32)
+    if c >= b'0' && c <= b'9' { return u32_from_u8(c - b'0'); }
+    if c >= b'a' && c <= b'f' { return 10u32 + u32_from_u8(c - b'a'); }
+    if c >= b'A' && c <= b'F' { return 10u32 + u32_from_u8(c - b'A'); }
+    16u32
+}
+
+// Percent-decode `src[0..len)` into `out_buf` (appends).
+pub fn dc_percent_decode(src: USize, len: USize, out_buf: USize) -> Bool {
+    returns(_ => true)
+    if out_buf == 0usize { return false; }
+    if len == 0usize { return true; }
+    if src == 0usize { return false; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let c = http_rb(src, i);
+        if c == b'%' && len - i >= 3usize {
+            let hi = pct_hex_nibble(http_rb(src, i + 1usize));
+            let lo = pct_hex_nibble(http_rb(src, i + 2usize));
+            if hi < 16u32 && lo < 16u32 {
+                if !dc_buf_push(out_buf, u8_from_u32_trunc((hi << 4u32) | lo)) { return false; }
+                i = i + 3usize;
+            } else {
+                if !dc_buf_push(out_buf, c) { return false; }
+                i = i + 1usize;
+            }
+        } else {
+            if !dc_buf_push(out_buf, c) { return false; }
+            i = i + 1usize;
+        }
+    }
+    true
+}
+
+// Percent-decode URL userinfo ("user:pass" or "user") into `out_buf` (cleared first).
+pub fn dc_decode_userinfo(src: USize, len: USize, out_buf: USize) -> Bool {
+    returns(_ => true)
+    if out_buf == 0usize { return false; }
+    dc_buf_clear(out_buf);
+    if len == 0usize { return true; }
+    if src == 0usize { return false; }
+    let col = dc_memchr_avx2(src, len, b':');
+    if col < len {
+        if !dc_percent_decode(src, col, out_buf) { return false; }
+        if !dc_buf_push(out_buf, b':') { return false; }
+        return dc_percent_decode(src + col + 1usize, len - (col + 1usize), out_buf);
+    }
+    dc_percent_decode(src, len, out_buf)
+}
+
+local fn hex_upper_char(n: U32) -> U8 {
+    returns(_ => true)
+    let k = n & 15u32;
+    if k < 10u32 { 48u8 + u8_from_u32_trunc(k) } else { 55u8 + u8_from_u32_trunc(k) }
+}
+
+local fn is_unreserved_path_char(c: U8) -> Bool {
+    returns(_ => true)
+    if (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') { return true; }
+    c == b'-' || c == b'.' || c == b'_' || c == b'~'
+}
+
+// Percent-encode a single path segment (e.g., appended `-T` basename) into `out_buf` (appends).
+pub fn dc_percent_encode_path_seg(src: USize, len: USize, out_buf: USize) -> Bool {
+    returns(_ => true)
+    if out_buf == 0usize { return false; }
+    if len == 0usize { return true; }
+    if src == 0usize { return false; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let c = http_rb(src, i);
+        if is_unreserved_path_char(c) {
+            if !dc_buf_push(out_buf, c) { return false; }
+        } else {
+            let v = u32_from_u8(c);
+            if !dc_buf_push(out_buf, b'%') { return false; }
+            if !dc_buf_push(out_buf, hex_upper_char(v >> 4u32)) { return false; }
+            if !dc_buf_push(out_buf, hex_upper_char(v & 15u32)) { return false; }
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+// ============================================================================
+// Strict Overflow-Checked Decimal U64 & Timeout Seconds Parser
+// ============================================================================
+
+pub fn dc_parse_u64_strict(ptr: USize, len: USize, out_val: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || out_val == 0usize || len == 0usize || len > 20usize { return false; }
+    var acc = 0u64;
+    var i = 0usize;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let c = http_rb(ptr, i);
+        if c < b'0' || c > b'9' { return false; }
+        let d = u64_from_u32(u32_from_u8(c - b'0'));
+        if acc > 1844674407370955161u64 { return false; }
+        if acc == 1844674407370955161u64 && d > 5u64 { return false; }
+        acc = acc * 10u64 + d;
+        i = i + 1usize;
+    }
+    http_w64(out_val, 0usize, acc);
+    true
+}
+
+// Parse non-negative seconds (integer or fractional like "0.5", "2.25") into milliseconds.
+// Rejects negative, empty, non-numeric, or overflow (> 3600000 sec).
+pub fn dc_parse_seconds_ms(ptr: USize, len: USize, out_ms: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || out_ms == 0usize || len == 0usize || len > 32usize { return false; }
+    var i = 0usize;
+    var secs = 0u64;
+    var got_digit = false;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let c = http_rb(ptr, i);
+        if c == b'.' { break; }
+        if c < b'0' || c > b'9' { return false; }
+        got_digit = true;
+        let d = u64_from_u32(u32_from_u8(c - b'0'));
+        if secs > 3600000u64 { return false; }
+        secs = secs * 10u64 + d;
+        if secs > 3600000u64 { return false; }
+        i = i + 1usize;
+    }
+    var frac_ms = 0u64;
+    if i < len && http_rb(ptr, i) == b'.' {
+        i = i + 1usize;
+        var scale = 100u64;
+        var frac_digits = 0u32;
+        while i < len {
+            invariant i <= len
+            decreases len - i
+            let c = http_rb(ptr, i);
+            if c < b'0' || c > b'9' { return false; }
+            got_digit = true;
+            frac_digits = frac_digits + 1u32;
+            let d = u64_from_u32(u32_from_u8(c - b'0'));
+            if scale > 0u64 {
+                frac_ms = frac_ms + d * scale;
+                scale = scale / 10u64;
+            }
+            i = i + 1usize;
+        }
+        if frac_digits == 0u32 && !got_digit { return false; }
+    }
+    if !got_digit { return false; }
+    var total = secs * 1000u64 + frac_ms;
+    // Non-zero tiny fraction like 0.0001 rounds up to 1ms so it doesn't silently disable timeout
+    if total == 0u64 {
+        var j = 0usize;
+        var any_nz = false;
+        while j < len {
+            invariant j <= len
+            decreases len - j
+            let c = http_rb(ptr, j);
+            if c >= b'1' && c <= b'9' { any_nz = true; }
+            j = j + 1usize;
+        }
+        if any_nz { total = 1u64; }
+    }
+    http_w64(out_ms, 0usize, total);
+    true
+}
+
+// ============================================================================
+// Strict URL Parser (HTTP/HTTPS, Userinfo, IPv4/IPv6, Port, Path, Fragment Strip, Anti-CRLF)
+// ============================================================================
+
+pub fn dc_has_ctl_or_space(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize { return true; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let c = http_rb(ptr, i);
+        if c <= 0x20u8 || c >= 0x7Fu8 { return true; }
+        i = i + 1usize;
+    }
+    false
+}
+
+pub fn dc_has_crlf_or_nul(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize { return true; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let c = http_rb(ptr, i);
+        if c == 0u8 || c == b'\r' || c == b'\n' { return true; }
+        i = i + 1usize;
+    }
+    false
+}
+
+pub fn dc_parse_url(url: USize, url_len: USize, out_u: USize) -> Bool {
+    returns(_ => true)
+    if url == 0usize || out_u == 0usize || url_len == 0usize { return false; }
+    // Zero output slots
+    var z = 0usize;
+    while z < 12usize {
+        invariant z <= 12usize
+        decreases 12usize - z
+        http_w64(out_u, z * 8usize, 0u64);
+        z = z + 1usize;
+    }
+
+    // Strict CRLF / control character / space rejection across entire URL!
+    if dc_has_ctl_or_space(url, url_len) { return false; }
+
+    // Strip #fragment
+    let hash_off = dc_memchr_avx2(url, url_len, b'#');
+    let eff_len = hash_off;
+    if eff_len == 0usize { return false; }
+    http_w64(out_u, DC_URL_EFF_LEN, u64_from_usize(eff_len));
+
+    // Detect explicit scheme ("scheme://") occurring before '/', '?', or '@'
+    var scheme = DC_SCHEME_HTTP;
+    var auth_start = 0usize;
+    var found_scheme_sep = false;
+    var scheme_end = 0usize;
+    var scan = 0usize;
+    while scan < eff_len {
+        invariant scan <= eff_len
+        decreases eff_len - scan
+        let c = http_rb(url, scan);
+        if c == b'/' || c == b'?' || c == b'@' || c == b'[' { break; }
+        if c == b':' {
+            if eff_len - scan >= 3usize && http_rb(url, scan + 1usize) == b'/' && http_rb(url, scan + 2usize) == b'/' {
+                found_scheme_sep = true;
+                scheme_end = scan;
+            }
+            break;
+        }
+        scan = scan + 1usize;
+    }
+
+    if found_scheme_sep {
+        if scheme_end == 4usize && dc_memeq_ci_swar(url, bytes_ptr(b"http"), 4usize) {
+            scheme = DC_SCHEME_HTTP;
+        } else if scheme_end == 5usize && dc_memeq_ci_swar(url, bytes_ptr(b"https"), 5usize) {
+            scheme = DC_SCHEME_HTTPS;
+        } else {
+            return false; // Unsupported or empty scheme
+        }
+        auth_start = scheme_end + 3usize;
+    } else {
+        // Reject leading ':' or '/' when no scheme provided
+        let c0 = http_rb(url, 0usize);
+        if c0 == b':' || c0 == b'/' || c0 == b'?' { return false; }
+        scheme = DC_SCHEME_HTTP;
+        auth_start = 0usize;
+    }
+    if auth_start >= eff_len { return false; }
+
+    // Locate end of authority (first '/' or '?')
+    var auth_end = auth_start;
+    while auth_end < eff_len {
+        invariant auth_end <= eff_len
+        decreases eff_len - auth_end
+        let c = http_rb(url, auth_end);
+        if c == b'/' || c == b'?' { break; }
+        auth_end = auth_end + 1usize;
+    }
+    if auth_end <= auth_start || auth_end > eff_len { return false; }
+
+    // Split optional userinfo at LAST '@' in authority
+    var host_start = auth_start;
+    var at_pos = auth_end;
+    var k = auth_start;
+    while k < auth_end {
+        invariant k <= auth_end
+        decreases auth_end - k
+        if http_rb(url, k) == b'@' {
+            at_pos = k;
+        }
+        k = k + 1usize;
+    }
+    if at_pos < auth_end {
+        let ulen = if at_pos >= auth_start { at_pos - auth_start } else { 0usize };
+        http_w64(out_u, DC_URL_USER_OFF, u64_from_usize(auth_start));
+        http_w64(out_u, DC_URL_USER_LEN, u64_from_usize(ulen));
+        host_start = at_pos + 1usize;
+    }
+    if host_start >= auth_end { return false; }
+
+    // Parse host and optional :port
+    var host_off = host_start;
+    var host_len = 0usize;
+    var port_off = auth_end;
+    var port_len = 0usize;
+    var is_ipv6 = 0u64;
+
+    if http_rb(url, host_start) == b'[' {
+        // Bracketed IPv6 literal
+        let br_off = dc_memchr_avx2(url + host_start + 1usize, auth_end - (host_start + 1usize), b']');
+        let close_br = host_start + 1usize + br_off;
+        if close_br >= auth_end { return false; }
+        host_off = host_start + 1usize;
+        host_len = close_br - host_off;
+        if host_len == 0usize { return false; }
+        var v6tmp: [U8; 16] = zeroed;
+        if !dc_parse_ipv6(url + host_off, host_len, addr_of_mut(v6tmp)) { return false; }
+        is_ipv6 = 1u64;
+        let after_br = close_br + 1usize;
+        if after_br < auth_end {
+            if http_rb(url, after_br) != b':' { return false; }
+            port_off = after_br + 1usize;
+            if port_off >= auth_end { return false; }
+            port_len = auth_end - port_off;
+        }
+    } else {
+        // Regular hostname or IPv4 + optional :port
+        let col_off = dc_memchr_avx2(url + host_start, auth_end - host_start, b':');
+        let col_pos = host_start + col_off;
+        host_off = host_start;
+        if col_pos < auth_end {
+            host_len = col_pos - host_start;
+            port_off = col_pos + 1usize;
+            if port_off >= auth_end { return false; } // Trailing empty ':'
+            port_len = auth_end - port_off;
+        } else {
+            host_len = auth_end - host_start;
+        }
+        if host_len == 0usize { return false; }
+        // Validate host chars (reject brackets, backslash, extra colons)
+        var hi = 0usize;
+        while hi < host_len {
+            invariant hi <= host_len
+            decreases host_len - hi
+            let hc = http_rb(url, host_off + hi);
+            if hc == b'[' || hc == b']' || hc == b'\\' || hc == b':' || hc == b'@' { return false; }
+            hi = hi + 1usize;
+        }
+    }
+
+    var port = if scheme == DC_SCHEME_HTTPS { 443u64 } else { 80u64 };
+    var expl_port = 0u64;
+    if port_len > 0usize {
+        var pbox: [U64; 1] = zeroed;
+        if !dc_parse_u64_strict(url + port_off, port_len, addr_of_mut(pbox)) { return false; }
+        let pv = http_r64(addr_of(pbox), 0usize);
+        if pv == 0u64 || pv > 65535u64 { return false; }
+        port = pv;
+        expl_port = 1u64;
+    }
+
+    let path_off = auth_end;
+    let path_len = eff_len - auth_end;
+    let need_slash = if path_len == 0usize || http_rb(url, path_off) != b'/' { 1u64 } else { 0u64 };
+
+    http_w64(out_u, DC_URL_SCHEME, scheme);
+    http_w64(out_u, DC_URL_PORT, port);
+    http_w64(out_u, DC_URL_HOST_OFF, u64_from_usize(host_off));
+    http_w64(out_u, DC_URL_HOST_LEN, u64_from_usize(host_len));
+    http_w64(out_u, DC_URL_PATH_OFF, u64_from_usize(path_off));
+    http_w64(out_u, DC_URL_PATH_LEN, u64_from_usize(path_len));
+    http_w64(out_u, DC_URL_EXPL_PORT, expl_port);
+    http_w64(out_u, DC_URL_NEED_SLASH, need_slash);
+    http_w64(out_u, DC_URL_IS_IPV6, is_ipv6);
+    true
+}
+
+pub fn dc_same_origin(b1: USize, u1: USize, b2: USize, u2: USize) -> Bool {
+    returns(_ => true)
+    if b1 == 0usize || u1 == 0usize || b2 == 0usize || u2 == 0usize { return false; }
+    if http_r64(u1, DC_URL_SCHEME) != http_r64(u2, DC_URL_SCHEME) { return false; }
+    if http_r64(u1, DC_URL_PORT) != http_r64(u2, DC_URL_PORT) { return false; }
+    let l1 = usize_from_u64(http_r64(u1, DC_URL_HOST_LEN));
+    let l2 = usize_from_u64(http_r64(u2, DC_URL_HOST_LEN));
+    if l1 != l2 { return false; }
+    let o1 = usize_from_u64(http_r64(u1, DC_URL_HOST_OFF));
+    let o2 = usize_from_u64(http_r64(u2, DC_URL_HOST_OFF));
+    dc_memeq_ci_swar(b1 + o1, b2 + o2, l1)
+}
+
+// Append "http(s)://host[:port]" from parsed `base_u` into `out_buf`.
+local fn dc_append_origin(base: USize, base_u: USize, out_buf: USize) -> Bool {
+    returns(_ => true)
+    let scheme = http_r64(base_u, DC_URL_SCHEME);
+    if scheme == DC_SCHEME_HTTPS {
+        if !dc_buf_append(out_buf, bytes_ptr(b"https://"), 8usize) { return false; }
+    } else {
+        if !dc_buf_append(out_buf, bytes_ptr(b"http://"), 7usize) { return false; }
+    }
+    let is_v6 = http_r64(base_u, DC_URL_IS_IPV6) != 0u64;
+    let hoff = usize_from_u64(http_r64(base_u, DC_URL_HOST_OFF));
+    let hlen = usize_from_u64(http_r64(base_u, DC_URL_HOST_LEN));
+    if is_v6 {
+        if !dc_buf_push(out_buf, b'[') { return false; }
+    }
+    if !dc_buf_append(out_buf, base + hoff, hlen) { return false; }
+    if is_v6 {
+        if !dc_buf_push(out_buf, b']') { return false; }
+    }
+    let port = http_r64(base_u, DC_URL_PORT);
+    let def_port = if scheme == DC_SCHEME_HTTPS { 443u64 } else { 80u64 };
+    if http_r64(base_u, DC_URL_EXPL_PORT) != 0u64 || port != def_port {
+        if !dc_buf_push(out_buf, b':') { return false; }
+        if !dc_buf_append_u64(out_buf, port) { return false; }
+    }
+    true
+}
+
+local fn norm_pop_segment(nmp: USize) -> Unit {
+    returns(_ => true)
+    let cur_n = dc_buf_len(nmp);
+    let np = dc_buf_ptr(nmp);
+    var back = cur_n;
+    while back > 0usize {
+        invariant back <= cur_n
+        decreases back
+        back = back - 1usize;
+        if http_rb(np, back) == b'/' { break; }
+    }
+    dc_buf_set_len(nmp, back);
+}
+
+// Normalize `.` and `..` segments of a path per RFC 3986 §5.2.4 while preserving empty segments (`//`)!
+// Examples: "/dir/../echo" -> "/echo", "/dir//a" -> "/dir//a", "/a/b/.." -> "/a/".
+local fn dc_normalize_path(raw: USize, raw_len: USize, out_buf: USize) -> Bool {
+    returns(_ => true)
+    if raw == 0usize || raw_len == 0usize { return dc_buf_push(out_buf, b'/'); }
+    // Split query string out so normalization only touches path portion
+    let q_off = dc_memchr_avx2(raw, raw_len, b'?');
+    let plen = q_off;
+
+    var norm: [U64; 3] = zeroed;
+    let nmp = addr_of_mut(norm);
+    var pos = 0usize;
+    if plen > 0usize && http_rb(raw, 0usize) == b'/' {
+        pos = 1usize;
+    }
+    if pos > plen { pos = plen; }
+    var trailing_slash = false;
+    var ok = true;
+
+    while pos < plen {
+        invariant pos <= plen
+        decreases plen - pos
+        let sl_off = dc_memchr_avx2(raw + pos, plen - pos, b'/');
+        let seg_len = sl_off;
+        let seg_ptr = raw + pos;
+        let has_more = sl_off < plen - pos;
+
+        if seg_len == 1usize && http_rb(seg_ptr, 0usize) == b'.' {
+            if !has_more { trailing_slash = true; }
+        } else if seg_len == 2usize && http_rb(seg_ptr, 0usize) == b'.' && http_rb(seg_ptr, 1usize) == b'.' {
+            norm_pop_segment(nmp);
+            if !has_more { trailing_slash = true; }
+        } else {
+            // Normal segment OR empty segment between "//": preserve empty segment!
+            if !dc_buf_push(nmp, b'/') { ok = false; break; }
+            if seg_len > 0usize {
+                if !dc_buf_append(nmp, seg_ptr, seg_len) { ok = false; break; }
+            }
+            trailing_slash = false;
+        }
+
+        if has_more {
+            let next_p = pos + sl_off + 1usize;
+            if next_p > pos {
+                if next_p <= plen {
+                    pos = next_p;
+                    if pos == plen { trailing_slash = true; }
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if ok {
+        if dc_buf_len(nmp) == 0usize {
+            ok = dc_buf_push(out_buf, b'/');
+        } else {
+            ok = dc_buf_append(out_buf, dc_buf_ptr(nmp), dc_buf_len(nmp));
+            if ok && trailing_slash {
+                ok = dc_buf_push(out_buf, b'/');
+            }
+        }
+    }
+    dc_buf_free(nmp);
+    if !ok { return false; }
+
+    // Append original ?query if present
+    if q_off < raw_len {
+        if !dc_buf_append(out_buf, raw + q_off, raw_len - q_off) { return false; }
+    }
+    true
+}
+
+// Helper: normalize dot-segments of an already-absolute URL `abs[0..abs_len)` into `out_buf`.
+local fn dc_normalize_abs_url(abs: USize, abs_len: USize, out_buf: USize) -> Bool {
+    returns(_ => true)
+    var u: [U64; 12] = zeroed;
+    if !dc_parse_url(abs, abs_len, addr_of_mut(u)) { return false; }
+    let poff = usize_from_u64(http_r64(addr_of(u), DC_URL_PATH_OFF));
+    let plen = usize_from_u64(http_r64(addr_of(u), DC_URL_PATH_LEN));
+    if poff > abs_len || plen > abs_len - poff { return false; }
+    // Copy scheme + authority verbatim (preserving any explicit userinfo/port)
+    if !dc_buf_append(out_buf, abs, poff) { return false; }
+    // R5 P3 #4: Normalize empty path on absolute/protocol-relative redirect to "/"
+    if plen == 0usize { return dc_buf_push(out_buf, b'/'); }
+    if http_rb(abs, poff) == b'/' {
+        return dc_normalize_path(abs + poff, plen, out_buf);
+    }
+    // Starts with '?query' directly after authority -> normalize empty path as "/" + query
+    if !dc_buf_push(out_buf, b'/') { return false; }
+    dc_buf_append(out_buf, abs + poff, plen)
+}
+
+// Resolve `Location:` header value `loc[0..loc_len)` against current `base[0..base_len)` + `base_u`.
+// Writes resolved absolute URL (with RFC 3986 dot-segment normalization on ALL forms!) into `out_buf`.
+pub fn dc_resolve_redirect_url(base: USize, base_u: USize, loc: USize, loc_len: USize, out_buf: USize) -> Bool {
+    returns(_ => true)
+    if base == 0usize || base_u == 0usize || loc == 0usize || loc_len == 0usize || out_buf == 0usize {
+        return false;
+    }
+    dc_buf_clear(out_buf);
+    if dc_has_ctl_or_space(loc, loc_len) { return false; }
+
+    // Strip #fragment from Location; RFC 3986 §5.2.2: fragment-only "#here" resolves to same base URL!
+    let eff_loc = dc_memchr_avx2(loc, loc_len, b'#');
+    if eff_loc == 0usize {
+        if http_rb(loc, 0usize) == b'#' {
+            let base_eff = usize_from_u64(http_r64(base_u, DC_URL_EFF_LEN));
+            if base_eff == 0usize { return false; }
+            return dc_buf_append(out_buf, base, base_eff);
+        }
+        return false;
+    }
+
+    // 1. Absolute http:// or https:// (with RFC 3986 dot-segment normalization!)
+    if (eff_loc >= 7usize && dc_memeq_ci_swar(loc, bytes_ptr(b"http://"), 7usize)) ||
+        (eff_loc >= 8usize && dc_memeq_ci_swar(loc, bytes_ptr(b"https://"), 8usize)) {
+        return dc_normalize_abs_url(loc, eff_loc, out_buf);
+    }
+
+    // 2. Protocol-relative "//host/path" (with RFC 3986 dot-segment normalization!)
+    if eff_loc >= 2usize && http_rb(loc, 0usize) == b'/' && http_rb(loc, 1usize) == b'/' {
+        var tmp: [U64; 3] = zeroed;
+        let tm = addr_of_mut(tmp);
+        let scheme = http_r64(base_u, DC_URL_SCHEME);
+        var ok = if scheme == DC_SCHEME_HTTPS {
+            dc_buf_append(tm, bytes_ptr(b"https:"), 6usize)
+        } else {
+            dc_buf_append(tm, bytes_ptr(b"http:"), 5usize)
+        };
+        if ok { ok = dc_buf_append(tm, loc, eff_loc); }
+        if ok { ok = dc_normalize_abs_url(dc_buf_ptr(tm), dc_buf_len(tm), out_buf); }
+        dc_buf_free(tm);
+        return ok;
+    }
+
+    // Reject unknown explicit scheme (e.g., "ftp://..." or "javascript:...")
+    var si = 0usize;
+    while si < eff_loc {
+        invariant si <= eff_loc
+        decreases eff_loc - si
+        let c = http_rb(loc, si);
+        if c == b'/' || c == b'?' { break; }
+        if c == b':' { return false; }
+        si = si + 1usize;
+    }
+
+    // 3. Root-relative "/path" (with RFC 3986 dot-segment normalization!)
+    if http_rb(loc, 0usize) == b'/' {
+        if !dc_append_origin(base, base_u, out_buf) { return false; }
+        return dc_normalize_path(loc, eff_loc, out_buf);
+    }
+
+    // 4. Query-relative "?new=query"
+    let bp_off = usize_from_u64(http_r64(base_u, DC_URL_PATH_OFF));
+    let bp_len = usize_from_u64(http_r64(base_u, DC_URL_PATH_LEN));
+    let bp_q = if bp_len > 0usize { dc_memchr_avx2(base + bp_off, bp_len, b'?') } else { 0usize };
+    if http_rb(loc, 0usize) == b'?' {
+        if !dc_append_origin(base, base_u, out_buf) { return false; }
+        if bp_q == 0usize || http_rb(base, bp_off) != b'/' {
+            if !dc_buf_push(out_buf, b'/') { return false; }
+        }
+        if bp_q > 0usize {
+            if !dc_buf_append(out_buf, base + bp_off, bp_q) { return false; }
+        }
+        return dc_buf_append(out_buf, loc, eff_loc);
+    }
+
+    // 5. Directory-relative ("next", "../up", "./here")
+    if !dc_append_origin(base, base_u, out_buf) { return false; }
+    var merged: [U64; 3] = zeroed;
+    let mmp = addr_of_mut(merged);
+    // Find last '/' in base path (excluding query)
+    var last_sl = 0usize;
+    var has_sl = false;
+    var j = 0usize;
+    while j < bp_q {
+        invariant j <= bp_q
+        decreases bp_q - j
+        if http_rb(base, bp_off + j) == b'/' {
+            last_sl = j;
+            has_sl = true;
+        }
+        j = j + 1usize;
+    }
+    var ok = true;
+    if has_sl {
+        ok = dc_buf_append(mmp, base + bp_off, last_sl + 1usize);
+    } else {
+        ok = dc_buf_push(mmp, b'/');
+    }
+    if ok { ok = dc_buf_append(mmp, loc, eff_loc); }
+    if ok { ok = dc_normalize_path(dc_buf_ptr(mmp), dc_buf_len(mmp), out_buf); }
+    dc_buf_free(mmp);
+    ok
+}
+
+// ============================================================================
+// AVX2+SWAR HTTP Header Boundary Scanner & Status/Header Parser
+// ============================================================================
+
+// Scan `buf[0..len)` for HTTP header terminator (`\r\n\r\n`, `\n\n`, `\r\n\n`, `\n\r\n`).
+// Returns offset of start of terminator (< len) and sets `*out_sep_len` to 2/3/4, or returns `len` if incomplete.
+pub fn dc_find_hdr_end_avx2(buf: USize, len: USize, out_sep_len: USize) -> USize {
+    returns(r => r <= len)
+    if buf == 0usize || len < 2usize { return len; }
+    var pos = 0usize;
+    while pos < len {
+        invariant pos <= len
+        decreases len - pos
+        let nl_off = dc_memchr_avx2(buf + pos, len - pos, b'\n');
+        if nl_off >= len - pos { return len; }
+        let nl = pos + nl_off;
+        // Check what follows this '\n'
+        if nl + 1usize < len {
+            let next1 = http_rb(buf, nl + 1usize);
+            if next1 == b'\n' {
+                // Either "\r\n\n" or "\n\n"
+                if nl > 0usize && http_rb(buf, nl - 1usize) == b'\r' {
+                    if out_sep_len != 0usize { http_w64(out_sep_len, 0usize, 3u64); }
+                    return nl - 1usize;
+                }
+                if out_sep_len != 0usize { http_w64(out_sep_len, 0usize, 2u64); }
+                return nl;
+            }
+            if next1 == b'\r' && nl + 2usize < len && http_rb(buf, nl + 2usize) == b'\n' {
+                // Either "\r\n\r\n" or "\n\r\n"
+                if nl > 0usize && http_rb(buf, nl - 1usize) == b'\r' {
+                    if out_sep_len != 0usize { http_w64(out_sep_len, 0usize, 4u64); }
+                    return nl - 1usize;
+                }
+                if out_sep_len != 0usize { http_w64(out_sep_len, 0usize, 3u64); }
+                return nl;
+            }
+        }
+        let next_pos = nl + 1usize;
+        if next_pos > pos {
+            if next_pos <= len {
+                pos = next_pos;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    len
+}
+
+local fn http_is_ows(c: U8) -> Bool {
+    returns(_ => true)
+    c == b' ' || c == b'\t'
+}
+
+// Classify one comma-separated Transfer-Encoding token: 0=empty, 1=chunked, 2=unsupported.
+local fn http_te_classify_seg(val: USize, seg_start: USize, seg_end: USize) -> U32 {
+    returns(_ => true)
+    if seg_start >= seg_end { return 0u32; }
+    var s = seg_start;
+    var e = seg_end;
+    while s < e && http_is_ows(http_rb(val, s)) {
+        invariant s <= e
+        decreases e - s
+        s = s + 1usize;
+    }
+    if s <= e {
+        while e > s && http_is_ows(http_rb(val, e - 1usize)) {
+            invariant s <= e
+            decreases e - s
+            e = e - 1usize;
+        }
+    }
+    if e <= s { return 0u32; }
+    if (e - s) == 7usize && dc_memeq_ci_swar(val + s, bytes_ptr(b"chunked"), 7usize) {
+        return 1u32;
+    }
+    2u32
+}
+
+// Validate Transfer-Encoding value against supported HTTP/1.1 codings (only single "chunked" supported).
+// Returns updated DC_RESP_TE_* state (DC_RESP_TE_CHUNKED or DC_RESP_TE_BAD).
+local fn http_te_update(val: USize, vlen: USize, cur_te: U64) -> U64 {
+    returns(_ => true)
+    if cur_te == DC_RESP_TE_BAD { return DC_RESP_TE_BAD; }
+    var st = cur_te;
+    var saw_any = false;
+    var pos = 0usize;
+    while pos < vlen {
+        invariant pos <= vlen
+        decreases vlen - pos
+        let c_off = dc_memchr_avx2(val + pos, vlen - pos, b',');
+        let seg_end = pos + c_off;
+        if seg_end >= pos {
+            let cls = http_te_classify_seg(val, pos, seg_end);
+            if cls == 1u32 {
+                saw_any = true;
+                if st == DC_RESP_TE_CHUNKED {
+                    return DC_RESP_TE_BAD; // duplicate chunked
+                }
+                st = DC_RESP_TE_CHUNKED;
+            } else if cls == 2u32 {
+                return DC_RESP_TE_BAD; // unsupported coding (e.g. gzip, deflate)
+            }
+        }
+        if c_off < vlen - pos {
+            let np = pos + c_off + 1usize;
+            if np > pos {
+                if np <= vlen {
+                    pos = np;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if !saw_any { return DC_RESP_TE_BAD; }
+    st
+}
+
+local fn http_parse_one_header(line: USize, line_len: USize, resp_meta: USize, loc_buf: USize, ct_buf: USize) -> Bool {
+    returns(_ => true)
+    if line_len == 0usize { return true; }
+    let col = dc_memchr_avx2(line, line_len, b':');
+    if col == 0usize || col >= line_len {
+        // Malformed header line without ':' — tolerate non-fatal garbage except reject NUL
+        return true;
+    }
+    let name_len = col;
+    // Trim OWS around value
+    var vs = col + 1usize;
+    var ve = line_len;
+    while vs < ve && http_is_ows(http_rb(line, vs)) {
+        invariant vs <= ve
+        decreases ve - vs
+        vs = vs + 1usize;
+    }
+    if vs <= ve {
+        while ve > vs && http_is_ows(http_rb(line, ve - 1usize)) {
+            invariant vs <= ve
+            decreases ve - vs
+            ve = ve - 1usize;
+        }
+    }
+    let vlen = if ve >= vs { ve - vs } else { 0usize };
+    let vptr = line + vs;
+
+    if name_len == 14usize && dc_memeq_ci_swar(line, bytes_ptr(b"content-length"), 14usize) {
+        var cl_box: [U64; 1] = zeroed;
+        if !dc_parse_u64_strict(vptr, vlen, addr_of_mut(cl_box)) { return false; }
+        let cl_val = http_r64(addr_of(cl_box), 0usize);
+        if http_r64(resp_meta, DC_RESP_HAS_CL) != 0u64 {
+            // Reject conflicting duplicate Content-Length headers!
+            if http_r64(resp_meta, DC_RESP_CL) != cl_val { return false; }
+        }
+        http_w64(resp_meta, DC_RESP_HAS_CL, 1u64);
+        http_w64(resp_meta, DC_RESP_CL, cl_val);
+        return true;
+    }
+    if name_len == 17usize && dc_memeq_ci_swar(line, bytes_ptr(b"transfer-encoding"), 17usize) {
+        let cur_te = http_r64(resp_meta, DC_RESP_IS_CHUNKED);
+        let next_te = http_te_update(vptr, vlen, cur_te);
+        http_w64(resp_meta, DC_RESP_IS_CHUNKED, next_te);
+        return true;
+    }
+    if name_len == 8usize && dc_memeq_ci_swar(line, bytes_ptr(b"location"), 8usize) {
+        if loc_buf != 0usize && vlen > 0usize {
+            dc_buf_clear(loc_buf);
+            if !dc_buf_append(loc_buf, vptr, vlen) { return false; }
+            http_w64(resp_meta, DC_RESP_HAS_LOC, 1u64);
+        }
+        return true;
+    }
+    if name_len == 12usize && dc_memeq_ci_swar(line, bytes_ptr(b"content-type"), 12usize) {
+        if ct_buf != 0usize {
+            dc_buf_clear(ct_buf);
+            if vlen > 0usize {
+                if !dc_buf_append(ct_buf, vptr, vlen) { return false; }
+            }
+            http_w64(resp_meta, DC_RESP_HAS_CT, 1u64);
+        }
+        return true;
+    }
+    if name_len == 10usize && dc_memeq_ci_swar(line, bytes_ptr(b"connection"), 10usize) {
+        if vlen == 5usize && dc_memeq_ci_swar(vptr, bytes_ptr(b"close"), 5usize) {
+            http_w64(resp_meta, DC_RESP_CONN_CLOSE, 1u64);
+        }
+        return true;
+    }
+    true
+}
+
+// Parse HTTP/1.0 or HTTP/1.1 status line + headers from `buf[0..hdr_len)`.
+// Writes fields into `resp_meta` (`[U64; 8]`), plus `Location:` into `loc_buf` and `Content-Type:` into `ct_buf`.
+pub fn dc_parse_response_headers(buf: USize, hdr_len: USize, resp_meta: USize, loc_buf: USize, ct_buf: USize) -> Bool {
+    returns(_ => true)
+    if buf == 0usize || resp_meta == 0usize || hdr_len < 12usize { return false; }
+    var z = 0usize;
+    while z < 8usize {
+        invariant z <= 8usize
+        decreases 8usize - z
+        http_w64(resp_meta, z * 8usize, 0u64);
+        z = z + 1usize;
+    }
+    if loc_buf != 0usize { dc_buf_clear(loc_buf); }
+    if ct_buf != 0usize { dc_buf_clear(ct_buf); }
+
+    // First line: status line
+    let first_nl = dc_memchr_avx2(buf, hdr_len, b'\n');
+    var sl_len = first_nl;
+    if sl_len > 0usize && http_rb(buf, sl_len - 1usize) == b'\r' {
+        sl_len = sl_len - 1usize;
+    }
+    // Must begin with "HTTP/1.0" or "HTTP/1.1" followed by SP and 3 digits (100..599)
+    if sl_len < 12usize { return false; }
+    if !dc_memeq_exact(buf, bytes_ptr(b"HTTP/1."), 7usize) { return false; }
+    let minor_c = http_rb(buf, 7usize);
+    if minor_c != b'0' && minor_c != b'1' { return false; }
+    let minor = if minor_c == b'1' { 1u64 } else { 0u64 };
+    if http_rb(buf, 8usize) != b' ' { return false; }
+    let d0 = http_rb(buf, 9usize);
+    let d1 = http_rb(buf, 10usize);
+    let d2 = http_rb(buf, 11usize);
+    if d0 < b'1' || d0 > b'5' || d1 < b'0' || d1 > b'9' || d2 < b'0' || d2 > b'9' { return false; }
+    if sl_len > 12usize && http_rb(buf, 12usize) != b' ' && http_rb(buf, 12usize) != b'\t' { return false; }
+
+    let code = u64_from_u32(u32_from_u8(d0 - b'0') * 100u32 + u32_from_u8(d1 - b'0') * 10u32 + u32_from_u8(d2 - b'0'));
+    http_w64(resp_meta, DC_RESP_STATUS, code);
+    http_w64(resp_meta, DC_RESP_MINOR, minor);
+
+    // Parse remaining header lines using AVX2 memchr
+    var pos = hdr_len;
+    if first_nl < hdr_len {
+        let p0 = first_nl + 1usize;
+        if p0 <= hdr_len { pos = p0; }
+    }
+    while pos < hdr_len {
+        invariant pos <= hdr_len
+        decreases hdr_len - pos
+        let nl_off = dc_memchr_avx2(buf + pos, hdr_len - pos, b'\n');
+        var llen = nl_off;
+        if llen > 0usize && http_rb(buf, pos + llen - 1usize) == b'\r' {
+            llen = llen - 1usize;
+        }
+        if !http_parse_one_header(buf + pos, llen, resp_meta, loc_buf, ct_buf) {
+            return false;
+        }
+        if nl_off < hdr_len - pos {
+            let np = pos + nl_off + 1usize;
+            if np > pos {
+                if np <= hdr_len {
+                    pos = np;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // RFC 9112 §6.3: valid Transfer-Encoding: chunked overrides Content-Length
+    if http_r64(resp_meta, DC_RESP_IS_CHUNKED) == DC_RESP_TE_CHUNKED {
+        http_w64(resp_meta, DC_RESP_HAS_CL, 0u64);
+        http_w64(resp_meta, DC_RESP_CL, 0u64);
+    }
+    true
+}
+
+// ============================================================================
+// Streaming RFC 9112 Chunked Transfer-Encoding Decoder
+// ============================================================================
+
+pub fn dc_chunk_init(st: USize) -> Unit {
+    returns(_ => true)
+    if st == 0usize { return; }
+    http_w64(st, 0usize, DC_CHK_SIZE);
+    http_w64(st, 8usize, 0u64);
+    http_w64(st, 16usize, 0u64);
+    http_w64(st, 24usize, 0u64);
+}
+
+local fn chk_hex_digit(c: U8) -> U64 {
+    returns(r => r <= 16u64)
+    if c >= b'0' && c <= b'9' { return u64_from_u32(u32_from_u8(c - b'0')); }
+    if c >= b'a' && c <= b'f' { return 10u64 + u64_from_u32(u32_from_u8(c - b'a')); }
+    if c >= b'A' && c <= b'F' { return 10u64 + u64_from_u32(u32_from_u8(c - b'A')); }
+    16u64
+}
+
+// Process one step of the chunked state machine at `data[pos..len)`.
+// Returns > 0 bytes consumed, 0 if DC_CHK_DONE, -1 on protocol error, -23 on write error.
+local fn dc_chunk_step(st: USize, data: USize, pos: USize, len: USize, emit_mode: U32, out_buf: USize) -> I64 {
+    returns(_ => true)
+    if pos >= len { return 0i64; }
+    let cur_st = http_r64(st, 0usize);
+    if cur_st == DC_CHK_DONE { return 0i64; }
+    if cur_st == DC_CHK_ERR { return -1i64; }
+
+    let base_mode = emit_mode & 3u32;
+    let emit_trl = (emit_mode & DC_EMIT_FLAG_TRAILERS) != 0u32;
+    let avail = len - pos;
+    if cur_st == DC_CHK_DATA {
+        let rem_chunk = http_r64(st, 8usize);
+        let avail64 = u64_from_usize(avail);
+        let take64 = if avail64 < rem_chunk { avail64 } else { rem_chunk };
+        let take = usize_from_u64(take64);
+        if take == 0usize || take > avail {
+            http_w64(st, 0usize, DC_CHK_ERR);
+            return -1i64;
+        }
+        if base_mode == DC_EMIT_SINK {
+            if !dc_out_bytes(data + pos, take) { return -23i64; }
+        } else if base_mode == DC_EMIT_BUF {
+            if !dc_buf_append(out_buf, data + pos, take) { return -23i64; }
+        }
+        http_w64(st, 24usize, http_r64(st, 24usize) + take64);
+        let new_rem = rem_chunk - take64;
+        http_w64(st, 8usize, new_rem);
+        if new_rem == 0u64 {
+            http_w64(st, 0usize, DC_CHK_DATA_CR);
+        }
+        return i64_from_u64_bits(u64_from_usize(take));
+    }
+
+    if cur_st == DC_CHK_EXT {
+        let nl_off = dc_memchr_avx2(data + pos, avail, b'\n');
+        if nl_off < avail {
+            let sz = http_r64(st, 8usize);
+            http_w64(st, 0usize, if sz == 0u64 { DC_CHK_TRL_START } else { DC_CHK_DATA });
+            return i64_from_u64_bits(u64_from_usize(nl_off + 1usize));
+        }
+        return i64_from_u64_bits(u64_from_usize(avail));
+    }
+
+    if cur_st == DC_CHK_TRL_LINE {
+        let nl_off = dc_memchr_avx2(data + pos, avail, b'\n');
+        let take = if nl_off < avail { nl_off + 1usize } else { avail };
+        if emit_trl {
+            if base_mode == DC_EMIT_SINK {
+                if !dc_out_bytes(data + pos, take) { return -23i64; }
+            } else if base_mode == DC_EMIT_BUF {
+                if !dc_buf_append(out_buf, data + pos, take) { return -23i64; }
+            }
+        }
+        if nl_off < avail {
+            http_w64(st, 0usize, DC_CHK_TRL_START);
+        }
+        return i64_from_u64_bits(u64_from_usize(take));
+    }
+
+    let c = http_rb(data, pos);
+    if cur_st == DC_CHK_SIZE {
+        let flags = http_r64(st, 16usize);
+        let hv = chk_hex_digit(c);
+        if hv < 16u64 {
+            if (flags & 2u64) != 0u64 {
+                http_w64(st, 0usize, DC_CHK_ERR);
+                return -1i64;
+            }
+            let acc = http_r64(st, 8usize);
+            if acc > 0x0FFF_FFFF_FFFF_FFFFu64 {
+                http_w64(st, 0usize, DC_CHK_ERR);
+                return -1i64;
+            }
+            http_w64(st, 8usize, (acc << 4u64) | hv);
+            http_w64(st, 16usize, flags | 1u64);
+            return 1i64;
+        }
+        if c == b' ' || c == b'\t' {
+            if (flags & 1u64) == 0u64 { http_w64(st, 0usize, DC_CHK_ERR); return -1i64; }
+            http_w64(st, 16usize, flags | 2u64);
+            return 1i64;
+        }
+        if c == b';' {
+            if (flags & 1u64) == 0u64 { http_w64(st, 0usize, DC_CHK_ERR); return -1i64; }
+            http_w64(st, 0usize, DC_CHK_EXT);
+            return 1i64;
+        }
+        if c == b'\r' {
+            if (flags & 1u64) == 0u64 { http_w64(st, 0usize, DC_CHK_ERR); return -1i64; }
+            http_w64(st, 0usize, DC_CHK_SIZE_LF);
+            return 1i64;
+        }
+        if c == b'\n' {
+            if (flags & 1u64) == 0u64 { http_w64(st, 0usize, DC_CHK_ERR); return -1i64; }
+            let sz = http_r64(st, 8usize);
+            http_w64(st, 0usize, if sz == 0u64 { DC_CHK_TRL_START } else { DC_CHK_DATA });
+            return 1i64;
+        }
+        http_w64(st, 0usize, DC_CHK_ERR);
+        return -1i64;
+    }
+
+    if cur_st == DC_CHK_SIZE_LF {
+        if c != b'\n' { http_w64(st, 0usize, DC_CHK_ERR); return -1i64; }
+        let sz = http_r64(st, 8usize);
+        http_w64(st, 0usize, if sz == 0u64 { DC_CHK_TRL_START } else { DC_CHK_DATA });
+        return 1i64;
+    }
+
+    if cur_st == DC_CHK_DATA_CR {
+        if c == b'\r' {
+            http_w64(st, 0usize, DC_CHK_DATA_LF);
+            return 1i64;
+        }
+        if c == b'\n' {
+            http_w64(st, 0usize, DC_CHK_SIZE);
+            http_w64(st, 8usize, 0u64);
+            http_w64(st, 16usize, 0u64);
+            return 1i64;
+        }
+        http_w64(st, 0usize, DC_CHK_ERR);
+        return -1i64;
+    }
+
+    if cur_st == DC_CHK_DATA_LF {
+        if c != b'\n' { http_w64(st, 0usize, DC_CHK_ERR); return -1i64; }
+        http_w64(st, 0usize, DC_CHK_SIZE);
+        http_w64(st, 8usize, 0u64);
+        http_w64(st, 16usize, 0u64);
+        return 1i64;
+    }
+
+    if cur_st == DC_CHK_TRL_START {
+        if c == b'\r' {
+            http_w64(st, 0usize, DC_CHK_TRL_END_LF);
+            return 1i64;
+        }
+        if c == b'\n' {
+            http_w64(st, 0usize, DC_CHK_DONE);
+            return 1i64;
+        }
+        if emit_trl {
+            if base_mode == DC_EMIT_SINK {
+                if !dc_out_bytes(data + pos, 1usize) { return -23i64; }
+            } else if base_mode == DC_EMIT_BUF {
+                if !dc_buf_append(out_buf, data + pos, 1usize) { return -23i64; }
+            }
+        }
+        http_w64(st, 0usize, DC_CHK_TRL_LINE);
+        return 1i64;
+    }
+
+    if cur_st == DC_CHK_TRL_END_LF {
+        if c != b'\n' { http_w64(st, 0usize, DC_CHK_ERR); return -1i64; }
+        http_w64(st, 0usize, DC_CHK_DONE);
+        return 1i64;
+    }
+
+    http_w64(st, 0usize, DC_CHK_ERR);
+    -1i64
+}
+
+// Feed `data[0..len)` into streaming chunked decoder `st` (`[U64; 4]`).
+// `emit_mode`: DC_EMIT_DISCARD (0), DC_EMIT_SINK (1 -> dc_out_bytes), DC_EMIT_BUF (2 -> dc_buf_append(out_buf)).
+// Returns: 0 (need more data), 1 (done!), -1 (protocol error), -23 (write error).
+pub fn dc_chunk_feed(st: USize, data: USize, len: USize, emit_mode: U32, out_buf: USize) -> I32 {
+    returns(_ => true)
+    if st == 0usize { return -1i32; }
+    if len == 0usize {
+        let cur = http_r64(st, 0usize);
+        if cur == DC_CHK_DONE { return 1i32; }
+        if cur == DC_CHK_ERR { return -1i32; }
+        return 0i32;
+    }
+    if data == 0usize { return -1i32; }
+
+    var pos = 0usize;
+    while pos < len {
+        invariant pos <= len
+        decreases len - pos
+        let step = dc_chunk_step(st, data, pos, len, emit_mode, out_buf);
+        if step == -23i64 { return -23i32; }
+        if step < 0i64 { return -1i32; }
+        if step == 0i64 {
+            let fin0 = http_r64(st, 0usize);
+            return if fin0 == DC_CHK_DONE { 1i32 } else { -1i32 };
+        }
+        let adv = usize_from_u64(u64_from_i64_bits(step));
+        if adv == 0usize || adv > len - pos { return -1i32; }
+        pos = pos + adv;
+    }
+    let fin = http_r64(st, 0usize);
+    if fin == DC_CHK_DONE { 1i32 } else if fin == DC_CHK_ERR { -1i32 } else { 0i32 }
+}

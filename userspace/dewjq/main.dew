@@ -1,0 +1,1217 @@
+// DewJQ CLI Driver, Zero-Copy File mmap / Streaming Stdin Reader, NDJSON/Slurp/Raw-Input Runner
+// (`userspace/dewjq/main.dew`).
+// Pure Dew, zero libc, --cpu=x86-64-v3, --prove-strict verified, 0 assume.
+
+// Config slots in DJQ_CFG: [U64; 24]
+local const CF_EMIT_FLAGS: USize = 0usize
+local const CF_EXIT_STATUS: USize = 1usize  // -e
+local const CF_NULL_INPUT: USize = 2usize   // -n
+local const CF_SLURP: USize = 3usize        // -s
+local const CF_RAW_INPUT: USize = 4usize    // -R
+local const CF_ENV_TOP: USize = 5usize
+local const CF_OUT_COUNT: USize = 6usize
+local const CF_LAST_TRUTHY: USize = 7usize  // 0=false/null, 1=truthy
+local const CF_HAD_RT_ERR: USize = 8usize   // fatal OOM / parse error
+local const CF_FILE_CNT: USize = 9usize
+local const CF_FILTER_PTR: USize = 10usize
+local const CF_FILTER_LEN: USize = 11usize
+local const CF_HAS_FILTER: USize = 12usize
+local const CF_ROOT_EXPR: USize = 13usize
+local const CF_HAD_IO_ERR: USize = 14usize
+local const CF_LAST_REC_ERR: USize = 15usize // runtime error on most recent NDJSON record
+
+#align(16)
+static mut DJQ_CFG: [U64; 24] = zeroed
+#align(16)
+static mut DJQ_FILE_ARGS: [U32; 4096] = zeroed
+
+#inline
+local fn cf_get(i: USize) -> U64 {
+    returns(_ => true)
+    if i >= 24usize { return 0u64; }
+    prove i < 24usize;
+    // SAFETY:
+    // Validity/Bounds: i < 24 == DJQ_CFG.len.
+    // Alignment: #align(16) [U64; 24].
+    // Aliasing: Single-threaded CLI config.
+    // Context: Reading CLI option/state.
+    // Proof: i < 24 proved above.
+    unsafe { raw_read::<U64>(addr_of(DJQ_CFG) + (i << 3usize)) }
+}
+
+#inline
+local fn cf_set(i: USize, v: U64) -> Unit {
+    returns(_ => true)
+    if i >= 24usize { return; }
+    prove i < 24usize;
+    // SAFETY:
+    // Validity/Bounds: i < 24 == DJQ_CFG.len.
+    // Alignment: #align(16) [U64; 24].
+    // Aliasing: Single-threaded CLI config.
+    // Context: Updating CLI option/state.
+    // Proof: i < 24 proved above.
+    djq_wr_u64(addr_of_mut(DJQ_CFG) + (i << 3usize), v);
+}
+
+local fn cf_eq(ptr: USize, len: USize, lit: USize, llen: USize) -> Bool {
+    returns(_ => true)
+    if len != llen { return false; }
+    djq_memeq_fast(ptr, lit, len)
+}
+
+local fn djq_emit_err_val(err_val: U32) -> Unit {
+    returns(_ => true)
+    djq_err_lit(bytes_ptr(b"dewjq: error: "), 14usize);
+    if djq_val_kind(err_val) == VAL_STR {
+        let _ = djq_write_all_fd(2i64, djq_val_ptr(err_val), usize_from_u32(djq_val_len(err_val)));
+    } else {
+        let s = djq_val_to_json_str(err_val);
+        let _ = djq_write_all_fd(2i64, djq_val_ptr(s), usize_from_u32(djq_val_len(s)));
+    }
+    djq_err_lit(bytes_ptr(b"\n"), 1usize);
+}
+
+// Evaluate compiled filter on one value.
+// Returns false ONLY on fatal OOM; on normal jq runtime errors, emits error to stderr,
+// records CF_LAST_REC_ERR = 1, and returns true so NDJSON streams continue to subsequent records!
+local fn djq_run_on_value(val_id: U32, flush_immediately: Bool) -> Bool {
+    returns(_ => true)
+    let expr = u32_from_u64_trunc(cf_get(CF_ROOT_EXPR));
+    let env_top = u32_from_u64_trunc(cf_get(CF_ENV_TOP));
+    let flags = u32_from_u64_trunc(cf_get(CF_EMIT_FLAGS));
+    let join_out = (flags & EMIT_JOIN) != 0u32;
+
+    djq_stream_set_len(0u32);
+    let err = djq_eval(expr, val_id, env_top, 0u32);
+    if djq_arena_is_oom() {
+        djq_out_flush();
+        djq_err_lit(bytes_ptr(b"dewjq: error: out of memory\n"), 28usize);
+        cf_set(CF_HAD_RT_ERR, 1u64);
+        djq_stream_set_len(0u32);
+        return false;
+    }
+
+    let cnt = djq_stream_len();
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt
+        decreases cnt - i
+        let out_v = djq_stream_get(i);
+        djq_emit_value(out_v, flags);
+        if !join_out { djq_out_byte(b'\n'); }
+        cf_set(CF_OUT_COUNT, cf_get(CF_OUT_COUNT) + 1u64);
+        cf_set(CF_LAST_TRUTHY, if djq_val_is_truthy(out_v) { 1u64 } else { 0u64 });
+        i = i + 1u32;
+    }
+    djq_stream_set_len(0u32);
+
+    if err != VAL_NONE {
+        djq_out_flush();
+        djq_emit_err_val(err);
+        cf_set(CF_LAST_REC_ERR, 1u64);
+        return true;
+    }
+    cf_set(CF_LAST_REC_ERR, 0u64);
+    if flush_immediately { djq_out_flush(); }
+    true
+}
+
+// Create a raw-input (-R) string value, replacing invalid UTF-8 bytes with U+FFFD!
+local fn djq_mk_raw_str_val(ptr: USize, len: USize) -> U32 {
+    returns(_ => true)
+    if ptr == 0usize || len == 0usize {
+        return djq_mk_str_ref(bytes_ptr(b""), 0u32);
+    }
+    if djq_validate_utf8_simd(ptr, ptr + len) {
+        return djq_mk_str_ref(ptr, u32_from_usize_trunc(len));
+    }
+    // Worst case: every byte replaced by 3-byte U+FFFD
+    let cap = if len <= 178956970usize { len * 3usize } else { 536870912usize };
+    let dst = djq_str_alloc(cap);
+    if dst == 0usize { return VAL_NONE; }
+    let out_len = djq_sanitize_utf8_copy(dst, cap, ptr, len);
+    djq_mk_str_ref(dst, u32_from_usize_trunc(out_len))
+}
+
+// Load a regular file via zero-copy mmap (if fsize > 0) or streaming read (for pipes/stdin/zero-size /proc/*).
+// Writes base pointer to *out_ptr, length to *out_len, mmap_size (for munmap) to *out_map_sz.
+local fn djq_load_file_or_stdin(
+    is_stdin: Bool,
+    path_cstr: USize,
+    out_ptr: USize,
+    out_len: USize,
+    out_map_sz: USize,
+) -> Bool {
+    returns(_ => true)
+    if out_ptr == 0usize { return false; }
+    if out_len == 0usize { return false; }
+    if out_map_sz == 0usize { return false; }
+
+    var fd = 0i64;
+    if !is_stdin {
+        fd = djq_openat(path_cstr, DJQ_O_RDONLY | DJQ_O_CLOEXEC);
+        if fd < 0i64 {
+            djq_err_lit(bytes_ptr(b"dewjq: cannot open file\n"), 24usize);
+            cf_set(CF_HAD_IO_ERR, 1u64);
+            return false;
+        }
+        var mode = 0u32;
+        var fsize = 0u64;
+        let st = djq_fstat_info(fd, addr_of_mut(mode), addr_of_mut(fsize));
+        // Only mmap when fsize > 0! Zero-size regular files (e.g. /proc/version) fall through to read().
+        if st >= 0i64 && (mode & DJQ_S_IFMT) == DJQ_S_IFREG && fsize > 0u64 {
+            let use_pop = fsize <= 268435456u64;
+            let mp = djq_mmap_ro(fd, fsize, use_pop);
+            let _ = djq_close(fd);
+            if mp > 0i64 || mp <= -4096i64 {
+                let base = usize_from_u64(u64_from_i64_bits(mp));
+                let flen = usize_from_u64(fsize);
+                if !use_pop { let _ = djq_madvise(base, fsize, DJQ_MADV_SEQUENTIAL); }
+                prove out_ptr != 0usize && out_len != 0usize && out_map_sz != 0usize;
+                // SAFETY:
+                // Validity/Bounds: Non-null caller out-parameters.
+                // Alignment: Natural USize alignment.
+                // Aliasing: Exclusive out-parameters.
+                // Context: Returning zero-copy mmap region for regular input file.
+                // Proof: Non-null pointers proved above.
+                unsafe {
+                    raw_write::<USize>(out_ptr, base);
+                    raw_write::<USize>(out_len, flen);
+                    raw_write::<USize>(out_map_sz, flen);
+                }
+                return true;
+            }
+            // Fallback: reopen and read
+            fd = djq_openat(path_cstr, DJQ_O_RDONLY | DJQ_O_CLOEXEC);
+            if fd < 0i64 {
+                cf_set(CF_HAD_IO_ERR, 1u64);
+                return false;
+            }
+        }
+    }
+
+    var buf_p = 0usize;
+    var buf_cap = 0usize;
+    var rd_err = 0u32;
+    let got = djq_read_fd_all(fd, addr_of_mut(buf_p), addr_of_mut(buf_cap), addr_of_mut(rd_err));
+    if !is_stdin { let _ = djq_close(fd); }
+    if rd_err != 0u32 {
+        djq_err_lit(bytes_ptr(b"dewjq: read error\n"), 18usize);
+        cf_set(CF_HAD_IO_ERR, 1u64);
+        return false;
+    }
+    prove out_ptr != 0usize && out_len != 0usize && out_map_sz != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Non-null caller out-parameters.
+    // Alignment: Natural USize alignment.
+    // Aliasing: Exclusive out-parameters.
+    // Context: Returning dynamically read stdin/pipe/procfs buffer.
+    // Proof: Non-null pointers proved above.
+    unsafe {
+        raw_write::<USize>(out_ptr, buf_p);
+        raw_write::<USize>(out_len, got);
+        raw_write::<USize>(out_map_sz, buf_cap);
+    }
+    true
+}
+
+// Incremental O(chunk_len) structural bracket/string scanner for multi-chunk streamed JSON values.
+// Avoids O(N^2) re-parsing of huge arrays/objects/strings split across hundreds of read() chunks!
+// state ([U64; 4]): [0]=scan_pos (relative to buf), [1]=depth, [2]=in_str (0/1), [3]=esc (0/1).
+// Returns true once top-level container/string is closed (depth == 0 && !in_str && scan_pos > start_pos).
+local fn djq_scan_json_frame(buf: USize, start_pos: USize, len: USize, state: USize) -> Bool {
+    returns(_ => true)
+    if buf == 0usize || state == 0usize || start_pos >= len { return false; }
+    var p = usize_from_u64(djq_rd_u64(state + 0usize));
+    var depth = djq_rd_u64(state + 8usize);
+    var in_str = djq_rd_u64(state + 16usize) != 0u64;
+    var esc = djq_rd_u64(state + 24usize) != 0u64;
+    if p < start_pos { p = start_pos; }
+    if p > len { p = len; }
+    var closed = false;
+    while p < len {
+        invariant p <= len
+        decreases len - p
+        let c = djq_rd_u8(buf + p);
+        p = p + 1usize;
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+                if depth == 0u64 { closed = true; break; }
+            }
+        } else {
+            if c == b'"' {
+                in_str = true;
+            } else if c == b'[' || c == b'{' {
+                depth = depth + 1u64;
+            } else if c == b']' || c == b'}' {
+                if depth > 0u64 {
+                    depth = depth - 1u64;
+                    if depth == 0u64 { closed = true; break; }
+                } else {
+                    // Stray closing bracket -> let parser report PARSE_ERR immediately!
+                    closed = true;
+                    break;
+                }
+            }
+        }
+    }
+    djq_wr_u64(state + 0usize, u64_from_usize(p));
+    djq_wr_u64(state + 8usize, depth);
+    djq_wr_u64(state + 16usize, if in_str { 1u64 } else { 0u64 });
+    djq_wr_u64(state + 24usize, if esc { 1u64 } else { 0u64 });
+    closed
+}
+
+// True incremental streaming JSON/NDJSON reader for stdin, pipes, and zero-size files (/proc/*).
+// - Emits & flushes each JSON record immediately before EOF!
+// - Reclaims per-record arena allocations after every record AND on every PARSE_INCOMPLETE retry!
+// - Uses incremental O(N) bracket/string completion scan so multi-MB streamed arrays parse ONCE!
+// - Discards leading whitespace incrementally (256+ MiB of spaces + `42\n` uses < 1 MiB RAM!).
+// - Dynamically grows buffer via mmap for arbitrarily large single JSON values (> 256 MiB!).
+local fn djq_stream_json_fd(fd: I64, slurp_arr: U32) -> Bool {
+    returns(_ => true)
+    let init_cap: USize = 1048576usize; // 1 MiB initial stream buffer
+    let max_cap: USize = 2147483648usize; // 2 GiB max single-value buffer
+    var cap = init_cap;
+    var buf = djq_mmap_anon(u64_from_usize(cap));
+    if buf == 0usize {
+        djq_err_lit(bytes_ptr(b"dewjq: out of memory\n"), 21usize);
+        cf_set(CF_HAD_IO_ERR, 1u64);
+        return false;
+    }
+    var pos = 0usize;
+    var len = 0usize;
+    var eof = false;
+    var wait_complete = false;
+    var scan_st: [U64; 4] = zeroed;
+    var guard_n = 0u64;
+    let max_iters: U64 = 1000000000u64;
+
+    while guard_n < max_iters {
+        invariant guard_n <= max_iters
+        decreases max_iters - guard_n
+        guard_n = guard_n + 1u64;
+
+        // Skip leading whitespace in current buffered span [pos..len)
+        if !wait_complete && pos < len {
+            let ws_end = djq_skip_ws_simd(buf + pos, buf + len);
+            if ws_end >= buf + pos && ws_end <= buf + len {
+                pos = ws_end - buf;
+            } else {
+                pos = len;
+            }
+        }
+        if pos >= len {
+            pos = 0usize;
+            len = 0usize;
+            wait_complete = false;
+        }
+
+        // If waiting for a multi-chunk container/string to close, scan ONLY newly arrived bytes!
+        var need_read = len == 0usize;
+        if pos < len && wait_complete && !eof {
+            if djq_scan_json_frame(buf, pos, len, addr_of_mut(scan_st)) {
+                wait_complete = false;
+            } else {
+                need_read = true;
+            }
+        }
+
+        // Try parsing one complete JSON value if ready
+        if pos < len && !need_read {
+            var nxt = 0usize;
+            var status = 0u32;
+            let v = djq_parse_json_stream(buf + pos, buf + len, eof, addr_of_mut(nxt), addr_of_mut(status));
+            if djq_arena_is_oom() {
+                djq_out_flush();
+                djq_err_lit(bytes_ptr(b"dewjq: error: out of memory\n"), 28usize);
+                cf_set(CF_HAD_RT_ERR, 1u64);
+                let _ = djq_munmap(buf, u64_from_usize(cap));
+                return false;
+            }
+            if status == PARSE_OK && v != VAL_NONE && nxt > buf + pos && nxt <= buf + len {
+                pos = nxt - buf;
+                wait_complete = false;
+                if slurp_arr != VAL_NONE {
+                    if !djq_arr_push(slurp_arr, v) {
+                        djq_out_flush();
+                        djq_err_lit(bytes_ptr(b"dewjq: error: out of memory\n"), 28usize);
+                        cf_set(CF_HAD_RT_ERR, 1u64);
+                        let _ = djq_munmap(buf, u64_from_usize(cap));
+                        return false;
+                    }
+                } else {
+                    if !djq_run_on_value(v, true) {
+                        let _ = djq_munmap(buf, u64_from_usize(cap));
+                        return false;
+                    }
+                    djq_arena_restore_mark();
+                }
+                continue;
+            }
+            if status == PARSE_ERR || (status == PARSE_INCOMPLETE && eof) {
+                djq_out_flush();
+                djq_err_lit(bytes_ptr(b"dewjq: parse error: Invalid JSON\n"), 33usize);
+                cf_set(CF_HAD_RT_ERR, 1u64);
+                let _ = djq_munmap(buf, u64_from_usize(cap));
+                return false;
+            }
+            // PARSE_INCOMPLETE before EOF: reclaim partial arena allocations immediately!
+            if slurp_arr == VAL_NONE {
+                djq_arena_restore_mark();
+            }
+            let lead = djq_rd_u8(buf + pos);
+            if lead == b'[' || lead == b'{' || lead == b'"' {
+                djq_wr_u64(addr_of_mut(scan_st) + 0usize, u64_from_usize(pos));
+                djq_wr_u64(addr_of_mut(scan_st) + 8usize, 0u64);
+                djq_wr_u64(addr_of_mut(scan_st) + 16usize, 0u64);
+                djq_wr_u64(addr_of_mut(scan_st) + 24usize, 0u64);
+                let _ = djq_scan_json_frame(buf, pos, len, addr_of_mut(scan_st));
+                wait_complete = true;
+            }
+            need_read = true;
+        }
+
+        if eof { break; }
+        if !need_read { continue; }
+
+        // Compact unread tail to start of buffer (only when NOT slurping, because slurp values
+        // hold zero-copy string refs into buf! When slurping, grow instead of overwriting.)
+        if slurp_arr == VAL_NONE && pos > 0usize {
+            let tail = len - pos;
+            if tail > 0usize && buf != 0usize {
+                prove buf != 0usize;
+                // SAFETY:
+                // Validity/Bounds: [buf+pos..buf+len) and [buf..buf+tail) strictly within [buf..buf+cap).
+                // Alignment: Byte-level overlap-safe move.
+                // Aliasing: Overlap-safe raw_mem_move inside owned stream mmap buffer.
+                // Context: Compacting incomplete trailing JSON token before next read.
+                // Proof: pos < len <= cap ensured above.
+                unsafe { raw_mem_move(buf, buf + pos, tail); }
+            }
+            if wait_complete {
+                let sp0 = usize_from_u64(djq_rd_u64(addr_of(scan_st) + 0usize));
+                let sp_adj = if sp0 >= pos { sp0 - pos } else { 0usize };
+                djq_wr_u64(addr_of_mut(scan_st) + 0usize, u64_from_usize(sp_adj));
+            }
+            len = tail;
+            pos = 0usize;
+        }
+
+        // Grow buffer dynamically if full!
+        if len >= cap {
+            if cap >= max_cap {
+                djq_out_flush();
+                djq_err_lit(bytes_ptr(b"dewjq: input exceeds maximum buffer size\n"), 41usize);
+                cf_set(CF_HAD_IO_ERR, 1u64);
+                let _ = djq_munmap(buf, u64_from_usize(cap));
+                return false;
+            }
+            let next_cap = if cap <= max_cap / 2usize { cap * 2usize } else { max_cap };
+            let np = djq_mmap_grow(buf, cap, len, next_cap);
+            if np == 0usize {
+                djq_out_flush();
+                djq_err_lit(bytes_ptr(b"dewjq: out of memory\n"), 21usize);
+                cf_set(CF_HAD_IO_ERR, 1u64);
+                return false;
+            }
+            buf = np;
+            cap = next_cap;
+        }
+
+        let space = cap - len;
+        let to_rd = if space > 262144usize { 262144usize } else { space };
+        let rc = djq_read(fd, buf + len, u64_from_usize(to_rd));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            djq_out_flush();
+            djq_err_lit(bytes_ptr(b"dewjq: read error\n"), 18usize);
+            cf_set(CF_HAD_IO_ERR, 1u64);
+            let _ = djq_munmap(buf, u64_from_usize(cap));
+            return false;
+        }
+        if rc == 0i64 {
+            eof = true;
+        } else {
+            let n = usize_from_u64(u64_from_i64_bits(rc));
+            if n <= space { len = len + n; }
+        }
+    }
+
+    if slurp_arr == VAL_NONE {
+        let _ = djq_munmap(buf, u64_from_usize(cap));
+    }
+    true
+}
+
+// Process a memory-mapped JSON buffer (regular file > 0 bytes):
+// Reclaims per-record arena allocations after every record in non-slurp mode!
+local fn djq_process_json_buf(ptr: USize, len: USize, slurp_arr: U32) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize { return true; }
+    if len == 0usize { return true; }
+    let end = ptr + len;
+    var p = djq_skip_ws_simd(ptr, end);
+    if p < ptr { return true; }
+    if p >= end { return true; }
+    let rem0 = end - p;
+    var rem = rem0;
+    while rem > 0usize {
+        invariant rem <= rem0 && ptr != 0usize
+        decreases rem
+        var nxt = 0usize;
+        let v = djq_parse_json_one(p, end, addr_of_mut(nxt));
+        if djq_arena_is_oom() {
+            djq_out_flush();
+            djq_err_lit(bytes_ptr(b"dewjq: error: out of memory\n"), 28usize);
+            cf_set(CF_HAD_RT_ERR, 1u64);
+            return false;
+        }
+        if v == VAL_NONE { djq_out_flush(); djq_err_lit(bytes_ptr(b"dewjq: parse error: Invalid JSON\n"), 33usize); cf_set(CF_HAD_RT_ERR, 1u64); return false; }
+        if nxt <= p || nxt > end { djq_out_flush(); djq_err_lit(bytes_ptr(b"dewjq: parse error: Invalid JSON\n"), 33usize); cf_set(CF_HAD_RT_ERR, 1u64); return false; }
+        if slurp_arr != VAL_NONE {
+            if !djq_arr_push(slurp_arr, v) {
+                djq_out_flush();
+                djq_err_lit(bytes_ptr(b"dewjq: error: out of memory\n"), 28usize);
+                cf_set(CF_HAD_RT_ERR, 1u64);
+                return false;
+            }
+        } else {
+            if !djq_run_on_value(v, false) { return false; }
+            djq_arena_restore_mark();
+        }
+        let p2 = djq_skip_ws_simd(nxt, end);
+        let safe_p2 = if p2 >= nxt && p2 <= end { p2 } else { end };
+        let adv = safe_p2 - p;
+        if adv == 0usize { break; }
+        if adv >= rem { break; }
+        p = safe_p2;
+        rem = rem - adv;
+    }
+    true
+}
+
+// Process one JSON input source (stdin or file path):
+// Uses zero-copy mmap for regular files > 0B (fast path!), and true incremental streaming
+// for stdin, pipes, sockets, FIFOs, and zero-size virtual files (/proc/*)!
+local fn djq_process_json_source(is_stdin: Bool, path_cstr: USize, slurp_arr: U32) -> Bool {
+    returns(_ => true)
+    if is_stdin {
+        if slurp_arr != VAL_NONE {
+            var p = 0usize; var l = 0usize; var m = 0usize;
+            if !djq_load_file_or_stdin(true, 0usize, addr_of_mut(p), addr_of_mut(l), addr_of_mut(m)) {
+                return false;
+            }
+            return djq_process_json_buf(p, l, slurp_arr);
+        }
+        return djq_stream_json_fd(0i64, VAL_NONE);
+    }
+
+    let fd = djq_openat(path_cstr, DJQ_O_RDONLY | DJQ_O_CLOEXEC);
+    if fd < 0i64 {
+        djq_err_lit(bytes_ptr(b"dewjq: cannot open file\n"), 24usize);
+        cf_set(CF_HAD_IO_ERR, 1u64);
+        return false;
+    }
+    var mode = 0u32;
+    var fsize = 0u64;
+    let st = djq_fstat_info(fd, addr_of_mut(mode), addr_of_mut(fsize));
+    if st >= 0i64 && (mode & DJQ_S_IFMT) == DJQ_S_IFREG && fsize > 0u64 {
+        let use_pop = fsize <= 268435456u64;
+        let mp = djq_mmap_ro(fd, fsize, use_pop);
+        let _ = djq_close(fd);
+        if mp > 0i64 || mp <= -4096i64 {
+            let base = usize_from_u64(u64_from_i64_bits(mp));
+            let flen = usize_from_u64(fsize);
+            if !use_pop { let _ = djq_madvise(base, fsize, DJQ_MADV_SEQUENTIAL); }
+            let ok = djq_process_json_buf(base, flen, slurp_arr);
+            if slurp_arr == VAL_NONE { let _ = djq_munmap(base, fsize); }
+            return ok;
+        }
+        // Fallback: reopen and stream
+        let fd2 = djq_openat(path_cstr, DJQ_O_RDONLY | DJQ_O_CLOEXEC);
+        if fd2 < 0i64 { cf_set(CF_HAD_IO_ERR, 1u64); return false; }
+        let ok = djq_stream_json_fd(fd2, slurp_arr);
+        let _ = djq_close(fd2);
+        return ok;
+    }
+
+    // Non-regular file or zero-size file (e.g. /proc/version or FIFO)
+    if slurp_arr != VAL_NONE {
+        var buf_p = 0usize; var buf_cap = 0usize; var rd_err = 0u32;
+        let got = djq_read_fd_all(fd, addr_of_mut(buf_p), addr_of_mut(buf_cap), addr_of_mut(rd_err));
+        let _ = djq_close(fd);
+        if rd_err != 0u32 {
+            djq_err_lit(bytes_ptr(b"dewjq: read error\n"), 18usize);
+            cf_set(CF_HAD_IO_ERR, 1u64);
+            return false;
+        }
+        return djq_process_json_buf(buf_p, got, slurp_arr);
+    }
+    let ok = djq_stream_json_fd(fd, VAL_NONE);
+    let _ = djq_close(fd);
+    ok
+}
+
+// Scan [p..end) for next '\n' using AVX2 U8x32; returns pointer to '\n' or `end` if not found.
+local fn djq_find_nl_avx2(p: USize, end: USize) -> USize {
+    returns(_ => true)
+    if p == 0usize || p >= end { return end; }
+    var sp = p;
+    let rem0 = end - p;
+    var srem = rem0;
+    let vnl = simd_splat::<U8x32>(b'\n');
+    while srem >= 32usize {
+        invariant srem <= rem0 && p != 0usize
+        decreases srem
+        prove srem >= 32usize && p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: srem >= 32 guarantees [sp, sp+32) inside [p, end).
+        // Alignment: Unaligned AVX2 load.
+        // Aliasing: Read-only input buffer.
+        // Context: 32-byte AVX2 newline scan for -R raw-input mode.
+        // Proof: srem >= 32 proved above.
+        let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(sp) }, vnl));
+        if m != 0u32 {
+            let off = usize_from_u32(djq_ctz32(m));
+            if off < 32usize { return sp + off; }
+        }
+        sp = sp + 32usize;
+        srem = srem - 32usize;
+    }
+    let srem_tail = srem;
+    while srem > 0usize {
+        invariant srem <= srem_tail && p != 0usize
+        decreases srem
+        prove srem > 0usize && p != 0usize;
+        if djq_rd_u8(sp) == b'\n' { return sp; }
+        sp = sp + 1usize;
+        srem = srem - 1usize;
+    }
+    end
+}
+
+// True incremental streaming `-R` raw-input reader for stdin, pipes, FIFOs, and /proc/*!
+// Emits & flushes EVERY complete line immediately as chunks arrive (before EOF!).
+local fn djq_stream_raw_fd(fd: I64) -> Bool {
+    returns(_ => true)
+    let init_cap: USize = 262144usize;
+    let max_cap: USize = 2147483648usize;
+    var cap = init_cap;
+    var buf = djq_mmap_anon(u64_from_usize(cap));
+    if buf == 0usize {
+        djq_err_lit(bytes_ptr(b"dewjq: out of memory\n"), 21usize);
+        cf_set(CF_HAD_IO_ERR, 1u64);
+        return false;
+    }
+    var pos = 0usize;
+    var scan_pos = 0usize;
+    var len = 0usize;
+    var eof = false;
+    var guard_n = 0u64;
+    let max_iters: U64 = 1000000000u64;
+
+    while guard_n < max_iters {
+        invariant guard_n <= max_iters
+        decreases max_iters - guard_n
+        guard_n = guard_n + 1u64;
+
+        // Emit any complete lines currently in [buf+pos .. buf+len)
+        // Retain `scan_pos` across read() chunks so a huge single line is scanned ONCE in O(N)!
+        let cur_len = len;
+        if pos > cur_len { pos = cur_len; }
+        if scan_pos < pos { scan_pos = pos; }
+        if scan_pos > cur_len { scan_pos = cur_len; }
+        while pos < cur_len {
+            invariant pos <= cur_len
+            decreases cur_len - pos
+            if scan_pos < pos { scan_pos = pos; }
+            if scan_pos > cur_len { scan_pos = cur_len; }
+            let nl = djq_find_nl_avx2(buf + scan_pos, buf + cur_len);
+            if nl >= buf + cur_len {
+                scan_pos = cur_len;
+                break;
+            }
+            let line_len = if nl >= buf + pos { nl - (buf + pos) } else { 0usize };
+            let sv = djq_mk_raw_str_val(buf + pos, line_len);
+            if sv == VAL_NONE {
+                djq_out_flush();
+                djq_err_lit(bytes_ptr(b"dewjq: error: out of memory\n"), 28usize);
+                cf_set(CF_HAD_RT_ERR, 1u64);
+                let _ = djq_munmap(buf, u64_from_usize(cap));
+                return false;
+            }
+            if !djq_run_on_value(sv, true) {
+                let _ = djq_munmap(buf, u64_from_usize(cap));
+                return false;
+            }
+            djq_arena_restore_mark();
+            let step = if line_len < cur_len - pos { line_len + 1usize } else { cur_len - pos };
+            let next_pos = pos + step;
+            if next_pos <= pos { break; }
+            if next_pos > cur_len { break; }
+            pos = next_pos;
+            scan_pos = next_pos;
+        }
+
+        if eof {
+            // Emit final trailing line (without '\n') if non-empty
+            if pos < len {
+                let sv = djq_mk_raw_str_val(buf + pos, len - pos);
+                if sv == VAL_NONE {
+                    djq_out_flush();
+                    djq_err_lit(bytes_ptr(b"dewjq: error: out of memory\n"), 28usize);
+                    cf_set(CF_HAD_RT_ERR, 1u64);
+                    let _ = djq_munmap(buf, u64_from_usize(cap));
+                    return false;
+                }
+                let ok_last = djq_run_on_value(sv, true);
+                djq_arena_restore_mark();
+                let _ = djq_munmap(buf, u64_from_usize(cap));
+                return ok_last;
+            }
+            break;
+        }
+
+        // Compact remaining partial line to buf[0..tail)
+        if pos > 0usize {
+            let tail = len - pos;
+            if tail > 0usize && buf != 0usize {
+                prove buf != 0usize;
+                // SAFETY:
+                // Validity/Bounds: [buf+pos..buf+len) and [buf..buf+tail) strictly inside [buf..buf+cap).
+                // Alignment: Byte-level overlap-safe move.
+                // Aliasing: Overlap-safe raw_mem_move inside owned stream mmap buffer.
+                // Context: Compacting partial trailing line in -R streaming mode.
+                // Proof: pos < len <= cap ensured above.
+                unsafe { raw_mem_move(buf, buf + pos, tail); }
+            }
+            scan_pos = if scan_pos >= pos { scan_pos - pos } else { 0usize };
+            len = tail;
+            pos = 0usize;
+        }
+
+        if len >= cap {
+            if cap >= max_cap {
+                djq_out_flush();
+                djq_err_lit(bytes_ptr(b"dewjq: input line exceeds maximum buffer size\n"), 46usize);
+                cf_set(CF_HAD_IO_ERR, 1u64);
+                let _ = djq_munmap(buf, u64_from_usize(cap));
+                return false;
+            }
+            let next_cap = if cap <= max_cap / 2usize { cap * 2usize } else { max_cap };
+            let np = djq_mmap_grow(buf, cap, len, next_cap);
+            if np == 0usize {
+                djq_out_flush();
+                djq_err_lit(bytes_ptr(b"dewjq: out of memory\n"), 21usize);
+                cf_set(CF_HAD_IO_ERR, 1u64);
+                return false;
+            }
+            buf = np;
+            cap = next_cap;
+        }
+
+        let space = cap - len;
+        let to_rd = if space > 65536usize { 65536usize } else { space };
+        let rc = djq_read(fd, buf + len, u64_from_usize(to_rd));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            djq_out_flush();
+            djq_err_lit(bytes_ptr(b"dewjq: read error\n"), 18usize);
+            cf_set(CF_HAD_IO_ERR, 1u64);
+            let _ = djq_munmap(buf, u64_from_usize(cap));
+            return false;
+        }
+        if rc == 0i64 {
+            eof = true;
+        } else {
+            let n = usize_from_u64(u64_from_i64_bits(rc));
+            if n <= space { len = len + n; }
+        }
+    }
+
+    let _ = djq_munmap(buf, u64_from_usize(cap));
+    true
+}
+
+// Process one `-R` raw-input source (stdin -> streaming pre-EOF flush; regular file >0B -> mmap; /proc/* -> streaming)
+local fn djq_process_raw_source(is_stdin: Bool, path_cstr: USize) -> Bool {
+    returns(_ => true)
+    if is_stdin {
+        return djq_stream_raw_fd(0i64);
+    }
+    let fd = djq_openat(path_cstr, DJQ_O_RDONLY | DJQ_O_CLOEXEC);
+    if fd < 0i64 {
+        djq_err_lit(bytes_ptr(b"dewjq: cannot open file\n"), 24usize);
+        cf_set(CF_HAD_IO_ERR, 1u64);
+        return false;
+    }
+    var mode = 0u32;
+    var fsize = 0u64;
+    let st = djq_fstat_info(fd, addr_of_mut(mode), addr_of_mut(fsize));
+    if st >= 0i64 && (mode & DJQ_S_IFMT) == DJQ_S_IFREG && fsize > 0u64 {
+        let use_pop = fsize <= 268435456u64;
+        let mp = djq_mmap_ro(fd, fsize, use_pop);
+        let _ = djq_close(fd);
+        if mp > 0i64 || mp <= -4096i64 {
+            let base = usize_from_u64(u64_from_i64_bits(mp));
+            let flen = usize_from_u64(fsize);
+            if !use_pop { let _ = djq_madvise(base, fsize, DJQ_MADV_SEQUENTIAL); }
+            let ok = djq_process_raw_lines(base, flen);
+            let _ = djq_munmap(base, fsize);
+            return ok;
+        }
+        let fd2 = djq_openat(path_cstr, DJQ_O_RDONLY | DJQ_O_CLOEXEC);
+        if fd2 < 0i64 { cf_set(CF_HAD_IO_ERR, 1u64); return false; }
+        let ok = djq_stream_raw_fd(fd2);
+        let _ = djq_close(fd2);
+        return ok;
+    }
+    let ok = djq_stream_raw_fd(fd);
+    let _ = djq_close(fd);
+    ok
+}
+
+// Process a buffer in `-R` raw-input line-by-line mode (split on '\n', sanitize invalid UTF-8 to U+FFFD!)
+local fn djq_process_raw_lines(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize { return true; }
+    if len == 0usize { return true; }
+    let end = ptr + len;
+    var p = ptr;
+    var rem = len;
+    while rem > 0usize {
+        invariant rem <= len && ptr != 0usize
+        decreases rem
+        var line_end = end;
+        var sp = p;
+        var srem = rem;
+        let vnl = simd_splat::<U8x32>(b'\n');
+        while srem >= 32usize {
+            invariant srem <= rem && ptr != 0usize
+            decreases srem
+            prove srem >= 32usize && ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: srem >= 32 guarantees [sp, sp+32) inside [ptr, end).
+            // Alignment: Unaligned AVX2 load.
+            // Aliasing: Read-only raw input.
+            // Context: 32-byte AVX2 newline scan for -R raw-input mode.
+            // Proof: srem >= 32 proved above.
+            let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(sp) }, vnl));
+            if m != 0u32 {
+                let off = usize_from_u32(djq_ctz32(m));
+                if off < 32usize { line_end = sp + off; break; }
+            }
+            sp = sp + 32usize;
+            srem = srem - 32usize;
+        }
+        if line_end == end {
+            let srem_tail = srem;
+            while srem > 0usize {
+                invariant srem <= srem_tail && ptr != 0usize
+                decreases srem
+                prove srem > 0usize && ptr != 0usize;
+                if djq_rd_u8(sp) == b'\n' { line_end = sp; break; }
+                sp = sp + 1usize;
+                srem = srem - 1usize;
+            }
+        }
+        let line_len = if line_end >= p { line_end - p } else { 0usize };
+        let sv = djq_mk_raw_str_val(p, line_len);
+        if sv == VAL_NONE {
+            djq_out_flush();
+            djq_err_lit(bytes_ptr(b"dewjq: error: out of memory\n"), 28usize);
+            cf_set(CF_HAD_RT_ERR, 1u64);
+            return false;
+        }
+        if !djq_run_on_value(sv, false) { return false; }
+        djq_arena_restore_mark();
+        let adv = if line_end < end { line_len + 1usize } else { rem };
+        if adv == 0usize { break; }
+        if adv >= rem { break; }
+        p = p + adv;
+        rem = rem - adv;
+    }
+    true
+}
+
+// Load `-f FILE` dynamically via mmap (no 256 KiB truncation limit!)
+local fn djq_load_filter_file(path_cstr: USize) -> Bool {
+    returns(_ => true)
+    let fd = djq_openat(path_cstr, DJQ_O_RDONLY | DJQ_O_CLOEXEC);
+    if fd < 0i64 {
+        djq_err_lit(bytes_ptr(b"dewjq: cannot open filter file\n"), 31usize);
+        return false;
+    }
+    var buf_p = 0usize;
+    var buf_cap = 0usize;
+    var rd_err = 0u32;
+    let flen = djq_read_fd_all(fd, addr_of_mut(buf_p), addr_of_mut(buf_cap), addr_of_mut(rd_err));
+    let _ = djq_close(fd);
+    if rd_err != 0u32 {
+        djq_err_lit(bytes_ptr(b"dewjq: failed reading filter file\n"), 34usize);
+        return false;
+    }
+    cf_set(CF_FILTER_PTR, u64_from_usize(buf_p));
+    cf_set(CF_FILTER_LEN, u64_from_usize(flen));
+    cf_set(CF_HAS_FILTER, 1u64);
+    true
+}
+
+// Strict `--indent N` validation matching jq: accepts only integers in -1..7!
+// Returns true on success (sets indent or EMIT_TAB), false on invalid input.
+local fn djq_parse_and_set_indent(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || len == 0usize { return false; }
+    if len == 2usize && djq_rd_u8(ptr) == b'-' && djq_rd_u8(ptr + 1usize) == b'1' {
+        cf_set(CF_EMIT_FLAGS, cf_get(CF_EMIT_FLAGS) | u64_from_u32(EMIT_TAB));
+        return true;
+    }
+    if len == 1usize {
+        let c = djq_rd_u8(ptr);
+        if c >= b'0' && c <= b'7' {
+            // Clear EMIT_TAB if previously set, then set exact space count (0..7)
+            let fl = cf_get(CF_EMIT_FLAGS) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ u64_from_u32(EMIT_TAB));
+            cf_set(CF_EMIT_FLAGS, fl);
+            djq_set_indent(u32_from_u8(c - b'0'));
+            return true;
+        }
+    }
+    false
+}
+
+// Returns true if an argument starting with '-' is a negative numeric/unary filter (e.g. `-1`, `-.5`, `-.a`)
+// rather than short CLI options!
+local fn djq_is_neg_filter_arg(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || len < 2usize { return false; }
+    if djq_rd_u8(ptr) != b'-' { return false; }
+    let c1 = djq_rd_u8(ptr + 1usize);
+    if c1 >= b'0' && c1 <= b'9' { return true; }
+    if c1 == b'.' { return true; }
+    false
+}
+
+// Returns: 0=ok, 1=version printed (exit 0), 2=usage error (exit 2)
+local fn djq_parse_long_opt(arg_p: USize, alen: USize, out_expect: USize) -> U32 {
+    returns(_ => true)
+    if out_expect == 0usize { return 2u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--compact-output"), 16usize) { cf_set(CF_EMIT_FLAGS, cf_get(CF_EMIT_FLAGS) | u64_from_u32(EMIT_COMPACT)); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--raw-output"), 12usize) { cf_set(CF_EMIT_FLAGS, cf_get(CF_EMIT_FLAGS) | u64_from_u32(EMIT_RAW)); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--join-output"), 13usize) { cf_set(CF_EMIT_FLAGS, cf_get(CF_EMIT_FLAGS) | u64_from_u32(EMIT_JOIN | EMIT_RAW)); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--sort-keys"), 11usize) { cf_set(CF_EMIT_FLAGS, cf_get(CF_EMIT_FLAGS) | u64_from_u32(EMIT_SORT_KEYS)); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--tab"), 5usize) { cf_set(CF_EMIT_FLAGS, cf_get(CF_EMIT_FLAGS) | u64_from_u32(EMIT_TAB)); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--exit-status"), 13usize) { cf_set(CF_EXIT_STATUS, 1u64); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--null-input"), 12usize) { cf_set(CF_NULL_INPUT, 1u64); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--slurp"), 7usize) { cf_set(CF_SLURP, 1u64); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--raw-input"), 11usize) { cf_set(CF_RAW_INPUT, 1u64); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--monochrome-output"), 19usize) { return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--color-output"), 14usize) { return 0u32; }
+    prove out_expect != 0usize;
+    if cf_eq(arg_p, alen, bytes_ptr(b"--indent"), 8usize) { djq_wr_u32(out_expect, 6u32); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--from-file"), 11usize) { djq_wr_u32(out_expect, 1u32); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--arg"), 5usize) { djq_wr_u32(out_expect, 2u32); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--argjson"), 9usize) { djq_wr_u32(out_expect, 4u32); return 0u32; }
+    if cf_eq(arg_p, alen, bytes_ptr(b"--version"), 9usize) {
+        djq_out_bytes(bytes_ptr(b"dewjq-1.0\n"), 10usize);
+        djq_out_flush();
+        return 1u32;
+    }
+    djq_err_lit(bytes_ptr(b"dewjq: unknown option\n"), 22usize);
+    2u32
+}
+
+local fn djq_parse_short_opts(arg_p: USize, alen: USize, out_expect: USize) -> U32 {
+    returns(_ => true)
+    if arg_p == 0usize { return 2u32; }
+    if out_expect == 0usize { return 2u32; }
+    if alen < 2usize { return 2u32; }
+    var fi = 1usize;
+    while fi < alen {
+        invariant fi <= alen && arg_p != 0usize
+        decreases alen - fi
+        prove fi < alen && arg_p != 0usize;
+        let fl = djq_rd_u8(arg_p + fi);
+        if fl == b'c' { cf_set(CF_EMIT_FLAGS, cf_get(CF_EMIT_FLAGS) | u64_from_u32(EMIT_COMPACT)); }
+        else if fl == b'r' { cf_set(CF_EMIT_FLAGS, cf_get(CF_EMIT_FLAGS) | u64_from_u32(EMIT_RAW)); }
+        else if fl == b'j' { cf_set(CF_EMIT_FLAGS, cf_get(CF_EMIT_FLAGS) | u64_from_u32(EMIT_JOIN | EMIT_RAW)); }
+        else if fl == b'S' { cf_set(CF_EMIT_FLAGS, cf_get(CF_EMIT_FLAGS) | u64_from_u32(EMIT_SORT_KEYS)); }
+        else if fl == b'e' { cf_set(CF_EXIT_STATUS, 1u64); }
+        else if fl == b'n' { cf_set(CF_NULL_INPUT, 1u64); }
+        else if fl == b's' { cf_set(CF_SLURP, 1u64); }
+        else if fl == b'R' { cf_set(CF_RAW_INPUT, 1u64); }
+        else if fl == b'M' || fl == b'C' { /* monochrome */ }
+        else if fl == b'f' {
+            if fi + 1usize < alen {
+                if !djq_load_filter_file(arg_p + fi + 1usize) { return 2u32; }
+                return 0u32;
+            } else {
+                prove out_expect != 0usize;
+                djq_wr_u32(out_expect, 1u32);
+                return 0u32;
+            }
+        } else {
+            djq_err_lit(bytes_ptr(b"dewjq: unknown option\n"), 22usize);
+            return 2u32;
+        }
+        fi = fi + 1usize;
+    }
+    0u32
+}
+
+pub fn main() -> U32 {
+    returns(_ => true)
+    if !djq_arena_init() || !djq_eval_init() {
+        djq_err_lit(bytes_ptr(b"dewjq: failed to map memory arenas\n"), 35usize);
+        return 2u32;
+    }
+
+    let argc = djq_args_count();
+    if argc < 1u32 { return 2u32; }
+    var key_p = 0usize;
+    var key_len = 0usize;
+    var key_cap = 0usize;
+    var end_opts = false;
+    // expect_mode: 0=normal, 1=-f FILE, 2=--arg NAME, 3=--arg VAL, 4=--argjson NAME, 5=--argjson VAL, 6=--indent N
+    var expect_mode = 0u32;
+
+    var ai = 1u32;
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        var alen = 0usize;
+        var acap = 0usize;
+        let arg_p = djq_args_alloc_mmap(ai, addr_of_mut(alen), addr_of_mut(acap));
+        if arg_p == 0usize {
+            djq_err_lit(bytes_ptr(b"dewjq: out of memory reading arguments\n"), 39usize);
+            return 2u32;
+        }
+        var keep_arg = false;
+
+        if expect_mode == 1u32 {
+            if !djq_load_filter_file(arg_p) { let _ = djq_munmap(arg_p, u64_from_usize(acap)); return 2u32; }
+            expect_mode = 0u32;
+        } else if expect_mode == 2u32 || expect_mode == 4u32 {
+            key_p = arg_p;
+            key_len = alen;
+            key_cap = acap;
+            keep_arg = true;
+            expect_mode = if expect_mode == 2u32 { 3u32 } else { 5u32 };
+        } else if expect_mode == 3u32 {
+            let cur_top = u32_from_u64_trunc(cf_get(CF_ENV_TOP));
+            // Match jq-1.8.2: FIRST duplicate `--arg` wins!
+            if !djq_env_exists(cur_top, key_p, key_len) {
+                let val_s = djq_mk_str_ref(arg_p, u32_from_usize_trunc(alen));
+                let nt = djq_env_push(cur_top, key_p, key_len, val_s);
+                cf_set(CF_ENV_TOP, u64_from_u32(nt));
+                keep_arg = true;
+            } else {
+                if key_p != 0usize && key_cap > 0usize { let _ = djq_munmap(key_p, u64_from_usize(key_cap)); }
+            }
+            key_p = 0usize;
+            key_len = 0usize;
+            key_cap = 0usize;
+            expect_mode = 0u32;
+        } else if expect_mode == 5u32 {
+            var nxt = 0usize;
+            let jv = djq_parse_json_one(arg_p, arg_p + alen, addr_of_mut(nxt));
+            if jv == VAL_NONE || djq_skip_ws_simd(nxt, arg_p + alen) != arg_p + alen {
+                djq_err_lit(bytes_ptr(b"dewjq: invalid JSON text passed to --argjson\n"), 45usize);
+                return 2u32;
+            }
+            let cur_top = u32_from_u64_trunc(cf_get(CF_ENV_TOP));
+            if !djq_env_exists(cur_top, key_p, key_len) {
+                let nt = djq_env_push(cur_top, key_p, key_len, jv);
+                cf_set(CF_ENV_TOP, u64_from_u32(nt));
+                keep_arg = true;
+            } else {
+                if key_p != 0usize && key_cap > 0usize { let _ = djq_munmap(key_p, u64_from_usize(key_cap)); }
+            }
+            key_p = 0usize;
+            key_len = 0usize;
+            key_cap = 0usize;
+            expect_mode = 0u32;
+        } else if expect_mode == 6u32 {
+            if !djq_parse_and_set_indent(arg_p, alen) {
+                djq_err_lit(bytes_ptr(b"dewjq: --indent takes a number between -1 and 7\n"), 48usize);
+                let _ = djq_munmap(arg_p, u64_from_usize(acap));
+                return 2u32;
+            }
+            expect_mode = 0u32;
+        } else if !end_opts && alen >= 2usize && djq_rd_u8(arg_p) == b'-' &&
+                  !(cf_get(CF_HAS_FILTER) == 0u64 && djq_is_neg_filter_arg(arg_p, alen)) {
+            if alen == 2usize && djq_rd_u8(arg_p + 1usize) == b'-' {
+                end_opts = true;
+            } else if djq_rd_u8(arg_p + 1usize) == b'-' {
+                let rc = djq_parse_long_opt(arg_p, alen, addr_of_mut(expect_mode));
+                if rc == 1u32 { let _ = djq_munmap(arg_p, u64_from_usize(acap)); return 0u32; }
+                if rc != 0u32 { let _ = djq_munmap(arg_p, u64_from_usize(acap)); return 2u32; }
+            } else {
+                let rc = djq_parse_short_opts(arg_p, alen, addr_of_mut(expect_mode));
+                if rc != 0u32 { let _ = djq_munmap(arg_p, u64_from_usize(acap)); return 2u32; }
+            }
+        } else {
+            if cf_get(CF_HAS_FILTER) == 0u64 {
+                cf_set(CF_FILTER_PTR, u64_from_usize(arg_p));
+                cf_set(CF_FILTER_LEN, u64_from_usize(alen));
+                cf_set(CF_HAS_FILTER, 1u64);
+                keep_arg = true;
+            } else {
+                let fc = usize_from_u64(cf_get(CF_FILE_CNT));
+                if fc < 4096usize {
+                    prove fc < 4096usize;
+                    // SAFETY:
+                    // Validity/Bounds: fc < 4096 == DJQ_FILE_ARGS.len.
+                    // Alignment: #align(16) [U32; 4096].
+                    // Aliasing: Single-threaded CLI parsing.
+                    // Context: Recording input file argument index.
+                    // Proof: fc < 4096 proved above.
+                    djq_wr_u32(addr_of_mut(DJQ_FILE_ARGS) + (fc << 2usize), ai);
+                    cf_set(CF_FILE_CNT, u64_from_usize(fc + 1usize));
+                }
+            }
+        }
+
+        if !keep_arg && acap > 0usize {
+            let _ = djq_munmap(arg_p, u64_from_usize(acap));
+        }
+        ai = ai + 1u32;
+    }
+
+    if expect_mode != 0u32 {
+        djq_err_lit(bytes_ptr(b"dewjq: missing option argument\n"), 31usize);
+        return 2u32;
+    }
+
+    // Default filter is `.` when omitted!
+    if cf_get(CF_HAS_FILTER) == 0u64 {
+        cf_set(CF_FILTER_PTR, u64_from_usize(bytes_ptr(b".")));
+        cf_set(CF_FILTER_LEN, 1u64);
+    }
+
+    let root_expr = djq_compile_filter(
+        usize_from_u64(cf_get(CF_FILTER_PTR)),
+        usize_from_u64(cf_get(CF_FILTER_LEN))
+    );
+    if root_expr == EX_NONE {
+        djq_err_lit(bytes_ptr(b"dewjq: compile error in filter\n"), 31usize);
+        return 3u32;
+    }
+    cf_set(CF_ROOT_EXPR, u64_from_u32(root_expr));
+
+    // Save arena watermarks AFTER filter compilation & --arg/--argjson bindings!
+    // Every NDJSON record / raw line reclaims back to this watermark.
+    djq_arena_save_mark();
+
+    let is_null_in = cf_get(CF_NULL_INPUT) != 0u64;
+    let is_slurp = cf_get(CF_SLURP) != 0u64;
+    let is_raw_in = cf_get(CF_RAW_INPUT) != 0u64;
+    let file_cnt = usize_from_u64(cf_get(CF_FILE_CNT));
+
+    if is_null_in {
+        let _ = djq_run_on_value(VAL_ID_NULL, false);
+    } else if is_raw_in && is_slurp {
+        var total_str = djq_mk_str_ref(bytes_ptr(b""), 0u32);
+        if file_cnt == 0usize {
+            var p = 0usize; var l = 0usize; var m = 0usize;
+            if djq_load_file_or_stdin(true, 0usize, addr_of_mut(p), addr_of_mut(l), addr_of_mut(m)) {
+                total_str = djq_mk_raw_str_val(p, l);
+                if total_str != VAL_NONE { let _ = djq_run_on_value(total_str, false); }
+                else { cf_set(CF_HAD_RT_ERR, 1u64); }
+            }
+        } else {
+            var fi = 0usize;
+            var ok = true;
+            while fi < file_cnt && fi < 4096usize {
+                invariant fi <= file_cnt && fi <= 4096usize
+                decreases file_cnt - fi
+                prove fi < 4096usize;
+                let idx = djq_rd_u32(addr_of(DJQ_FILE_ARGS) + (fi << 2usize));
+                var plen = 0usize; var pcap = 0usize;
+                let path_p = djq_args_alloc_mmap(idx, addr_of_mut(plen), addr_of_mut(pcap));
+                if path_p == 0usize { ok = false; cf_set(CF_HAD_IO_ERR, 1u64); break; }
+                var p = 0usize; var l = 0usize; var m = 0usize;
+                let is_dash = plen == 1usize && djq_rd_u8(path_p) == b'-';
+                let loaded = djq_load_file_or_stdin(is_dash, path_p, addr_of_mut(p), addr_of_mut(l), addr_of_mut(m));
+                if pcap > 0usize { let _ = djq_munmap(path_p, u64_from_usize(pcap)); }
+                if !loaded { ok = false; break; }
+                let piece = djq_mk_raw_str_val(p, l);
+                if piece == VAL_NONE { ok = false; cf_set(CF_HAD_RT_ERR, 1u64); break; }
+                let cur_l = usize_from_u32(djq_val_len(total_str));
+                let add_l = usize_from_u32(djq_val_len(piece));
+                let dst = djq_str_alloc(cur_l + add_l);
+                if dst == 0usize { ok = false; cf_set(CF_HAD_RT_ERR, 1u64); break; }
+                if cur_l > 0usize { djq_memcpy_fast(dst, djq_val_ptr(total_str), cur_l); }
+                if add_l > 0usize { djq_memcpy_fast(dst + cur_l, djq_val_ptr(piece), add_l); }
+                total_str = djq_mk_str_ref(dst, u32_from_usize_trunc(cur_l + add_l));
+                fi = fi + 1usize;
+            }
+            if ok { let _ = djq_run_on_value(total_str, false); }
+        }
+    } else if is_raw_in {
+        if file_cnt == 0usize {
+            let _ = djq_process_raw_source(true, 0usize);
+        } else {
+            var fi = 0usize;
+            while fi < file_cnt && fi < 4096usize {
+                invariant fi <= file_cnt && fi <= 4096usize
+                decreases file_cnt - fi
+                prove fi < 4096usize;
+                let idx = djq_rd_u32(addr_of(DJQ_FILE_ARGS) + (fi << 2usize));
+                var plen = 0usize; var pcap = 0usize;
+                let path_p = djq_args_alloc_mmap(idx, addr_of_mut(plen), addr_of_mut(pcap));
+                if path_p == 0usize { cf_set(CF_HAD_IO_ERR, 1u64); break; }
+                let is_dash = plen == 1usize && djq_rd_u8(path_p) == b'-';
+                let ok = djq_process_raw_source(is_dash, path_p);
+                if pcap > 0usize { let _ = djq_munmap(path_p, u64_from_usize(pcap)); }
+                if !ok { break; }
+                fi = fi + 1usize;
+            }
+        }
+    } else {
+        let slurp_arr = if is_slurp { djq_mk_arr(16u32) } else { VAL_NONE };
+        var ok = true;
+        if file_cnt == 0usize {
+            ok = djq_process_json_source(true, 0usize, slurp_arr);
+        } else {
+            var fi = 0usize;
+            while fi < file_cnt && fi < 4096usize {
+                invariant fi <= file_cnt && fi <= 4096usize
+                decreases file_cnt - fi
+                prove fi < 4096usize;
+                let idx = djq_rd_u32(addr_of(DJQ_FILE_ARGS) + (fi << 2usize));
+                var plen = 0usize; var pcap = 0usize;
+                let path_p = djq_args_alloc_mmap(idx, addr_of_mut(plen), addr_of_mut(pcap));
+                if path_p == 0usize { cf_set(CF_HAD_IO_ERR, 1u64); ok = false; break; }
+                let is_dash = plen == 1usize && djq_rd_u8(path_p) == b'-';
+                let src_ok = djq_process_json_source(is_dash, path_p, slurp_arr);
+                if pcap > 0usize { let _ = djq_munmap(path_p, u64_from_usize(pcap)); }
+                if !src_ok { ok = false; break; }
+                fi = fi + 1usize;
+            }
+        }
+        if ok && slurp_arr != VAL_NONE {
+            let _ = djq_run_on_value(slurp_arr, false);
+        }
+    }
+
+    djq_out_flush();
+
+    if djq_out_get_err() != 0u32 {
+        djq_err_lit(bytes_ptr(b"dewjq: error: writing output failed\n"), 36usize);
+        return 2u32;
+    }
+    if cf_get(CF_HAD_IO_ERR) != 0u64 { return 2u32; }
+    if cf_get(CF_HAD_RT_ERR) != 0u64 || cf_get(CF_LAST_REC_ERR) != 0u64 { return 5u32; }
+
+    if cf_get(CF_EXIT_STATUS) != 0u64 {
+        if cf_get(CF_OUT_COUNT) == 0u64 { return 4u32; }
+        if cf_get(CF_LAST_TRUTHY) == 0u64 { return 1u32; }
+    }
+    0u32
+}

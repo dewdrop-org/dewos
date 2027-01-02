@@ -1,0 +1,746 @@
+// DewWC Linux Syscalls, Zero-Copy & Anonymous mmap, Untruncated Locale/Args,
+// Exact -errno Diagnostics, and Buffered Output (`userspace/dewwc/sys.dew`).
+// Pure Dew, zero libc, --prove-strict verified, 0 assume.
+
+extern "rt" {
+    fn dwc_sys5(nr: I64, a1: U64, a2: U64, a3: U64, a4: U64, a5: U64) -> I64 = "dd_os_linux_syscall5"
+    fn dwc_sys6(nr: I64, args_ptr: USize) -> I64 = "dd_os_linux_syscall6"
+    fn dwc_rt_args_count() -> U32 = "ds_args_count"
+    fn dwc_rt_args_get(index: U32, out: &Array<U8>) -> Bool = "ds_args_get"
+}
+
+// Linux x86_64 syscall numbers
+pub const DWC_NR_READ: I64 = 0i64
+pub const DWC_NR_WRITE: I64 = 1i64
+pub const DWC_NR_CLOSE: I64 = 3i64
+pub const DWC_NR_STAT: I64 = 4i64
+pub const DWC_NR_FSTAT: I64 = 5i64
+pub const DWC_NR_LSEEK: I64 = 8i64
+pub const DWC_NR_MMAP: I64 = 9i64
+pub const DWC_NR_MUNMAP: I64 = 11i64
+pub const DWC_NR_MADVISE: I64 = 28i64
+pub const DWC_NR_OPENAT: I64 = 257i64
+
+// Linux UABI flags
+pub const DWC_AT_FDCWD: U64 = 0xFFFF_FFFF_FFFF_FF9Cu64
+pub const DWC_O_RDONLY: U64 = 0u64
+pub const DWC_O_CLOEXEC: U64 = 0x80000u64
+pub const DWC_SEEK_CUR: U64 = 1u64
+pub const DWC_SEEK_END: U64 = 2u64
+pub const DWC_PROT_READ: U64 = 1u64
+pub const DWC_PROT_RW: U64 = 3u64
+pub const DWC_MAP_PRIVATE: U64 = 2u64
+pub const DWC_MAP_ANONYMOUS: U64 = 0x20u64
+pub const DWC_MAP_POPULATE: U64 = 0x8000u64
+pub const DWC_MADV_SEQUENTIAL: U64 = 2u64
+
+pub const DWC_S_IFMT: U32 = 0xF000u32
+pub const DWC_S_IFREG: U32 = 0x8000u32
+pub const DWC_S_IFDIR: U32 = 0x4000u32
+
+// Buffered stdout (64 KiB) & streaming I/O buffer (256 KiB)
+pub const DWC_OUT_CAP: USize = 65536usize
+pub const DWC_IO_BUF_CAP: USize = 262144usize
+local const DWC_ENV_CHUNK: USize = 4096usize
+local const DWC_ENV_ENTRY_CAP: USize = 512usize
+local const DWC_LOC_VAL_CAP: USize = 128usize
+
+#align(16)
+static mut DWC_ARGS6: [U64; 6] = zeroed
+#align(16)
+static mut DWC_STAT_BUF: [U8; 144] = zeroed
+#align(64)
+static mut DWC_OUT_BUF: [U8; 65536] = zeroed
+// [0] = DWC_OUT_LEN (USize as U64), [1] = DWC_OUT_ERR (0/1), [2] = DWC_OUT_ERRNO (positive errno)
+#align(8)
+static mut DWC_OUT_META: [U64; 3] = zeroed
+// Streaming /proc/self/environ buffers (zero size limit on total environ!)
+#align(16)
+static mut DWC_ENV_IO: [U8; 4096] = zeroed
+#align(16)
+static mut DWC_ENV_ENT: [U8; 512] = zeroed
+#align(16)
+static mut DWC_LC_ALL_VAL: [U8; 128] = zeroed
+#align(16)
+static mut DWC_LC_CTYPE_VAL: [U8; 128] = zeroed
+#align(16)
+static mut DWC_LANG_VAL: [U8; 128] = zeroed
+
+#inline
+local fn dwc_out_get_len() -> USize {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Offset 0 inside [U64; 3] DWC_OUT_META (24 bytes).
+    // Alignment: #align(8) static array satisfies 8-byte U64 alignment.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Reading buffered stdout length.
+    // Proof: 0 + 8 <= 24 trivial.
+    usize_from_u64(unsafe { raw_read::<U64>(addr_of(DWC_OUT_META)) })
+}
+
+#inline
+local fn dwc_out_set_len(n: USize) -> Unit {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Offset 0 inside [U64; 3] DWC_OUT_META (24 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Updating buffered stdout length.
+    // Proof: 0 + 8 <= 24 trivial.
+    unsafe { raw_write::<U64>(addr_of_mut(DWC_OUT_META), u64_from_usize(n)); }
+}
+
+pub fn dwc_out_get_err() -> U32 {
+    returns(r => r <= 1u32)
+    // SAFETY:
+    // Validity/Bounds: Offset 8 < 24 inside [U64; 3] DWC_OUT_META.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Checking sticky stdout write error flag.
+    // Proof: 8 + 8 <= 24.
+    let v = unsafe { raw_read::<U64>(addr_of(DWC_OUT_META) + 8usize) };
+    if v != 0u64 { 1u32 } else { 0u32 }
+}
+
+pub fn dwc_err_lit(ptr: USize, len: USize) -> Unit {
+    returns(_ => true)
+    let _ = dwc_write_all_fd(2i64, ptr, len);
+}
+
+// Emit human-readable POSIX strerror for a negative Linux syscall return value (`-errno`).
+pub fn dwc_err_errno(err_neg: I64) -> Unit {
+    returns(_ => true)
+    let e = if err_neg < 0i64 { 0i64 - err_neg } else { err_neg };
+    if e == 1i64 { dwc_err_lit(bytes_ptr(b"Operation not permitted"), 23usize); }
+    else if e == 2i64 { dwc_err_lit(bytes_ptr(b"No such file or directory"), 25usize); }
+    else if e == 5i64 { dwc_err_lit(bytes_ptr(b"Input/output error"), 18usize); }
+    else if e == 9i64 { dwc_err_lit(bytes_ptr(b"Bad file descriptor"), 19usize); }
+    else if e == 12i64 { dwc_err_lit(bytes_ptr(b"Cannot allocate memory"), 22usize); }
+    else if e == 13i64 { dwc_err_lit(bytes_ptr(b"Permission denied"), 17usize); }
+    else if e == 14i64 { dwc_err_lit(bytes_ptr(b"Bad address"), 11usize); }
+    else if e == 20i64 { dwc_err_lit(bytes_ptr(b"Not a directory"), 15usize); }
+    else if e == 21i64 { dwc_err_lit(bytes_ptr(b"Is a directory"), 14usize); }
+    else if e == 22i64 { dwc_err_lit(bytes_ptr(b"Invalid argument"), 16usize); }
+    else if e == 28i64 { dwc_err_lit(bytes_ptr(b"No space left on device"), 23usize); }
+    else if e == 32i64 { dwc_err_lit(bytes_ptr(b"Broken pipe"), 11usize); }
+    else if e == 36i64 { dwc_err_lit(bytes_ptr(b"File name too long"), 18usize); }
+    else if e == 40i64 { dwc_err_lit(bytes_ptr(b"Too many levels of symbolic links"), 33usize); }
+    else { dwc_err_lit(bytes_ptr(b"I/O error"), 9usize); }
+}
+
+local fn dwc_out_record_err(err_neg: I64) -> Unit {
+    returns(_ => true)
+    let already = dwc_out_get_err();
+    if already == 0u32 {
+        // SAFETY:
+        // Validity/Bounds: Offsets 8 and 16 < 24 inside [U64; 3] DWC_OUT_META.
+        // Alignment: #align(8) static array.
+        // Aliasing: Single-threaded stdout writer.
+        // Context: Recording sticky stdout write error and reporting diagnostic once.
+        // Proof: 16 + 8 <= 24.
+        unsafe {
+            raw_write::<U64>(addr_of_mut(DWC_OUT_META) + 8usize, 1u64);
+            let pos_e = if err_neg < 0i64 { u64_from_i64_bits(0i64 - err_neg) } else { 5u64 };
+            raw_write::<U64>(addr_of_mut(DWC_OUT_META) + 16usize, pos_e);
+        }
+        dwc_err_lit(bytes_ptr(b"dewwc: write error: "), 20usize);
+        dwc_err_errno(err_neg);
+        dwc_err_lit(bytes_ptr(b"\n"), 1usize);
+    }
+}
+
+pub fn dwc_openat(path_cstr: USize, flags: U64) -> I64 {
+    returns(_ => true)
+    if path_cstr == 0usize { return -14i64; }
+    dwc_sys5(DWC_NR_OPENAT, DWC_AT_FDCWD, u64_from_usize(path_cstr), flags, 0u64, 0u64)
+}
+
+pub fn dwc_close(fd: I64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 { return -9i64; }
+    dwc_sys5(DWC_NR_CLOSE, u64_from_i64_bits(fd), 0u64, 0u64, 0u64, 0u64)
+}
+
+pub fn dwc_read(fd: I64, buf: USize, len: U64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 { return -9i64; }
+    if buf == 0usize { return -14i64; }
+    dwc_sys5(DWC_NR_READ, u64_from_i64_bits(fd), u64_from_usize(buf), len, 0u64, 0u64)
+}
+
+pub fn dwc_write(fd: I64, buf: USize, len: U64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 { return -9i64; }
+    if buf == 0usize { return -14i64; }
+    dwc_sys5(DWC_NR_WRITE, u64_from_i64_bits(fd), u64_from_usize(buf), len, 0u64, 0u64)
+}
+
+pub fn dwc_lseek_cur(fd: I64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 { return -9i64; }
+    dwc_sys5(DWC_NR_LSEEK, u64_from_i64_bits(fd), 0u64, DWC_SEEK_CUR, 0u64, 0u64)
+}
+
+pub fn dwc_lseek_end(fd: I64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 { return -9i64; }
+    dwc_sys5(DWC_NR_LSEEK, u64_from_i64_bits(fd), 0u64, DWC_SEEK_END, 0u64, 0u64)
+}
+
+// Writes [mode(U64), size(U64), blocks(U64)] into out_info (24 bytes, #align(8)).
+pub fn dwc_stat_path(path_cstr: USize, out_info: USize) -> I64 {
+    returns(_ => true)
+    if path_cstr == 0usize { return -14i64; }
+    if out_info == 0usize { return -14i64; }
+    let sbuf = addr_of_mut(DWC_STAT_BUF);
+    let rc = dwc_sys5(DWC_NR_STAT, u64_from_usize(path_cstr), u64_from_usize(sbuf), 0u64, 0u64, 0u64);
+    if rc < 0i64 { return rc; }
+    prove out_info != 0usize;
+    // SAFETY:
+    // Validity/Bounds: DWC_STAT_BUF is 144B (x86_64 struct stat: st_mode@24, st_size@48, st_blocks@64).
+    //   Caller provides 24-byte out_info buffer.
+    // Alignment: #align(16) static buffer; offsets 24, 48, 64 are 8-byte aligned.
+    // Aliasing: Single-threaded CLI stat buffer.
+    // Context: Pre-statting file for column width and O(1) -c fast path.
+    // Proof: out_info != 0usize proved above; constant offsets <= 144.
+    unsafe {
+        let mode = u64_from_u32(raw_read::<U32>(sbuf + 24usize));
+        let sz = raw_read::<I64>(sbuf + 48usize);
+        let blks = raw_read::<I64>(sbuf + 64usize);
+        raw_write::<U64>(out_info + 0usize, mode);
+        raw_write::<U64>(out_info + 8usize, if sz > 0i64 { u64_from_i64_bits(sz) } else { 0u64 });
+        raw_write::<U64>(out_info + 16usize, if blks > 0i64 { u64_from_i64_bits(blks) } else { 0u64 });
+    }
+    0i64
+}
+
+// Writes [mode(U64), size(U64), blocks(U64)] into out_info (24 bytes, #align(8)).
+pub fn dwc_fstat_info(fd: I64, out_info: USize) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 { return -9i64; }
+    if out_info == 0usize { return -14i64; }
+    let sbuf = addr_of_mut(DWC_STAT_BUF);
+    let rc = dwc_sys5(DWC_NR_FSTAT, u64_from_i64_bits(fd), u64_from_usize(sbuf), 0u64, 0u64, 0u64);
+    if rc < 0i64 { return rc; }
+    prove out_info != 0usize;
+    // SAFETY:
+    // Validity/Bounds: DWC_STAT_BUF is 144B; offsets 24, 48, 64 within bounds.
+    // Alignment: #align(16) static buffer; offsets 24, 48, 64 are 8-byte aligned.
+    // Aliasing: Single-threaded CLI stat buffer.
+    // Context: Ring-3 file descriptor metadata inspection.
+    // Proof: out_info != 0usize proved above; constant offsets <= 144.
+    unsafe {
+        let mode = u64_from_u32(raw_read::<U32>(sbuf + 24usize));
+        let sz = raw_read::<I64>(sbuf + 48usize);
+        let blks = raw_read::<I64>(sbuf + 64usize);
+        raw_write::<U64>(out_info + 0usize, mode);
+        raw_write::<U64>(out_info + 8usize, if sz > 0i64 { u64_from_i64_bits(sz) } else { 0u64 });
+        raw_write::<U64>(out_info + 16usize, if blks > 0i64 { u64_from_i64_bits(blks) } else { 0u64 });
+    }
+    0i64
+}
+
+pub fn dwc_mmap_ro(fd: I64, len: U64, populate: Bool) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 { return -22i64; }
+    if len == 0u64 { return -22i64; }
+    let base = addr_of_mut(DWC_ARGS6);
+    let mflags = if populate { DWC_MAP_PRIVATE | DWC_MAP_POPULATE } else { DWC_MAP_PRIVATE };
+    prove fd >= 0i64 && len > 0u64;
+    // SAFETY:
+    // Validity/Bounds: DWC_ARGS6 is [U64; 6] (48 bytes); offsets 0..40 are strictly within bounds.
+    // Alignment: #align(16) static array guarantees 8-byte U64 alignment.
+    // Aliasing: Single-threaded mmap argument pack.
+    // Context: Ring-3 read-only private file mapping.
+    // Proof: fd >= 0 && len > 0 proved above; offsets 0..40 < 48.
+    unsafe {
+        raw_write::<U64>(base + 0usize, 0u64);
+        raw_write::<U64>(base + 8usize, len);
+        raw_write::<U64>(base + 16usize, DWC_PROT_READ);
+        raw_write::<U64>(base + 24usize, mflags);
+        raw_write::<U64>(base + 32usize, u64_from_i64_bits(fd));
+        raw_write::<U64>(base + 40usize, 0u64);
+    }
+    dwc_sys6(DWC_NR_MMAP, base)
+}
+
+// Allocate anonymous read-write memory via mmap (for >16,384 inputs & untruncated paths).
+pub fn dwc_mmap_anon(len: U64) -> I64 {
+    returns(_ => true)
+    if len == 0u64 { return -22i64; }
+    let base = addr_of_mut(DWC_ARGS6);
+    prove len > 0u64;
+    // SAFETY:
+    // Validity/Bounds: DWC_ARGS6 is [U64; 6] (48 bytes); offsets 0..40 strictly within bounds.
+    // Alignment: #align(16) static array.
+    // Aliasing: Single-threaded mmap argument pack.
+    // Context: Anonymous dynamic table/buffer allocation (zero libc).
+    // Proof: len > 0 proved above; offsets 0..40 < 48.
+    unsafe {
+        raw_write::<U64>(base + 0usize, 0u64);
+        raw_write::<U64>(base + 8usize, len);
+        raw_write::<U64>(base + 16usize, DWC_PROT_RW);
+        raw_write::<U64>(base + 24usize, DWC_MAP_PRIVATE | DWC_MAP_ANONYMOUS);
+        raw_write::<U64>(base + 32usize, 0xFFFF_FFFF_FFFF_FFFFu64);
+        raw_write::<U64>(base + 40usize, 0u64);
+    }
+    dwc_sys6(DWC_NR_MMAP, base)
+}
+
+pub fn dwc_munmap(addr: USize, len: U64) -> I64 {
+    returns(_ => true)
+    if addr == 0usize { return 0i64; }
+    if len == 0u64 { return 0i64; }
+    dwc_sys5(DWC_NR_MUNMAP, u64_from_usize(addr), len, 0u64, 0u64, 0u64)
+}
+
+pub fn dwc_madvise(addr: USize, len: U64, advice: U64) -> I64 {
+    returns(_ => true)
+    if addr == 0usize { return 0i64; }
+    if len == 0u64 { return 0i64; }
+    dwc_sys5(DWC_NR_MADVISE, u64_from_usize(addr), len, advice, 0u64, 0u64)
+}
+
+// Returns 0i64 on full write, or negative Linux `-errno` on failure.
+pub fn dwc_write_all_fd(fd: I64, ptr: USize, len: USize) -> I64 {
+    returns(_ => true)
+    if ptr == 0usize { return 0i64; }
+    if len == 0usize { return 0i64; }
+    var off = 0usize;
+    var guard_n = 0u64;
+    while off < len && guard_n < 0xFFFF_FFFF_FFFF_FFFEu64 {
+        invariant off <= len && guard_n <= 0xFFFF_FFFF_FFFF_FFFEu64
+        decreases 0xFFFF_FFFF_FFFF_FFFEu64 - guard_n
+        guard_n = guard_n + 1u64;
+        let rem = len - off;
+        let rc = dwc_write(fd, ptr + off, u64_from_usize(rem));
+        if rc > 0i64 {
+            let n = usize_from_u64(u64_from_i64_bits(rc));
+            if n == 0usize || n > rem { return -5i64; }
+            off = off + n;
+        } else if rc == -4i64 {
+            // EINTR: retry
+        } else if rc < 0i64 {
+            return rc;
+        } else {
+            return -5i64;
+        }
+    }
+    if off == len { 0i64 } else { -5i64 }
+}
+
+pub fn dwc_out_flush() -> Unit {
+    returns(_ => true)
+    let len = dwc_out_get_len();
+    if len == 0usize { return; }
+    let eff = if len <= DWC_OUT_CAP { len } else { DWC_OUT_CAP };
+    let rc = dwc_write_all_fd(1i64, addr_of(DWC_OUT_BUF), eff);
+    dwc_out_set_len(0usize);
+    if rc < 0i64 { dwc_out_record_err(rc); }
+}
+
+pub fn dwc_out_bytes(src: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if src == 0usize { return; }
+    if len == 0usize { return; }
+    let cur = dwc_out_get_len();
+    if cur <= DWC_OUT_CAP {
+        let avail = DWC_OUT_CAP - cur;
+        if len <= avail {
+            let dst = addr_of_mut(DWC_OUT_BUF) + cur;
+            prove len <= avail && cur <= DWC_OUT_CAP;
+            // SAFETY:
+            // Validity/Bounds: cur + len <= DWC_OUT_CAP (65536 == DWC_OUT_BUF.len).
+            // Alignment: Byte copy via raw_mem_copy.
+            // Aliasing: Disjoint caller buffer and static stdout buffer.
+            // Context: Appending formatted output bytes to buffered stdout.
+            // Proof: len <= DWC_OUT_CAP - cur proved above.
+            unsafe { raw_mem_copy(dst, src, len); }
+            dwc_out_set_len(cur + len);
+            return;
+        }
+    }
+    dwc_out_flush();
+    if len >= DWC_OUT_CAP {
+        let rc = dwc_write_all_fd(1i64, src, len);
+        if rc < 0i64 { dwc_out_record_err(rc); }
+        return;
+    }
+    prove len < DWC_OUT_CAP;
+    // SAFETY:
+    // Validity/Bounds: Buffer was just flushed (cur=0) and len < DWC_OUT_CAP.
+    // Alignment: Byte copy via raw_mem_copy.
+    // Aliasing: Disjoint caller buffer and static stdout buffer.
+    // Context: Appending chunk after stdout flush.
+    // Proof: len < DWC_OUT_CAP proved above.
+    unsafe { raw_mem_copy(addr_of_mut(DWC_OUT_BUF), src, len); }
+    dwc_out_set_len(len);
+}
+
+pub fn dwc_out_byte(ch: U8) -> Unit {
+    returns(_ => true)
+    let cur = dwc_out_get_len();
+    if cur < DWC_OUT_CAP {
+        prove cur < DWC_OUT_CAP;
+        // SAFETY:
+        // Validity/Bounds: cur < DWC_OUT_CAP (65536 == DWC_OUT_BUF.len).
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded stdout buffer.
+        // Context: Appending single byte to buffered stdout.
+        // Proof: cur < DWC_OUT_CAP proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(DWC_OUT_BUF) + cur, ch); }
+        dwc_out_set_len(cur + 1usize);
+        return;
+    }
+    dwc_out_flush();
+    prove 0usize < DWC_OUT_CAP;
+    // SAFETY:
+    // Validity/Bounds: Buffer flushed, writing at index 0 < 65536.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded stdout buffer.
+    // Context: Writing single byte after flush.
+    // Proof: 0 < DWC_OUT_CAP proved above.
+    unsafe { raw_write::<U8>(addr_of_mut(DWC_OUT_BUF), ch); }
+    dwc_out_set_len(1usize);
+}
+
+pub fn dwc_u64_digits(val_in: U64) -> USize {
+    returns(r => r >= 1usize && r <= 20usize)
+    var v = val_in;
+    var d = 1usize;
+    while v >= 10u64 && d < 20usize {
+        invariant d >= 1usize && d <= 20usize
+        decreases 20usize - d
+        v = v / 10u64;
+        d = d + 1usize;
+    }
+    d
+}
+
+pub fn dwc_out_u64_width(val_in: U64, width: USize) -> Unit {
+    returns(_ => true)
+    var tmp: [U8; 24] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var pos = 24usize;
+    if val_in == 0u64 {
+        pos = 23usize;
+        prove pos < 24usize;
+        // SAFETY:
+        // Validity/Bounds: pos == 23 < 24 == tmp.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Formatting zero count.
+        // Proof: pos < 24 proved above.
+        unsafe { raw_write::<U8>(tp + pos, b'0'); }
+    } else {
+        var v = val_in;
+        while v > 0u64 && pos > 0usize {
+            invariant pos <= 24usize
+            decreases pos
+            let q = v / 10u64;
+            let rem = v - q * 10u64;
+            pos = pos - 1usize;
+            prove pos < 24usize;
+            // SAFETY:
+            // Validity/Bounds: pos < 24 == tmp.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive local stack buffer.
+            // Context: Decimal digit formatting.
+            // Proof: pos < 24 proved above.
+            unsafe { raw_write::<U8>(tp + pos, 48u8 + u8_from_u32_trunc(u32_from_u64_trunc(rem))); }
+            v = q;
+        }
+    }
+    let digits = 24usize - pos;
+    if width > digits {
+        var pad = width - digits;
+        if pad > 64usize { pad = 64usize; }
+        while pad > 0usize {
+            invariant pad <= 64usize
+            decreases pad
+            dwc_out_byte(b' ');
+            pad = pad - 1usize;
+        }
+    }
+    dwc_out_bytes(tp + pos, digits);
+}
+
+pub fn dwc_args_count() -> U32 {
+    returns(_ => true)
+    dwc_rt_args_count()
+}
+
+// Untruncated CLI argument loader:
+// - If argument fits in [dst, dst + cap) (with NUL), writes it to `dst` and returns `dst`.
+// - If argument length >= cap, allocates an exact anonymous mmap of `len + 1` bytes and returns it
+//   (setting `*out_mmap_cap = len + 1` so caller can `dwc_munmap`).
+// - Writes exact byte length to `*out_len`. Never silently truncates!
+pub fn dwc_args_load_exact(
+    index: U32,
+    dst: USize,
+    cap: USize,
+    out_len: USize,
+    out_mmap_cap: USize,
+) -> USize {
+    returns(_ => true)
+    if out_len != 0usize {
+        prove out_len != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller supplies valid USize-sized out_len pointer.
+        // Alignment: 8-byte aligned local variable.
+        // Aliasing: Exclusive out-parameter.
+        // Context: Zero-initializing out_len.
+        // Proof: out_len != 0usize proved above.
+        unsafe { raw_write::<USize>(out_len, 0usize); }
+    }
+    if out_mmap_cap != 0usize {
+        prove out_mmap_cap != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller supplies valid U64-sized out_mmap_cap pointer.
+        // Alignment: 8-byte aligned local variable.
+        // Aliasing: Exclusive out-parameter.
+        // Context: Zero-initializing out_mmap_cap.
+        // Proof: out_mmap_cap != 0usize proved above.
+        unsafe { raw_write::<U64>(out_mmap_cap, 0u64); }
+    }
+    if dst == 0usize { return 0usize; }
+    if cap == 0usize { return 0usize; }
+
+    let arr: Array<U8> = [];
+    if !dwc_rt_args_get(index, &arr) { return 0usize; }
+    let n32 = arr.len;
+    let n = usize_from_u32(n32);
+
+    var target = dst;
+    var target_cap = cap;
+    if n >= cap {
+        let alloc_sz = u64_from_usize(n) + 1u64;
+        let mp = dwc_mmap_anon(alloc_sz);
+        if mp <= 0i64 { return 0usize; }
+        target = usize_from_u64(u64_from_i64_bits(mp));
+        target_cap = n + 1usize;
+        if out_mmap_cap != 0usize {
+            prove out_mmap_cap != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller-supplied U64 out-parameter.
+            // Alignment: 8-byte aligned.
+            // Aliasing: Exclusive out-parameter.
+            // Context: Reporting anonymous mmap allocation size for caller munmap.
+            // Proof: out_mmap_cap != 0usize proved above.
+            unsafe { raw_write::<U64>(out_mmap_cap, alloc_sz); }
+        }
+    }
+
+    if target == 0usize { return 0usize; }
+    var i = 0u32;
+    while i < n32 {
+        invariant i <= n32 && target != 0usize
+        decreases n32 - i
+        let b = arr[i];
+        let off = usize_from_u32(i);
+        if off < target_cap {
+            prove off < target_cap && target != 0usize;
+            // SAFETY:
+            // Validity/Bounds: off < target_cap inside target buffer (dst or mmap).
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive target buffer.
+            // Context: Copying untruncated CLI argument bytes.
+            // Proof: off < target_cap && target != 0usize proved above.
+            unsafe { raw_write::<U8>(target + off, b); }
+        }
+        i = i + 1u32;
+    }
+    if n < target_cap {
+        prove n < target_cap && target != 0usize;
+        // SAFETY:
+        // Validity/Bounds: n < target_cap guarantees NUL slot is in-bounds.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive target buffer.
+        // Context: NUL-terminating untruncated CLI argument string.
+        // Proof: n < target_cap && target != 0usize proved above.
+        unsafe { raw_write::<U8>(target + n, 0u8); }
+    }
+    if out_len != 0usize {
+        prove out_len != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller-supplied USize out-parameter.
+        // Alignment: 8-byte aligned.
+        // Aliasing: Exclusive out-parameter.
+        // Context: Reporting exact CLI argument length.
+        // Proof: out_len != 0usize proved above.
+        unsafe { raw_write::<USize>(out_len, n); }
+    }
+    target
+}
+
+// Case-insensitive check whether slice [ptr, ptr+len) contains "utf-8" or "utf8".
+local fn dwc_slice_has_utf8(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize { return false; }
+    if len < 4usize { return false; }
+    var i = 0usize;
+    let lim = len - 3usize;
+    while i < lim {
+        invariant i <= lim && ptr != 0usize
+        decreases lim - i
+        prove i < lim && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len - 3 guarantees i..i+3 are strictly within [ptr, ptr+len).
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only environment string scan.
+        // Context: Checking locale string for UTF-8 / UTF8 suffix.
+        // Proof: i < lim proved above.
+        let c0 = unsafe { raw_read::<U8>(ptr + i) } | 32u8;
+        if c0 == b'u' {
+            let c1 = unsafe { raw_read::<U8>(ptr + i + 1usize) } | 32u8;
+            let c2 = unsafe { raw_read::<U8>(ptr + i + 2usize) } | 32u8;
+            if c1 == b't' && c2 == b'f' {
+                let c3 = unsafe { raw_read::<U8>(ptr + i + 3usize) };
+                if c3 == b'8' { return true; }
+                if c3 == b'-' {
+                    let j = i + 4usize;
+                    if j < len {
+                        prove j < len && ptr != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: j == i + 4 < len checked directly above.
+                        // Alignment: 1-byte U8 load.
+                        // Aliasing: Read-only environment string scan.
+                        // Context: Checking '8' after "utf-".
+                        // Proof: j < len proved above.
+                        if unsafe { raw_read::<U8>(ptr + j) } == b'8' { return true; }
+                    }
+                }
+            }
+        }
+        i = i + 1usize;
+    }
+    false
+}
+
+local fn dwc_env_prefix_eq(ptr: USize, len: USize, pfx: USize, plen: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize { return false; }
+    if pfx == 0usize { return false; }
+    if len < plen { return false; }
+    var i = 0usize;
+    while i < plen {
+        invariant i <= plen && plen <= len && ptr != 0usize && pfx != 0usize
+        decreases plen - i
+        prove i < plen && i < len && ptr != 0usize && pfx != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < plen <= len inside live env entry and static literal.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only comparison.
+        // Context: Matching environment variable name prefix.
+        // Proof: i < plen <= len proved above.
+        if unsafe { raw_read::<U8>(ptr + i) } != unsafe { raw_read::<U8>(pfx + i) } { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+local fn dwc_copy_loc_val(dst: USize, src: USize, len: USize) -> USize {
+    returns(r => r <= DWC_LOC_VAL_CAP)
+    if dst == 0usize { return 0usize; }
+    if src == 0usize { return 0usize; }
+    let eff = if len <= DWC_LOC_VAL_CAP { len } else { DWC_LOC_VAL_CAP };
+    if eff > 0usize {
+        prove eff <= DWC_LOC_VAL_CAP && dst != 0usize && src != 0usize;
+        // SAFETY:
+        // Validity/Bounds: eff <= DWC_LOC_VAL_CAP (128) == static locale buffer length.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint DWC_ENV_ENT and locale value buffer.
+        // Context: Saving LC_ALL/LC_CTYPE/LANG value across environ read chunks.
+        // Proof: eff <= DWC_LOC_VAL_CAP proved above.
+        unsafe { raw_mem_copy(dst, src, eff); }
+    }
+    eff
+}
+
+// Streams ALL of /proc/self/environ in 4 KiB chunks (no 64 KiB cap!) to detect:
+// bit 0 = utf8_mode (LC_ALL > LC_CTYPE > LANG contains UTF-8/UTF8)
+// bit 1 = posixly_correct (POSIXLY_CORRECT is present in environment)
+pub fn dwc_detect_locale() -> U32 {
+    returns(r => r <= 3u32)
+    let fd = dwc_openat(bytes_ptr(b"/proc/self/environ\0"), DWC_O_RDONLY | DWC_O_CLOEXEC);
+    if fd < 0i64 { return 0u32; }
+
+    let io_buf = addr_of_mut(DWC_ENV_IO);
+    let ent_buf = addr_of_mut(DWC_ENV_ENT);
+    var ent_len = 0usize;
+    var ent_overflow = false;
+    var lc_all_len = 0usize;
+    var lc_ctype_len = 0usize;
+    var lang_len = 0usize;
+    var posixly = false;
+
+    var rounds = 0u64;
+    while rounds < 1048576u64 {
+        invariant rounds <= 1048576u64
+        decreases 1048576u64 - rounds
+        rounds = rounds + 1u64;
+        let rc = dwc_read(fd, io_buf, u64_from_usize(DWC_ENV_CHUNK));
+        if rc == -4i64 { continue; }
+        if rc <= 0i64 { break; }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got > DWC_ENV_CHUNK { break; }
+
+        var j = 0usize;
+        while j < got {
+            invariant j <= got && got <= DWC_ENV_CHUNK
+            decreases got - j
+            prove j < got && j < DWC_ENV_CHUNK;
+            // SAFETY:
+            // Validity/Bounds: j < got <= 4096 == DWC_ENV_IO.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Single-threaded environ reader.
+            // Context: Streaming byte from /proc/self/environ.
+            // Proof: j < DWC_ENV_CHUNK proved above.
+            let b = unsafe { raw_read::<U8>(io_buf + j) };
+            if b == 0u8 {
+                if !ent_overflow && ent_len > 0usize {
+                    if ent_len > 7usize && dwc_env_prefix_eq(ent_buf, ent_len, bytes_ptr(b"LC_ALL="), 7usize) {
+                        lc_all_len = dwc_copy_loc_val(addr_of_mut(DWC_LC_ALL_VAL), ent_buf + 7usize, ent_len - 7usize);
+                    } else if ent_len > 9usize && dwc_env_prefix_eq(ent_buf, ent_len, bytes_ptr(b"LC_CTYPE="), 9usize) {
+                        lc_ctype_len = dwc_copy_loc_val(addr_of_mut(DWC_LC_CTYPE_VAL), ent_buf + 9usize, ent_len - 9usize);
+                    } else if ent_len > 5usize && dwc_env_prefix_eq(ent_buf, ent_len, bytes_ptr(b"LANG="), 5usize) {
+                        lang_len = dwc_copy_loc_val(addr_of_mut(DWC_LANG_VAL), ent_buf + 5usize, ent_len - 5usize);
+                    } else if ent_len >= 16usize && dwc_env_prefix_eq(ent_buf, ent_len, bytes_ptr(b"POSIXLY_CORRECT="), 16usize) {
+                        posixly = true;
+                    }
+                } else if ent_overflow && ent_len >= 16usize && dwc_env_prefix_eq(ent_buf, ent_len, bytes_ptr(b"POSIXLY_CORRECT="), 16usize) {
+                    posixly = true;
+                }
+                ent_len = 0usize;
+                ent_overflow = false;
+            } else if ent_len < DWC_ENV_ENTRY_CAP {
+                prove ent_len < DWC_ENV_ENTRY_CAP;
+                // SAFETY:
+                // Validity/Bounds: ent_len < 512 == DWC_ENV_ENT.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Single-threaded environ entry buffer.
+                // Context: Accumulating current KEY=VAL entry.
+                // Proof: ent_len < DWC_ENV_ENTRY_CAP proved above.
+                unsafe { raw_write::<U8>(ent_buf + ent_len, b); }
+                ent_len = ent_len + 1usize;
+            } else {
+                ent_overflow = true;
+            }
+            j = j + 1usize;
+        }
+    }
+    let _ = dwc_close(fd);
+
+    var utf8 = false;
+    if lc_all_len > 0usize {
+        utf8 = dwc_slice_has_utf8(addr_of(DWC_LC_ALL_VAL), lc_all_len);
+    } else if lc_ctype_len > 0usize {
+        utf8 = dwc_slice_has_utf8(addr_of(DWC_LC_CTYPE_VAL), lc_ctype_len);
+    } else if lang_len > 0usize {
+        utf8 = dwc_slice_has_utf8(addr_of(DWC_LANG_VAL), lang_len);
+    }
+    var res = 0u32;
+    if utf8 { res = res + 1u32; }
+    if posixly { res = res + 2u32; }
+    res
+}

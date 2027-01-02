@@ -1,0 +1,1316 @@
+// DewGrep CLI Driver, Zero-Copy mmap Engine, Recursive Directory Walker, and Output Formatter
+// (`userspace/dewgrep/main.dew`).
+// Pure Dew, zero libc, zero heap allocations in hot path, --prove-strict verified, 0 assume.
+
+// Indices into DG_CFG: [U64; 24]
+local const CF_FIXED: USize = 0usize
+local const CF_ICASE: USize = 1usize
+local const CF_COUNT: USize = 2usize
+local const CF_FILES_WITH: USize = 3usize
+local const CF_LINENO: USize = 4usize
+local const CF_INVERT: USize = 5usize
+local const CF_QUIET: USize = 6usize
+local const CF_ONLY: USize = 7usize
+local const CF_WORD: USize = 8usize
+local const CF_RECURSIVE: USize = 9usize
+local const CF_SHOW_FNAME: USize = 10usize  // 0=auto, 1=-H, 2=-h
+local const CF_MAX_COUNT: USize = 11usize
+local const CF_ANY_MATCH: USize = 12usize
+local const CF_HAD_ERR: USize = 13usize
+local const CF_FILE_CNT: USize = 14usize
+local const CF_DIR_HEAD: USize = 15usize
+local const CF_DIR_TAIL: USize = 16usize
+local const CF_DIR_BYTES: USize = 17usize
+local const CF_CUR_LINE_NO: USize = 18usize
+local const CF_PRIOR_MATCHES: USize = 19usize
+local const CF_HAS_MAX: USize = 20usize
+local const CF_FOLLOW_SYMLINKS: USize = 21usize
+local const CF_STOP_OFFSET: USize = 22usize
+local const CF_DT_LNK: U8 = 10u8
+
+#align(16)
+static mut DG_CFG: [U64; 24] = zeroed
+#align(64)
+static mut DG_STREAM_BUF: [U8; 262144] = zeroed
+#align(16)
+static mut DG_ARG_TMP: [U8; 65536] = zeroed
+#align(16)
+static mut DG_PAT_RAW: [U8; 65536] = zeroed
+#align(16)
+static mut DG_PATH_BUF: [U8; 65536] = zeroed
+#align(16)
+static mut DG_DIR_DENTS: [U8; 32768] = zeroed
+#align(16)
+static mut DG_DIR_QUEUE: [U8; 1048576] = zeroed
+#align(16)
+static mut DG_DIR_Q_OFF: [U32; 16384] = zeroed
+#align(16)
+static mut DG_DIR_Q_LEN: [U32; 16384] = zeroed
+#align(16)
+static mut DG_FILE_ARGS: [U32; 4096] = zeroed
+#align(16)
+static mut DG_CUR_DIR_PATH: [U8; 65536] = zeroed
+#align(16)
+static mut DG_DIR_Q_DEPTH: [U32; 16384] = zeroed
+#align(16)
+static mut DG_DIR_Q_DEV: [U64; 16384] = zeroed
+#align(16)
+static mut DG_DIR_Q_INO: [U64; 16384] = zeroed
+#align(16)
+static mut DG_ANC_DEV: [U64; 4096] = zeroed
+#align(16)
+static mut DG_ANC_INO: [U64; 4096] = zeroed
+
+// Active DFS ancestor-chain cycle check over depths [0 .. cur_depth].
+// Allows arbitrary nested sibling aliases (reclaiming LIFO stack space on every pop!)
+// while catching true ancestor cycles (`self -> .`).
+local fn dg_anc_contains(cur_depth: U32, dev: U64, ino: U64) -> Bool {
+    returns(_ => true)
+    let lim = if cur_depth < 4095u32 { cur_depth + 1u32 } else { 4096u32 };
+    if lim > 4096u32 { return false; }
+    let dev_p = addr_of(DG_ANC_DEV);
+    let ino_p = addr_of(DG_ANC_INO);
+    var d = 0u32;
+    while d < lim && d < 4096u32 {
+        invariant d <= 4096u32
+        decreases 4096u32 - d
+        let du = usize_from_u32(d);
+        prove d < 4096u32;
+        if unsafe { raw_read::<U64>(dev_p + (du << 3usize)) } == dev &&
+           unsafe { raw_read::<U64>(ino_p + (du << 3usize)) } == ino {
+            return true;
+        }
+        d = d + 1u32;
+    }
+    false
+}
+
+#inline
+local fn cfg_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 24usize { return 0u64; }
+    prove idx < 24usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 24 == DG_CFG.len.
+    // Alignment: #align(16) [U64; 24]; idx << 3 preserves 8-byte alignment.
+    // Aliasing: Single-threaded CLI config state.
+    // Context: Reading CLI flag/counter.
+    // Proof: idx < 24 proved above.
+    unsafe { raw_read::<U64>(addr_of(DG_CFG) + (idx << 3usize)) }
+}
+
+#inline
+local fn cfg_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 24usize { return; }
+    prove idx < 24usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 24 == DG_CFG.len.
+    // Alignment: #align(16) [U64; 24].
+    // Aliasing: Single-threaded CLI config state.
+    // Context: Writing CLI flag/counter.
+    // Proof: idx < 24 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DG_CFG) + (idx << 3usize), val); }
+}
+
+local fn dg_emit_prefix(fname: USize, fname_len: USize, show_fn: Bool, show_ln: Bool, line_no: U64) -> Unit {
+    returns(_ => true)
+    if show_fn && fname != 0usize && fname_len > 0usize {
+        dg_out_bytes(fname, fname_len);
+        dg_out_byte(b':');
+    }
+    if show_ln {
+        dg_out_u64(line_no);
+        dg_out_byte(b':');
+    }
+}
+
+// Ultra-fast buffer search driver (5 parameters -> 0 register spills!).
+// Reads/updates CF_CUR_LINE_NO and reads CF_PRIOR_MATCHES.
+local fn dg_search_buffer(
+    base: USize,
+    end: USize,
+    fname: USize,
+    fname_len: USize,
+    show_fn: Bool,
+) -> U64 {
+    returns(_ => true)
+    if base == 0usize || base >= end { return 0u64; }
+
+    let mode = dg_get_mode();
+    let fl_count = cfg_get(CF_COUNT) != 0u64;
+    let fl_l = cfg_get(CF_FILES_WITH) != 0u64;
+    let fl_q = cfg_get(CF_QUIET) != 0u64;
+    let fl_n = cfg_get(CF_LINENO) != 0u64;
+    let fl_v = cfg_get(CF_INVERT) != 0u64;
+    let fl_o = cfg_get(CF_ONLY) != 0u64;
+    let fl_w = dg_get_word() != 0u32;
+    let has_max = cfg_get(CF_HAS_MAX) != 0u64;
+    let max_cnt = cfg_get(CF_MAX_COUNT);
+    let prior_matches = cfg_get(CF_PRIOR_MATCHES);
+    let stop_first = fl_q || fl_l;
+
+    cfg_set(CF_STOP_OFFSET, 0u64);
+    if has_max && prior_matches >= max_cnt { return 0u64; }
+
+    var matches = 0u64;
+    var line_no = cfg_get(CF_CUR_LINE_NO);
+
+    let pre_active = dg_get_pre_active() != 0u32;
+    let alt_has_empty = dg_get_alt_has_empty() != 0u32;
+    let can_fast_scan = !fl_v && !fl_o && (
+        mode == DG_MODE_BYTE ||
+        mode == DG_MODE_LITERAL ||
+        mode == DG_MODE_LITERAL_CI ||
+        (mode == DG_MODE_MULTI_LIT && !alt_has_empty) ||
+        (mode == DG_MODE_REGEX && pre_active)
+    );
+
+    if can_fast_scan {
+        let pat_p = if mode == DG_MODE_LITERAL_CI { dg_get_pat_lo_ptr() } else { dg_get_pat_ptr() };
+        let pat_len = dg_get_pat_len();
+        let r0 = dg_get_r0();
+        let r1 = dg_get_r1();
+        let fb = dg_get_first_byte();
+        let pre_p = dg_get_pre_ptr();
+        let pre_len = dg_get_pre_len();
+        let pre_r0 = dg_get_pre_r0();
+        let pre_r1 = dg_get_pre_r1();
+        let icase = dg_get_icase() != 0u32;
+
+        // Ultra-fast zero-call fused AVX2+SWAR literal line counter (-c without -w/-m/-q/-l)
+        if mode == DG_MODE_LITERAL && !fl_w && fl_count && !stop_first && !has_max {
+            cfg_set(CF_STOP_OFFSET, u64_from_usize(end - base));
+            return dg_count_lines_memmem_avx2(base, end, pat_p, pat_len, r0, r1);
+        }
+
+        var cur = base;
+        var nl_counted_to = base;
+        var mlen_tmp = 0usize;
+
+        while cur < end {
+            invariant cur <= end && base != 0usize
+            decreases end - cur
+            if has_max && prior_matches + matches >= max_cnt { break; }
+
+            var hit = end;
+            var hit_len = pat_len;
+            if mode == DG_MODE_BYTE {
+                hit = dg_memchr_avx2(cur, end, fb);
+                hit_len = 1usize;
+            } else if mode == DG_MODE_LITERAL {
+                hit = dg_memmem_avx2(cur, end, pat_p, pat_len, r0, r1);
+            } else if mode == DG_MODE_LITERAL_CI {
+                hit = dg_memmem_ci_avx2(cur, end, pat_p, pat_len, r0, r1);
+            } else if mode == DG_MODE_MULTI_LIT {
+                hit = dg_find_multi_lit(cur, end, addr_of_mut(mlen_tmp));
+                hit_len = mlen_tmp;
+            } else {
+                if pre_len == 1usize && !icase && pre_p != 0usize {
+                    prove pre_p != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: pre_p points to DG_PRE_BUF[0]; pre_len == 1.
+                    // Alignment: 1-byte U8 load.
+                    // Aliasing: Read-only prefilter.
+                    // Context: Single-byte regex prefilter.
+                    // Proof: pre_p != 0usize proved above.
+                    let pb = unsafe { raw_read::<U8>(pre_p) };
+                    hit = dg_memchr_avx2(cur, end, pb);
+                } else if icase {
+                    hit = dg_memmem_ci_avx2(cur, end, pre_p, pre_len, pre_r0, pre_r1);
+                } else {
+                    hit = dg_memmem_avx2(cur, end, pre_p, pre_len, pre_r0, pre_r1);
+                }
+                hit_len = pre_len;
+            }
+
+            if hit < cur || hit >= end {
+                cur = end;
+                break;
+            }
+
+            let after_hit = if hit_len <= end - hit { hit + hit_len } else { end };
+            let raw_le = dg_memchr_avx2(after_hit, end, b'\n');
+            let line_end = if raw_le >= after_hit && raw_le <= end { raw_le } else { end };
+            let next_line = if line_end < end { line_end + 1usize } else { end };
+            if next_line <= cur || next_line > end { break; }
+
+            if mode != DG_MODE_REGEX && !fl_w && (fl_count || stop_first) {
+                matches = matches + 1u64;
+                cur = next_line;
+                if stop_first { break; }
+                continue;
+            }
+
+            let raw_ls = dg_find_line_start_avx2(cur, hit);
+            let line_start = if raw_ls >= cur && raw_ls <= hit { raw_ls } else { cur };
+
+            if mode == DG_MODE_REGEX {
+                if !dg_nfa_match_line(line_start, line_end) {
+                    cur = next_line;
+                    continue;
+                }
+            } else if fl_w {
+                let first_ok = if mode == DG_MODE_MULTI_LIT {
+                    dg_multi_lit_at(hit, line_end, line_start, line_end, true) > 0usize
+                } else {
+                    dg_check_word_bounds(line_start, line_end, hit, after_hit)
+                };
+                if !first_ok {
+                    var sp = hit;
+                    if sp < line_end { sp = sp + 1usize; } else { sp = line_end; }
+                    var ok_line = false;
+                    if sp <= line_end {
+                        while sp < line_end {
+                            invariant sp <= line_end
+                            decreases line_end - sp
+                            var h2 = line_end;
+                            var l2 = pat_len;
+                            if mode == DG_MODE_BYTE { h2 = dg_memchr_avx2(sp, line_end, fb); l2 = 1usize; }
+                            else if mode == DG_MODE_LITERAL { h2 = dg_memmem_avx2(sp, line_end, pat_p, pat_len, r0, r1); }
+                            else if mode == DG_MODE_LITERAL_CI { h2 = dg_memmem_ci_avx2(sp, line_end, pat_p, pat_len, r0, r1); }
+                            else { h2 = dg_find_multi_lit(sp, line_end, addr_of_mut(mlen_tmp)); l2 = mlen_tmp; }
+                            if h2 < sp || h2 >= line_end { break; }
+                            let hit_w_ok = if mode == DG_MODE_MULTI_LIT {
+                                dg_multi_lit_at(h2, line_end, line_start, line_end, true) > 0usize
+                            } else {
+                                l2 <= line_end - h2 && dg_check_word_bounds(line_start, line_end, h2, h2 + l2)
+                            };
+                            if hit_w_ok {
+                                ok_line = true;
+                                break;
+                            }
+                            sp = h2 + 1usize;
+                        }
+                    }
+                    if !ok_line {
+                        cur = next_line;
+                        continue;
+                    }
+                }
+            }
+
+            matches = matches + 1u64;
+            if stop_first {
+                cur = next_line;
+                break;
+            }
+            if !fl_count {
+                if fl_n {
+                    line_no = line_no + dg_count_byte_avx2(nl_counted_to, line_start, b'\n');
+                    nl_counted_to = line_start;
+                }
+                if show_fn || fl_n {
+                    dg_emit_prefix(fname, fname_len, show_fn, fl_n, line_no);
+                }
+                if line_end < end {
+                    // line_end already points to '\n' inside input buffer -> single inline AVX2+SWAR append!
+                    dg_out_bytes_fast(line_start, (line_end - line_start) + 1usize);
+                } else {
+                    dg_out_bytes_fast(line_start, line_end - line_start);
+                    dg_out_byte(b'\n');
+                }
+            }
+            cur = next_line;
+        }
+
+        cfg_set(CF_STOP_OFFSET, u64_from_usize(if cur >= base { cur - base } else { 0usize }));
+        if fl_n {
+            let nl_end = if cur >= nl_counted_to && cur <= end { cur } else { end };
+            line_no = line_no + dg_count_byte_avx2(nl_counted_to, nl_end, b'\n');
+            cfg_set(CF_CUR_LINE_NO, line_no);
+        }
+        return matches;
+    }
+
+    // General line-by-line path (-v, -o, empty pattern, unprefiltered regex)
+    var cur = base;
+    while cur < end {
+        invariant cur <= end && base != 0usize
+        decreases end - cur
+        if has_max && prior_matches + matches >= max_cnt { break; }
+
+        let raw_le = dg_memchr_avx2(cur, end, b'\n');
+        let line_end = if raw_le >= cur && raw_le <= end { raw_le } else { end };
+        let next_line = if line_end < end { line_end + 1usize } else { end };
+        if next_line <= cur || next_line > end { break; }
+
+        if fl_o && fl_v {
+            // GNU grep `-v -o`: selects inverted lines (exit status & `-c`), emits no text!
+            if !dg_match_line(cur, line_end) {
+                matches = matches + 1u64;
+                if stop_first {
+                    cur = next_line;
+                    break;
+                }
+            }
+        } else if fl_o && (fl_count || stop_first) {
+            // `-co`, `-qo`, `-lo`: only needs line-level match selection (never emits spans)!
+            if dg_match_line(cur, line_end) {
+                matches = matches + 1u64;
+                if stop_first {
+                    cur = next_line;
+                    break;
+                }
+            }
+        } else if fl_o && mode == DG_MODE_EMPTY {
+            // GNU grep `-o ''`: selects matching lines (respecting -w), emits no output for zero-length matches!
+            if dg_match_line(cur, line_end) {
+                matches = matches + 1u64;
+                if stop_first {
+                    cur = next_line;
+                    break;
+                }
+            }
+        } else if fl_o && mode == DG_MODE_REGEX {
+            dg_nfa_dead_begin_line(line_end - cur);
+            var sp = cur;
+            var line_matched = false;
+            var ms = 0usize;
+            var me = 0usize;
+            let span_limit = (line_end - cur) + 2usize;
+            var iter_g = 0usize;
+            if sp <= line_end {
+                while sp <= line_end && iter_g < span_limit {
+                    invariant iter_g <= span_limit
+                    decreases span_limit - iter_g
+                    iter_g = iter_g + 1usize;
+                    if !dg_nfa_find_span(cur, line_end, sp, fl_w, addr_of_mut(ms), addr_of_mut(me)) { break; }
+                    line_matched = true;
+                    if me > ms && me <= line_end && ms >= cur {
+                        if !stop_first && !fl_count {
+                            dg_emit_prefix(fname, fname_len, show_fn, fl_n, line_no);
+                            dg_out_bytes(ms, me - ms);
+                            dg_out_byte(b'\n');
+                        }
+                        if me <= line_end { sp = me; } else { break; }
+                    } else {
+                        if ms >= line_end { break; }
+                        sp = ms + 1usize;
+                    }
+                }
+            }
+            dg_nfa_dead_end_line();
+            if line_matched {
+                matches = matches + 1u64;
+                if stop_first {
+                    cur = next_line;
+                    break;
+                }
+            }
+        } else if fl_o && (mode == DG_MODE_BYTE || mode == DG_MODE_LITERAL || mode == DG_MODE_LITERAL_CI || mode == DG_MODE_MULTI_LIT) {
+            let pat_p = if mode == DG_MODE_LITERAL_CI { dg_get_pat_lo_ptr() } else { dg_get_pat_ptr() };
+            let pat_len = dg_get_pat_len();
+            let r0 = dg_get_r0();
+            let r1 = dg_get_r1();
+            let fb = dg_get_first_byte();
+            let is_fixed_o = cfg_get(CF_FIXED) != 0u64 || dg_get_is_plain_multi() != 0u32;
+            var mlen_tmp = 0usize;
+            var sp = cur;
+            var slice_base = cur;
+            var line_matched = false;
+            if sp <= line_end {
+                while sp < line_end {
+                    invariant sp <= line_end
+                    decreases line_end - sp
+                    var hit = line_end;
+                    var hlen = pat_len;
+                    if mode == DG_MODE_BYTE { hit = dg_memchr_avx2(sp, line_end, fb); hlen = 1usize; }
+                    else if mode == DG_MODE_LITERAL { hit = dg_memmem_avx2(sp, line_end, pat_p, pat_len, r0, r1); }
+                    else if mode == DG_MODE_LITERAL_CI { hit = dg_memmem_ci_avx2(sp, line_end, pat_p, pat_len, r0, r1); }
+                    else { hit = dg_find_multi_lit(sp, line_end, addr_of_mut(mlen_tmp)); hlen = mlen_tmp; }
+                    if hit < sp { break; }
+                    if hit >= line_end { break; }
+                    if hlen == 0usize { break; }
+                    if hlen > line_end - hit { break; }
+                    var next_sp = hit + 1usize;
+                    var emit_len = 0usize;
+                    let wb_base = if is_fixed_o { slice_base } else { cur };
+                    if mode == DG_MODE_MULTI_LIT && fl_w {
+                        let wlen = dg_multi_lit_at(hit, line_end, wb_base, line_end, true);
+                        if wlen > 0usize && wlen <= line_end - hit {
+                            emit_len = wlen;
+                        }
+                    } else if !fl_w || dg_check_word_bounds(wb_base, line_end, hit, hit + hlen) {
+                        emit_len = hlen;
+                    }
+                    if emit_len > 0usize && emit_len <= line_end - hit {
+                        line_matched = true;
+                        if !stop_first && !fl_count {
+                            dg_emit_prefix(fname, fname_len, show_fn, fl_n, line_no);
+                            dg_out_bytes(hit, emit_len);
+                            dg_out_byte(b'\n');
+                        }
+                        next_sp = hit + emit_len;
+                        if is_fixed_o { slice_base = next_sp; }
+                    }
+                    if next_sp <= sp { break; }
+                    if next_sp > line_end { break; }
+                    sp = next_sp;
+                }
+            }
+            if !line_matched && mode == DG_MODE_MULTI_LIT && alt_has_empty {
+                if dg_match_line(cur, line_end) { line_matched = true; }
+            }
+            if line_matched {
+                matches = matches + 1u64;
+                if stop_first {
+                    cur = next_line;
+                    break;
+                }
+            }
+        } else {
+            let m = dg_match_line(cur, line_end);
+            let hit = if fl_v { !m } else { m };
+            if hit {
+                matches = matches + 1u64;
+                if stop_first {
+                    cur = next_line;
+                    break;
+                }
+                if !fl_count {
+                    dg_emit_prefix(fname, fname_len, show_fn, fl_n, line_no);
+                    dg_out_bytes(cur, line_end - cur);
+                    dg_out_byte(b'\n');
+                }
+            }
+        }
+
+        line_no = line_no + 1u64;
+        cur = next_line;
+    }
+    cfg_set(CF_STOP_OFFSET, u64_from_usize(if cur >= base { cur - base } else { 0usize }));
+    cfg_set(CF_CUR_LINE_NO, line_no);
+    matches
+}
+
+local fn dg_finish_file_report(fname: USize, fname_len: USize, show_fn: Bool, matches: U64) -> Unit {
+    returns(_ => true)
+    if matches > 0u64 { cfg_set(CF_ANY_MATCH, 1u64); }
+    if cfg_get(CF_QUIET) != 0u64 { return; }
+    if cfg_get(CF_FILES_WITH) != 0u64 {
+        if matches > 0u64 && fname != 0usize && fname_len > 0usize {
+            dg_out_bytes(fname, fname_len);
+            dg_out_byte(b'\n');
+        }
+        return;
+    }
+    if cfg_get(CF_COUNT) != 0u64 {
+        if cfg_get(CF_INVERT) != 0u64 && dg_get_mode() == DG_MODE_EMPTY && dg_get_word() == 0u32 { return; }
+        if show_fn && fname != 0usize && fname_len > 0usize {
+            dg_out_bytes(fname, fname_len);
+            dg_out_byte(b':');
+        }
+        dg_out_u64(matches);
+        dg_out_byte(b'\n');
+    }
+}
+
+local fn dg_search_fd_stream(fd: I64, fname: USize, fname_len: USize, show_fn: Bool) -> Unit {
+    returns(_ => true)
+    let static_buf = addr_of_mut(DG_STREAM_BUF);
+    var buf = static_buf;
+    var cap = DG_IO_BUF_CAP;
+    var is_dyn = false;
+    var carry = 0usize;
+    var total_matches = 0u64;
+    cfg_set(CF_CUR_LINE_NO, 1u64);
+    let has_max = cfg_get(CF_HAS_MAX) != 0u64;
+    let max_cnt = cfg_get(CF_MAX_COUNT);
+    let stop_first = cfg_get(CF_QUIET) != 0u64 || cfg_get(CF_FILES_WITH) != 0u64;
+
+    if has_max && max_cnt == 0u64 {
+        dg_finish_file_report(fname, fname_len, show_fn, 0u64);
+        return;
+    }
+
+    var chunks = 0u32;
+    while chunks < 16777216u32 {
+        invariant chunks <= 16777216u32
+        decreases 16777216u32 - chunks
+        chunks = chunks + 1u32;
+        if carry > cap { break; }
+        if has_max && total_matches >= max_cnt { break; }
+        if stop_first && total_matches > 0u64 { break; }
+
+        if carry == cap {
+            // Grow logical-line buffer dynamically via anonymous mmap (never split long lines at 256 KiB!)
+            if cap >= 268435456usize {
+                dg_err_lit(bytes_ptr(b"dewgrep: input line too long\n"), 29usize);
+                cfg_set(CF_HAD_ERR, 1u64);
+                break;
+            }
+            let new_cap = cap + cap;
+            let nm = dg_mmap_anon(u64_from_usize(new_cap));
+            if nm <= 0i64 {
+                dg_err_lit(bytes_ptr(b"dewgrep: out of memory\n"), 23usize);
+                cfg_set(CF_HAD_ERR, 1u64);
+                break;
+            }
+            let new_buf = usize_from_u64(u64_from_i64_bits(nm));
+            if carry > 0usize {
+                prove carry <= cap && new_cap > cap;
+                // SAFETY:
+                // Validity/Bounds: new_buf has new_cap == 2*cap bytes; carry <= cap.
+                // Alignment: Byte copy.
+                // Aliasing: Newly mmapped buffer is disjoint from old buffer.
+                // Context: Growing streaming line buffer for >256 KiB logical lines.
+                // Proof: carry <= cap < new_cap proved above.
+                unsafe { raw_mem_copy(new_buf, buf, carry); }
+            }
+            if is_dyn {
+                let _ = dg_munmap(buf, u64_from_usize(cap));
+            }
+            buf = new_buf;
+            cap = new_cap;
+            is_dyn = true;
+        }
+
+        let avail = cap - carry;
+        let rc = dg_read(fd, buf + carry, u64_from_usize(avail));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            cfg_set(CF_HAD_ERR, 1u64);
+            break;
+        }
+        if rc == 0i64 {
+            if carry > 0usize {
+                cfg_set(CF_PRIOR_MATCHES, total_matches);
+                total_matches = total_matches + dg_search_buffer(buf, buf + carry, fname, fname_len, show_fn);
+            }
+            break;
+        }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got > avail { break; }
+        let filled = carry + got;
+        if filled > cap { break; }
+        let last_nl_after = dg_find_line_start_avx2(buf, buf + filled);
+        if last_nl_after > buf && last_nl_after <= buf + filled {
+            let proc_len = last_nl_after - buf;
+            if proc_len <= filled {
+                cfg_set(CF_PRIOR_MATCHES, total_matches);
+                total_matches = total_matches + dg_search_buffer(buf, buf + proc_len, fname, fname_len, show_fn);
+                let stopped_early = (has_max && total_matches >= max_cnt) || (stop_first && total_matches > 0u64);
+                if stopped_early {
+                    let consumed = usize_from_u64(cfg_get(CF_STOP_OFFSET));
+                    if consumed <= filled {
+                        let unread = filled - consumed;
+                        if unread > 0usize && dg_lseek(fd, 0i64, DG_SEEK_CUR) >= 0i64 {
+                            let neg_unread = 0i64 - i64_from_u64_bits(u64_from_usize(unread));
+                            let _ = dg_lseek(fd, neg_unread, DG_SEEK_CUR);
+                        }
+                    }
+                    break;
+                }
+                let rem = filled - proc_len;
+                if rem > 0usize && rem <= cap {
+                    prove rem <= cap && proc_len <= filled && filled <= cap;
+                    // SAFETY:
+                    // Validity/Bounds: proc_len + rem == filled <= cap.
+                    // Alignment: Overlap-safe byte move.
+                    // Aliasing: Single streaming buffer (overlap-safe raw_mem_move).
+                    // Context: Carrying trailing partial line across streaming reads.
+                    // Proof: Bounds proved above.
+                    unsafe { raw_mem_move(buf, buf + proc_len, rem); }
+                }
+                if rem <= cap { carry = rem; } else { carry = 0usize; }
+            } else {
+                carry = 0usize;
+            }
+        } else {
+            carry = filled;
+        }
+    }
+    if is_dyn {
+        let _ = dg_munmap(buf, u64_from_usize(cap));
+    }
+    dg_finish_file_report(fname, fname_len, show_fn, total_matches);
+}
+
+local fn dg_search_file(path_cstr: USize, path_len: USize, show_fn: Bool) -> Unit {
+    returns(_ => true)
+    let fd = dg_openat_long(path_cstr, path_len, DG_O_RDONLY | DG_O_CLOEXEC);
+    if fd < 0i64 {
+        dg_err_lit(bytes_ptr(b"dewgrep: cannot open: "), 22usize);
+        let _ = dg_write_all_fd(2i64, path_cstr, path_len);
+        dg_err_lit(bytes_ptr(b"\n"), 1usize);
+        cfg_set(CF_HAD_ERR, 1u64);
+        return;
+    }
+
+    var mode = 0u32;
+    var fsize = 0u64;
+    let st_rc = dg_fstat_info(fd, addr_of_mut(mode), addr_of_mut(fsize));
+    if st_rc < 0i64 {
+        dg_search_fd_stream(fd, path_cstr, path_len, show_fn);
+        let _ = dg_close(fd);
+        return;
+    }
+
+    let ftype = mode & DG_S_IFMT;
+    if ftype == DG_S_IFDIR {
+        let _ = dg_close(fd);
+        dg_err_lit(bytes_ptr(b"dewgrep: "), 9usize);
+        let _ = dg_write_all_fd(2i64, path_cstr, path_len);
+        dg_err_lit(bytes_ptr(b": Is a directory\n"), 17usize);
+        cfg_set(CF_HAD_ERR, 1u64);
+        return;
+    }
+
+    if ftype == DG_S_IFREG {
+        if fsize == 0u64 {
+            // /proc and /sys pseudo-files report st_size==0 -> stream read instead of skipping!
+            dg_search_fd_stream(fd, path_cstr, path_len, show_fn);
+            let _ = dg_close(fd);
+            return;
+        }
+        // Small files (<= 256 KiB): single read() avoids mmap/munmap TLB overhead!
+        if fsize <= u64_from_usize(DG_IO_BUF_CAP) {
+            let fsz = usize_from_u64(fsize);
+            if fsz <= DG_IO_BUF_CAP {
+                let buf = addr_of_mut(DG_STREAM_BUF);
+                var off = 0usize;
+                var rd_err = false;
+                var rd_g = 0u32;
+                while off < fsz && rd_g < 1024u32 {
+                    invariant off <= fsz && fsz <= DG_IO_BUF_CAP && rd_g <= 1024u32
+                    decreases 1024u32 - rd_g
+                    rd_g = rd_g + 1u32;
+                    let rc = dg_read(fd, buf + off, u64_from_usize(fsz - off));
+                    if rc == -4i64 { continue; }
+                    if rc < 0i64 { rd_err = true; break; }
+                    if rc == 0i64 { break; }
+                    let n = usize_from_u64(u64_from_i64_bits(rc));
+                    if n > fsz - off { break; }
+                    off = off + n;
+                }
+                let _ = dg_close(fd);
+                if rd_err {
+                    cfg_set(CF_HAD_ERR, 1u64);
+                    return;
+                }
+                cfg_set(CF_CUR_LINE_NO, 1u64);
+                cfg_set(CF_PRIOR_MATCHES, 0u64);
+                let matches = dg_search_buffer(buf, buf + off, path_cstr, path_len, show_fn);
+                dg_finish_file_report(path_cstr, path_len, show_fn, matches);
+                return;
+            }
+        }
+
+        // Large files (> 256 KiB): zero-copy mmap + MAP_POPULATE (when full scan expected & <= 512 MiB)!
+        let early_stop = cfg_get(CF_QUIET) != 0u64 || cfg_get(CF_FILES_WITH) != 0u64 || cfg_get(CF_HAS_MAX) != 0u64;
+        let use_pop = !early_stop && fsize <= 536870912u64;
+        let mptr = dg_mmap_ro(fd, fsize, use_pop);
+        let _ = dg_close(fd);
+        if mptr > 0i64 {
+            let base = usize_from_u64(u64_from_i64_bits(mptr));
+            let fsz = usize_from_u64(fsize);
+            if !use_pop {
+                let _ = dg_madvise(base, fsize, DG_MADV_SEQUENTIAL);
+            }
+            cfg_set(CF_CUR_LINE_NO, 1u64);
+            cfg_set(CF_PRIOR_MATCHES, 0u64);
+            let matches = dg_search_buffer(base, base + fsz, path_cstr, path_len, show_fn);
+            // Skip explicit munmap when searching a single file right before process exit!
+            if cfg_get(CF_FILE_CNT) > 1u64 || cfg_get(CF_RECURSIVE) != 0u64 {
+                let _ = dg_munmap(base, fsize);
+            }
+            dg_finish_file_report(path_cstr, path_len, show_fn, matches);
+            return;
+        }
+        let fd2 = dg_openat_long(path_cstr, path_len, DG_O_RDONLY | DG_O_CLOEXEC);
+        if fd2 >= 0i64 {
+            dg_search_fd_stream(fd2, path_cstr, path_len, show_fn);
+            let _ = dg_close(fd2);
+        } else {
+            cfg_set(CF_HAD_ERR, 1u64);
+        }
+        return;
+    }
+
+    dg_search_fd_stream(fd, path_cstr, path_len, show_fn);
+    let _ = dg_close(fd);
+}
+
+// ============================================================================
+// Iterative Recursive Directory Walker (`getdents64`)
+// ============================================================================
+local fn dg_dirq_push(p: USize, len: USize, depth: U32, dev: U64, ino: U64) -> Unit {
+    returns(_ => true)
+    if p == 0usize || len == 0usize { return; }
+    if len >= 65535usize {
+        dg_err_lit(bytes_ptr(b"dewgrep: directory path too long\n"), 33usize);
+        cfg_set(CF_HAD_ERR, 1u64);
+        return;
+    }
+    let tail = u32_from_u64_trunc(cfg_get(CF_DIR_TAIL));
+    let used = u32_from_u64_trunc(cfg_get(CF_DIR_BYTES));
+    let need = u32_from_usize_trunc(len) + 1u32;
+    if tail >= 16384u32 || used > 1048576u32 || need > 1048576u32 - used {
+        dg_err_lit(bytes_ptr(b"dewgrep: directory stack capacity exceeded\n"), 43usize);
+        cfg_set(CF_HAD_ERR, 1u64);
+        return;
+    }
+    let avail = 1048576u32 - used;
+    let tu = usize_from_u32(tail);
+    prove tail < 16384u32 && need <= avail;
+    // SAFETY:
+    // Validity/Bounds: tail < 16384 and used + len + 1 <= 1048576 == DG_DIR_QUEUE.len.
+    // Alignment: Byte copy + natural array alignments.
+    // Aliasing: Disjoint caller path and static LIFO DFS stack buffer.
+    // Context: Pushing subdirectory onto LIFO DFS stack (reclaimed on pop!).
+    // Proof: Bounds proved above.
+    unsafe {
+        let dst = addr_of_mut(DG_DIR_QUEUE) + usize_from_u32(used);
+        raw_mem_copy(dst, p, len);
+        raw_write::<U8>(dst + len, 0u8);
+        raw_write::<U32>(addr_of_mut(DG_DIR_Q_OFF) + (tu << 2usize), used);
+        raw_write::<U32>(addr_of_mut(DG_DIR_Q_LEN) + (tu << 2usize), u32_from_usize_trunc(len));
+        raw_write::<U32>(addr_of_mut(DG_DIR_Q_DEPTH) + (tu << 2usize), depth);
+        raw_write::<U64>(addr_of_mut(DG_DIR_Q_DEV) + (tu << 3usize), dev);
+        raw_write::<U64>(addr_of_mut(DG_DIR_Q_INO) + (tu << 3usize), ino);
+    }
+    cfg_set(CF_DIR_BYTES, u64_from_u32(used + need));
+    cfg_set(CF_DIR_TAIL, u64_from_u32(tail + 1u32));
+}
+
+local fn dg_walk_one_dir(dfd: I64, dpath: USize, dlen: USize, cur_depth: U32, show_fn: Bool) -> Unit {
+    returns(_ => true)
+    if dfd < 0i64 || dpath == 0usize { return; }
+    if dlen >= 65500usize {
+        dg_err_lit(bytes_ptr(b"dewgrep: directory path too long\n"), 33usize);
+        cfg_set(CF_HAD_ERR, 1u64);
+        return;
+    }
+    let dents = addr_of_mut(DG_DIR_DENTS);
+    let child_buf = addr_of_mut(DG_PATH_BUF);
+    var dent_rounds = 0u32;
+    while dent_rounds < 65536u32 {
+        invariant dent_rounds <= 65536u32
+        decreases 65536u32 - dent_rounds
+        dent_rounds = dent_rounds + 1u32;
+        if cfg_get(CF_QUIET) != 0u64 && cfg_get(CF_ANY_MATCH) != 0u64 { break; }
+        let nread = dg_getdents64(dfd, dents, 32768u64);
+        if nread <= 0i64 { break; }
+        let total = usize_from_u64(u64_from_i64_bits(nread));
+        if total > 32768usize { break; }
+
+        var pos = 0usize;
+        while pos < total {
+            invariant pos <= total && total <= 32768usize
+            decreases total - pos
+            let rem = total - pos;
+            if rem <= 19usize { break; }
+            prove rem > 19usize && total <= 32768usize;
+            // SAFETY:
+            // Validity/Bounds: linux_dirent64 header is 19 bytes inside 32 KiB buffer.
+            // Alignment: Unaligned U16 load for d_reclen, 1-byte load for d_type.
+            // Aliasing: Static getdents64 buffer.
+            // Context: Parsing Linux getdents64 entries.
+            // Proof: total - pos > 19 && total <= 32768 proved above.
+            let reclen = usize_from_u32(u32_from_u16(unsafe { raw_read_unaligned::<U16>(dents + pos + 16usize) }));
+            let dtype = unsafe { raw_read::<U8>(dents + pos + 18usize) };
+            if reclen < 20usize || reclen > total - pos { break; }
+
+            let name_p = dents + pos + 19usize;
+            let max_n = reclen - 19usize;
+            var nlen = 0usize;
+            while nlen < max_n {
+                invariant nlen <= max_n
+                decreases max_n - nlen
+                prove nlen < max_n;
+                if unsafe { raw_read::<U8>(name_p + nlen) } == 0u8 { break; }
+                nlen = nlen + 1usize;
+            }
+            pos = pos + reclen;
+
+            if nlen == 0usize { continue; }
+            prove nlen >= 1usize;
+            let c0 = unsafe { raw_read::<U8>(name_p) };
+            if c0 == b'.' && nlen == 1usize { continue; }
+            if c0 == b'.' && nlen == 2usize && unsafe { raw_read::<U8>(name_p + 1usize) } == b'.' { continue; }
+
+            let has_slash = dlen > 0usize && unsafe { raw_read::<U8>(dpath + dlen - 1usize) } == b'/';
+            let need_len = dlen + (if has_slash { 0usize } else { 1usize }) + nlen;
+            if need_len >= 65535usize {
+                dg_err_lit(bytes_ptr(b"dewgrep: path too long\n"), 23usize);
+                cfg_set(CF_HAD_ERR, 1u64);
+                continue;
+            }
+            prove need_len < 65535usize;
+            // SAFETY:
+            // Validity/Bounds: need_len + 1 <= 65535 < 65536 == DG_PATH_BUF.len.
+            // Alignment: Byte copies.
+            // Aliasing: Disjoint DG_CUR_DIR_PATH, DG_DIR_DENTS, and DG_PATH_BUF.
+            // Context: Composing child path.
+            // Proof: need_len < 65535 proved above.
+            unsafe {
+                raw_mem_copy(child_buf, dpath, dlen);
+                var w = dlen;
+                if !has_slash {
+                    raw_write::<U8>(child_buf + w, b'/');
+                    w = w + 1usize;
+                }
+                raw_mem_copy(child_buf + w, name_p, nlen);
+                raw_write::<U8>(child_buf + w + nlen, 0u8);
+            }
+
+            let next_depth = if cur_depth < 4095u32 { cur_depth + 1u32 } else { 4095u32 };
+            if dtype == DG_DT_REG {
+                dg_search_file(child_buf, need_len, show_fn);
+            } else if dtype == DG_DT_DIR {
+                var tdev = 0u64;
+                var tino = 0u64;
+                if cfg_get(CF_FOLLOW_SYMLINKS) != 0u64 {
+                    var tmode = 0u32;
+                    let trc = dg_stat_path_info(child_buf, addr_of_mut(tmode), addr_of_mut(tdev), addr_of_mut(tino));
+                    if trc >= 0i64 && dg_anc_contains(cur_depth, tdev, tino) {
+                        dg_err_lit(bytes_ptr(b"dewgrep: "), 9usize);
+                        let _ = dg_write_all_fd(2i64, child_buf, need_len);
+                        dg_err_lit(bytes_ptr(b": warning: recursive directory loop\n"), 36usize);
+                        continue;
+                    }
+                }
+                dg_dirq_push(child_buf, need_len, next_depth, tdev, tino);
+            } else if dtype == DG_DT_UNKNOWN || (dtype == CF_DT_LNK && cfg_get(CF_FOLLOW_SYMLINKS) != 0u64) {
+                var tmode = 0u32;
+                var tdev = 0u64;
+                var tino = 0u64;
+                let trc = dg_stat_path_info(child_buf, addr_of_mut(tmode), addr_of_mut(tdev), addr_of_mut(tino));
+                if trc >= 0i64 {
+                    if (tmode & DG_S_IFMT) == DG_S_IFDIR {
+                        if cfg_get(CF_FOLLOW_SYMLINKS) != 0u64 && dg_anc_contains(cur_depth, tdev, tino) {
+                            dg_err_lit(bytes_ptr(b"dewgrep: "), 9usize);
+                            let _ = dg_write_all_fd(2i64, child_buf, need_len);
+                            dg_err_lit(bytes_ptr(b": warning: recursive directory loop\n"), 36usize);
+                        } else {
+                            dg_dirq_push(child_buf, need_len, next_depth, tdev, tino);
+                        }
+                    } else if (tmode & DG_S_IFMT) == DG_S_IFREG {
+                        dg_search_file(child_buf, need_len, show_fn);
+                    }
+                } else {
+                    dg_err_lit(bytes_ptr(b"dewgrep: "), 9usize);
+                    let _ = dg_write_all_fd(2i64, child_buf, need_len);
+                    dg_err_lit(bytes_ptr(b": No such file or directory\n"), 28usize);
+                    cfg_set(CF_HAD_ERR, 1u64);
+                }
+            }
+        }
+    }
+}
+
+local fn dg_walk_dir_root(root_cstr: USize, root_len: USize) -> Unit {
+    returns(_ => true)
+    cfg_set(CF_DIR_HEAD, 0u64);
+    cfg_set(CF_DIR_TAIL, 0u64);
+    cfg_set(CF_DIR_BYTES, 0u64);
+    var rdev = 0u64;
+    var rino = 0u64;
+    if cfg_get(CF_FOLLOW_SYMLINKS) != 0u64 {
+        var rmode = 0u32;
+        let _ = dg_stat_path_info(root_cstr, addr_of_mut(rmode), addr_of_mut(rdev), addr_of_mut(rino));
+    }
+    dg_dirq_push(root_cstr, root_len, 0u32, rdev, rino);
+
+    let show_fn = cfg_get(CF_SHOW_FNAME) != 2u64;
+    let cur_p = addr_of_mut(DG_CUR_DIR_PATH);
+
+    // LIFO DFS traversal: pops from top of stack and rewinds DG_DIR_BYTES back to popped entry's
+    // offset immediately, so nested sibling aliases (e.g. 2^14 = 16,384 paths) use O(depth) stack!
+    var iters = 0u64;
+    while iters < 16777216u64 {
+        invariant iters <= 16777216u64
+        decreases 16777216u64 - iters
+        iters = iters + 1u64;
+        if cfg_get(CF_QUIET) != 0u64 && cfg_get(CF_ANY_MATCH) != 0u64 { break; }
+        let tail = u32_from_u64_trunc(cfg_get(CF_DIR_TAIL));
+        if tail == 0u32 || tail > 16384u32 { break; }
+        let top = tail - 1u32;
+        let tu = usize_from_u32(top);
+        prove top < 16384u32;
+        let doff = usize_from_u32(unsafe { raw_read::<U32>(addr_of(DG_DIR_Q_OFF) + (tu << 2usize)) });
+        let dlen = usize_from_u32(unsafe { raw_read::<U32>(addr_of(DG_DIR_Q_LEN) + (tu << 2usize)) });
+        let depth = unsafe { raw_read::<U32>(addr_of(DG_DIR_Q_DEPTH) + (tu << 2usize)) };
+        let ddev = unsafe { raw_read::<U64>(addr_of(DG_DIR_Q_DEV) + (tu << 3usize)) };
+        let dino = unsafe { raw_read::<U64>(addr_of(DG_DIR_Q_INO) + (tu << 3usize)) };
+        cfg_set(CF_DIR_TAIL, u64_from_u32(top));
+        cfg_set(CF_DIR_BYTES, u64_from_usize(doff));
+        if doff < 1048576usize && dlen < 65535usize && dlen < 1048576usize - doff {
+            prove dlen < 65535usize;
+            unsafe {
+                raw_mem_copy(cur_p, addr_of(DG_DIR_QUEUE) + doff, dlen);
+                raw_write::<U8>(cur_p + dlen, 0u8);
+            }
+            if depth < 4096u32 {
+                let du = usize_from_u32(depth);
+                prove depth < 4096u32;
+                unsafe {
+                    raw_write::<U64>(addr_of_mut(DG_ANC_DEV) + (du << 3usize), ddev);
+                    raw_write::<U64>(addr_of_mut(DG_ANC_INO) + (du << 3usize), dino);
+                }
+            }
+            let dfd = dg_openat_long(cur_p, dlen, DG_O_RDONLY | DG_O_DIRECTORY | DG_O_CLOEXEC);
+            if dfd >= 0i64 {
+                dg_walk_one_dir(dfd, cur_p, dlen, depth, show_fn);
+                let _ = dg_close(dfd);
+            } else {
+                dg_err_lit(bytes_ptr(b"dewgrep: cannot open directory: "), 32usize);
+                let _ = dg_write_all_fd(2i64, cur_p, dlen);
+                dg_err_lit(bytes_ptr(b"\n"), 1usize);
+                cfg_set(CF_HAD_ERR, 1u64);
+            }
+        }
+    }
+    if cfg_get(CF_DIR_TAIL) > 0u64 && !(cfg_get(CF_QUIET) != 0u64 && cfg_get(CF_ANY_MATCH) != 0u64) {
+        dg_err_lit(bytes_ptr(b"dewgrep: directory traversal limit exceeded\n"), 44usize);
+        cfg_set(CF_HAD_ERR, 1u64);
+    }
+}
+
+local fn dg_parse_u64_strict(ptr: USize, len: USize, out_val: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || len == 0usize || out_val == 0usize { return false; }
+    var val = 0u64;
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside CLI argument buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only argument string.
+        // Context: Strict decimal parsing for -m NUM (rejects trailing junk and overflow).
+        // Proof: i < len proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch < b'0' || ch > b'9' { return false; }
+        let dig = u64_from_u32(u32_from_u8(ch - b'0'));
+        // Saturate at I64_MAX (matching GNU grep) instead of wrapping modulo 2^64!
+        if val > 922337203685477580u64 || (val == 922337203685477580u64 && dig > 7u64) {
+            val = 9223372036854775807u64;
+        } else {
+            val = val * 10u64 + dig;
+        }
+        i = i + 1usize;
+    }
+    prove out_val != 0usize;
+    unsafe { raw_write::<U64>(out_val, val); }
+    true
+}
+
+local fn dg_append_pat(pat_p: USize, cur_len: USize, has_pat: Bool, src: USize, slen: USize, out_len: USize) -> Bool {
+    returns(_ => true)
+    if pat_p == 0usize { return false; }
+    if out_len == 0usize { return false; }
+    var pos = cur_len;
+    if has_pat {
+        if pos >= 65534usize { return false; }
+        prove pos < 65535usize;
+        // SAFETY:
+        // Validity/Bounds: pos < 65535 < 65536 == DG_PAT_RAW.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded CLI parse.
+        // Context: Joining multiple -e patterns with newline delimiter.
+        // Proof: pos < 65535 proved above.
+        unsafe { raw_write::<U8>(pat_p + pos, b'\n'); }
+        pos = pos + 1usize;
+    }
+    if slen >= 65535usize { return false; }
+    let max_pos = 65535usize - slen;
+    if pos > max_pos { return false; }
+    if slen > 0usize && src != 0usize {
+        prove slen < 65535usize && pos <= max_pos;
+        // SAFETY:
+        // Validity/Bounds: pos + slen <= 65535 < 65536 == DG_PAT_RAW.len.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint DG_ARG_TMP and DG_PAT_RAW.
+        // Context: Appending pattern bytes.
+        // Proof: slen < 65535 && pos <= max_pos proved above.
+        unsafe { raw_mem_copy(pat_p + pos, src, slen); }
+    }
+    prove out_len != 0usize;
+    unsafe { raw_write::<USize>(out_len, pos + slen); }
+    true
+}
+
+local fn dg_cstr_eq(ptr: USize, len: USize, lit: USize, llen: USize) -> Bool {
+    returns(_ => true)
+    if len != llen { return false; }
+    dg_memeq_fast(ptr, lit, len)
+}
+
+pub fn main() -> U32 {
+    returns(_ => true)
+    let argc = dg_args_count();
+    if argc <= 1u32 {
+        dg_err_lit(bytes_ptr(b"usage: dewgrep [-FiclnvqowrRHh] [-e PAT] [-m NUM] PATTERN [FILE...]\n"), 68usize);
+        return 2u32;
+    }
+    let arg_p = addr_of_mut(DG_ARG_TMP);
+    let pat_p = addr_of_mut(DG_PAT_RAW);
+    var pat_len = 0usize;
+    var has_pat = false;
+    var end_opts = false;
+
+    // Allocate dynamic file-arg index array when argc > 4096 so unlimited file operands work!
+    var file_args_p = addr_of_mut(DG_FILE_ARGS);
+    var file_args_cap = 4096u32;
+    var file_args_dyn = false;
+    if argc > 4096u32 {
+        let mbytes = u64_from_u32(argc) << 2u64;
+        let mp = dg_mmap_anon(mbytes);
+        if mp <= 0i64 {
+            dg_err_lit(bytes_ptr(b"dewgrep: out of memory\n"), 23usize);
+            return 2u32;
+        }
+        file_args_p = usize_from_u64(u64_from_i64_bits(mp));
+        file_args_cap = argc;
+        file_args_dyn = true;
+    }
+
+    var expect_arg = 0u32;
+    var ai = 1u32;
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        let alen_raw = dg_args_copy_to_buf(ai, arg_p, 65536usize);
+        if alen_raw >= 65536usize {
+            dg_err_lit(bytes_ptr(b"dewgrep: argument too long\n"), 27usize);
+            return 2u32;
+        }
+        let alen = alen_raw;
+        if expect_arg == 1u32 {
+            if !dg_append_pat(pat_p, pat_len, has_pat, arg_p, alen, addr_of_mut(pat_len)) {
+                dg_err_lit(bytes_ptr(b"dewgrep: pattern too long\n"), 26usize);
+                return 2u32;
+            }
+            has_pat = true;
+            expect_arg = 0u32;
+        } else if expect_arg == 2u32 {
+            var mv = 0u64;
+            if !dg_parse_u64_strict(arg_p, alen, addr_of_mut(mv)) {
+                dg_err_lit(bytes_ptr(b"dewgrep: invalid max count\n"), 27usize);
+                return 2u32;
+            }
+            cfg_set(CF_MAX_COUNT, mv);
+            cfg_set(CF_HAS_MAX, 1u64);
+            expect_arg = 0u32;
+        } else if !end_opts && alen >= 2usize && unsafe { raw_read::<U8>(arg_p) } == b'-' {
+            if alen == 2usize && unsafe { raw_read::<U8>(arg_p + 1usize) } == b'-' {
+                end_opts = true;
+            } else if unsafe { raw_read::<U8>(arg_p + 1usize) } == b'-' {
+                if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--fixed-strings"), 15usize) { cfg_set(CF_FIXED, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--ignore-case"), 13usize) { cfg_set(CF_ICASE, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--count"), 7usize) { cfg_set(CF_COUNT, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--files-with-matches"), 20usize) { cfg_set(CF_FILES_WITH, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--line-number"), 13usize) { cfg_set(CF_LINENO, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--invert-match"), 14usize) { cfg_set(CF_INVERT, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--quiet"), 7usize) { cfg_set(CF_QUIET, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--only-matching"), 15usize) { cfg_set(CF_ONLY, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--word-regexp"), 13usize) { cfg_set(CF_WORD, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--recursive"), 11usize) { cfg_set(CF_RECURSIVE, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--dereference-recursive"), 23usize) {
+                    cfg_set(CF_RECURSIVE, 1u64);
+                    cfg_set(CF_FOLLOW_SYMLINKS, 1u64);
+                }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--with-filename"), 15usize) { cfg_set(CF_SHOW_FNAME, 1u64); }
+                else if dg_cstr_eq(arg_p, alen, bytes_ptr(b"--no-filename"), 13usize) { cfg_set(CF_SHOW_FNAME, 2u64); }
+                else if alen > 12usize && dg_memeq_fast(arg_p, bytes_ptr(b"--max-count="), 12usize) {
+                    var mv = 0u64;
+                    if !dg_parse_u64_strict(arg_p + 12usize, alen - 12usize, addr_of_mut(mv)) {
+                        dg_err_lit(bytes_ptr(b"dewgrep: invalid max count\n"), 27usize);
+                        return 2u32;
+                    }
+                    cfg_set(CF_MAX_COUNT, mv);
+                    cfg_set(CF_HAS_MAX, 1u64);
+                } else {
+                    dg_err_lit(bytes_ptr(b"dewgrep: unknown option\n"), 24usize);
+                    return 2u32;
+                }
+            } else {
+                var fi = 1usize;
+                while fi < alen {
+                    invariant fi <= alen && alen < 65536usize
+                    decreases alen - fi
+                    prove fi < alen && fi < 65536usize;
+                    // SAFETY:
+                    // Validity/Bounds: fi < alen < 65536 == DG_ARG_TMP.len.
+                    // Alignment: 1-byte U8 load.
+                    // Aliasing: Read-only argument string.
+                    // Context: Parsing short option flags.
+                    // Proof: fi < 65536 proved above.
+                    let fl = unsafe { raw_read::<U8>(arg_p + fi) };
+                    if fl == b'F' { cfg_set(CF_FIXED, 1u64); }
+                    else if fl == b'i' { cfg_set(CF_ICASE, 1u64); }
+                    else if fl == b'c' { cfg_set(CF_COUNT, 1u64); }
+                    else if fl == b'l' { cfg_set(CF_FILES_WITH, 1u64); }
+                    else if fl == b'n' { cfg_set(CF_LINENO, 1u64); }
+                    else if fl == b'v' { cfg_set(CF_INVERT, 1u64); }
+                    else if fl == b'q' { cfg_set(CF_QUIET, 1u64); }
+                    else if fl == b'o' { cfg_set(CF_ONLY, 1u64); }
+                    else if fl == b'w' { cfg_set(CF_WORD, 1u64); }
+                    else if fl == b'r' { cfg_set(CF_RECURSIVE, 1u64); }
+                    else if fl == b'R' { cfg_set(CF_RECURSIVE, 1u64); cfg_set(CF_FOLLOW_SYMLINKS, 1u64); }
+                    else if fl == b'H' { cfg_set(CF_SHOW_FNAME, 1u64); }
+                    else if fl == b'h' { cfg_set(CF_SHOW_FNAME, 2u64); }
+                    else if fl == b'E' { /* extended regex is default */ }
+                    else if fl == b'e' {
+                        if fi + 1usize < alen {
+                            let rem = alen - (fi + 1usize);
+                            if !dg_append_pat(pat_p, pat_len, has_pat, arg_p + fi + 1usize, rem, addr_of_mut(pat_len)) {
+                                dg_err_lit(bytes_ptr(b"dewgrep: pattern too long\n"), 26usize);
+                                return 2u32;
+                            }
+                            has_pat = true;
+                            break;
+                        } else {
+                            expect_arg = 1u32;
+                            break;
+                        }
+                    } else if fl == b'm' {
+                        if fi + 1usize < alen {
+                            var mv = 0u64;
+                            if !dg_parse_u64_strict(arg_p + fi + 1usize, alen - (fi + 1usize), addr_of_mut(mv)) {
+                                dg_err_lit(bytes_ptr(b"dewgrep: invalid max count\n"), 27usize);
+                                return 2u32;
+                            }
+                            cfg_set(CF_MAX_COUNT, mv);
+                            cfg_set(CF_HAS_MAX, 1u64);
+                            break;
+                        } else {
+                            expect_arg = 2u32;
+                            break;
+                        }
+                    } else {
+                        dg_err_lit(bytes_ptr(b"dewgrep: unknown option\n"), 24usize);
+                        return 2u32;
+                    }
+                    fi = fi + 1usize;
+                }
+            }
+        } else if !has_pat {
+            if !dg_append_pat(pat_p, pat_len, false, arg_p, alen, addr_of_mut(pat_len)) {
+                dg_err_lit(bytes_ptr(b"dewgrep: pattern too long\n"), 26usize);
+                return 2u32;
+            }
+            has_pat = true;
+        } else {
+            let fc = u32_from_u64_trunc(cfg_get(CF_FILE_CNT));
+            if fc < file_args_cap {
+                prove fc < file_args_cap;
+                // SAFETY:
+                // Validity/Bounds: fc < file_args_cap inside static/mmapped file_args_p.
+                // Alignment: 4-byte aligned U32 store.
+                // Aliasing: Single-threaded CLI parse.
+                // Context: Recording positional file path arg index.
+                // Proof: fc < file_args_cap proved above.
+                unsafe { raw_write::<U32>(file_args_p + (usize_from_u32(fc) << 2usize), ai); }
+                cfg_set(CF_FILE_CNT, u64_from_u32(fc + 1u32));
+            }
+        }
+        ai = ai + 1u32;
+    }
+
+    if expect_arg != 0u32 {
+        dg_err_lit(bytes_ptr(b"dewgrep: option requires an argument\n"), 37usize);
+        return 2u32;
+    }
+
+    if !has_pat {
+        dg_err_lit(bytes_ptr(b"usage: dewgrep [-FiclnvqowrRHh] [-e PAT] [-m NUM] PATTERN [FILE...]\n"), 68usize);
+        return 2u32;
+    }
+
+    let ok_pat = dg_compile_pattern(
+        pat_p,
+        pat_len,
+        cfg_get(CF_FIXED) != 0u64,
+        cfg_get(CF_ICASE) != 0u64,
+        cfg_get(CF_WORD) != 0u64,
+    );
+    if !ok_pat {
+        dg_err_lit(bytes_ptr(b"dewgrep: invalid pattern\n"), 25usize);
+        return 2u32;
+    }
+
+    // GNU grep `-m0` (including `-cm0` and with missing file operands) exits 1 with zero output.
+    if cfg_get(CF_HAS_MAX) != 0u64 && cfg_get(CF_MAX_COUNT) == 0u64 {
+        if file_args_dyn {
+            let _ = dg_munmap(file_args_p, u64_from_u32(file_args_cap) << 2u64);
+        }
+        return 1u32;
+    }
+
+    let fcnt = u32_from_u64_trunc(cfg_get(CF_FILE_CNT));
+    let recursive = cfg_get(CF_RECURSIVE) != 0u64;
+    let show_mode = cfg_get(CF_SHOW_FNAME);
+    // Do NOT force filename prefix on a single regular file just because -r was passed!
+    let show_fn = if show_mode == 1u64 { true }
+        else if show_mode == 2u64 { false }
+        else { fcnt > 1u32 };
+
+    if fcnt == 0u32 {
+        if recursive {
+            dg_walk_dir_root(bytes_ptr(b"."), 1usize);
+        } else {
+            dg_search_fd_stream(0i64, bytes_ptr(b"(standard input)"), 16usize, show_fn);
+        }
+    } else {
+        var fi = 0u32;
+        while fi < fcnt && fi < file_args_cap {
+            invariant fi <= fcnt && fi <= file_args_cap
+            decreases file_args_cap - fi
+            if cfg_get(CF_QUIET) != 0u64 && cfg_get(CF_ANY_MATCH) != 0u64 { break; }
+            prove fi < file_args_cap;
+            // SAFETY:
+            // Validity/Bounds: fi < file_args_cap inside file_args_p.
+            // Alignment: 4-byte aligned U32 load.
+            // Aliasing: Single-threaded CLI driver.
+            // Context: Fetching next file argument index.
+            // Proof: fi < file_args_cap proved above.
+            let idx = unsafe { raw_read::<U32>(file_args_p + (usize_from_u32(fi) << 2usize)) };
+            let plen = dg_args_copy_to_buf(idx, arg_p, 65536usize);
+            if plen >= 65536usize {
+                dg_err_lit(bytes_ptr(b"dewgrep: path too long\n"), 23usize);
+                cfg_set(CF_HAD_ERR, 1u64);
+                fi = fi + 1u32;
+                continue;
+            }
+            if plen == 1usize && unsafe { raw_read::<U8>(arg_p) } == b'-' {
+                dg_search_fd_stream(0i64, bytes_ptr(b"(standard input)"), 16usize, show_fn);
+            } else if recursive {
+                let fd = dg_openat(arg_p, DG_O_RDONLY | DG_O_CLOEXEC);
+                if fd >= 0i64 {
+                    var mode = 0u32;
+                    var fsz = 0u64;
+                    let rc = dg_fstat_info(fd, addr_of_mut(mode), addr_of_mut(fsz));
+                    let _ = dg_close(fd);
+                    if rc >= 0i64 && (mode & DG_S_IFMT) == DG_S_IFDIR {
+                        dg_walk_dir_root(arg_p, plen);
+                    } else {
+                        dg_search_file(arg_p, plen, show_fn);
+                    }
+                } else {
+                    dg_search_file(arg_p, plen, show_fn);
+                }
+            } else {
+                dg_search_file(arg_p, plen, show_fn);
+            }
+            fi = fi + 1u32;
+        }
+    }
+
+    if file_args_dyn {
+        let _ = dg_munmap(file_args_p, u64_from_u32(file_args_cap) << 2u64);
+    }
+    dg_out_flush();
+    if dg_out_get_err() != 0u32 {
+        dg_err_lit(bytes_ptr(b"dewgrep: write error\n"), 21usize);
+    }
+    if cfg_get(CF_HAD_ERR) != 0u64 || dg_out_get_err() != 0u32 {
+        if cfg_get(CF_ANY_MATCH) != 0u64 && cfg_get(CF_QUIET) != 0u64 { return 0u32; }
+        return 2u32;
+    }
+    if cfg_get(CF_ANY_MATCH) != 0u64 { 0u32 } else { 1u32 }
+}

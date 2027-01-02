@@ -1,0 +1,1588 @@
+// DewDiff Fused AVX2 SIMD + 64-bit SWAR Kernels (`userspace/dewdiff/simd_diff.dew`).
+// Pure Dew, zero libc, standalone (testable in Tier-0 `dew test` without `sys.dew`).
+// Uses dual-pipe AVX2 (`U8x32`) + carry/borrow-free 64-bit (`U64`) SWAR kernels (144 B/iter & 272 B/iter).
+// Verified under `--prove-strict` with 0 `assume`.
+
+local const SWAR_ONES: U64 = 0x0101_0101_0101_0101u64
+local const SWAR_HIGHS: U64 = 0x8080_8080_8080_8080u64
+local const SWAR_LO7: U64 = 0x7F7F_7F7F_7F7F_7F7Fu64
+local const SWAR_ALL1: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Line comparison flags bitmask
+pub const DD_FL_ICASE: U32 = 1u32
+pub const DD_FL_SPACE_CHANGE: U32 = 2u32
+pub const DD_FL_ALL_SPACE: U32 = 4u32
+pub const DD_FL_TRAIL_SPACE: U32 = 8u32
+pub const DD_FL_TAB_EXP: U32 = 16u32
+pub const DD_FL_STRIP_CR: U32 = 32u32
+pub const DD_FL_IGNORE_NL: U32 = 64u32
+
+// ============================================================================
+// Hardware-lifted 32-bit & 64-bit bit operations (popcnt, tzcnt, lzcnt)
+// ============================================================================
+#inline
+pub fn dd_popcnt32(v: U32) -> U32 {
+    returns(r => r <= 255u32)
+    let b = v - ((v >> 1u32) & 1431655765u32);
+    let c = (b & 858993459u32) + ((b >> 2u32) & 858993459u32);
+    let d = (c + (c >> 4u32)) & 252645135u32;
+    (d * 16843009u32) >> 24u32
+}
+
+#inline
+pub fn dd_ctz32(x: U32) -> U32 {
+    returns(r => r <= 255u32)
+    let v = (x & (0u32 - x)) - 1u32;
+    let b = v - ((v >> 1u32) & 1431655765u32);
+    let c = (b & 858993459u32) + ((b >> 2u32) & 858993459u32);
+    let d = (c + (c >> 4u32)) & 252645135u32;
+    (d * 16843009u32) >> 24u32
+}
+
+#inline
+pub fn dd_clz32(x: U32) -> U32 {
+    returns(r => r <= 255u32)
+    let s1 = x | (x >> 1u32);
+    let s2 = s1 | (s1 >> 2u32);
+    let s4 = s2 | (s2 >> 4u32);
+    let s8 = s4 | (s4 >> 8u32);
+    let s16 = s8 | (s8 >> 16u32);
+    let v = s16 ^ 0xFFFF_FFFFu32;
+    let b = v - ((v >> 1u32) & 1431655765u32);
+    let c = (b & 858993459u32) + ((b >> 2u32) & 858993459u32);
+    let d = (c + (c >> 4u32)) & 252645135u32;
+    (d * 16843009u32) >> 24u32
+}
+
+#inline
+pub fn dd_popcnt64(v: U64) -> U64 {
+    returns(r => r <= 255u64)
+    let b = v - ((v >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    let d = (c + (c >> 4u64)) & 1085102592571150095u64;
+    (d * 72340172838076673u64) >> 56u64
+}
+
+#inline
+pub fn dd_ctz64(x: U64) -> U64 {
+    returns(r => r <= 255u64)
+    let v = (x & (0u64 - x)) - 1u64;
+    let b = v - ((v >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    let d = (c + (c >> 4u64)) & 1085102592571150095u64;
+    (d * 72340172838076673u64) >> 56u64
+}
+
+#inline
+pub fn dd_clz64(x: U64) -> U64 {
+    returns(r => r <= 255u64)
+    let s1 = x | (x >> 1u64);
+    let s2 = s1 | (s1 >> 2u64);
+    let s4 = s2 | (s2 >> 4u64);
+    let s8 = s4 | (s4 >> 8u64);
+    let s16 = s8 | (s8 >> 16u64);
+    let s32 = s16 | (s16 >> 32u64);
+    let v = s32 ^ SWAR_ALL1;
+    let b = v - ((v >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    let d = (c + (c >> 4u64)) & 1085102592571150095u64;
+    (d * 72340172838076673u64) >> 56u64
+}
+
+// ============================================================================
+// Carry/Borrow-Free 64-bit SWAR Primitives
+// ============================================================================
+#inline
+local fn dd_swar_splat(b: U8) -> U64 {
+    returns(_ => true)
+    u64_from_u32(u32_from_u8(b)) * SWAR_ONES
+}
+
+#inline
+pub fn dd_swar_eq_mask(word: U64, splat: U64) -> U64 {
+    returns(_ => true)
+    // Carry/borrow-free exact per-byte equality mask (immune to 0x00 followed by 0x01!).
+    let x = word ^ splat;
+    let t = (x & SWAR_LO7) + SWAR_LO7;
+    ((t | x) ^ SWAR_ALL1) & SWAR_HIGHS
+}
+
+// Branchless 8-byte parallel ASCII lowercase (sets 0x20 ONLY on 'A'..'Z', UTF-8 safe).
+#inline
+pub fn dd_swar_ascii_lower(w: U64) -> U64 {
+    returns(_ => true)
+    let lo = w & SWAR_LO7;
+    let ge_a = lo + 0x3F3F_3F3F_3F3F_3F3Fu64;
+    let gt_z = lo + 0x2525_2525_2525_2525u64;
+    let upper_msb = ge_a & (gt_z ^ SWAR_ALL1) & (w ^ SWAR_ALL1) & SWAR_HIGHS;
+    w | (upper_msb >> 2u64)
+}
+
+#inline
+local fn dd_swar_sum_highs(m: U64) -> U64 {
+    returns(r => r <= 255u64)
+    ((m >> 7u64) * SWAR_ONES) >> 56u64
+}
+
+// ============================================================================
+// 1. Fused AVX2 SIMD + 64-bit SWAR Common Prefix Scanner (144 B/iter!)
+//    Returns exact number of leading identical bytes in [0, max_len].
+// ============================================================================
+#noinline
+pub fn dd_common_prefix_avx2(a: USize, b: USize, max_len: USize) -> USize {
+    returns(r => r <= max_len)
+    if a == 0usize || b == 0usize || max_len == 0usize { return 0usize; }
+    var rem = max_len;
+
+    // Dual-pipe 144 B/iter hot loop: 128B AVX2 U8x32 + 16B SWAR U64!
+    while rem >= 144usize {
+        invariant rem <= max_len && a != 0usize && b != 0usize
+        decreases rem
+        let off = max_len - rem;
+        let pa = a + off;
+        let pb = b + off;
+        prove rem >= 144usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off + 144 <= max_len inside caller buffers a and b.
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only byte comparison.
+        // Context: Dual-pipe 144 B/iter common-prefix scanner.
+        // Proof: rem >= 144 and off == max_len - rem proved above.
+        let has_diff = unsafe {
+            let e0 = simd_cmpeq(raw_read_unaligned::<U8x32>(pa), raw_read_unaligned::<U8x32>(pb));
+            let e1 = simd_cmpeq(raw_read_unaligned::<U8x32>(pa + 32usize), raw_read_unaligned::<U8x32>(pb + 32usize));
+            let e2 = simd_cmpeq(raw_read_unaligned::<U8x32>(pa + 64usize), raw_read_unaligned::<U8x32>(pb + 64usize));
+            let e3 = simd_cmpeq(raw_read_unaligned::<U8x32>(pa + 96usize), raw_read_unaligned::<U8x32>(pb + 96usize));
+            let all_v = simd_movemask(simd_and(simd_and(e0, e1), simd_and(e2, e3)));
+            let d0 = raw_read_unaligned::<U64>(pa + 128usize) ^ raw_read_unaligned::<U64>(pb + 128usize);
+            let d1 = raw_read_unaligned::<U64>(pa + 136usize) ^ raw_read_unaligned::<U64>(pb + 136usize);
+            all_v != 0xFFFF_FFFFu32 || (d0 | d1) != 0u64
+        };
+        if has_diff { break; }
+        rem = rem - 144usize;
+    }
+
+    // 32-byte AVX2 decoder / tail
+    if rem > max_len { return max_len; }
+    while rem >= 32usize {
+        invariant rem <= max_len && a != 0usize && b != 0usize
+        decreases rem
+        let off = max_len - rem;
+        prove rem >= 32usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off + 32 <= max_len inside caller buffers a and b.
+        // Alignment: Unaligned AVX2 loads.
+        // Aliasing: Read-only byte comparison.
+        // Context: 32-byte AVX2 common-prefix decoder/tail.
+        // Proof: rem >= 32 proved above.
+        let eq = unsafe { simd_cmpeq(raw_read_unaligned::<U8x32>(a + off), raw_read_unaligned::<U8x32>(b + off)) };
+        let diff = simd_movemask(eq) ^ 0xFFFF_FFFFu32;
+        if diff != 0u32 {
+            let k = usize_from_u32(dd_ctz32(diff));
+            if k < 32usize && k <= rem { return max_len - (rem - k); }
+            return off;
+        }
+        rem = rem - 32usize;
+    }
+
+    // 8-byte SWAR decoder / tail
+    if rem > max_len { return max_len; }
+    while rem >= 8usize {
+        invariant rem <= max_len && a != 0usize && b != 0usize
+        decreases rem
+        let off = max_len - rem;
+        prove rem >= 8usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off + 8 <= max_len inside caller buffers a and b.
+        // Alignment: Unaligned U64 loads.
+        // Aliasing: Read-only byte comparison.
+        // Context: 8-byte SWAR common-prefix decoder/tail.
+        // Proof: rem >= 8 proved above.
+        let diff = unsafe { raw_read_unaligned::<U64>(a + off) ^ raw_read_unaligned::<U64>(b + off) };
+        if diff != 0u64 {
+            let k = usize_from_u64(dd_ctz64(diff) >> 3u64);
+            if k < 8usize && k <= rem { return max_len - (rem - k); }
+            return off;
+        }
+        rem = rem - 8usize;
+    }
+
+    // Scalar tail (< 8B)
+    if rem > max_len { return max_len; }
+    while rem > 0usize {
+        invariant rem <= max_len && a != 0usize && b != 0usize
+        decreases rem
+        let off = max_len - rem;
+        prove rem > 0usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off < max_len inside caller buffers a and b.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only byte comparison.
+        // Context: Scalar common-prefix tail.
+        // Proof: rem > 0 proved above.
+        if unsafe { raw_read::<U8>(a + off) != raw_read::<U8>(b + off) } { return off; }
+        rem = rem - 1usize;
+    }
+    max_len
+}
+
+// ============================================================================
+// 2. Fused AVX2 SIMD + 64-bit SWAR Common Suffix Scanner (144 B/iter!)
+//    Scans backward from (a_end, b_end) up to max_len bytes.
+// ============================================================================
+#noinline
+pub fn dd_common_suffix_avx2(a_end: USize, b_end: USize, max_len: USize) -> USize {
+    returns(r => r <= max_len)
+    if a_end == 0usize || b_end == 0usize || max_len == 0usize { return 0usize; }
+    if a_end < max_len || b_end < max_len { return 0usize; }
+    var rem = max_len;
+
+    // Dual-pipe 144 B/iter backward loop: 128B AVX2 + 16B SWAR!
+    while rem >= 144usize {
+        invariant rem <= max_len && a_end >= max_len && b_end >= max_len
+        decreases rem
+        let matched = max_len - rem;
+        let pa = a_end - matched - 144usize;
+        let pb = b_end - matched - 144usize;
+        prove rem >= 144usize && matched <= max_len;
+        // SAFETY:
+        // Validity/Bounds: matched + 144 <= max_len <= a_end, b_end => [pa, pa+144) and [pb, pb+144) live.
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only backward comparison.
+        // Context: Dual-pipe 144 B/iter backward common-suffix scanner.
+        // Proof: rem >= 144 proved above.
+        let has_diff = unsafe {
+            let e0 = simd_cmpeq(raw_read_unaligned::<U8x32>(pa + 112usize), raw_read_unaligned::<U8x32>(pb + 112usize));
+            let e1 = simd_cmpeq(raw_read_unaligned::<U8x32>(pa + 80usize), raw_read_unaligned::<U8x32>(pb + 80usize));
+            let e2 = simd_cmpeq(raw_read_unaligned::<U8x32>(pa + 48usize), raw_read_unaligned::<U8x32>(pb + 48usize));
+            let e3 = simd_cmpeq(raw_read_unaligned::<U8x32>(pa + 16usize), raw_read_unaligned::<U8x32>(pb + 16usize));
+            let all_v = simd_movemask(simd_and(simd_and(e0, e1), simd_and(e2, e3)));
+            let d0 = raw_read_unaligned::<U64>(pa + 8usize) ^ raw_read_unaligned::<U64>(pb + 8usize);
+            let d1 = raw_read_unaligned::<U64>(pa) ^ raw_read_unaligned::<U64>(pb);
+            all_v != 0xFFFF_FFFFu32 || (d0 | d1) != 0u64
+        };
+        if has_diff { break; }
+        rem = rem - 144usize;
+    }
+
+    // 32-byte AVX2 backward decoder / tail
+    if rem > max_len { return max_len; }
+    while rem >= 32usize {
+        invariant rem <= max_len && a_end >= max_len && b_end >= max_len
+        decreases rem
+        let matched = max_len - rem;
+        let pa = a_end - matched - 32usize;
+        let pb = b_end - matched - 32usize;
+        prove rem >= 32usize && matched <= max_len;
+        // SAFETY:
+        // Validity/Bounds: matched + 32 <= max_len => [pa, pa+32) and [pb, pb+32) live.
+        // Alignment: Unaligned AVX2 loads.
+        // Aliasing: Read-only backward comparison.
+        // Context: 32-byte AVX2 backward common-suffix decoder/tail.
+        // Proof: rem >= 32 proved above.
+        let eq = unsafe { simd_cmpeq(raw_read_unaligned::<U8x32>(pa), raw_read_unaligned::<U8x32>(pb)) };
+        let diff = simd_movemask(eq) ^ 0xFFFF_FFFFu32;
+        if diff != 0u32 {
+            let k = usize_from_u32(dd_clz32(diff));
+            if k < 32usize && k <= rem { return max_len - (rem - k); }
+            return matched;
+        }
+        rem = rem - 32usize;
+    }
+
+    // 8-byte SWAR backward decoder / tail
+    if rem > max_len { return max_len; }
+    while rem >= 8usize {
+        invariant rem <= max_len && a_end >= max_len && b_end >= max_len
+        decreases rem
+        let matched = max_len - rem;
+        let pa = a_end - matched - 8usize;
+        let pb = b_end - matched - 8usize;
+        prove rem >= 8usize && matched <= max_len;
+        // SAFETY:
+        // Validity/Bounds: matched + 8 <= max_len => [pa, pa+8) and [pb, pb+8) live.
+        // Alignment: Unaligned U64 loads.
+        // Aliasing: Read-only backward comparison.
+        // Context: 8-byte SWAR backward common-suffix decoder/tail.
+        // Proof: rem >= 8 proved above.
+        let diff = unsafe { raw_read_unaligned::<U64>(pa) ^ raw_read_unaligned::<U64>(pb) };
+        if diff != 0u64 {
+            let k = usize_from_u64(dd_clz64(diff) >> 3u64);
+            if k < 8usize && k <= rem { return max_len - (rem - k); }
+            return matched;
+        }
+        rem = rem - 8usize;
+    }
+
+    // Scalar tail (< 8B)
+    if rem > max_len { return max_len; }
+    while rem > 0usize {
+        invariant rem <= max_len && a_end >= max_len && b_end >= max_len
+        decreases rem
+        let matched = max_len - rem;
+        let pa = a_end - matched - 1usize;
+        let pb = b_end - matched - 1usize;
+        prove rem > 0usize && matched <= max_len;
+        // SAFETY:
+        // Validity/Bounds: matched + 1 <= max_len => pa and pb live.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only backward comparison.
+        // Context: Scalar backward common-suffix tail.
+        // Proof: rem > 0 proved above.
+        if unsafe { raw_read::<U8>(pa) != raw_read::<U8>(pb) } { return matched; }
+        rem = rem - 1usize;
+    }
+    max_len
+}
+
+// ============================================================================
+// 3. Fused AVX2 SIMD + 64-bit SWAR Single-Byte Forward Scan (`memchr`) & NUL Check
+// ============================================================================
+#noinline
+pub fn dd_memchr_avx2(ptr: USize, end: USize, needle: U8) -> USize {
+    returns(r => r <= end)
+    if ptr == 0usize || ptr >= end { return end; }
+    let vn = simd_splat::<U8x32>(needle);
+    let sn = dd_swar_splat(needle);
+    let total = end - ptr;
+    var rem = total;
+
+    // Fast first-32B probe (hits typical < 80B source lines immediately!)
+    if rem >= 32usize {
+        let p = end - rem;
+        prove rem >= 32usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [p, p+32) inside [ptr, end).
+        // Alignment: Unaligned AVX2 load.
+        // Aliasing: Read-only scan.
+        // Context: Fast 32-byte line-length probe.
+        // Proof: rem >= 32 proved above.
+        let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vn));
+        if m != 0u32 {
+            let off = usize_from_u32(dd_ctz32(m));
+            if off < 32usize { return end - (rem - off); }
+        }
+        rem = rem - 32usize;
+    }
+
+    // Dual-pipe 144 B/iter loop: 128B AVX2 + 16B carry/borrow-free SWAR!
+    if rem > total { return end; }
+    while rem >= 144usize {
+        invariant rem <= total && ptr != 0usize
+        decreases rem
+        let p = end - rem;
+        prove rem >= 144usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 144 guarantees [p, p+144) inside [ptr, end).
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only scan.
+        // Context: Dual-pipe 144 B/iter AVX2 + SWAR memchr hot loop.
+        // Proof: rem >= 144 proved above.
+        let hit = unsafe {
+            let c0 = simd_cmpeq(raw_read_unaligned::<U8x32>(p), vn);
+            let c1 = simd_cmpeq(raw_read_unaligned::<U8x32>(p + 32usize), vn);
+            let c2 = simd_cmpeq(raw_read_unaligned::<U8x32>(p + 64usize), vn);
+            let c3 = simd_cmpeq(raw_read_unaligned::<U8x32>(p + 96usize), vn);
+            let s0 = dd_swar_eq_mask(raw_read_unaligned::<U64>(p + 128usize), sn);
+            let s1 = dd_swar_eq_mask(raw_read_unaligned::<U64>(p + 136usize), sn);
+            let any_v = simd_movemask(simd_or(simd_or(c0, c1), simd_or(c2, c3)));
+            (u64_from_u32(any_v) | s0 | s1) != 0u64
+        };
+        if hit { break; }
+        rem = rem - 144usize;
+    }
+
+    if rem > total { return end; }
+    while rem >= 32usize {
+        invariant rem <= total && ptr != 0usize
+        decreases rem
+        let p = end - rem;
+        prove rem >= 32usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [p, p+32) inside [ptr, end).
+        // Alignment: Unaligned AVX2 load.
+        // Aliasing: Read-only scan.
+        // Context: 32-byte AVX2 memchr decoder/tail.
+        // Proof: rem >= 32 proved above.
+        let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vn));
+        if m != 0u32 {
+            let off = usize_from_u32(dd_ctz32(m));
+            if off < 32usize { return end - (rem - off); }
+        }
+        rem = rem - 32usize;
+    }
+
+    if rem > total { return end; }
+    while rem >= 8usize {
+        invariant rem < 32usize && rem <= total && ptr != 0usize
+        decreases rem
+        let p = end - rem;
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p, p+8) inside [ptr, end).
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only scan.
+        // Context: 8-byte SWAR memchr decoder/tail.
+        // Proof: rem >= 8 proved above.
+        let sm = dd_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p) }, sn);
+        if sm != 0u64 {
+            let off = usize_from_u64(dd_ctz64(sm) >> 3u64);
+            if off < 8usize { return end - (rem - off); }
+        }
+        rem = rem - 8usize;
+    }
+
+    if rem > total { return end; }
+    while rem > 0usize {
+        invariant rem < 8usize && rem <= total && ptr != 0usize
+        decreases rem
+        let p = end - rem;
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees p < end.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only scan.
+        // Context: Scalar memchr tail.
+        // Proof: rem > 0 proved above.
+        if unsafe { raw_read::<U8>(p) } == needle { return p; }
+        rem = rem - 1usize;
+    }
+    end
+}
+
+pub fn dd_has_nul_avx2(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || len == 0usize { return false; }
+    let end = ptr + len;
+    dd_memchr_avx2(ptr, end, 0u8) < end
+}
+
+// ============================================================================
+// 4. Backward Line-Start Scan (`memrchr '\n'`) using AVX2 + SWAR
+// ============================================================================
+#noinline
+pub fn dd_find_line_start_avx2(base: USize, hit: USize) -> USize {
+    returns(_ => true)
+    if base == 0usize || hit <= base { return base; }
+    let vnl = simd_splat::<U8x32>(b'\n');
+    let snl = dd_swar_splat(b'\n');
+    let total = hit - base;
+    var p = hit;
+    var rem = total;
+
+    while rem >= 32usize {
+        invariant rem <= total && base != 0usize
+        decreases rem
+        p = p - 32usize;
+        rem = rem - 32usize;
+        prove base != 0usize && rem <= total;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 before decrement => [p, p+32) inside [base, hit).
+        // Alignment: Unaligned AVX2 load.
+        // Aliasing: Read-only backward scan.
+        // Context: 32-byte AVX2 backward newline search.
+        // Proof: rem <= total && base != 0usize proved above.
+        let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vnl));
+        if m != 0u32 {
+            let lz = dd_clz32(m);
+            let idx = if lz <= 31u32 { 31u32 - lz } else { 0u32 };
+            return p + usize_from_u32(idx) + 1usize;
+        }
+    }
+
+    while rem >= 8usize {
+        invariant rem < 32usize && base != 0usize
+        decreases rem
+        p = p - 8usize;
+        rem = rem - 8usize;
+        prove base != 0usize && rem < 32usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 before decrement => [p, p+8) inside [base, hit).
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only backward scan.
+        // Context: 8-byte SWAR backward newline search.
+        // Proof: rem < 32 && base != 0usize proved above.
+        let sm = dd_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p) }, snl);
+        if sm != 0u64 {
+            let lz = dd_clz64(sm);
+            let byte_from_hi = lz >> 3u64;
+            let idx = if byte_from_hi <= 7u64 { 7u64 - byte_from_hi } else { 0u64 };
+            return p + usize_from_u64(idx) + 1usize;
+        }
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && base != 0usize
+        decreases rem
+        p = p - 1usize;
+        rem = rem - 1usize;
+        prove base != 0usize && rem < 8usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 before decrement => p in [base, hit).
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only backward scan.
+        // Context: Scalar backward newline tail.
+        // Proof: rem < 8 && base != 0usize proved above.
+        if unsafe { raw_read::<U8>(p) } == b'\n' { return p + 1usize; }
+    }
+    base
+}
+
+// ============================================================================
+// 5. Fused AVX2 SIMD + 64-bit SWAR Byte Counter (272 B/iter leaf batch!)
+// ============================================================================
+#inline
+local fn dd_hsum_u8x32(v: U8x32) -> U64 {
+    returns(_ => true)
+    let q = reinterpret::<U64x4>(v);
+    let w0 = simd_extract(q, 0);
+    let w1 = simd_extract(q, 1);
+    let w2 = simd_extract(q, 2);
+    let w3 = simd_extract(q, 3);
+    let lo_mask = 0x00FF_00FF_00FF_00FFu64;
+    let s0 = ((w0 & lo_mask) + ((w0 >> 8u64) & lo_mask)) + ((w1 & lo_mask) + ((w1 >> 8u64) & lo_mask));
+    let s1 = ((w2 & lo_mask) + ((w2 >> 8u64) & lo_mask)) + ((w3 & lo_mask) + ((w3 >> 8u64) & lo_mask));
+    let sum16 = s0 + s1;
+    let sum32 = (sum16 & 0x0000_FFFF_0000_FFFFu64) + ((sum16 >> 16u64) & 0x0000_FFFF_0000_FFFFu64);
+    (sum32 & 0xFFFF_FFFFu64) + (sum32 >> 32u64)
+}
+
+#noinline
+local fn dd_count_byte_batch16320(p_in: USize, needle: U8) -> U64 {
+    returns(_ => true)
+    if p_in == 0usize { return 0u64; }
+    let vn = simd_splat::<U8x32>(needle);
+    let sn = dd_swar_splat(needle);
+    var p = p_in;
+    var acc0 = simd_splat::<U8x32>(0u8);
+    var acc1 = simd_splat::<U8x32>(0u8);
+    var swar_acc = 0u64;
+    var b = 60u32;
+    while b > 0u32 {
+        invariant b <= 60u32 && p_in != 0usize
+        decreases b
+        prove b > 0u32 && p_in != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees [p_in, p_in + 16320) is live; 60 * 272 == 16320.
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads.
+        // Aliasing: Read-only byte scan.
+        // Context: Port-balanced 272 B/iter AVX2 dual-acc vpsubb + fused 16B SWAR popcnt64 counter.
+        // Proof: b > 0 && b <= 60 && p_in != 0usize proved above.
+        unsafe {
+            let c0 = simd_cmpeq(raw_read_unaligned::<U8x32>(p), vn);
+            let c1 = simd_cmpeq(raw_read_unaligned::<U8x32>(p + 32usize), vn);
+            let c2 = simd_cmpeq(raw_read_unaligned::<U8x32>(p + 64usize), vn);
+            let c3 = simd_cmpeq(raw_read_unaligned::<U8x32>(p + 96usize), vn);
+            acc0 = simd_sub(acc0, simd_add(simd_add(c0, c1), simd_add(c2, c3)));
+            let c4 = simd_cmpeq(raw_read_unaligned::<U8x32>(p + 128usize), vn);
+            let c5 = simd_cmpeq(raw_read_unaligned::<U8x32>(p + 160usize), vn);
+            let c6 = simd_cmpeq(raw_read_unaligned::<U8x32>(p + 192usize), vn);
+            let c7 = simd_cmpeq(raw_read_unaligned::<U8x32>(p + 224usize), vn);
+            acc1 = simd_sub(acc1, simd_add(simd_add(c4, c5), simd_add(c6, c7)));
+            let s0 = dd_swar_eq_mask(raw_read_unaligned::<U64>(p + 256usize), sn);
+            let s1 = dd_swar_eq_mask(raw_read_unaligned::<U64>(p + 264usize), sn);
+            swar_acc = swar_acc + dd_popcnt64(s0 | (s1 >> 1u64));
+        }
+        p = p + 272usize;
+        b = b - 1u32;
+    }
+    dd_hsum_u8x32(acc0) + dd_hsum_u8x32(acc1) + swar_acc
+}
+
+#noinline
+pub fn dd_count_byte_avx2(ptr: USize, end: USize, needle: U8) -> U64 {
+    returns(_ => true)
+    if ptr == 0usize || ptr >= end { return 0u64; }
+    let vn = simd_splat::<U8x32>(needle);
+    let sn = dd_swar_splat(needle);
+    let total_len = end - ptr;
+    var p = ptr;
+    var rem = total_len;
+    var total = 0u64;
+
+    while rem >= 16320usize {
+        invariant rem <= total_len && ptr != 0usize
+        decreases rem
+        total = total + dd_count_byte_batch16320(p, needle);
+        p = p + 16320usize;
+        rem = rem - 16320usize;
+    }
+
+    let rem_32 = rem;
+    while rem >= 32usize {
+        invariant rem <= rem_32 && ptr != 0usize
+        decreases rem
+        prove rem >= 32usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [p, p+32) inside [ptr, end).
+        // Alignment: Unaligned AVX2 load.
+        // Aliasing: Read-only scan.
+        // Context: 32-byte AVX2 tail byte counter.
+        // Proof: rem >= 32 proved above.
+        let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vn));
+        total = total + u64_from_u32(dd_popcnt32(m));
+        p = p + 32usize;
+        rem = rem - 32usize;
+    }
+
+    while rem >= 8usize {
+        invariant rem < 32usize && ptr != 0usize
+        decreases rem
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p, p+8) inside [ptr, end).
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only scan.
+        // Context: 8-byte SWAR tail byte counter.
+        // Proof: rem >= 8 proved above.
+        let sm = dd_swar_eq_mask(unsafe { raw_read_unaligned::<U64>(p) }, sn);
+        total = total + dd_swar_sum_highs(sm);
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && ptr != 0usize
+        decreases rem
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees p < end.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only scan.
+        // Context: Scalar tail byte counter.
+        // Proof: rem > 0 proved above.
+        if unsafe { raw_read::<U8>(p) } == needle { total = total + 1u64; }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    total
+}
+
+// ============================================================================
+// 6. Fast Line Hashing & Exact/Normalized Line Equality (-i/-b/-w/-Z/-E)
+// ============================================================================
+#inline
+pub fn dd_is_hspace(ch: U8) -> Bool {
+    returns(ok => ok <==> (ch == b' ' || ch == b'\t' || ch == 11u8 || ch == 12u8 || ch == 13u8))
+    if ch == b' ' { return true; }
+    if ch == b'\t' { return true; }
+    if ch == 11u8 { return true; }
+    if ch == 12u8 { return true; }
+    if ch == 13u8 { return true; }
+    false
+}
+
+#inline
+local fn dd_lower_u8(ch: U8) -> U8 {
+    returns(r => r >= ch)
+    if ch >= b'A' && ch <= b'Z' { ch + 32u8 } else { ch }
+}
+
+#inline
+local fn dd_mix64(h: U64, v: U64) -> U64 {
+    returns(_ => true)
+    let x = (h ^ v) * 0x9E37_79B9_7F4A_7C15u64;
+    x ^ (x >> 31u64)
+}
+
+// Trim trailing horizontal whitespace length (for -b / -Z).
+local fn dd_trim_trailing_space_len(ptr: USize, len: USize) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize || len == 0usize { return 0usize; }
+    var n = len;
+    while n > 0usize {
+        invariant n <= len && ptr != 0usize
+        decreases n
+        prove n > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: n - 1 < len inside live line buffer ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line inspection.
+        // Context: Trimming trailing whitespace for -b/-Z.
+        // Proof: n > 0 proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + (n - 1usize)) };
+        if !dd_is_hspace(ch) { return n; }
+        n = n - 1usize;
+    }
+    0usize
+}
+
+// Fast 64-bit SWAR hash for exact bytes (or ASCII-lowercased bytes if `icase`).
+local fn dd_hash_bytes_swar(ptr: USize, len: USize, icase: Bool, seed: U64) -> U64 {
+    returns(_ => true)
+    var h = dd_mix64(seed, u64_from_usize(len));
+    if ptr == 0usize || len == 0usize { return h; }
+    var rem = len;
+    while rem >= 8usize {
+        invariant rem <= len && ptr != 0usize
+        decreases rem
+        let off = len - rem;
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off + 8 <= len inside live line buffer ptr.
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only line hashing.
+        // Context: 8-byte SWAR line hashing.
+        // Proof: rem >= 8 proved above.
+        let raw_w = unsafe { raw_read_unaligned::<U64>(ptr + off) };
+        let w = if icase { dd_swar_ascii_lower(raw_w) } else { raw_w };
+        h = dd_mix64(h, w);
+        rem = rem - 8usize;
+    }
+    var tail_w = 0u64;
+    var shift = 0u64;
+    if rem > len { return h; }
+    while rem > 0usize {
+        invariant rem < 8usize && rem <= len && ptr != 0usize
+        decreases rem
+        let off = len - rem;
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off < len inside live line buffer ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line hashing.
+        // Context: Scalar tail line hashing (< 8B).
+        // Proof: rem > 0 proved above.
+        let raw_b = unsafe { raw_read::<U8>(ptr + off) };
+        let b = if icase { dd_lower_u8(raw_b) } else { raw_b };
+        tail_w = tail_w | (u64_from_u32(u32_from_u8(b)) << shift);
+        shift = shift + 8u64;
+        rem = rem - 1usize;
+    }
+    if shift > 0u64 { h = dd_mix64(h, tail_w); }
+    h
+}
+
+pub fn dd_line_hash(ptr: USize, len: USize, has_nl: Bool, flags: U32) -> U64 {
+    returns(_ => true)
+    let ignore_nl = (flags & (DD_FL_ALL_SPACE | DD_FL_SPACE_CHANGE | DD_FL_TRAIL_SPACE | DD_FL_IGNORE_NL)) != 0u32;
+    let seed = if !ignore_nl && has_nl { 0x517C_C1B7_2722_0A95u64 } else { 0xA076_1D64_78BD_642Fu64 };
+    let icase = (flags & DD_FL_ICASE) != 0u32;
+
+    // GNU diffutils 3.12 whitespace option precedence (enum max):
+    //   -w (ALL_SPACE) > -b (SPACE_CHANGE) > -Z (TRAIL_SPACE) > -E (TAB_EXP) > none.
+    // Every mode runs through a single unified finalizer so empty lines and whitespace-only
+    // lines that normalize to empty ALWAYS produce identical hashes!
+
+    // 1. -w: ignore all horizontal space
+    if (flags & DD_FL_ALL_SPACE) != 0u32 {
+        var h = seed;
+        if ptr != 0usize && len > 0usize {
+            var i = 0usize;
+            while i < len {
+                invariant i <= len && ptr != 0usize
+                decreases len - i
+                prove i < len && ptr != 0usize;
+                // SAFETY:
+                // Validity/Bounds: i < len inside live line buffer ptr.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only line hashing.
+                // Context: Hashing line under -w.
+                // Proof: i < len proved above.
+                let ch = unsafe { raw_read::<U8>(ptr + i) };
+                if ch > 32u8 {
+                    let b = if icase { dd_lower_u8(ch) } else { ch };
+                    h = ((h << 5u64) + h) ^ u64_from_u32(u32_from_u8(b));
+                } else if !dd_is_hspace(ch) {
+                    h = ((h << 5u64) + h) ^ u64_from_u32(u32_from_u8(ch));
+                }
+                i = i + 1usize;
+            }
+        }
+        return dd_mix64(h, seed);
+    }
+
+    // 2. -b: collapse runs of horizontal whitespace to single space & trim trailing space
+    if (flags & DD_FL_SPACE_CHANGE) != 0u32 {
+        let eff = dd_trim_trailing_space_len(ptr, len);
+        var h = seed;
+        if ptr != 0usize && eff > 0usize {
+            var i = 0usize;
+            var in_sp = false;
+            while i < eff {
+                invariant i <= eff && ptr != 0usize
+                decreases eff - i
+                prove i < eff && ptr != 0usize;
+                // SAFETY:
+                // Validity/Bounds: i < eff <= len inside live line buffer ptr.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only line hashing.
+                // Context: Hashing line under -b.
+                // Proof: i < eff proved above.
+                let ch = unsafe { raw_read::<U8>(ptr + i) };
+                if ch > 32u8 {
+                    in_sp = false;
+                    let b = if icase { dd_lower_u8(ch) } else { ch };
+                    h = ((h << 5u64) + h) ^ u64_from_u32(u32_from_u8(b));
+                } else if dd_is_hspace(ch) {
+                    if !in_sp {
+                        h = ((h << 5u64) + h) ^ 32u64;
+                        in_sp = true;
+                    }
+                } else {
+                    in_sp = false;
+                    h = ((h << 5u64) + h) ^ u64_from_u32(u32_from_u8(ch));
+                }
+                i = i + 1usize;
+            }
+        }
+        return dd_mix64(h, seed);
+    }
+
+    // 3. -Z (including -EZ, since GNU diff treats -Z > -E): trim trailing horizontal space
+    if (flags & DD_FL_TRAIL_SPACE) != 0u32 {
+        let eff = dd_trim_trailing_space_len(ptr, len);
+        return dd_hash_bytes_swar(ptr, eff, icase, seed);
+    }
+
+    // 4. -E only: expand tabs to 8-col stops matching GNU diffutils 3.12 exactly:
+    //    - \r resets col = 0 and restores col_known = true
+    //    - \b decrements col (clamped at 0)
+    //    - \a (7), \v (11), \f (12) leave col unchanged (+0)
+    //    - printable ASCII (0x20..0x7E) advances col by +1
+    //    - other control/nonprinting bytes (<0x20 or >=0x7F) mark col_known = false
+    //      so subsequent \t is NOT expanded until \r restores col_known = true.
+    if (flags & DD_FL_TAB_EXP) != 0u32 {
+        var h = seed;
+        if ptr != 0usize && len > 0usize {
+            var i = 0usize;
+            var col = 0usize;
+            var col_known = true;
+            while i < len {
+                invariant i <= len && ptr != 0usize
+                decreases len - i
+                prove i < len && ptr != 0usize;
+                // SAFETY:
+                // Validity/Bounds: i < len inside live line buffer ptr.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only line hashing.
+                // Context: Hashing line under -E tab expansion.
+                // Proof: i < len proved above.
+                let ch = unsafe { raw_read::<U8>(ptr + i) };
+                if ch == b'\t' {
+                    if col_known {
+                        let spaces = 8usize - (col & 7usize);
+                        var s = 0usize;
+                        while s < spaces {
+                            invariant s <= spaces
+                            decreases spaces - s
+                            h = dd_mix64(h, 32u64);
+                            col = col + 1usize;
+                            s = s + 1usize;
+                        }
+                    } else {
+                        h = dd_mix64(h, 9u64);
+                    }
+                } else if ch == b'\r' {
+                    h = dd_mix64(h, 13u64);
+                    col = 0usize;
+                    col_known = true;
+                } else if ch == 8u8 {
+                    h = dd_mix64(h, 8u64);
+                    if col > 0usize { col = col - 1usize; }
+                } else if ch == 0u8 || ch == 7u8 || ch == 11u8 || ch == 12u8 {
+                    h = dd_mix64(h, u64_from_u32(u32_from_u8(ch)));
+                } else if ch >= 32u8 && ch <= 126u8 {
+                    let b = if icase { dd_lower_u8(ch) } else { ch };
+                    h = dd_mix64(h, u64_from_u32(u32_from_u8(b)));
+                    col = col + 1usize;
+                } else {
+                    h = dd_mix64(h, u64_from_u32(u32_from_u8(ch)));
+                    col_known = false;
+                }
+                i = i + 1usize;
+            }
+        }
+        return h;
+    }
+
+    // 5. Fast path: exact or -i only
+    dd_hash_bytes_swar(ptr, len, icase, seed)
+}
+
+#inline
+pub fn dd_memeq_exact(a: USize, b: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if len == 0usize { return true; }
+    if a == 0usize || b == 0usize { return false; }
+    dd_common_prefix_avx2(a, b, len) == len
+}
+
+local fn dd_memeq_ci(a: USize, b: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if len == 0usize { return true; }
+    if a == 0usize || b == 0usize { return false; }
+    var rem = len;
+    while rem >= 8usize {
+        invariant rem <= len && a != 0usize && b != 0usize
+        decreases rem
+        let off = len - rem;
+        prove rem >= 8usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off + 8 <= len inside live buffers a and b.
+        // Alignment: Unaligned U64 loads.
+        // Aliasing: Read-only case-insensitive comparison.
+        // Context: 8-byte SWAR case-insensitive line compare.
+        // Proof: rem >= 8 proved above.
+        let eq8 = unsafe {
+            let wa = dd_swar_ascii_lower(raw_read_unaligned::<U64>(a + off));
+            let wb = dd_swar_ascii_lower(raw_read_unaligned::<U64>(b + off));
+            wa == wb
+        };
+        if !eq8 { return false; }
+        rem = rem - 8usize;
+    }
+    if rem > len { return false; }
+    while rem > 0usize {
+        invariant rem < 8usize && rem <= len && a != 0usize && b != 0usize
+        decreases rem
+        let off = len - rem;
+        prove rem > 0usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off < len inside live buffers a and b.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only comparison.
+        // Context: Scalar CI line compare tail.
+        // Proof: rem > 0 proved above.
+        let eq1 = unsafe {
+            let ca = dd_lower_u8(raw_read::<U8>(a + off));
+            let cb = dd_lower_u8(raw_read::<U8>(b + off));
+            ca == cb
+        };
+        if !eq1 { return false; }
+        rem = rem - 1usize;
+    }
+    true
+}
+
+local fn dd_skip_hspace(p: USize, idx_in: USize, n: USize) -> USize {
+    returns(r => r <= n)
+    if p == 0usize || idx_in >= n { return if idx_in <= n { idx_in } else { n }; }
+    var k = idx_in;
+    while k < n {
+        invariant k <= n && p != 0usize
+        decreases n - k
+        prove k < n && p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: k < n inside live line buffer p.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only comparison.
+        // Context: Skipping horizontal whitespace bytes.
+        // Proof: k < n && p != 0usize proved above.
+        if !dd_is_hspace(unsafe { raw_read::<U8>(p + k) }) { return k; }
+        k = k + 1usize;
+    }
+    n
+}
+
+// Exact line comparison (returns true iff two lines are equivalent under `flags` and `nl_eq`).
+// 6 parameters max to stay in registers with 0 stack spills!
+pub fn dd_line_equal(a: USize, len_a: USize, b: USize, len_b: USize, nl_same: Bool, flags: U32) -> Bool {
+    returns(_ => true)
+    let ignore_nl = (flags & (DD_FL_ALL_SPACE | DD_FL_SPACE_CHANGE | DD_FL_TRAIL_SPACE | DD_FL_IGNORE_NL)) != 0u32;
+    if !ignore_nl && !nl_same { return false; }
+
+    let icase = (flags & DD_FL_ICASE) != 0u32;
+
+    // Exact same GNU diffutils 3.12 precedence as dd_line_hash: -w > -b > -Z > -E > exact/-i.
+
+    // 1. -w: ignore all horizontal whitespace
+    if (flags & DD_FL_ALL_SPACE) != 0u32 {
+        var ia = 0usize;
+        var ib = 0usize;
+        let lim = len_a + len_b + 2usize;
+        var g = 0usize;
+        while g < lim {
+            invariant ia <= len_a && ib <= len_b && g <= lim
+            decreases lim - g
+            g = g + 1usize;
+            ia = dd_skip_hspace(a, ia, len_a);
+            ib = dd_skip_hspace(b, ib, len_b);
+            if ia > len_a { ia = len_a; }
+            if ib > len_b { ib = len_b; }
+            if ia >= len_a || ib >= len_b { return ia >= len_a && ib >= len_b; }
+            if a == 0usize || b == 0usize { return false; }
+            var ca_raw = 0u8;
+            var cb_raw = 0u8;
+            prove ia < len_a && ib < len_b && a != 0usize && b != 0usize;
+            // SAFETY:
+            // Validity/Bounds: ia < len_a and ib < len_b inside live buffers a and b.
+            // Alignment: 1-byte U8 loads.
+            // Aliasing: Read-only comparison.
+            // Context: Comparing non-whitespace bytes under -w.
+            // Proof: Bounds proved above.
+            unsafe {
+                ca_raw = raw_read::<U8>(a + ia);
+                cb_raw = raw_read::<U8>(b + ib);
+            }
+            let ca = if icase { dd_lower_u8(ca_raw) } else { ca_raw };
+            let cb = if icase { dd_lower_u8(cb_raw) } else { cb_raw };
+            if ca != cb { return false; }
+            ia = ia + 1usize;
+            ib = ib + 1usize;
+        }
+        return ia >= len_a && ib >= len_b;
+    }
+
+    // 2. -b: collapse runs of whitespace to single space & trim trailing space
+    if (flags & DD_FL_SPACE_CHANGE) != 0u32 {
+        let ea = dd_trim_trailing_space_len(a, len_a);
+        let eb = dd_trim_trailing_space_len(b, len_b);
+        var ia = 0usize;
+        var ib = 0usize;
+        let lim = ea + eb + 2usize;
+        var g = 0usize;
+        while g < lim {
+            invariant ia <= ea && ib <= eb && g <= lim
+            decreases lim - g
+            g = g + 1usize;
+            if ia >= ea || ib >= eb { return ia >= ea && ib >= eb; }
+            if a == 0usize || b == 0usize { return false; }
+            var ca_raw = 0u8;
+            var cb_raw = 0u8;
+            prove ia < ea && ib < eb && a != 0usize && b != 0usize;
+            // SAFETY:
+            // Validity/Bounds: ia < ea <= len_a and ib < eb <= len_b.
+            // Alignment: 1-byte U8 loads.
+            // Aliasing: Read-only comparison.
+            // Context: Comparing bytes under -b.
+            // Proof: Bounds proved above.
+            unsafe {
+                ca_raw = raw_read::<U8>(a + ia);
+                cb_raw = raw_read::<U8>(b + ib);
+            }
+            let sa = dd_is_hspace(ca_raw);
+            let sb = dd_is_hspace(cb_raw);
+            if sa != sb { return false; }
+            if sa {
+                ia = dd_skip_hspace(a, ia, ea);
+                ib = dd_skip_hspace(b, ib, eb);
+                if ia > ea { ia = ea; }
+                if ib > eb { ib = eb; }
+            } else {
+                let ca = if icase { dd_lower_u8(ca_raw) } else { ca_raw };
+                let cb = if icase { dd_lower_u8(cb_raw) } else { cb_raw };
+                if ca != cb { return false; }
+                ia = ia + 1usize;
+                ib = ib + 1usize;
+            }
+        }
+        return ia >= ea && ib >= eb;
+    }
+
+    // 3. -Z (including -EZ, since GNU diff treats -Z > -E): trim trailing horizontal space
+    if (flags & DD_FL_TRAIL_SPACE) != 0u32 {
+        let ea = dd_trim_trailing_space_len(a, len_a);
+        let eb = dd_trim_trailing_space_len(b, len_b);
+        if ea != eb { return false; }
+        if icase { return dd_memeq_ci(a, b, ea); }
+        return dd_memeq_exact(a, b, ea);
+    }
+
+    // 4. -E only: expand tabs to 8-col stops on the fly (exact GNU diffutils 3.12 column rules)
+    if (flags & DD_FL_TAB_EXP) != 0u32 {
+        var ia = 0usize;
+        var ib = 0usize;
+        var col_a = 0usize;
+        var col_b = 0usize;
+        var known_a = true;
+        var known_b = true;
+        var rem_sp_a = 0usize;
+        var rem_sp_b = 0usize;
+        let lim = (len_a + len_b) * 8usize + 4usize;
+        var g = 0usize;
+        while g < lim {
+            invariant ia <= len_a && ib <= len_b && g <= lim
+            decreases lim - g
+            g = g + 1usize;
+            let has_a = rem_sp_a > 0usize || ia < len_a;
+            let has_b = rem_sp_b > 0usize || ib < len_b;
+            if !has_a || !has_b { return !has_a && !has_b; }
+            var ca = b' ';
+            if rem_sp_a > 0usize {
+                rem_sp_a = rem_sp_a - 1usize;
+                col_a = col_a + 1usize;
+            } else {
+                if a == 0usize || ia >= len_a { return false; }
+                prove ia < len_a && a != 0usize;
+                // SAFETY:
+                // Validity/Bounds: ia < len_a inside line a.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only comparison.
+                // Context: Reading byte from line a for -E tab expansion.
+                // Proof: ia < len_a proved above.
+                let raw_a = unsafe { raw_read::<U8>(a + ia) };
+                ia = ia + 1usize;
+                if raw_a == b'\t' {
+                    if known_a {
+                        let sp = 8usize - (col_a & 7usize);
+                        rem_sp_a = sp - 1usize;
+                        col_a = col_a + 1usize;
+                        ca = b' ';
+                    } else {
+                        ca = b'\t';
+                    }
+                } else if raw_a == b'\r' {
+                    ca = b'\r';
+                    col_a = 0usize;
+                    known_a = true;
+                } else if raw_a == 8u8 {
+                    ca = 8u8;
+                    if col_a > 0usize { col_a = col_a - 1usize; }
+                } else if raw_a == 0u8 || raw_a == 7u8 || raw_a == 11u8 || raw_a == 12u8 {
+                    ca = raw_a;
+                } else if raw_a >= 32u8 && raw_a <= 126u8 {
+                    ca = if icase { dd_lower_u8(raw_a) } else { raw_a };
+                    col_a = col_a + 1usize;
+                } else {
+                    ca = raw_a;
+                    known_a = false;
+                }
+            }
+            var cb = b' ';
+            if rem_sp_b > 0usize {
+                rem_sp_b = rem_sp_b - 1usize;
+                col_b = col_b + 1usize;
+            } else {
+                if b == 0usize || ib >= len_b { return false; }
+                prove ib < len_b && b != 0usize;
+                // SAFETY:
+                // Validity/Bounds: ib < len_b inside line b.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only comparison.
+                // Context: Reading byte from line b for -E tab expansion.
+                // Proof: ib < len_b proved above.
+                let raw_b = unsafe { raw_read::<U8>(b + ib) };
+                ib = ib + 1usize;
+                if raw_b == b'\t' {
+                    if known_b {
+                        let sp = 8usize - (col_b & 7usize);
+                        rem_sp_b = sp - 1usize;
+                        col_b = col_b + 1usize;
+                        cb = b' ';
+                    } else {
+                        cb = b'\t';
+                    }
+                } else if raw_b == b'\r' {
+                    cb = b'\r';
+                    col_b = 0usize;
+                    known_b = true;
+                } else if raw_b == 8u8 {
+                    cb = 8u8;
+                    if col_b > 0usize { col_b = col_b - 1usize; }
+                } else if raw_b == 0u8 || raw_b == 7u8 || raw_b == 11u8 || raw_b == 12u8 {
+                    cb = raw_b;
+                } else if raw_b >= 32u8 && raw_b <= 126u8 {
+                    cb = if icase { dd_lower_u8(raw_b) } else { raw_b };
+                    col_b = col_b + 1usize;
+                } else {
+                    cb = raw_b;
+                    known_b = false;
+                }
+            }
+            if ca != cb { return false; }
+        }
+        return rem_sp_a == 0usize && rem_sp_b == 0usize && ia >= len_a && ib >= len_b;
+    }
+
+    // 5. Fast path: exact or -i only
+    if len_a != len_b { return false; }
+    if icase { return dd_memeq_ci(a, b, len_a); }
+    dd_memeq_exact(a, b, len_a)
+}
+
+pub fn dd_line_is_blank(ptr: USize, len: USize, flags: U32) -> Bool {
+    returns(_ => true)
+    if len == 0usize { return true; }
+    if (flags & (DD_FL_ALL_SPACE | DD_FL_SPACE_CHANGE | DD_FL_TRAIL_SPACE)) == 0u32 {
+        return false;
+    }
+    dd_trim_trailing_space_len(ptr, len) == 0usize
+}
+
+// ============================================================================
+// 7. Iterative Glob Matcher for `-x PAT` / `--exclude=PAT` (`*`, `?`, `[...]`, `[[:class:]]`, `\`)
+// ============================================================================
+local fn dd_glob_eq_lit(pat: USize, off: USize, len: USize, lit: StrView) -> Bool {
+    returns(_ => true)
+    if pat == 0usize || len != usize_from_u32(lit.len) { return false; }
+    var i = 0u32;
+    let n = lit.len;
+    while i < n {
+        invariant i <= n && pat != 0usize
+        decreases n - i
+        prove pat != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees [off, off + len) inside live pat buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only glob pattern.
+        // Context: Matching POSIX character class name.
+        // Proof: pat != 0usize proved above.
+        if unsafe { raw_read::<U8>(pat + off + usize_from_u32(i)) } != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+// Evaluate all 12 standard POSIX C-locale character classes for `[[:class:]]`.
+local fn dd_posix_class_match(pat: USize, off: USize, len: USize, nc: U8) -> Bool {
+    returns(_ => true)
+    let is_dig = nc >= b'0' && nc <= b'9';
+    let is_up = nc >= b'A' && nc <= b'Z';
+    let is_lo = nc >= b'a' && nc <= b'z';
+    let is_alp = is_up || is_lo;
+    let is_aln = is_alp || is_dig;
+    let is_grp = nc >= 33u8 && nc <= 126u8;
+    if dd_glob_eq_lit(pat, off, len, "alnum") { return is_aln; }
+    if dd_glob_eq_lit(pat, off, len, "alpha") { return is_alp; }
+    if dd_glob_eq_lit(pat, off, len, "blank") { return nc == b' ' || nc == b'\t'; }
+    if dd_glob_eq_lit(pat, off, len, "cntrl") { return nc < 32u8 || nc == 127u8; }
+    if dd_glob_eq_lit(pat, off, len, "digit") { return is_dig; }
+    if dd_glob_eq_lit(pat, off, len, "graph") { return is_grp; }
+    if dd_glob_eq_lit(pat, off, len, "lower") { return is_lo; }
+    if dd_glob_eq_lit(pat, off, len, "print") { return nc >= 32u8 && nc <= 126u8; }
+    if dd_glob_eq_lit(pat, off, len, "punct") { return is_grp && !is_aln; }
+    if dd_glob_eq_lit(pat, off, len, "space") {
+        return nc == b' ' || nc == b'\t' || nc == b'\n' || nc == 11u8 || nc == 12u8 || nc == 13u8;
+    }
+    if dd_glob_eq_lit(pat, off, len, "upper") { return is_up; }
+    if dd_glob_eq_lit(pat, off, len, "xdigit") {
+        return is_dig || (nc >= b'A' && nc <= b'F') || (nc >= b'a' && nc <= b'f');
+    }
+    false
+}
+
+// Given pat[cur..lim) starting with "[:", return index of closing ']' in ":]" (< lim), or 0 if not found.
+local fn dd_glob_find_class_end(pat: USize, cur: USize, lim: USize) -> USize {
+    returns(r => r <= lim)
+    if pat == 0usize || lim <= cur || lim - cur < 4usize { return 0usize; }
+    var rem = lim - cur - 2usize;
+    while rem >= 2usize {
+        invariant rem <= lim && pat != 0usize
+        decreases rem
+        let idx = lim - rem;
+        prove rem >= 2usize && pat != 0usize;
+        // SAFETY:
+        // Validity/Bounds: idx and idx + 1 < lim inside pat.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only glob pattern.
+        // Context: Locating closing ":]" of POSIX character class.
+        // Proof: rem >= 2 && pat != 0usize proved above.
+        let is_close = unsafe { raw_read::<U8>(pat + idx) == b':' && raw_read::<U8>(pat + idx + 1usize) == b']' };
+        if is_close {
+            return idx + 1usize;
+        }
+        rem = rem - 1usize;
+    }
+    0usize
+}
+
+// Find closing ']' for a POSIX bracket expression starting at pat[pi_start] == '['.
+// Handles leading '!'/'^', leading literal ']', backslash escapes (`[\]]`), and `[[:class:]]`.
+// Returns index of closing ']' (< plen), or 0 if unclosed (treat '[' as literal).
+local fn dd_glob_find_bracket_end(pat: USize, plen: USize, pi_start: USize) -> USize {
+    returns(r => r <= plen)
+    if pat == 0usize || pi_start >= plen || plen - pi_start < 2usize { return 0usize; }
+    var k = pi_start + 1usize;
+    prove k < plen && pat != 0usize;
+    // SAFETY:
+    // Validity/Bounds: k == pi_start + 1 < plen inside pat.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only glob pattern.
+    // Context: Checking leading negation '!' or '^' in bracket expression.
+    // Proof: k < plen && pat != 0usize proved above.
+    let c0 = unsafe { raw_read::<U8>(pat + k) };
+    if c0 == b'!' || c0 == b'^' {
+        k = k + 1usize;
+    }
+    if k < plen {
+        prove k < plen && pat != 0usize;
+        // SAFETY:
+        // Validity/Bounds: k < plen inside pat.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only glob pattern.
+        // Context: Allowing POSIX literal leading ']' in bracket expression.
+        // Proof: k < plen && pat != 0usize proved above.
+        if unsafe { raw_read::<U8>(pat + k) } == b']' {
+            k = k + 1usize;
+        }
+    }
+    if k >= plen { return 0usize; }
+    var rem = plen - k;
+    if rem > plen { return 0usize; }
+    while rem > 0usize {
+        invariant rem <= plen && pat != 0usize
+        decreases rem
+        let cur = plen - rem;
+        prove rem > 0usize && pat != 0usize;
+        // SAFETY:
+        // Validity/Bounds: cur < plen inside pat.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only glob pattern.
+        // Context: Scanning for closing ']' of POSIX bracket expression.
+        // Proof: rem > 0 && pat != 0usize proved above.
+        let ch = unsafe { raw_read::<U8>(pat + cur) };
+        if ch == b']' { return cur; }
+        var step = 1usize;
+        if ch == b'\\' && rem >= 2usize {
+            step = 2usize;
+        } else if ch == b'[' && rem >= 4usize {
+            prove rem >= 4usize && pat != 0usize;
+            // SAFETY:
+            // Validity/Bounds: cur + 1 < plen inside pat.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only glob pattern.
+            // Context: Skipping embedded POSIX [:class:] inside bracket expression.
+            // Proof: rem >= 4 proved above.
+            if unsafe { raw_read::<U8>(pat + cur + 1usize) } == b':' {
+                let cend = dd_glob_find_class_end(pat, cur, plen);
+                if cend > cur && cend < plen {
+                    let span = (cend - cur) + 1usize;
+                    if span <= rem { step = span; }
+                }
+            }
+        }
+        if step >= 1usize && step <= rem {
+            let nr = rem - step;
+            if nr < rem && nr <= plen { rem = nr; } else { rem = rem - 1usize; }
+        } else {
+            rem = rem - 1usize;
+        }
+    }
+    0usize
+}
+
+// Evaluate POSIX bracket expression pat[pi_start..=close_idx] against byte `nc`.
+// Supports literals, ranges `a-z`, negation `!`/`^`, `\` escapes (`[\]]`), and `[[:class:]]`.
+local fn dd_glob_bracket_match(pat: USize, pi_start: USize, close_idx: USize, nc: U8) -> Bool {
+    returns(_ => true)
+    if pat == 0usize || pi_start + 1usize >= close_idx { return false; }
+    var k = pi_start + 1usize;
+    var neg = false;
+    prove k < close_idx && pat != 0usize;
+    // SAFETY:
+    // Validity/Bounds: k < close_idx < plen inside pat.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only glob pattern.
+    // Context: Checking bracket negation prefix.
+    // Proof: k < close_idx && pat != 0usize proved above.
+    let c0 = unsafe { raw_read::<U8>(pat + k) };
+    if c0 == b'!' || c0 == b'^' {
+        neg = true;
+        k = k + 1usize;
+    }
+    if k > close_idx { return false; }
+    var matched = false;
+    var rem = close_idx - k;
+    if rem > close_idx { return false; }
+    while rem > 0usize {
+        invariant rem <= close_idx && pat != 0usize
+        decreases rem
+        let cur = close_idx - rem;
+        prove rem > 0usize && pat != 0usize;
+        // SAFETY:
+        // Validity/Bounds: cur < close_idx inside pat.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only glob pattern.
+        // Context: Reading bracket element byte.
+        // Proof: rem > 0 && pat != 0usize proved above.
+        let raw_c = unsafe { raw_read::<U8>(pat + cur) };
+
+        // 1. POSIX character class [:name:]
+        var step = 1usize;
+        var handled = false;
+        if raw_c == b'[' && rem >= 4usize {
+            prove rem >= 4usize && pat != 0usize;
+            // SAFETY:
+            // Validity/Bounds: cur + 1 < close_idx inside pat.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only glob pattern.
+            // Context: Checking "[:class:]" inside bracket expression.
+            // Proof: rem >= 4 proved above.
+            if unsafe { raw_read::<U8>(pat + cur + 1usize) } == b':' {
+                let cend = dd_glob_find_class_end(pat, cur, close_idx);
+                if cend > cur + 2usize && cend < close_idx {
+                    let name_off = cur + 2usize;
+                    let name_len = cend - 1usize - name_off;
+                    if dd_posix_class_match(pat, name_off, name_len, nc) { matched = true; }
+                    let span = (cend - cur) + 1usize;
+                    if span <= rem {
+                        step = span;
+                        handled = true;
+                    }
+                }
+            }
+        }
+
+        if !handled {
+            // 2. Decode first atom (with optional '\' escape)
+            var c1 = raw_c;
+            var adv1 = 1usize;
+            if raw_c == b'\\' && rem >= 2usize {
+                prove rem >= 2usize && pat != 0usize;
+                // SAFETY:
+                // Validity/Bounds: cur + 1 < close_idx inside pat.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only glob pattern.
+                // Context: Decoding backslash-escaped byte inside bracket expression.
+                // Proof: rem >= 2 proved above.
+                c1 = unsafe { raw_read::<U8>(pat + cur + 1usize) };
+                adv1 = 2usize;
+            }
+
+            // 3. Check optional range c1-c2 (supporting escaped c2)
+            var did_range = false;
+            if rem >= adv1 + 2usize {
+                let dash_idx = cur + adv1;
+                prove pat != 0usize;
+                // SAFETY:
+                // Validity/Bounds: dash_idx + 1 < close_idx (and dash_idx + 2 < close_idx when rem >= adv1 + 3).
+                // Alignment: 1-byte U8 loads.
+                // Aliasing: Read-only glob pattern.
+                // Context: Checking POSIX range '-' and upper endpoint inside bracket expression.
+                // Proof: pat != 0usize proved above; rem >= adv1 + 2 (and rem >= adv1 + 3 for escaped c2).
+                unsafe {
+                    if raw_read::<U8>(pat + dash_idx) == b'-' {
+                        var c2 = raw_read::<U8>(pat + dash_idx + 1usize);
+                        var adv2 = adv1 + 2usize;
+                        if c2 == b'\\' && rem >= adv1 + 3usize {
+                            c2 = raw_read::<U8>(pat + dash_idx + 2usize);
+                            adv2 = adv1 + 3usize;
+                        }
+                        if nc >= c1 && nc <= c2 { matched = true; }
+                        if adv2 <= rem {
+                            step = adv2;
+                            did_range = true;
+                        }
+                    }
+                }
+            }
+            if !did_range {
+                if nc == c1 { matched = true; }
+                step = adv1;
+            }
+        }
+        if step >= 1usize && step <= rem {
+            let nr = rem - step;
+            if nr < rem && nr <= close_idx { rem = nr; } else { rem = rem - 1usize; }
+        } else {
+            rem = rem - 1usize;
+        }
+    }
+    if neg { !matched } else { matched }
+}
+
+pub fn dd_glob_match(pat: USize, plen: USize, name: USize, nlen: USize) -> Bool {
+    returns(_ => true)
+    if plen == 0usize { return nlen == 0usize; }
+    if pat == 0usize { return false; }
+    if nlen == 0usize {
+        var k = 0usize;
+        while k < plen {
+            invariant k <= plen && pat != 0usize
+            decreases plen - k
+            prove k < plen && pat != 0usize;
+            // SAFETY:
+            // Validity/Bounds: k < plen inside pat buffer.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only glob match.
+            // Context: Checking whether pattern matches empty string (all '*').
+            // Proof: k < plen && pat != 0usize proved above.
+            if unsafe { raw_read::<U8>(pat + k) } != b'*' { return false; }
+            k = k + 1usize;
+        }
+        return true;
+    }
+    if name == 0usize { return false; }
+    var pi = 0usize;
+    var ni = 0usize;
+    var star_p = 0usize;
+    var has_star = false;
+    var star_n = 0usize;
+    let lim = (plen + 1usize) * (nlen + 2usize) + 4usize;
+    var g = 0usize;
+    while ni < nlen && g < lim {
+        invariant pi <= plen && ni <= nlen && star_p < plen && star_n <= nlen && g <= lim && pat != 0usize && name != 0usize
+        decreases lim - g
+        g = g + 1usize;
+        if pi < plen {
+            prove pi < plen && pat != 0usize;
+            // SAFETY:
+            // Validity/Bounds: pi < plen inside pat buffer.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only glob match.
+            // Context: Reading pattern character.
+            // Proof: pi < plen proved above.
+            let pc = unsafe { raw_read::<U8>(pat + pi) };
+            if pc == b'*' {
+                has_star = true;
+                star_p = pi;
+                star_n = ni;
+                pi = pi + 1usize;
+                continue;
+            }
+            prove ni < nlen && name != 0usize;
+            // SAFETY:
+            // Validity/Bounds: ni < nlen inside name buffer.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only glob match.
+            // Context: Reading candidate filename character.
+            // Proof: ni < nlen proved above.
+            let nc = unsafe { raw_read::<U8>(name + ni) };
+            if pc == b'\\' && plen - pi >= 2usize {
+                prove plen - pi >= 2usize && pat != 0usize;
+                // SAFETY:
+                // Validity/Bounds: plen - pi >= 2 => pi + 1 < plen inside pat buffer.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only glob match.
+                // Context: Matching backslash-escaped literal character.
+                // Proof: plen - pi >= 2 proved above.
+                let esc = unsafe { raw_read::<U8>(pat + pi + 1usize) };
+                if esc == nc {
+                    pi = pi + 2usize;
+                    ni = ni + 1usize;
+                    continue;
+                }
+            } else if pc == b'[' {
+                let close_i = dd_glob_find_bracket_end(pat, plen, pi);
+                if close_i > pi && close_i < plen {
+                    if dd_glob_bracket_match(pat, pi, close_i, nc) {
+                        pi = close_i + 1usize;
+                        ni = ni + 1usize;
+                        continue;
+                    }
+                } else if nc == b'[' {
+                    pi = pi + 1usize;
+                    ni = ni + 1usize;
+                    continue;
+                }
+            } else if pc == b'?' || pc == nc {
+                pi = pi + 1usize;
+                ni = ni + 1usize;
+                continue;
+            }
+        }
+        if has_star && star_n < nlen {
+            star_n = star_n + 1usize;
+            ni = star_n;
+            pi = star_p + 1usize;
+        } else {
+            return false;
+        }
+    }
+    if pi > plen || pat == 0usize { return false; }
+    while pi < plen {
+        invariant pi <= plen && pat != 0usize
+        decreases plen - pi
+        prove pi < plen && pat != 0usize;
+        // SAFETY:
+        // Validity/Bounds: pi < plen inside pat buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only glob match.
+        // Context: Consuming trailing '*' wildcards.
+        // Proof: pi < plen proved above.
+        if unsafe { raw_read::<U8>(pat + pi) } != b'*' { return false; }
+        pi = pi + 1usize;
+    }
+    ni == nlen
+}

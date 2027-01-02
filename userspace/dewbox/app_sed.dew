@@ -1,0 +1,2470 @@
+// DewBox Full POSIX/GNU `sed` Stream Editor Engine (`userspace/dewbox/app_sed.dew`).
+// Pure Dew, zero libc, growable mmap pattern/hold/append/line buffers (zero 256 KiB truncation),
+// AVX2+SWAR literal fast path for `s/lit/repl/g`, full BRE/ERE captures `\1..\9` & `&`,
+// atomic `-i[SUFFIX]` in-place edit via temp file + `renameat`, --prove-strict verified, 0 assume, 0 warnings.
+
+// Command opcodes
+local const SCMD_NONE: U32 = 0u32
+local const SCMD_S: U32 = 1u32
+local const SCMD_Y: U32 = 2u32
+local const SCMD_D: U32 = 3u32
+local const SCMD_BIG_D: U32 = 4u32
+local const SCMD_P: U32 = 5u32
+local const SCMD_BIG_P: U32 = 6u32
+local const SCMD_Q: U32 = 7u32
+local const SCMD_BIG_Q: U32 = 8u32
+local const SCMD_N: U32 = 9u32
+local const SCMD_BIG_N: U32 = 10u32
+local const SCMD_H: U32 = 11u32
+local const SCMD_BIG_H: U32 = 12u32
+local const SCMD_G: U32 = 13u32
+local const SCMD_BIG_G: U32 = 14u32
+local const SCMD_X: U32 = 15u32
+local const SCMD_EQ: U32 = 16u32
+local const SCMD_A: U32 = 17u32
+local const SCMD_I: U32 = 18u32
+local const SCMD_C: U32 = 19u32
+local const SCMD_W: U32 = 20u32
+local const SCMD_R: U32 = 21u32
+local const SCMD_LABEL: U32 = 22u32
+local const SCMD_B: U32 = 23u32
+local const SCMD_T: U32 = 24u32
+local const SCMD_BIG_T: U32 = 25u32
+local const SCMD_LBRACE: U32 = 26u32
+local const SCMD_RBRACE: U32 = 27u32
+
+// Address kinds
+local const SADDR_NONE: U32 = 0u32
+local const SADDR_LINE: U32 = 1u32
+local const SADDR_LAST: U32 = 2u32
+local const SADDR_RE: U32 = 3u32
+local const SADDR_STEP: U32 = 4u32
+local const SADDR_REL_PLUS: U32 = 5u32
+local const SADDR_REL_MULT: U32 = 6u32
+
+// Each command slot is 16 * U64 = 128 bytes (max 512 commands):
+//  0: op (U32) | flags (U32 << 32)  [flags: bit0=negated, bit1=s_global, bit2=s_print, bit3=s_icase, bit4=has_a2]
+//  1: a1_kind (U32) | a2_kind (U32 << 32)
+//  2: a1_val (U64: line#, or prog_id as U64, or RE_EMPTY=0xFFFF_FFFF)
+//  3: a1_aux (U64: step for first~step)
+//  4: a2_val (U64)
+//  5: range_active (U64: 0/1)
+//  6: range_start_line (U64)
+//  7: re_id (I64: prog_id for s///, or -2 for empty //)
+//  8: text_off (in SED_TEXT_POOL: repl for s///, text for a/i/c, label for :/b/t/T, path for r/w)
+//  9: text_len
+// 10: nth_or_code (U64: Nth occurrence for s///, exit code for q/Q, y_table_idx for y///)
+// 11: jump_target (U64: target cmd index for b/t/T/{, 0xFFFF_FFFF = end of script)
+// 12: wfile_idx (I64: index into SED_WFILES, or -1 if none)
+// 13..15: reserved
+local const SED_MAX_CMDS: USize = 512usize
+local const SED_CMD_SZ: USize = 128usize
+local const SED_RE_EMPTY: I64 = -2i64
+
+#align(16)
+static mut SED_CMDS: [U64; 8192] = zeroed
+#align(16)
+static mut SED_YTABLES: [U8; 8192] = zeroed // 32 * 256 bytes
+#align(16)
+static mut SED_WFILE_FDS: [I64; 32] = zeroed
+#align(16)
+static mut SED_WFILE_OFF: [U64; 32] = zeroed
+#align(16)
+static mut SED_WFILE_LEN: [U64; 32] = zeroed
+#align(8)
+static mut SED_WFILE_PEND_NL: [U8; 32] = zeroed
+#align(16)
+static mut SED_BRACE_STK: [U32; 64] = zeroed
+#align(16)
+static mut SED_PATH_TMP: [U8; 4128] = zeroed
+#align(16)
+static mut SED_PATH_TMP2: [U8; 4128] = zeroed
+#align(16)
+static mut SED_CAPS: [U64; 20] = zeroed
+
+// Growable DbBuf descriptors ([U64; 3] each):
+#align(8) static mut SED_TEXT_POOL: [U64; 3] = zeroed
+#align(8) static mut SED_SCRIPT_BUF: [U64; 3] = zeroed
+#align(8) static mut SED_PAT_BUF: [U64; 3] = zeroed
+#align(8) static mut SED_HOLD_BUF: [U64; 3] = zeroed
+#align(8) static mut SED_APP_BUF: [U64; 3] = zeroed
+#align(8) static mut SED_SUB_BUF: [U64; 3] = zeroed
+#align(8) static mut SED_CUR_LINE: [U64; 3] = zeroed
+#align(8) static mut SED_NEXT_LINE: [U64; 3] = zeroed
+#align(8) static mut SED_IN_CARRY: [U64; 3] = zeroed
+#align(8) static mut SED_FILES_BUF: [U64; 3] = zeroed
+#align(8) static mut SED_RE_BT_BUF: [U64; 3] = zeroed
+#align(8) static mut SED_RE_UN_BUF: [U64; 3] = zeroed
+
+// Output buffer for sed (256 KiB, supports stdout or -i temp fd!)
+#align(64) static mut SED_OUT_BUF: [U8; 262144] = zeroed
+// SED_RT: [0]=n_cmds, [1]=n_ytables, [2]=n_wfiles, [3]=ere(0/1), [4]=quiet(0/1), [5]=ldelim,
+// [6]=out_fd, [7]=out_len, [8]=out_err, [9]=last_re_id (I64), [10]=line_no, [11]=subst_made,
+// [12]=cur_has_nl, [13]=next_valid, [14]=next_has_nl, [15]=in_fd, [16]=in_pos, [17]=in_len,
+// [18]=cur_file_idx, [19]=n_files, [20]=inplace_mode, [21]=quit_flag (0=no,1=n/N-eof,2=q/Q),
+// [22]=quit_code, [23]=fatal_err, [24]=pending_no_nl (0/1), [25]=hold_has_nl (0/1),
+// [26]=input_err (recoverable missing/read err -> exit 2), [27]=fatal_rc (1=regex, 4=io/oom)
+#align(8) static mut SED_RT: [U64; 28] = zeroed
+
+#inline local fn sed_rt_get(i: USize) -> U64 {
+    returns(_ => true)
+    if i >= 28usize { return 0u64; }
+    prove i < 28usize;
+    db_rd_u64(addr_of(SED_RT) + (i << 3usize))
+}
+#inline local fn sed_rt_set(i: USize, v: U64) -> Unit {
+    returns(_ => true)
+    if i >= 28usize { return; }
+    prove i < 28usize;
+    db_wr_u64(addr_of_mut(SED_RT) + (i << 3usize), v);
+}
+
+local fn sed_set_fatal(rc: U64) -> Unit {
+    returns(_ => true)
+    sed_rt_set(23usize, 1u64);
+    let cur = sed_rt_get(27usize);
+    if cur == 0u64 || rc == 4u64 {
+        sed_rt_set(27usize, rc);
+    }
+}
+
+local fn sed_out_flush() -> Bool {
+    returns(_ => true)
+    let len = usize_from_u64(sed_rt_get(7usize));
+    if len == 0usize { return sed_rt_get(8usize) == 0u64; }
+    let eff = if len <= 262144usize { len } else { 262144usize };
+    let fd = i64_from_u64_bits(sed_rt_get(6usize));
+    let ok = db_write_all_fd(fd, addr_of(SED_OUT_BUF), eff);
+    sed_rt_set(7usize, 0u64);
+    if !ok { sed_rt_set(8usize, 1u64); return false; }
+    sed_rt_get(8usize) == 0u64
+}
+
+local fn sed_out_bytes(src: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if src == 0usize || len == 0usize { return; }
+    let cur = usize_from_u64(sed_rt_get(7usize));
+    if cur <= 262144usize && len <= 262144usize - cur {
+        db_memcpy_fast(addr_of_mut(SED_OUT_BUF) + cur, src, len);
+        sed_rt_set(7usize, u64_from_usize(cur + len));
+        return;
+    }
+    let _ = sed_out_flush();
+    if len >= 262144usize {
+        let fd = i64_from_u64_bits(sed_rt_get(6usize));
+        if !db_write_all_fd(fd, src, len) { sed_rt_set(8usize, 1u64); }
+        return;
+    }
+    db_memcpy_fast(addr_of_mut(SED_OUT_BUF), src, len);
+    sed_rt_set(7usize, u64_from_usize(len));
+}
+
+local fn sed_out_byte(ch: U8) -> Unit {
+    returns(_ => true)
+    let cur = usize_from_u64(sed_rt_get(7usize));
+    if cur < 262144usize {
+        prove cur < 262144usize;
+        db_wr_u8(addr_of_mut(SED_OUT_BUF) + cur, ch);
+        sed_rt_set(7usize, u64_from_usize(cur + 1usize));
+        return;
+    }
+    let _ = sed_out_flush();
+    prove 0usize < 262144usize;
+    db_wr_u8(addr_of_mut(SED_OUT_BUF), ch);
+    sed_rt_set(7usize, 1u64);
+}
+
+local fn sed_out_u64(v_in: U64) -> Unit {
+    returns(_ => true)
+    var tmp: [U8; 24] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var v = v_in;
+    var pos = 24usize;
+    if v == 0u64 { sed_out_byte(b'0'); return; }
+    while v > 0u64 && pos > 0usize {
+        invariant pos <= 24usize
+        decreases pos
+        let q = v / 10u64;
+        let rem = v - q * 10u64;
+        pos = pos - 1usize;
+        prove pos < 24usize;
+        db_wr_u8(tp + pos, 48u8 + u8_from_u32_trunc(u32_from_u64_trunc(rem)));
+        v = q;
+    }
+    sed_out_bytes(tp + pos, 24usize - pos);
+}
+
+// Checked push helpers: set fatal error flag SED_RT[23] immediately on OOM!
+local fn sed_push_bytes(b: USize, src: USize, n: USize) -> Bool {
+    returns(_ => true)
+    if db_buf_push_bytes(b, src, n) { return true; }
+    sed_set_fatal(4u64);
+    db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+    false
+}
+
+local fn sed_push_byte(b: USize, ch: U8) -> Bool {
+    returns(_ => true)
+    if db_buf_push_byte(b, ch) { return true; }
+    sed_set_fatal(4u64);
+    db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+    false
+}
+
+// Dynamic regex matcher: grows BT/undo mmap workspaces automatically on stack overflow; sets fatal error on OOM!
+local fn sed_re_find_dyn(rid32: I32, text: USize, tlen: USize, from_pos: USize, caps: USize) -> Bool {
+    returns(_ => true)
+    let bt_b = addr_of_mut(SED_RE_BT_BUF);
+    let un_b = addr_of_mut(SED_RE_UN_BUF);
+    var tries = 0u32;
+    while tries < 16u32 {
+        invariant tries <= 16u32
+        decreases 16u32 - tries
+        tries = tries + 1u32;
+        sed_re_clear_err();
+        let matched = sed_re_find(rid32, text, tlen, from_pos, caps);
+        if matched { return true; }
+        let err = sed_re_last_err();
+        if err == 0u64 { return false; }
+        if err == 1u64 {
+            // Grow BT (24B/frame) & undo (16B/frame) workspaces dynamically via mmap!
+            let cur_bt = db_buf_cap(bt_b) / 24usize;
+            let cur_un = db_buf_cap(un_b) / 16usize;
+            let next_bt = if cur_bt < 16384usize { 16384usize } else { cur_bt << 1usize };
+            let next_un = if cur_un < 32768usize { 32768usize } else { cur_un << 1usize };
+            if next_bt > 8388608usize || next_un > 16777216usize {
+                sed_set_fatal(1u64);
+                db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"regex stack limit exceeded"), 26usize, bytes_ptr(b""), 0usize);
+                return false;
+            }
+            if !db_buf_reserve(bt_b, next_bt * 24usize) || !db_buf_reserve(un_b, next_un * 16usize) {
+                sed_set_fatal(4u64);
+                db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+                return false;
+            }
+            sed_re_set_workspace(
+                db_buf_ptr(bt_b),
+                db_buf_cap(bt_b) / 24usize,
+                db_buf_ptr(un_b),
+                db_buf_cap(un_b) / 16usize,
+            );
+            continue;
+        }
+        sed_set_fatal(1u64);
+        db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"regex execution limit exceeded"), 30usize, bytes_ptr(b""), 0usize);
+        return false;
+    }
+    sed_set_fatal(1u64);
+    db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"regex stack limit exceeded"), 26usize, bytes_ptr(b""), 0usize);
+    false
+}
+
+// Register a `w FILE` path at parse time WITHOUT opening yet (files are opened ONLY after entire script validates!)
+local fn sed_register_wfile(path_p: USize, plen: USize) -> I64 {
+    returns(_ => true)
+    if path_p == 0usize || plen == 0usize || plen >= DB_PATH_LIMIT { return -1i64; }
+    let nw = usize_from_u64(sed_rt_get(2usize));
+    let tpool = db_buf_ptr(addr_of(SED_TEXT_POOL));
+    var i = 0usize;
+    while i < nw && i < 32usize {
+        invariant i <= nw && i <= 32usize
+        decreases 32usize - i
+        prove i < 32usize;
+        let wo = usize_from_u64(db_rd_u64(addr_of(SED_WFILE_OFF) + (i << 3usize)));
+        let wl = usize_from_u64(db_rd_u64(addr_of(SED_WFILE_LEN) + (i << 3usize)));
+        if wl == plen && tpool != 0usize && db_memeq_fast(tpool + wo, path_p, plen) {
+            return i64_from_u64_bits(u64_from_usize(i));
+        }
+        i = i + 1usize;
+    }
+    if nw >= 32usize { return -1i64; }
+    let off = db_buf_len(addr_of(SED_TEXT_POOL));
+    if !sed_push_bytes(addr_of_mut(SED_TEXT_POOL), path_p, plen) { return -1i64; }
+    if !sed_push_byte(addr_of_mut(SED_TEXT_POOL), 0u8) { return -1i64; }
+    prove nw < 32usize;
+    db_wr_i64(addr_of_mut(SED_WFILE_FDS) + (nw << 3usize), -1i64);
+    db_wr_u64(addr_of_mut(SED_WFILE_OFF) + (nw << 3usize), u64_from_usize(off));
+    db_wr_u64(addr_of_mut(SED_WFILE_LEN) + (nw << 3usize), u64_from_usize(plen));
+    sed_rt_set(2usize, u64_from_usize(nw + 1usize));
+    i64_from_u64_bits(u64_from_usize(nw))
+}
+
+local fn sed_open_wfiles_mode(append: Bool) -> Bool {
+    returns(_ => true)
+    let nw = usize_from_u64(sed_rt_get(2usize));
+    let tpool = db_buf_ptr(addr_of(SED_TEXT_POOL));
+    let oflags = if append {
+        DB_O_WRONLY | DB_O_CREAT | DB_O_APPEND | DB_O_CLOEXEC
+    } else {
+        DB_O_WRONLY | DB_O_CREAT | DB_O_TRUNC | DB_O_CLOEXEC
+    };
+    var i = 0usize;
+    while i < nw && i < 32usize {
+        invariant i <= nw && i <= 32usize
+        decreases 32usize - i
+        prove i < 32usize;
+        let wo = usize_from_u64(db_rd_u64(addr_of(SED_WFILE_OFF) + (i << 3usize)));
+        let wl = usize_from_u64(db_rd_u64(addr_of(SED_WFILE_LEN) + (i << 3usize)));
+        if tpool == 0usize { return false; }
+        let fd = db_open(tpool + wo, oflags, 0x1B6u64);
+        if fd < 0i64 {
+            db_err_errno(bytes_ptr(b"sed"), 3usize, tpool + wo, wl, fd);
+            return false;
+        }
+        db_wr_i64(addr_of_mut(SED_WFILE_FDS) + (i << 3usize), fd);
+        i = i + 1usize;
+    }
+    true
+}
+
+local fn sed_open_wfiles() -> Bool {
+    returns(_ => true)
+    sed_open_wfiles_mode(false)
+}
+
+// Verify close-flush errors on all open `w` descriptors WITHOUT closing or reopening the original FD/inode!
+// Uses dup(wfd) + close(dup_fd) so the kernel runs f_op->flush() while keeping the original FD open across `-i` files
+// (preserving backups sharing the same pathname AND write access under restrictive umask 0222!).
+local fn sed_check_wfiles_flush() -> Bool {
+    returns(_ => true)
+    var ok = true;
+    let nw = usize_from_u64(sed_rt_get(2usize));
+    var i = 0usize;
+    while i < nw && i < 32usize {
+        invariant i <= nw && i <= 32usize
+        decreases 32usize - i
+        prove i < 32usize;
+        let fd = db_rd_i64(addr_of(SED_WFILE_FDS) + (i << 3usize));
+        if fd >= 0i64 {
+            let dfd = db_dup(fd);
+            if dfd < 0i64 {
+                ok = false;
+            } else if db_close(dfd) < 0i64 {
+                ok = false;
+            }
+        }
+        i = i + 1usize;
+    }
+    ok
+}
+
+local fn sed_close_wfiles() -> Bool {
+    returns(_ => true)
+    var ok = true;
+    let nw = usize_from_u64(sed_rt_get(2usize));
+    var i = 0usize;
+    while i < nw && i < 32usize {
+        invariant i <= nw && i <= 32usize
+        decreases 32usize - i
+        prove i < 32usize;
+        let fd = db_rd_i64(addr_of(SED_WFILE_FDS) + (i << 3usize));
+        if fd >= 0i64 {
+            if db_close(fd) < 0i64 { ok = false; }
+            db_wr_i64(addr_of_mut(SED_WFILE_FDS) + (i << 3usize), -1i64);
+        }
+        i = i + 1usize;
+    }
+    ok
+}
+
+// ============================================================================
+// 1. Script Parser Helpers
+// ============================================================================
+local fn sed_skip_ws(s: USize, slen: USize, pos_in: USize) -> USize {
+    returns(_ => true)
+    if pos_in > slen { return slen; }
+    var p = pos_in;
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        prove p < slen;
+        let ch = db_rd_u8(s + p);
+        if ch != b' ' && ch != b'\t' { break; }
+        p = p + 1usize;
+    }
+    p
+}
+
+// Scan delimited regex/string starting AFTER opening `delim` at `pos_in`.
+// Handles `\<delim>` unescaping and `[...]` brackets (when `in_regex` is true, delim inside `[...]` does NOT end!).
+// Stores unescaped content into `out_buf` (`DbBuf`) and returns position AFTER closing `delim`, or `slen + 1` on error.
+local fn sed_scan_delimited(s: USize, slen: USize, pos_in: USize, delim: U8, in_regex: Bool, out_buf: USize) -> USize {
+    returns(_ => true)
+    db_buf_clear(out_buf);
+    if pos_in > slen { return slen + 1usize; }
+    var p = pos_in;
+    var in_br = false;
+    var br_first = false;
+    var steps = 0usize;
+    let lim = if slen < 0x7FFF_FFFFusize { slen + 1usize } else { 0x7FFF_FFFFusize };
+    while p < slen && steps < lim {
+        invariant p <= slen && steps <= lim
+        decreases lim - steps
+        steps = steps + 1usize;
+        prove p < slen;
+        let ch = db_rd_u8(s + p);
+        if !in_br && ch == delim {
+            return p + 1usize;
+        }
+        if in_regex {
+            if in_br {
+                if ch == b']' && !br_first { in_br = false; }
+                br_first = false;
+                if !sed_push_byte(out_buf, ch) { return slen + 1usize; }
+                p = p + 1usize;
+                continue;
+            }
+            if ch == b'[' {
+                in_br = true;
+                br_first = true;
+                if !sed_push_byte(out_buf, ch) { return slen + 1usize; }
+                p = p + 1usize;
+                continue;
+            }
+        }
+        if ch == b'\\' && p + 1usize < slen {
+            let nx = db_rd_u8(s + p + 1usize);
+            if nx == delim && delim != b'\\' {
+                if !sed_push_byte(out_buf, delim) { return slen + 1usize; }
+                p = p + 2usize;
+                continue;
+            }
+            if !in_regex && nx == b'\n' {
+                if !sed_push_byte(out_buf, b'\n') { return slen + 1usize; }
+                p = p + 2usize;
+                continue;
+            }
+            if !sed_push_byte(out_buf, ch) || !sed_push_byte(out_buf, nx) { return slen + 1usize; }
+            p = p + 2usize;
+            continue;
+        }
+        if !sed_push_byte(out_buf, ch) { return slen + 1usize; }
+        p = p + 1usize;
+    }
+    slen + 1usize
+}
+
+// Parse one address at `pos_in` into `out_addr` ([kind: U64, val: U64, aux: U64]).
+// Returns new pos (unchanged if no address present), or `slen + 1` on syntax error.
+local fn sed_parse_one_addr(s: USize, slen: USize, pos_in: USize, is_second: Bool, out_addr: USize) -> USize {
+    returns(_ => true)
+    db_wr_u64(out_addr + 0usize, u64_from_u32(SADDR_NONE));
+    db_wr_u64(out_addr + 8usize, 0u64);
+    db_wr_u64(out_addr + 16usize, 0u64);
+    var p = sed_skip_ws(s, slen, pos_in);
+    if p >= slen { return p; }
+    let ch = db_rd_u8(s + p);
+
+    if ch == b'$' {
+        db_wr_u64(out_addr + 0usize, u64_from_u32(SADDR_LAST));
+        return p + 1usize;
+    }
+    if is_second && (ch == b'+' || ch == b'~') {
+        let kind = if ch == b'+' { SADDR_REL_PLUS } else { SADDR_REL_MULT };
+        p = p + 1usize;
+        let ds = p;
+        var v = 0u64;
+        while p < slen {
+            invariant p <= slen
+            decreases slen - p
+            prove p < slen;
+            let d = db_rd_u8(s + p);
+            if d < b'0' || d > b'9' { break; }
+            v = v * 10u64 + u64_from_u32(u32_from_u8(d - b'0'));
+            p = p + 1usize;
+        }
+        if p == ds { return slen + 1usize; }
+        db_wr_u64(out_addr + 0usize, u64_from_u32(kind));
+        db_wr_u64(out_addr + 8usize, v);
+        return p;
+    }
+    if ch >= b'0' && ch <= b'9' {
+        var v = 0u64;
+        while p < slen {
+            invariant p <= slen
+            decreases slen - p
+            prove p < slen;
+            let d = db_rd_u8(s + p);
+            if d < b'0' || d > b'9' { break; }
+            v = v * 10u64 + u64_from_u32(u32_from_u8(d - b'0'));
+            p = p + 1usize;
+        }
+        if !is_second && p < slen && db_rd_u8(s + p) == b'~' {
+            p = p + 1usize;
+            let ss = p;
+            var step = 0u64;
+            while p < slen {
+                invariant p <= slen
+                decreases slen - p
+                prove p < slen;
+                let d = db_rd_u8(s + p);
+                if d < b'0' || d > b'9' { break; }
+                step = step * 10u64 + u64_from_u32(u32_from_u8(d - b'0'));
+                p = p + 1usize;
+            }
+            if p == ss { return slen + 1usize; }
+            db_wr_u64(out_addr + 0usize, u64_from_u32(SADDR_STEP));
+            db_wr_u64(out_addr + 8usize, v);
+            db_wr_u64(out_addr + 16usize, step);
+            return p;
+        }
+        db_wr_u64(out_addr + 0usize, u64_from_u32(SADDR_LINE));
+        db_wr_u64(out_addr + 8usize, v);
+        return p;
+    }
+    if ch == b'/' || (ch == b'\\' && p + 1usize < slen) {
+        var delim = ch;
+        if ch == b'\\' {
+            delim = db_rd_u8(s + p + 1usize);
+            p = p + 2usize;
+        } else {
+            p = p + 1usize;
+        }
+        var pat_b: [U64; 3] = zeroed;
+        let pbp = addr_of_mut(pat_b);
+        db_buf_init(pbp);
+        let p2 = sed_scan_delimited(s, slen, p, delim, true, pbp);
+        if p2 > slen {
+            db_buf_free(pbp);
+            return slen + 1usize;
+        }
+        p = p2;
+        var icase = false;
+        if p < slen && db_rd_u8(s + p) == b'I' {
+            icase = true;
+            p = p + 1usize;
+        }
+        if db_buf_len(pbp) == 0usize && icase {
+            db_buf_free(pbp);
+            return slen + 1usize;
+        }
+        var rid = SED_RE_EMPTY;
+        if db_buf_len(pbp) > 0usize {
+            let ere = sed_rt_get(3usize) != 0u64;
+            let cid = sed_re_compile(db_buf_ptr(pbp), db_buf_len(pbp), ere, icase);
+            if cid < 0i32 {
+                db_buf_free(pbp);
+                return slen + 1usize;
+            }
+            rid = i64_from_i32(cid);
+        }
+        db_buf_free(pbp);
+        db_wr_u64(out_addr + 0usize, u64_from_u32(SADDR_RE));
+        db_wr_u64(out_addr + 8usize, u64_from_i64_bits(rid));
+        return p;
+    }
+    p
+}
+
+// Parse text payload for `a`, `i`, `c` (supports both `a\text`, `a\\\ntext`, and GNU `a text`, plus `\` line continuation).
+local fn sed_parse_aic_text(s: USize, slen: USize, pos_in: USize, out_buf: USize) -> USize {
+    returns(_ => true)
+    db_buf_clear(out_buf);
+    var p = sed_skip_ws(s, slen, pos_in);
+    if p > slen { return slen; }
+    if p < slen && db_rd_u8(s + p) == b'\\' {
+        p = p + 1usize;
+        if p < slen && db_rd_u8(s + p) == b'\n' { p = p + 1usize; }
+    }
+    if p > slen { return slen; }
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        prove p < slen;
+        let ch = db_rd_u8(s + p);
+        if ch == b'\n' {
+            p = p + 1usize;
+            break;
+        }
+        if ch == b'\\' && p + 1usize < slen {
+            let nx = db_rd_u8(s + p + 1usize);
+            if nx == b'\n' {
+                if !sed_push_byte(out_buf, b'\n') { return slen + 1usize; }
+                p = p + 2usize;
+                continue;
+            }
+            if nx == b'n' { if !sed_push_byte(out_buf, b'\n') { return slen + 1usize; } p = p + 2usize; continue; }
+            if nx == b't' { if !sed_push_byte(out_buf, b'\t') { return slen + 1usize; } p = p + 2usize; continue; }
+            if nx == b'\\' { if !sed_push_byte(out_buf, b'\\') { return slen + 1usize; } p = p + 2usize; continue; }
+            if !sed_push_byte(out_buf, nx) { return slen + 1usize; }
+            p = p + 2usize;
+            continue;
+        }
+        if !sed_push_byte(out_buf, ch) { return slen + 1usize; }
+        p = p + 1usize;
+    }
+    p
+}
+
+// Parse label / filename token until newline, ';', '}', '#', or whitespace (for labels)
+local fn sed_parse_token(s: USize, slen: USize, pos_in: USize, stop_ws: Bool, out_buf: USize) -> USize {
+    returns(_ => true)
+    db_buf_clear(out_buf);
+    var p = sed_skip_ws(s, slen, pos_in);
+    if p > slen { return slen; }
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        prove p < slen;
+        let ch = db_rd_u8(s + p);
+        if ch == b'\n' || ch == b';' || ch == b'}' || ch == b'#' { break; }
+        if stop_ws && (ch == b' ' || ch == b'\t') { break; }
+        if !sed_push_byte(out_buf, ch) { return slen + 1usize; }
+        p = p + 1usize;
+    }
+    // Trim trailing spaces when !stop_ws (filename)
+    if !stop_ws {
+        let orig_l = db_buf_len(out_buf);
+        var l = orig_l;
+        let bp = db_buf_ptr(out_buf);
+        while l > 0usize && bp != 0usize {
+            invariant l <= orig_l
+            decreases l
+            let lc = db_rd_u8(bp + l - 1usize);
+            if lc != b' ' && lc != b'\t' { break; }
+            l = l - 1usize;
+        }
+        db_buf_set_len(out_buf, l);
+    }
+    p
+}
+
+// Unescape y/// source or dest string (handles \n, \t, \r, \\)
+local fn sed_unescape_y(in_p: USize, in_l: USize, out_buf: USize) -> Bool {
+    returns(_ => true)
+    db_buf_clear(out_buf);
+    var i = 0usize;
+    while i < in_l {
+        invariant i <= in_l
+        decreases in_l - i
+        prove i < in_l;
+        let ch = db_rd_u8(in_p + i);
+        if ch == b'\\' && i + 1usize < in_l {
+            let nx = db_rd_u8(in_p + i + 1usize);
+            var eb = nx;
+            if nx == b'n' { eb = b'\n'; }
+            else if nx == b't' { eb = b'\t'; }
+            else if nx == b'r' { eb = b'\r'; }
+            if !sed_push_byte(out_buf, eb) { return false; }
+            i = i + 2usize;
+            continue;
+        }
+        if !sed_push_byte(out_buf, ch) { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+local fn sed_parse_y_cmd(s: USize, slen: USize, pos_in: USize, cp: USize, out_pos: USize) -> Bool {
+    returns(_ => true)
+    var pos = pos_in;
+    if pos >= slen { return false; }
+    var t1: [U64; 3] = zeroed;
+    var t2: [U64; 3] = zeroed;
+    let t1p = addr_of_mut(t1);
+    let t2p = addr_of_mut(t2);
+    db_buf_init(t1p); db_buf_init(t2p);
+    let delim = db_rd_u8(s + pos);
+    pos = pos + 1usize;
+    let p2 = sed_scan_delimited(s, slen, pos, delim, false, t1p);
+    if p2 > slen { db_buf_free(t1p); db_buf_free(t2p); return false; }
+    let p3 = sed_scan_delimited(s, slen, p2, delim, false, t2p);
+    if p3 > slen { db_buf_free(t1p); db_buf_free(t2p); return false; }
+    pos = p3;
+    var ys: [U64; 3] = zeroed;
+    var yd: [U64; 3] = zeroed;
+    let ysp = addr_of_mut(ys);
+    let ydp = addr_of_mut(yd);
+    db_buf_init(ysp); db_buf_init(ydp);
+    if !sed_unescape_y(db_buf_ptr(t1p), db_buf_len(t1p), ysp) || !sed_unescape_y(db_buf_ptr(t2p), db_buf_len(t2p), ydp) {
+        db_buf_free(t1p); db_buf_free(t2p); db_buf_free(ysp); db_buf_free(ydp);
+        return false;
+    }
+    db_buf_free(t1p); db_buf_free(t2p);
+    let ylen = db_buf_len(ysp);
+    let nyt = usize_from_u64(sed_rt_get(1usize));
+    if ylen != db_buf_len(ydp) || nyt >= 32usize {
+        db_buf_free(ysp); db_buf_free(ydp);
+        return false;
+    }
+    prove nyt < 32usize;
+    let ybase = addr_of_mut(SED_YTABLES) + (nyt << 8usize);
+    var yi = 0usize;
+    while yi < 256usize {
+        invariant yi <= 256usize
+        decreases 256usize - yi
+        prove yi < 256usize;
+        db_wr_u8(ybase + yi, u8_from_u32_trunc(u32_from_usize_trunc(yi)));
+        yi = yi + 1usize;
+    }
+    let src_yp = db_buf_ptr(ysp);
+    let dst_yp = db_buf_ptr(ydp);
+    var yk = 0usize;
+    while yk < ylen {
+        invariant yk <= ylen
+        decreases ylen - yk
+        let sb = usize_from_u32(u32_from_u8(db_rd_u8(src_yp + yk)));
+        let db = db_rd_u8(dst_yp + yk);
+        if sb < 256usize {
+            prove sb < 256usize;
+            db_wr_u8(ybase + sb, db);
+        }
+        yk = yk + 1usize;
+    }
+    db_buf_free(ysp); db_buf_free(ydp);
+    sed_rt_set(1usize, u64_from_usize(nyt + 1usize));
+    db_wr_u64(cp + 80usize, u64_from_usize(nyt));
+    db_wr_usize(out_pos, pos);
+    true
+}
+
+local fn sed_parse_s_cmd(s: USize, slen: USize, pos_in: USize, cp: USize, out_pos: USize, out_flags: USize) -> Bool {
+    returns(_ => true)
+    var pos = pos_in;
+    if pos >= slen { return false; }
+    var t1: [U64; 3] = zeroed;
+    var t2: [U64; 3] = zeroed;
+    let t1p = addr_of_mut(t1);
+    let t2p = addr_of_mut(t2);
+    db_buf_init(t1p); db_buf_init(t2p);
+    let delim = db_rd_u8(s + pos);
+    pos = pos + 1usize;
+    let p2 = sed_scan_delimited(s, slen, pos, delim, true, t1p);
+    if p2 > slen { db_buf_free(t1p); db_buf_free(t2p); return false; }
+    let p3 = sed_scan_delimited(s, slen, p2, delim, false, t2p);
+    if p3 > slen { db_buf_free(t1p); db_buf_free(t2p); return false; }
+    pos = p3;
+    var cflags = db_rd_u32(out_flags);
+    var nth = 0u64;
+    var s_icase = false;
+    var seen_g = false;
+    var seen_p = false;
+    var seen_n = false;
+    var fsteps = 0u32;
+    while pos < slen && fsteps < 64u32 {
+        invariant pos <= slen && fsteps <= 64u32
+        decreases 64u32 - fsteps
+        fsteps = fsteps + 1u32;
+        prove pos < slen;
+        let fc = db_rd_u8(s + pos);
+        if fc == b'g' {
+            if seen_g { db_buf_free(t1p); db_buf_free(t2p); return false; }
+            seen_g = true;
+            cflags = cflags | 2u32;
+            pos = pos + 1usize;
+        } else if fc == b'p' {
+            if seen_p { db_buf_free(t1p); db_buf_free(t2p); return false; }
+            seen_p = true;
+            cflags = cflags | 4u32;
+            pos = pos + 1usize;
+        } else if fc == b'i' || fc == b'I' {
+            // GNU sed accepts repeated case-insensitive flags (e.g. s/abc/xyz/ii, s/abc/xyz/ipI)
+            cflags = cflags | 8u32;
+            s_icase = true;
+            pos = pos + 1usize;
+        } else if fc >= b'0' && fc <= b'9' {
+            if seen_n { db_buf_free(t1p); db_buf_free(t2p); return false; }
+            seen_n = true;
+            nth = 0u64;
+            while pos < slen {
+                invariant pos <= slen
+                decreases slen - pos
+                prove pos < slen;
+                let d = db_rd_u8(s + pos);
+                if d < b'0' || d > b'9' { break; }
+                nth = nth * 10u64 + u64_from_u32(u32_from_u8(d - b'0'));
+                pos = pos + 1usize;
+            }
+            if nth == 0u64 { db_buf_free(t1p); db_buf_free(t2p); return false; }
+        } else if fc == b'w' {
+            pos = pos + 1usize;
+            var wtmp: [U64; 3] = zeroed;
+            let wtp = addr_of_mut(wtmp);
+            db_buf_init(wtp);
+            let wp = sed_parse_token(s, slen, pos, false, wtp);
+            if wp > slen { db_buf_free(wtp); db_buf_free(t1p); db_buf_free(t2p); return false; }
+            pos = wp;
+            let widx = sed_register_wfile(db_buf_ptr(wtp), db_buf_len(wtp));
+            db_buf_free(wtp);
+            if widx < 0i64 { db_buf_free(t1p); db_buf_free(t2p); return false; }
+            db_wr_i64(cp + 96usize, widx);
+            break;
+        } else if fc == b' ' || fc == b'\t' {
+            pos = pos + 1usize;
+        } else if fc == b';' || fc == b'\n' || fc == b'\r' || fc == b'}' || fc == b'#' {
+            break;
+        } else {
+            db_buf_free(t1p); db_buf_free(t2p);
+            return false;
+        }
+        if pos > slen { break; }
+    }
+    if db_buf_len(t1p) == 0usize && s_icase {
+        // GNU sed rejects modifiers on empty regexp!
+        db_buf_free(t1p); db_buf_free(t2p);
+        return false;
+    }
+    var rid = SED_RE_EMPTY;
+    var num_grps = 0u64;
+    if db_buf_len(t1p) > 0usize {
+        let ere = sed_rt_get(3usize) != 0u64;
+        let cid = sed_re_compile(db_buf_ptr(t1p), db_buf_len(t1p), ere, s_icase);
+        if cid < 0i32 { db_buf_free(t1p); db_buf_free(t2p); return false; }
+        rid = i64_from_i32(cid);
+        num_grps = sed_re_num_groups(cid);
+    }
+    // Validate replacement backreferences `\1..\9` at parse time!
+    let rptr_chk = db_buf_ptr(t2p);
+    let rlen = db_buf_len(t2p);
+    if rid != SED_RE_EMPTY && rptr_chk != 0usize && rlen > 0usize {
+        var ri = 0usize;
+        while ri < rlen {
+            invariant ri <= rlen
+            decreases rlen - ri
+            if db_rd_u8(rptr_chk + ri) == b'\\' && ri + 1usize < rlen {
+                let nx = db_rd_u8(rptr_chk + ri + 1usize);
+                if nx >= b'1' && nx <= b'9' {
+                    let g = u64_from_u32(u32_from_u8(nx - b'0'));
+                    if g > num_grps {
+                        db_buf_free(t1p); db_buf_free(t2p);
+                        return false;
+                    }
+                }
+                ri = ri + 2usize;
+                continue;
+            }
+            ri = ri + 1usize;
+        }
+    }
+    let roff = db_buf_len(addr_of(SED_TEXT_POOL));
+    if rlen > 0usize {
+        if !sed_push_bytes(addr_of_mut(SED_TEXT_POOL), rptr_chk, rlen) {
+            db_buf_free(t1p); db_buf_free(t2p);
+            return false;
+        }
+    }
+    db_buf_free(t1p); db_buf_free(t2p);
+    db_wr_i64(cp + 56usize, rid);
+    db_wr_u64(cp + 64usize, u64_from_usize(roff));
+    db_wr_u64(cp + 72usize, u64_from_usize(rlen));
+    db_wr_u64(cp + 80usize, nth);
+    db_wr_u32(out_flags, cflags);
+    db_wr_usize(out_pos, pos);
+    true
+}
+
+local fn sed_skip_script_sep(s: USize, slen: USize, pos_in: USize) -> USize {
+    returns(_ => true)
+    if pos_in > slen { return slen; }
+    var p = pos_in;
+    var in_comment = false;
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        prove p < slen;
+        let ch = db_rd_u8(s + p);
+        if in_comment {
+            if ch == b'\n' { in_comment = false; }
+            p = p + 1usize;
+            continue;
+        }
+        if ch == b'#' {
+            in_comment = true;
+            p = p + 1usize;
+            continue;
+        }
+        if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' || ch == b';' {
+            p = p + 1usize;
+            continue;
+        }
+        break;
+    }
+    p
+}
+
+// Parse full sed script string into SED_CMDS and resolve `{ }` & `:lbl`/`b`/`t`/`T` jump targets!
+local fn sed_parse_script(s: USize, slen: USize) -> Bool {
+    returns(_ => true)
+    if s == 0usize { return true; }
+    var pos = 0usize;
+    var brace_sp = 0usize;
+    let bstk = addr_of_mut(SED_BRACE_STK);
+    var tmp1: [U64; 3] = zeroed;
+    let t1p = addr_of_mut(tmp1);
+    db_buf_init(t1p);
+
+    var iters = 0u32;
+    while pos < slen && iters < 4096u32 {
+        invariant pos <= slen && iters <= 4096u32
+        decreases 4096u32 - iters
+        iters = iters + 1u32;
+
+        pos = sed_skip_script_sep(s, slen, pos);
+        if pos >= slen { break; }
+
+        if db_rd_u8(s + pos) == b'}' {
+            if brace_sp == 0usize { db_buf_free(t1p); return false; }
+            brace_sp = brace_sp - 1usize;
+            let ncmds = usize_from_u64(sed_rt_get(0usize));
+            if brace_sp < 64usize {
+                prove brace_sp < 64usize;
+                let open_idx = usize_from_u32(db_rd_u32(bstk + (brace_sp << 2usize)));
+                if open_idx < SED_MAX_CMDS {
+                    prove open_idx < SED_MAX_CMDS;
+                    db_wr_u64(addr_of_mut(SED_CMDS) + open_idx * SED_CMD_SZ + 88usize, u64_from_usize(ncmds));
+                }
+            }
+            pos = pos + 1usize;
+            continue;
+        }
+
+        let cidx = usize_from_u64(sed_rt_get(0usize));
+        if cidx >= SED_MAX_CMDS { db_buf_free(t1p); return false; }
+
+        var a1: [U64; 3] = zeroed;
+        var a2: [U64; 3] = zeroed;
+        let a1p = addr_of_mut(a1);
+        let a2p = addr_of_mut(a2);
+        let p_a1 = sed_parse_one_addr(s, slen, pos, false, a1p);
+        if p_a1 > slen { db_buf_free(t1p); return false; }
+        pos = sed_skip_ws(s, slen, p_a1);
+        var has_a2 = false;
+        if db_rd_u64(a1p) != 0u64 && pos < slen && db_rd_u8(s + pos) == b',' {
+            pos = pos + 1usize;
+            let p_a2 = sed_parse_one_addr(s, slen, pos, true, a2p);
+            if p_a2 > slen || db_rd_u64(a2p) == 0u64 { db_buf_free(t1p); return false; }
+            has_a2 = true;
+            pos = sed_skip_ws(s, slen, p_a2);
+        }
+        if pos > slen { pos = slen; }
+        var negated = false;
+        while pos < slen {
+            invariant pos <= slen
+            decreases slen - pos
+            prove pos < slen;
+            let ch = db_rd_u8(s + pos);
+            if ch == b'!' { negated = !negated; pos = pos + 1usize; }
+            else if ch == b' ' || ch == b'\t' { pos = pos + 1usize; }
+            else { break; }
+        }
+        if pos >= slen { db_buf_free(t1p); return false; }
+
+        let cmd_ch = db_rd_u8(s + pos);
+        pos = pos + 1usize;
+
+        prove cidx < SED_MAX_CMDS;
+        let cp = addr_of_mut(SED_CMDS) + cidx * SED_CMD_SZ;
+        var z = 0usize;
+        while z < 16usize {
+            invariant z <= 16usize
+            decreases 16usize - z
+            db_wr_u64(cp + (z << 3usize), 0u64);
+            z = z + 1usize;
+        }
+        db_wr_i64(cp + 96usize, -1i64);
+
+        var op = SCMD_NONE;
+        var cflags = (if negated { 1u32 } else { 0u32 }) | (if has_a2 { 16u32 } else { 0u32 });
+
+        if cmd_ch == b'{' {
+            op = SCMD_LBRACE;
+            if brace_sp >= 64usize { db_buf_free(t1p); return false; }
+            prove brace_sp < 64usize;
+            db_wr_u32(bstk + (brace_sp << 2usize), u32_from_usize_trunc(cidx));
+            brace_sp = brace_sp + 1usize;
+        } else if cmd_ch == b'd' { op = SCMD_D; }
+        else if cmd_ch == b'D' { op = SCMD_BIG_D; }
+        else if cmd_ch == b'p' { op = SCMD_P; }
+        else if cmd_ch == b'P' { op = SCMD_BIG_P; }
+        else if cmd_ch == b'n' { op = SCMD_N; }
+        else if cmd_ch == b'N' { op = SCMD_BIG_N; }
+        else if cmd_ch == b'h' { op = SCMD_H; }
+        else if cmd_ch == b'H' { op = SCMD_BIG_H; }
+        else if cmd_ch == b'g' { op = SCMD_G; }
+        else if cmd_ch == b'G' { op = SCMD_BIG_G; }
+        else if cmd_ch == b'x' { op = SCMD_X; }
+        else if cmd_ch == b'=' { op = SCMD_EQ; }
+        else if cmd_ch == b'q' || cmd_ch == b'Q' {
+            op = if cmd_ch == b'q' { SCMD_Q } else { SCMD_BIG_Q };
+            pos = sed_skip_ws(s, slen, pos);
+            if pos > slen { pos = slen; }
+            var code = 0u64;
+            while pos < slen {
+                invariant pos <= slen
+                decreases slen - pos
+                prove pos < slen;
+                let d = db_rd_u8(s + pos);
+                if d < b'0' || d > b'9' { break; }
+                code = code * 10u64 + u64_from_u32(u32_from_u8(d - b'0'));
+                pos = pos + 1usize;
+            }
+            db_wr_u64(cp + 80usize, code);
+        } else if cmd_ch == b':' || cmd_ch == b'b' || cmd_ch == b't' || cmd_ch == b'T' {
+            if cmd_ch == b':' { op = SCMD_LABEL; }
+            else if cmd_ch == b'b' { op = SCMD_B; }
+            else if cmd_ch == b't' { op = SCMD_T; }
+            else { op = SCMD_BIG_T; }
+            let np = sed_parse_token(s, slen, pos, true, t1p);
+            if np > slen { db_buf_free(t1p); return false; }
+            pos = np;
+            let tlen = db_buf_len(t1p);
+            let toff = db_buf_len(addr_of(SED_TEXT_POOL));
+            if tlen > 0usize && !sed_push_bytes(addr_of_mut(SED_TEXT_POOL), db_buf_ptr(t1p), tlen) {
+                db_buf_free(t1p); return false;
+            }
+            db_wr_u64(cp + 64usize, u64_from_usize(toff));
+            db_wr_u64(cp + 72usize, u64_from_usize(tlen));
+            db_wr_u64(cp + 88usize, 0xFFFF_FFFFu64);
+        } else if cmd_ch == b'a' || cmd_ch == b'i' || cmd_ch == b'c' {
+            if cmd_ch == b'a' { op = SCMD_A; }
+            else if cmd_ch == b'i' { op = SCMD_I; }
+            else { op = SCMD_C; }
+            let np = sed_parse_aic_text(s, slen, pos, t1p);
+            if np > slen { db_buf_free(t1p); return false; }
+            pos = np;
+            let tlen = db_buf_len(t1p);
+            let toff = db_buf_len(addr_of(SED_TEXT_POOL));
+            if tlen > 0usize && !sed_push_bytes(addr_of_mut(SED_TEXT_POOL), db_buf_ptr(t1p), tlen) {
+                db_buf_free(t1p); return false;
+            }
+            db_wr_u64(cp + 64usize, u64_from_usize(toff));
+            db_wr_u64(cp + 72usize, u64_from_usize(tlen));
+        } else if cmd_ch == b'w' || cmd_ch == b'r' {
+            op = if cmd_ch == b'w' { SCMD_W } else { SCMD_R };
+            let np = sed_parse_token(s, slen, pos, false, t1p);
+            if np > slen { db_buf_free(t1p); return false; }
+            pos = np;
+            let flen = db_buf_len(t1p);
+            if flen == 0usize { db_buf_free(t1p); return false; }
+            if cmd_ch == b'w' {
+                let widx = sed_register_wfile(db_buf_ptr(t1p), flen);
+                if widx < 0i64 { db_buf_free(t1p); return false; }
+                db_wr_i64(cp + 96usize, widx);
+            } else {
+                let toff = db_buf_len(addr_of(SED_TEXT_POOL));
+                if !sed_push_bytes(addr_of_mut(SED_TEXT_POOL), db_buf_ptr(t1p), flen) || !sed_push_byte(addr_of_mut(SED_TEXT_POOL), 0u8) {
+                    db_buf_free(t1p); return false;
+                }
+                db_wr_u64(cp + 64usize, u64_from_usize(toff));
+                db_wr_u64(cp + 72usize, u64_from_usize(flen));
+            }
+        } else if cmd_ch == b'y' {
+            op = SCMD_Y;
+            var new_pos = pos;
+            if !sed_parse_y_cmd(s, slen, pos, cp, addr_of_mut(new_pos)) { db_buf_free(t1p); return false; }
+            pos = if new_pos <= slen { new_pos } else { slen };
+        } else if cmd_ch == b's' {
+            op = SCMD_S;
+            var new_pos = pos;
+            if !sed_parse_s_cmd(s, slen, pos, cp, addr_of_mut(new_pos), addr_of_mut(cflags)) { db_buf_free(t1p); return false; }
+            pos = if new_pos <= slen { new_pos } else { slen };
+        } else {
+            db_buf_free(t1p);
+            return false;
+        }
+
+        let op_and_flags = u64_from_u32(op) | (u64_from_u32(cflags) << 32u64);
+        let a_kinds = db_rd_u64(a1p) | (db_rd_u64(a2p) << 32u64);
+        db_wr_u64(cp + 0usize, op_and_flags);
+        db_wr_u64(cp + 8usize, a_kinds);
+        db_wr_u64(cp + 16usize, db_rd_u64(a1p + 8usize));
+        db_wr_u64(cp + 24usize, db_rd_u64(a1p + 16usize));
+        db_wr_u64(cp + 32usize, db_rd_u64(a2p + 8usize));
+        sed_rt_set(0usize, u64_from_usize(cidx + 1usize));
+        if pos > slen { pos = slen; }
+    }
+
+    db_buf_free(t1p);
+    if brace_sp != 0usize { return false; }
+
+    // Resolve `b`/`t`/`T` label targets!
+    let ncmds = usize_from_u64(sed_rt_get(0usize));
+    let tpool = db_buf_ptr(addr_of(SED_TEXT_POOL));
+    var i = 0usize;
+    while i < ncmds && i < SED_MAX_CMDS {
+        invariant i <= ncmds && i <= SED_MAX_CMDS
+        decreases SED_MAX_CMDS - i
+        prove i < SED_MAX_CMDS;
+        let cp = addr_of_mut(SED_CMDS) + i * SED_CMD_SZ;
+        let op = u32_from_u64_trunc(db_rd_u64(cp + 0usize));
+        if op == SCMD_B || op == SCMD_T || op == SCMD_BIG_T {
+            let loff = usize_from_u64(db_rd_u64(cp + 64usize));
+            let llen = usize_from_u64(db_rd_u64(cp + 72usize));
+            if llen == 0usize {
+                db_wr_u64(cp + 88usize, u64_from_usize(ncmds));
+            } else {
+                var found = false;
+                var j = 0usize;
+                while j < ncmds && j < SED_MAX_CMDS {
+                    invariant j <= ncmds && j <= SED_MAX_CMDS
+                    decreases SED_MAX_CMDS - j
+                    prove j < SED_MAX_CMDS;
+                    let cp2 = addr_of(SED_CMDS) + j * SED_CMD_SZ;
+                    let op2 = u32_from_u64_trunc(db_rd_u64(cp2 + 0usize));
+                    if op2 == SCMD_LABEL {
+                        let lo2 = usize_from_u64(db_rd_u64(cp2 + 64usize));
+                        let ll2 = usize_from_u64(db_rd_u64(cp2 + 72usize));
+                        if ll2 == llen && tpool != 0usize && db_memeq_fast(tpool + loff, tpool + lo2, llen) {
+                            db_wr_u64(cp + 88usize, u64_from_usize(j));
+                            found = true;
+                            break;
+                        }
+                    }
+                    j = j + 1usize;
+                }
+                if !found { return false; }
+            }
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+// ============================================================================
+// 2. Lazy Lookahead Line Reader Across Input Stream
+// ============================================================================
+local fn sed_open_next_input() -> Bool {
+    returns(_ => true)
+    let in_fd = i64_from_u64_bits(sed_rt_get(15usize));
+    if in_fd > 0i64 {
+        if db_close(in_fd) < 0i64 { sed_set_fatal(4u64); }
+        sed_rt_set(15usize, u64_from_i64_bits(-1i64));
+    }
+    if sed_rt_get(23usize) != 0u64 { return false; }
+    if sed_rt_get(20usize) != 0u64 {
+        // In-place mode: single file per run
+        return false;
+    }
+    let fvp = addr_of(SED_FILES_BUF);
+    let nf = db_u32_vec_len(fvp);
+    var fi = usize_from_u64(sed_rt_get(18usize));
+    if fi >= nf { return false; }
+    let ap = addr_of_mut(SED_PATH_TMP);
+    while fi < nf {
+        invariant fi <= nf
+        decreases nf - fi
+        let idx = db_u32_vec_get(fvp, fi);
+        fi = fi + 1usize;
+        sed_rt_set(18usize, u64_from_usize(fi));
+        var plen = 0usize;
+        if !db_load_path_checked(idx, ap, 4128usize, addr_of_mut(plen), bytes_ptr(b"sed"), 3usize) {
+            sed_rt_set(26usize, 1u64); // recoverable input error -> exit 2
+            continue;
+        }
+        if plen == 1usize && db_rd_u8(ap) == b'-' {
+            sed_rt_set(15usize, 0u64);
+            sed_rt_set(16usize, 0u64);
+            sed_rt_set(17usize, 0u64);
+            return true;
+        }
+        let fd = db_open(ap, DB_O_RDONLY | DB_O_CLOEXEC, 0u64);
+        if fd < 0i64 {
+            db_err_errno(bytes_ptr(b"sed"), 3usize, ap, plen, fd);
+            sed_rt_set(26usize, 1u64); // recoverable input error -> continue to next file & exit 2!
+            continue;
+        }
+        sed_rt_set(15usize, u64_from_i64_bits(fd));
+        sed_rt_set(16usize, 0u64);
+        sed_rt_set(17usize, 0u64);
+        return true;
+    }
+    false
+}
+
+// Read one line into `dst_buf` (`DbBuf`), setting `*out_has_nl` = 1 if terminated by `ldelim`.
+// Flushes unterminated lines at each file boundary (never merges across files!).
+// When `for_dollar_peek` is true (evaluating `$`), EISDIR on a subsequent directory operand is skipped cleanly matching GNU sed `test_eof`.
+// Returns true if a line was read, false on EOF or fatal error.
+local fn sed_read_raw_line(dst_buf: USize, out_has_nl: USize, for_dollar_peek: Bool) -> Bool {
+    returns(_ => true)
+    db_buf_clear(dst_buf);
+    db_wr_u64(out_has_nl, 0u64);
+    let ldelim = u8_from_u32_trunc(u32_from_u64_trunc(sed_rt_get(5usize)));
+    let io_p = addr_of_mut(DB_IO_BUF);
+    var got_any = false;
+
+    var iters = 0u32;
+    while iters < 0x7FFF_FFFFu32 {
+        invariant iters <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - iters
+        iters = iters + 1u32;
+
+        var in_pos = usize_from_u64(sed_rt_get(16usize));
+        var in_len = usize_from_u64(sed_rt_get(17usize));
+        if in_pos >= in_len {
+            let fd = i64_from_u64_bits(sed_rt_get(15usize));
+            if fd < 0i64 {
+                if !sed_open_next_input() { return got_any; }
+                continue;
+            }
+            let rr = db_read(fd, io_p, u64_from_usize(DB_IO_CAP));
+            if rr == -4i64 { continue; }
+            if rr < 0i64 {
+                if fd > 0i64 { let _ = db_close(fd); }
+                sed_rt_set(15usize, u64_from_i64_bits(-1i64));
+                if for_dollar_peek && rr == -21i64 && !got_any {
+                    // GNU sed `test_eof` skips unreadable directory operands during `$` lookahead!
+                    if !sed_open_next_input() { return false; }
+                    continue;
+                }
+                db_err_errno(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"read error"), 10usize, rr);
+                // GNU sed treats read() errors (e.g. EISDIR on `.`) as fatal status 4 (distinct from open() ENOENT -> status 2)!
+                sed_set_fatal(4u64);
+                return false;
+            }
+            if rr == 0i64 {
+                if fd > 0i64 {
+                    if db_close(fd) < 0i64 { sed_set_fatal(4u64); }
+                }
+                sed_rt_set(15usize, u64_from_i64_bits(-1i64));
+                if sed_rt_get(23usize) != 0u64 { return false; }
+                // Flush pending unterminated line at file boundary!
+                if got_any { return true; }
+                if !sed_open_next_input() { return false; }
+                continue;
+            }
+            in_pos = 0usize;
+            in_len = usize_from_u64(u64_from_i64_bits(rr));
+            sed_rt_set(16usize, 0u64);
+            sed_rt_set(17usize, u64_from_usize(in_len));
+        }
+
+        if in_len > DB_IO_CAP { in_len = DB_IO_CAP; }
+        if in_pos >= in_len { continue; }
+        let start_p = io_p + in_pos;
+        let end_p = io_p + in_len;
+        let nl = db_memchr_avx2(start_p, end_p, ldelim);
+        if nl < end_p {
+            let seg = nl - start_p;
+            if seg > 0usize {
+                if !sed_push_bytes(dst_buf, start_p, seg) { return false; }
+            }
+            sed_rt_set(16usize, u64_from_usize((nl - io_p) + 1usize));
+            db_wr_u64(out_has_nl, 1u64);
+            return true;
+        }
+        let seg = end_p - start_p;
+        if seg > 0usize {
+            if !sed_push_bytes(dst_buf, start_p, seg) { return false; }
+            got_any = true;
+        }
+        sed_rt_set(16usize, u64_from_usize(in_len));
+    }
+    got_any
+}
+
+// Lazy lookahead state in SED_RT[13]: 0=UNKNOWN (not read yet!), 1=HAS_NEXT, 2=EOF.
+// Only blocks to peek the next line when an address actually tests `$` (or open `c` range)!
+local fn sed_ensure_lookahead() -> Bool {
+    returns(_ => true)
+    let st = sed_rt_get(13usize);
+    if st == 1u64 { return true; }
+    if st == 2u64 { return false; }
+    var next_nl = 0u64;
+    let has_more = sed_read_raw_line(addr_of_mut(SED_NEXT_LINE), addr_of_mut(next_nl), true);
+    if has_more {
+        sed_rt_set(13usize, 1u64);
+        sed_rt_set(14usize, next_nl);
+        return true;
+    }
+    sed_rt_set(13usize, 2u64);
+    false
+}
+
+local fn sed_is_last_line() -> Bool {
+    returns(_ => true)
+    !sed_ensure_lookahead()
+}
+
+// Fetch next line into `dst_buf` WITHOUT eagerly peeking the line after it!
+local fn sed_next_line_into(dst_buf: USize, out_has_nl: USize) -> Bool {
+    returns(_ => true)
+    let st = sed_rt_get(13usize);
+    if st == 2u64 { return false; }
+    if st == 1u64 {
+        let nbp = addr_of_mut(SED_NEXT_LINE);
+        db_buf_clear(dst_buf);
+        let nlen = db_buf_len(nbp);
+        if nlen > 0usize {
+            if !sed_push_bytes(dst_buf, db_buf_ptr(nbp), nlen) { return false; }
+        }
+        db_wr_u64(out_has_nl, sed_rt_get(14usize));
+        sed_rt_set(13usize, 0u64); // UNKNOWN until next needed!
+        sed_rt_set(10usize, sed_rt_get(10usize) + 1u64);
+        return true;
+    }
+    var nl_f = 0u64;
+    if !sed_read_raw_line(dst_buf, addr_of_mut(nl_f), false) {
+        sed_rt_set(13usize, 2u64);
+        return false;
+    }
+    db_wr_u64(out_has_nl, nl_f);
+    sed_rt_set(10usize, sed_rt_get(10usize) + 1u64);
+    true
+}
+
+// ============================================================================
+// 3. Address Matching, Substitution Expansion & Execution Engine
+// ============================================================================
+local fn sed_eval_single_addr(kind: U32, val: U64, aux: U64, pat_p: USize, pat_l: USize) -> Bool {
+    returns(_ => true)
+    let lno = sed_rt_get(10usize);
+    if kind == SADDR_NONE { return true; }
+    if kind == SADDR_LINE { return lno == val; }
+    if kind == SADDR_LAST { return sed_is_last_line(); }
+    if kind == SADDR_STEP {
+        if aux == 0u64 { return lno == val; }
+        if lno < val { return false; }
+        return ((lno - val) % aux) == 0u64;
+    }
+    if kind == SADDR_RE {
+        var rid = i64_from_u64_bits(val);
+        if rid == SED_RE_EMPTY {
+            rid = i64_from_u64_bits(sed_rt_get(9usize));
+            if rid < 0i64 {
+                db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"no previous regular expression"), 30usize, bytes_ptr(b""), 0usize);
+                sed_set_fatal(1u64);
+                return false;
+            }
+        } else {
+            sed_rt_set(9usize, u64_from_i64_bits(rid));
+        }
+        if rid < 0i64 { return false; }
+        return sed_re_find_dyn(i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(rid))), pat_p, pat_l, 0usize, addr_of_mut(SED_CAPS));
+    }
+    false
+}
+
+// Evaluate command's address (including 2-address ranges and `!`), setting `*out_closing_range = 1` when a 2-addr range ends!
+local fn sed_cmd_matches(cp: USize, pat_p: USize, pat_l: USize, op: U32, out_closing: USize) -> Bool {
+    returns(_ => true)
+    db_wr_u32(out_closing, 0u32);
+    let op_fl = db_rd_u64(cp + 0usize);
+    let cflags = u32_from_u64_trunc(op_fl >> 32u64);
+    let negated = (cflags & 1u32) != 0u32;
+    let has_a2 = (cflags & 16u32) != 0u32;
+    let ak = db_rd_u64(cp + 8usize);
+    let a1k = u32_from_u64_trunc(ak);
+    let a2k = u32_from_u64_trunc(ak >> 32u64);
+    let a1v = db_rd_u64(cp + 16usize);
+    let a1aux = db_rd_u64(cp + 24usize);
+    let a2v = db_rd_u64(cp + 32usize);
+    let lno = sed_rt_get(10usize);
+
+    var matched = false;
+    if a1k == SADDR_NONE {
+        matched = true;
+    } else if !has_a2 {
+        matched = sed_eval_single_addr(a1k, a1v, a1aux, pat_p, pat_l);
+    } else {
+        let active = db_rd_u64(cp + 40usize) != 0u64;
+        if !active {
+            // GNU 0,/re/ extension: starts active on line 1 and immediately checks a2!
+            if a1k == SADDR_LINE && a1v == 0u64 && lno == 1u64 {
+                matched = true;
+                if sed_eval_single_addr(a2k, a2v, 0u64, pat_p, pat_l) {
+                    db_wr_u64(cp + 40usize, 0u64);
+                    db_wr_u32(out_closing, 1u32);
+                } else {
+                    db_wr_u64(cp + 40usize, 1u64);
+                    db_wr_u64(cp + 48usize, lno);
+                }
+            } else if sed_eval_single_addr(a1k, a1v, a1aux, pat_p, pat_l) {
+                matched = true;
+                // Check if 2nd address already passed or +0
+                var close_now = false;
+                if a2k == SADDR_LINE && a2v <= lno { close_now = true; }
+                else if a2k == SADDR_REL_PLUS && a2v == 0u64 { close_now = true; }
+                else if a2k == SADDR_LAST && sed_is_last_line() { close_now = true; }
+                if close_now {
+                    db_wr_u64(cp + 40usize, 0u64);
+                    db_wr_u32(out_closing, 1u32);
+                } else {
+                    db_wr_u64(cp + 40usize, 1u64);
+                    db_wr_u64(cp + 48usize, lno);
+                }
+            }
+        } else {
+            matched = true;
+            let start_l = db_rd_u64(cp + 48usize);
+            var end_hit = false;
+            if a2k == SADDR_LINE { end_hit = lno >= a2v; }
+            else if a2k == SADDR_REL_PLUS { end_hit = lno >= start_l + a2v; }
+            else if a2k == SADDR_REL_MULT { end_hit = a2v == 0u64 || (lno % a2v) == 0u64; }
+            else { end_hit = sed_eval_single_addr(a2k, a2v, 0u64, pat_p, pat_l); }
+            if end_hit {
+                db_wr_u64(cp + 40usize, 0u64);
+                db_wr_u32(out_closing, 1u32);
+            } else if op == SCMD_C && sed_is_last_line() {
+                db_wr_u64(cp + 40usize, 0u64);
+            }
+        }
+    }
+    if negated { !matched } else { matched }
+}
+
+local fn sed_expand_repl_to_buf(repl: USize, rlen: USize, text: USize, caps20: USize, dst_buf: USize) -> Bool {
+    returns(_ => true)
+    if repl == 0usize || rlen == 0usize { return true; }
+    var i = 0usize;
+    while i < rlen {
+        invariant i <= rlen
+        decreases rlen - i
+        prove i < rlen;
+        let ch = db_rd_u8(repl + i);
+        if ch == b'&' {
+            let s = db_rd_u64(caps20 + 0usize);
+            let e = db_rd_u64(caps20 + 8usize);
+            if s != RE_NO_CAP && e != RE_NO_CAP && e >= s && text != 0usize {
+                if !sed_push_bytes(dst_buf, text + usize_from_u64(s), usize_from_u64(e - s)) { return false; }
+            }
+            i = i + 1usize;
+            continue;
+        }
+        if ch == b'\\' && i + 1usize < rlen {
+            let nx = db_rd_u8(repl + i + 1usize);
+            if nx >= b'0' && nx <= b'9' {
+                let g = usize_from_u32(u32_from_u8(nx - b'0'));
+                if g <= 9usize && text != 0usize {
+                    let s = db_rd_u64(caps20 + ((g * 2usize) << 3usize));
+                    let e = db_rd_u64(caps20 + ((g * 2usize + 1usize) << 3usize));
+                    if s != RE_NO_CAP && e != RE_NO_CAP && e >= s {
+                        if !sed_push_bytes(dst_buf, text + usize_from_u64(s), usize_from_u64(e - s)) { return false; }
+                    }
+                }
+                i = i + 2usize;
+                continue;
+            }
+            var eb = nx;
+            if nx == b'n' { eb = b'\n'; }
+            else if nx == b't' { eb = b'\t'; }
+            else if nx == b'r' { eb = b'\r'; }
+            if !sed_push_byte(dst_buf, eb) { return false; }
+            i = i + 2usize;
+            continue;
+        }
+        if !sed_push_byte(dst_buf, ch) { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+local fn sed_exec_subst(cp: USize) -> Bool {
+    returns(_ => true)
+    let op_fl = db_rd_u64(cp + 0usize);
+    let cflags = u32_from_u64_trunc(op_fl >> 32u64);
+    let fl_g = (cflags & 2u32) != 0u32;
+    var rid = db_rd_i64(cp + 56usize);
+    if rid == SED_RE_EMPTY {
+        rid = i64_from_u64_bits(sed_rt_get(9usize));
+        if rid < 0i64 {
+            db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"no previous regular expression"), 30usize, bytes_ptr(b""), 0usize);
+            sed_set_fatal(1u64);
+            return false;
+        }
+    } else {
+        sed_rt_set(9usize, u64_from_i64_bits(rid));
+    }
+    if rid < 0i64 { return false; }
+    let rid32 = i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(rid)));
+
+    let pat_bp = addr_of_mut(SED_PAT_BUF);
+    let sub_bp = addr_of_mut(SED_SUB_BUF);
+    let text = db_buf_ptr(pat_bp);
+    let tlen = db_buf_len(pat_bp);
+    let roff = usize_from_u64(db_rd_u64(cp + 64usize));
+    let rlen = usize_from_u64(db_rd_u64(cp + 72usize));
+    let repl = db_buf_ptr(addr_of(SED_TEXT_POOL)) + roff;
+    let nth_raw = db_rd_u64(cp + 80usize);
+    let target_n = if nth_raw == 0u64 { 1u64 } else { nth_raw };
+    let caps = addr_of_mut(SED_CAPS);
+
+    db_buf_clear(sub_bp);
+    var pos = 0usize;
+    var match_idx = 0u64;
+    var did_sub = false;
+    var forbid_empty_pos = 0xFFFF_FFFF_FFFF_FFFFusize;
+    let max_s = if tlen < 0x3FFF_FFFFusize { tlen + 2usize } else { 0x3FFF_FFFFusize };
+    var steps = 0usize;
+    while pos <= tlen && steps < max_s {
+        invariant steps <= max_s
+        decreases max_s - steps
+        steps = steps + 1usize;
+
+        var search_from = pos;
+        if !sed_re_find_dyn(rid32, text, tlen, search_from, caps) { break; }
+        var ms = usize_from_u64(db_rd_u64(caps + 0usize));
+        var me = usize_from_u64(db_rd_u64(caps + 8usize));
+        if ms == me && ms == forbid_empty_pos {
+            // Skip zero-length match immediately following a non-empty match (exact POSIX/GNU rule!)
+            if pos >= tlen { break; }
+            if !sed_push_byte(sub_bp, db_rd_u8(text + pos)) { return false; }
+            pos = pos + 1usize;
+            continue;
+        }
+        match_idx = match_idx + 1u64;
+        if ms > pos && text != 0usize {
+            if !sed_push_bytes(sub_bp, text + pos, ms - pos) { return false; }
+        }
+        let do_replace = if fl_g { match_idx >= target_n } else { match_idx == target_n };
+        if do_replace {
+            if !sed_expand_repl_to_buf(repl, rlen, text, caps, sub_bp) { return false; }
+            did_sub = true;
+        } else if me > ms && text != 0usize {
+            if !sed_push_bytes(sub_bp, text + ms, me - ms) { return false; }
+        }
+
+        if me > ms {
+            pos = me;
+            forbid_empty_pos = me;
+        } else {
+            // Empty match: emit 1 char and advance past it so we never infinite-loop!
+            if me < tlen && text != 0usize {
+                if !sed_push_byte(sub_bp, db_rd_u8(text + me)) { return false; }
+                pos = me + 1usize;
+                forbid_empty_pos = 0xFFFF_FFFF_FFFF_FFFFusize;
+            } else {
+                pos = tlen + 1usize;
+            }
+        }
+        if !fl_g && did_sub { break; }
+    }
+
+    if sed_rt_get(23usize) != 0u64 { return false; }
+    if !did_sub { return false; }
+    if pos <= tlen && text != 0usize {
+        if !sed_push_bytes(sub_bp, text + pos, tlen - pos) { return false; }
+    }
+    // Swap SED_PAT_BUF with SED_SUB_BUF (O(1) pointer swap!)
+    let p0 = db_rd_u64(pat_bp + 0usize);
+    let p1 = db_rd_u64(pat_bp + 8usize);
+    let p2 = db_rd_u64(pat_bp + 16usize);
+    db_wr_u64(pat_bp + 0usize, db_rd_u64(sub_bp + 0usize));
+    db_wr_u64(pat_bp + 8usize, db_rd_u64(sub_bp + 8usize));
+    db_wr_u64(pat_bp + 16usize, db_rd_u64(sub_bp + 16usize));
+    db_wr_u64(sub_bp + 0usize, p0);
+    db_wr_u64(sub_bp + 8usize, p1);
+    db_wr_u64(sub_bp + 16usize, p2);
+    true
+}
+
+local fn sed_flush_pending_nl() -> Unit {
+    returns(_ => true)
+    if sed_rt_get(24usize) != 0u64 {
+        sed_rt_set(24usize, 0u64);
+        sed_out_byte(u8_from_u32_trunc(u32_from_u64_trunc(sed_rt_get(5usize))));
+    }
+}
+
+local fn sed_flush_append_queue() -> Unit {
+    returns(_ => true)
+    let abp = addr_of_mut(SED_APP_BUF);
+    let alen = db_buf_len(abp);
+    if alen > 0usize {
+        sed_flush_pending_nl();
+        sed_out_bytes(db_buf_ptr(abp), alen);
+        db_buf_clear(abp);
+    }
+}
+
+local fn sed_emit_pattern_space() -> Unit {
+    returns(_ => true)
+    sed_flush_pending_nl();
+    let pbp = addr_of(SED_PAT_BUF);
+    let plen = db_buf_len(pbp);
+    if plen > 0usize { sed_out_bytes(db_buf_ptr(pbp), plen); }
+    if sed_rt_get(12usize) != 0u64 {
+        sed_out_byte(u8_from_u32_trunc(u32_from_u64_trunc(sed_rt_get(5usize))));
+    } else {
+        sed_rt_set(24usize, 1u64);
+    }
+}
+
+local fn sed_reset_ranges() -> Unit {
+    returns(_ => true)
+    let ncmds = usize_from_u64(sed_rt_get(0usize));
+    var i = 0usize;
+    while i < ncmds && i < SED_MAX_CMDS {
+        invariant i <= ncmds && i <= SED_MAX_CMDS
+        decreases SED_MAX_CMDS - i
+        prove i < SED_MAX_CMDS;
+        let cp = addr_of_mut(SED_CMDS) + i * SED_CMD_SZ;
+        db_wr_u64(cp + 40usize, 0u64);
+        db_wr_u64(cp + 48usize, 0u64);
+        i = i + 1usize;
+    }
+}
+
+local fn sed_wfile_write_pat(wi: I64, pat_bp: USize, ldelim: U8) -> Unit {
+    returns(_ => true)
+    if wi < 0i64 || wi >= 32i64 { return; }
+    let wiu = usize_from_u64(u64_from_i64_bits(wi));
+    prove wiu < 32usize;
+    let wfd = db_rd_i64(addr_of(SED_WFILE_FDS) + (wiu << 3usize));
+    if wfd < 0i64 { return; }
+    var dl: [U8; 1] = zeroed;
+    db_wr_u8(addr_of_mut(dl), ldelim);
+    if db_rd_u8(addr_of(SED_WFILE_PEND_NL) + wiu) != 0u8 {
+        db_wr_u8(addr_of_mut(SED_WFILE_PEND_NL) + wiu, 0u8);
+        if !db_write_all_fd(wfd, addr_of(dl), 1usize) { sed_set_fatal(4u64); return; }
+    }
+    let pl = db_buf_len(pat_bp);
+    if pl > 0usize {
+        if !db_write_all_fd(wfd, db_buf_ptr(pat_bp), pl) { sed_set_fatal(4u64); return; }
+    }
+    if sed_rt_get(12usize) != 0u64 {
+        if !db_write_all_fd(wfd, addr_of(dl), 1usize) { sed_set_fatal(4u64); }
+    } else {
+        db_wr_u8(addr_of_mut(SED_WFILE_PEND_NL) + wiu, 1u8);
+    }
+}
+
+local fn sed_run_cycle(ncmds: USize, quiet: Bool, ldelim: U8, out_restart: USize) -> Unit {
+    returns(_ => true)
+    let pat_bp = addr_of_mut(SED_PAT_BUF);
+    let hold_bp = addr_of_mut(SED_HOLD_BUF);
+    let app_bp = addr_of_mut(SED_APP_BUF);
+    let cur_bp = addr_of_mut(SED_CUR_LINE);
+
+    sed_rt_set(11usize, 0u64); // subst_made = 0
+    var pc = 0usize;
+    var suppress_auto_print = false;
+    var c_steps = 0u32;
+    while pc < ncmds && pc < SED_MAX_CMDS && c_steps < 1000000u32 {
+        invariant pc <= SED_MAX_CMDS && c_steps <= 1000000u32
+        decreases 1000000u32 - c_steps
+        c_steps = c_steps + 1u32;
+        if sed_rt_get(8usize) != 0u64 || sed_rt_get(23usize) != 0u64 { break; }
+
+        prove pc < SED_MAX_CMDS;
+        let cp = addr_of_mut(SED_CMDS) + pc * SED_CMD_SZ;
+        let op_fl = db_rd_u64(cp + 0usize);
+        let op = u32_from_u64_trunc(op_fl);
+        let cflags = u32_from_u64_trunc(op_fl >> 32u64);
+        if op == SCMD_LABEL {
+            pc = pc + 1usize;
+            continue;
+        }
+        var closing = 0u32;
+        let matched = sed_cmd_matches(cp, db_buf_ptr(pat_bp), db_buf_len(pat_bp), op, addr_of_mut(closing));
+        if sed_rt_get(23usize) != 0u64 { break; }
+        if !matched {
+            if op == SCMD_LBRACE {
+                let jmp = usize_from_u64(db_rd_u64(cp + 88usize));
+                pc = if jmp <= SED_MAX_CMDS { jmp } else { SED_MAX_CMDS };
+            } else {
+                pc = pc + 1usize;
+            }
+            continue;
+        }
+
+        if op == SCMD_LBRACE {
+            pc = pc + 1usize;
+        } else if op == SCMD_D {
+            suppress_auto_print = true;
+            break;
+        } else if op == SCMD_BIG_D {
+            let pp = db_buf_ptr(pat_bp);
+            let pl = db_buf_len(pat_bp);
+            if pp != 0usize && pl > 0usize {
+                let nl = db_memchr_avx2(pp, pp + pl, b'\n');
+                if nl < pp + pl {
+                    let skip_n = (nl - pp) + 1usize;
+                    let rem_n = pl - skip_n;
+                    var k = 0usize;
+                    while k < rem_n {
+                        invariant k <= rem_n
+                        decreases rem_n - k
+                        db_wr_u8(pp + k, db_rd_u8(pp + skip_n + k));
+                        k = k + 1usize;
+                    }
+                    db_buf_set_len(pat_bp, rem_n);
+                    db_wr_u32(out_restart, 1u32);
+                    suppress_auto_print = true;
+                    break;
+                }
+            }
+            suppress_auto_print = true;
+            break;
+        } else if op == SCMD_P {
+            sed_emit_pattern_space();
+            pc = pc + 1usize;
+        } else if op == SCMD_BIG_P {
+            let pp = db_buf_ptr(pat_bp);
+            let pl = db_buf_len(pat_bp);
+            if pp != 0usize && pl > 0usize {
+                let nl = db_memchr_avx2(pp, pp + pl, b'\n');
+                if nl < pp + pl {
+                    sed_flush_pending_nl();
+                    let seg = nl - pp;
+                    if seg > 0usize { sed_out_bytes(pp, seg); }
+                    sed_out_byte(ldelim);
+                } else {
+                    // No embedded newline in pattern space -> preserve missing trailing newline!
+                    sed_emit_pattern_space();
+                }
+            } else {
+                sed_emit_pattern_space();
+            }
+            pc = pc + 1usize;
+        } else if op == SCMD_Q {
+            if !quiet { sed_emit_pattern_space(); }
+            sed_flush_append_queue();
+            sed_rt_set(21usize, 2u64); // explicit quit stops multi-file -i loop
+            sed_rt_set(22usize, db_rd_u64(cp + 80usize));
+            suppress_auto_print = true;
+            break;
+        } else if op == SCMD_BIG_Q {
+            sed_rt_set(21usize, 2u64); // explicit quit stops multi-file -i loop
+            sed_rt_set(22usize, db_rd_u64(cp + 80usize));
+            suppress_auto_print = true;
+            break;
+        } else if op == SCMD_N {
+            if !quiet { sed_emit_pattern_space(); }
+            sed_flush_append_queue();
+            var nl_f = 0u64;
+            if !sed_next_line_into(pat_bp, addr_of_mut(nl_f)) {
+                sed_rt_set(21usize, 1u64);
+                suppress_auto_print = true;
+                break;
+            }
+            sed_rt_set(12usize, nl_f);
+            sed_rt_set(11usize, 0u64);
+            pc = pc + 1usize;
+        } else if op == SCMD_BIG_N {
+            var nl_f = 0u64;
+            if !sed_next_line_into(cur_bp, addr_of_mut(nl_f)) {
+                if !quiet { sed_emit_pattern_space(); }
+                sed_flush_append_queue();
+                sed_rt_set(21usize, 1u64);
+                suppress_auto_print = true;
+                break;
+            }
+            if !sed_push_byte(pat_bp, b'\n') { break; }
+            let cl = db_buf_len(cur_bp);
+            if cl > 0usize {
+                if !sed_push_bytes(pat_bp, db_buf_ptr(cur_bp), cl) { break; }
+            }
+            sed_rt_set(12usize, nl_f);
+            pc = pc + 1usize;
+        } else if op == SCMD_H {
+            db_buf_clear(hold_bp);
+            let pl = db_buf_len(pat_bp);
+            if pl > 0usize {
+                if !sed_push_bytes(hold_bp, db_buf_ptr(pat_bp), pl) { break; }
+            }
+            sed_rt_set(25usize, sed_rt_get(12usize));
+            pc = pc + 1usize;
+        } else if op == SCMD_BIG_H {
+            if !sed_push_byte(hold_bp, b'\n') { break; }
+            let pl = db_buf_len(pat_bp);
+            if pl > 0usize {
+                if !sed_push_bytes(hold_bp, db_buf_ptr(pat_bp), pl) { break; }
+            }
+            sed_rt_set(25usize, sed_rt_get(12usize));
+            pc = pc + 1usize;
+        } else if op == SCMD_G {
+            db_buf_clear(pat_bp);
+            let hl = db_buf_len(hold_bp);
+            if hl > 0usize {
+                if !sed_push_bytes(pat_bp, db_buf_ptr(hold_bp), hl) { break; }
+            }
+            sed_rt_set(12usize, sed_rt_get(25usize));
+            pc = pc + 1usize;
+        } else if op == SCMD_BIG_G {
+            if !sed_push_byte(pat_bp, b'\n') { break; }
+            let hl = db_buf_len(hold_bp);
+            if hl > 0usize {
+                if !sed_push_bytes(pat_bp, db_buf_ptr(hold_bp), hl) { break; }
+            }
+            sed_rt_set(12usize, sed_rt_get(25usize));
+            pc = pc + 1usize;
+        } else if op == SCMD_X {
+            let p0 = db_rd_u64(pat_bp + 0usize);
+            let p1 = db_rd_u64(pat_bp + 8usize);
+            let p2 = db_rd_u64(pat_bp + 16usize);
+            db_wr_u64(pat_bp + 0usize, db_rd_u64(hold_bp + 0usize));
+            db_wr_u64(pat_bp + 8usize, db_rd_u64(hold_bp + 8usize));
+            db_wr_u64(pat_bp + 16usize, db_rd_u64(hold_bp + 16usize));
+            db_wr_u64(hold_bp + 0usize, p0);
+            db_wr_u64(hold_bp + 8usize, p1);
+            db_wr_u64(hold_bp + 16usize, p2);
+            let tmp_nl = sed_rt_get(12usize);
+            sed_rt_set(12usize, sed_rt_get(25usize));
+            sed_rt_set(25usize, tmp_nl);
+            pc = pc + 1usize;
+        } else if op == SCMD_EQ {
+            sed_flush_pending_nl();
+            sed_out_u64(sed_rt_get(10usize));
+            sed_out_byte(ldelim);
+            pc = pc + 1usize;
+        } else if op == SCMD_A {
+            let toff = usize_from_u64(db_rd_u64(cp + 64usize));
+            let tlen = usize_from_u64(db_rd_u64(cp + 72usize));
+            if tlen > 0usize {
+                if !sed_push_bytes(app_bp, db_buf_ptr(addr_of(SED_TEXT_POOL)) + toff, tlen) { break; }
+            }
+            if !sed_push_byte(app_bp, ldelim) { break; }
+            pc = pc + 1usize;
+        } else if op == SCMD_I {
+            sed_flush_pending_nl();
+            let toff = usize_from_u64(db_rd_u64(cp + 64usize));
+            let tlen = usize_from_u64(db_rd_u64(cp + 72usize));
+            if tlen > 0usize { sed_out_bytes(db_buf_ptr(addr_of(SED_TEXT_POOL)) + toff, tlen); }
+            sed_out_byte(ldelim);
+            pc = pc + 1usize;
+        } else if op == SCMD_C {
+            let has_a2 = (cflags & 16u32) != 0u32;
+            let negated = (cflags & 1u32) != 0u32;
+            if !has_a2 || negated || closing != 0u32 {
+                sed_flush_pending_nl();
+                let toff = usize_from_u64(db_rd_u64(cp + 64usize));
+                let tlen = usize_from_u64(db_rd_u64(cp + 72usize));
+                if tlen > 0usize { sed_out_bytes(db_buf_ptr(addr_of(SED_TEXT_POOL)) + toff, tlen); }
+                sed_out_byte(ldelim);
+            }
+            suppress_auto_print = true;
+            break;
+        } else if op == SCMD_W {
+            sed_wfile_write_pat(db_rd_i64(cp + 96usize), pat_bp, ldelim);
+            pc = pc + 1usize;
+        } else if op == SCMD_R {
+            let toff = usize_from_u64(db_rd_u64(cp + 64usize));
+            let rpath = db_buf_ptr(addr_of(SED_TEXT_POOL)) + toff;
+            let rfd = db_open(rpath, DB_O_RDONLY | DB_O_CLOEXEC, 0u64);
+            if rfd >= 0i64 {
+                var rtmp: [U8; 8192] = zeroed;
+                let rtp = addr_of_mut(rtmp);
+                var r_it = 0u32;
+                while r_it < 65536u32 {
+                    invariant r_it <= 65536u32
+                    decreases 65536u32 - r_it
+                    r_it = r_it + 1u32;
+                    let rr = db_read(rfd, rtp, 8192u64);
+                    if rr <= 0i64 { break; }
+                    if !sed_push_bytes(app_bp, rtp, usize_from_u64(u64_from_i64_bits(rr))) { break; }
+                }
+                let _ = db_close(rfd);
+            }
+            pc = pc + 1usize;
+        } else if op == SCMD_Y {
+            let yi = usize_from_u64(db_rd_u64(cp + 80usize));
+            if yi < 32usize {
+                prove yi < 32usize;
+                let ybase = addr_of(SED_YTABLES) + (yi << 8usize);
+                db_translate_lut256(db_buf_ptr(pat_bp), db_buf_len(pat_bp), ybase);
+            }
+            pc = pc + 1usize;
+        } else if op == SCMD_S {
+            if sed_exec_subst(cp) {
+                sed_rt_set(11usize, 1u64);
+                if (cflags & 4u32) != 0u32 { sed_emit_pattern_space(); }
+                sed_wfile_write_pat(db_rd_i64(cp + 96usize), pat_bp, ldelim);
+            }
+            pc = pc + 1usize;
+        } else if op == SCMD_B {
+            let jmp = usize_from_u64(db_rd_u64(cp + 88usize));
+            pc = if jmp <= SED_MAX_CMDS { jmp } else { SED_MAX_CMDS };
+        } else if op == SCMD_T {
+            if sed_rt_get(11usize) != 0u64 {
+                sed_rt_set(11usize, 0u64);
+                let jmp = usize_from_u64(db_rd_u64(cp + 88usize));
+                pc = if jmp <= SED_MAX_CMDS { jmp } else { SED_MAX_CMDS };
+            } else {
+                pc = pc + 1usize;
+            }
+        } else if op == SCMD_BIG_T {
+            if sed_rt_get(11usize) == 0u64 {
+                let jmp = usize_from_u64(db_rd_u64(cp + 88usize));
+                pc = if jmp <= SED_MAX_CMDS { jmp } else { SED_MAX_CMDS };
+            } else {
+                sed_rt_set(11usize, 0u64);
+                pc = pc + 1usize;
+            }
+        } else {
+            pc = pc + 1usize;
+        }
+    }
+
+    if !suppress_auto_print && sed_rt_get(23usize) == 0u64 {
+        if !quiet { sed_emit_pattern_space(); }
+        sed_flush_append_queue();
+    }
+}
+
+// Execute script over currently configured input stream!
+local fn sed_run_stream() -> Unit {
+    returns(_ => true)
+    let quiet = sed_rt_get(4usize) != 0u64;
+    let ldelim = u8_from_u32_trunc(u32_from_u64_trunc(sed_rt_get(5usize)));
+    let ncmds = usize_from_u64(sed_rt_get(0usize));
+    let pat_bp = addr_of_mut(SED_PAT_BUF);
+    let hold_bp = addr_of_mut(SED_HOLD_BUF);
+    let app_bp = addr_of_mut(SED_APP_BUF);
+
+    db_buf_clear(pat_bp);
+    db_buf_clear(hold_bp);
+    db_buf_clear(app_bp);
+    sed_rt_set(10usize, 0u64); // line_no = 0
+    sed_rt_set(13usize, 0u64); // lookahead = UNKNOWN (lazy!)
+    sed_rt_set(14usize, 0u64);
+    sed_rt_set(21usize, 0u64); // quit_flag = 0
+    sed_rt_set(24usize, 0u64); // pending_no_nl = 0
+    sed_rt_set(25usize, 1u64); // hold_has_nl = 1 initially
+    sed_reset_ranges();
+
+    var restart_flag = 0u32;
+    var outer = 0u32;
+    while outer < 0x7FFF_FFFFu32 {
+        invariant outer <= 0x7FFF_FFFFu32
+        decreases 0x7FFF_FFFFu32 - outer
+        outer = outer + 1u32;
+        if sed_rt_get(21usize) != 0u64 || sed_rt_get(8usize) != 0u64 || sed_rt_get(23usize) != 0u64 { break; }
+
+        if restart_flag == 0u32 {
+            var cur_nl = 0u64;
+            if !sed_next_line_into(pat_bp, addr_of_mut(cur_nl)) { break; }
+            sed_rt_set(12usize, cur_nl);
+        }
+        restart_flag = 0u32;
+        sed_run_cycle(ncmds, quiet, ldelim, addr_of_mut(restart_flag));
+    }
+    let _ = sed_out_flush();
+}
+
+// ============================================================================
+// 4. APPLET ENTRY: `app_sed`
+// ============================================================================
+local fn sed_open_excl_tmp(orig_p: USize, orig_l: USize, mode: U32, out_tmp: USize, out_len: USize) -> I64 {
+    returns(_ => true)
+    if orig_p == 0usize || orig_l == 0usize || out_tmp == 0usize || out_len == 0usize { return -22i64; }
+    // Place temp file in same directory as `orig_p` with random hex suffix, O_CREAT | O_EXCL | O_NOFOLLOW!
+    var slash = orig_l;
+    while slash > 0usize {
+        invariant slash <= orig_l
+        decreases slash
+        prove slash > 0usize;
+        if db_rd_u8(orig_p + slash - 1usize) == b'/' { break; }
+        slash = slash - 1usize;
+    }
+    if slash + 29usize >= DB_PATH_LIMIT { return -36i64; } // ENAMETOOLONG
+    let hex = bytes_ptr(b"0123456789abcdef");
+    var rnd = 0u64;
+    var tries = 0u32;
+    while tries < 64u32 {
+        invariant tries <= 64u32
+        decreases 64u32 - tries
+        tries = tries + 1u32;
+        let gr = db_getrandom(addr_of_mut(rnd), 8u64, 0u64);
+        if gr != 8i64 {
+            rnd = (rnd * 6364136223846793005u64) + u64_from_u32(tries) + 1442695040888963407u64;
+        }
+        if slash > 0usize { db_memcpy_fast(out_tmp, orig_p, slash); }
+        db_memcpy_fast(out_tmp + slash, bytes_ptr(b".dewbox_sed."), 12usize);
+        var k = 0usize;
+        var v = rnd;
+        while k < 16usize {
+            invariant k <= 16usize
+            decreases 16usize - k
+            let nib = usize_from_u64(v & 15u64);
+            if nib < 16usize {
+                prove nib < 16usize;
+                db_wr_u8(out_tmp + slash + 12usize + k, db_rd_u8(hex + nib));
+            }
+            v = v >> 4u64;
+            k = k + 1usize;
+        }
+        let tot = slash + 28usize;
+        db_wr_u8(out_tmp + tot, 0u8);
+        let fd = db_open(
+            out_tmp,
+            DB_O_WRONLY | DB_O_CREAT | DB_O_EXCL | DB_O_NOFOLLOW | DB_O_CLOEXEC,
+            u64_from_u32(mode & 0x01FFu32),
+        );
+        if fd >= 0i64 {
+            db_wr_usize(out_len, tot);
+            return fd;
+        }
+        if fd != -17i64 { return fd; } // Retry only on EEXIST!
+    }
+    -17i64
+}
+
+local fn sed_cleanup_all() -> Bool {
+    returns(_ => true)
+    let w_ok = sed_close_wfiles();
+    sed_re_set_workspace(0usize, 0usize, 0usize, 0usize);
+    db_buf_free(addr_of_mut(SED_TEXT_POOL));
+    db_buf_free(addr_of_mut(SED_SCRIPT_BUF));
+    db_buf_free(addr_of_mut(SED_PAT_BUF));
+    db_buf_free(addr_of_mut(SED_HOLD_BUF));
+    db_buf_free(addr_of_mut(SED_APP_BUF));
+    db_buf_free(addr_of_mut(SED_SUB_BUF));
+    db_buf_free(addr_of_mut(SED_CUR_LINE));
+    db_buf_free(addr_of_mut(SED_NEXT_LINE));
+    db_buf_free(addr_of_mut(SED_IN_CARRY));
+    db_buf_free(addr_of_mut(SED_FILES_BUF));
+    db_buf_free(addr_of_mut(SED_RE_BT_BUF));
+    db_buf_free(addr_of_mut(SED_RE_UN_BUF));
+    w_ok
+}
+
+local fn sed_append_script(src: USize, len: USize) -> Bool {
+    returns(_ => true)
+    let sb = addr_of_mut(SED_SCRIPT_BUF);
+    if len > 0usize && !db_buf_push_bytes(sb, src, len) {
+        db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+        return false;
+    }
+    if !db_buf_push_byte(sb, b'\n') {
+        db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+        return false;
+    }
+    true
+}
+
+pub fn app_sed(arg_start: U32, argc: U32) -> U32 {
+    returns(_ => true)
+    sed_re_reset_pool();
+    sed_re_set_workspace(0usize, 0usize, 0usize, 0usize);
+    sed_re_clear_err();
+    var z = 0usize;
+    while z < 28usize {
+        invariant z <= 28usize
+        decreases 28usize - z
+        sed_rt_set(z, 0u64);
+        z = z + 1usize;
+    }
+    var wz = 0usize;
+    while wz < 32usize {
+        invariant wz <= 32usize
+        decreases 32usize - wz
+        prove wz < 32usize;
+        db_wr_i64(addr_of_mut(SED_WFILE_FDS) + (wz << 3usize), -1i64);
+        db_wr_u8(addr_of_mut(SED_WFILE_PEND_NL) + wz, 0u8);
+        wz = wz + 1usize;
+    }
+    sed_rt_set(5usize, u64_from_u32(u32_from_u8(b'\n')));
+    sed_rt_set(6usize, 1u64); // stdout
+    sed_rt_set(9usize, u64_from_i64_bits(-1i64));
+    sed_rt_set(15usize, u64_from_i64_bits(-1i64));
+
+    db_buf_init(addr_of_mut(SED_TEXT_POOL));
+    db_buf_init(addr_of_mut(SED_SCRIPT_BUF));
+    db_buf_init(addr_of_mut(SED_PAT_BUF));
+    db_buf_init(addr_of_mut(SED_HOLD_BUF));
+    db_buf_init(addr_of_mut(SED_APP_BUF));
+    db_buf_init(addr_of_mut(SED_SUB_BUF));
+    db_buf_init(addr_of_mut(SED_CUR_LINE));
+    db_buf_init(addr_of_mut(SED_NEXT_LINE));
+    db_buf_init(addr_of_mut(SED_IN_CARRY));
+    db_buf_init(addr_of_mut(SED_FILES_BUF));
+    db_buf_init(addr_of_mut(SED_RE_BT_BUF));
+    db_buf_init(addr_of_mut(SED_RE_UN_BUF));
+
+    var has_explicit_script = false;
+    var inplace = false;
+    var isuf_buf: [U64; 3] = zeroed;
+    let isbp = addr_of_mut(isuf_buf);
+    db_buf_init(isbp);
+
+    var end_opts = false;
+    let ap = addr_of_mut(SED_PATH_TMP);
+    let fvp = addr_of_mut(SED_FILES_BUF);
+    var arg_b: [U64; 3] = zeroed;
+    let abp = addr_of_mut(arg_b);
+    db_buf_init(abp);
+
+    var ai = if arg_start <= argc { arg_start } else { argc };
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        let ai_start = ai;
+        if !db_args_load_buf(ai, abp) {
+            db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+            db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+            return 4u32;
+        }
+        let sptr = db_buf_ptr(abp);
+        let slen = db_buf_len(abp);
+
+        if !end_opts && slen >= 2usize && db_rd_u8(sptr) == b'-' {
+            if slen == 2usize && db_rd_u8(sptr + 1usize) == b'-' {
+                end_opts = true;
+                ai = ai + 1u32;
+                continue;
+            }
+            if db_rd_u8(sptr + 1usize) == b'-' {
+                if db_streq_lit(sptr, slen, bytes_ptr(b"--quiet"), 7usize) || db_streq_lit(sptr, slen, bytes_ptr(b"--silent"), 8usize) {
+                    sed_rt_set(4usize, 1u64);
+                } else if db_streq_lit(sptr, slen, bytes_ptr(b"--regexp-extended"), 17usize) {
+                    sed_rt_set(3usize, 1u64);
+                } else if db_streq_lit(sptr, slen, bytes_ptr(b"--null-data"), 11usize) {
+                    sed_rt_set(5usize, 0u64);
+                } else if db_streq_lit(sptr, slen, bytes_ptr(b"--in-place"), 10usize) {
+                    inplace = true; db_buf_clear(isbp);
+                } else if db_starts_with(sptr, slen, bytes_ptr(b"--in-place="), 11usize) {
+                    inplace = true; db_buf_clear(isbp);
+                    if !db_buf_push_bytes(isbp, sptr + 11usize, slen - 11usize) {
+                        db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                        return 4u32;
+                    }
+                } else if db_starts_with(sptr, slen, bytes_ptr(b"--expression="), 13usize) {
+                    if !sed_append_script(sptr + 13usize, slen - 13usize) {
+                        db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                        return 4u32;
+                    }
+                    has_explicit_script = true;
+                } else if db_streq_lit(sptr, slen, bytes_ptr(b"--expression"), 12usize) {
+                    ai = ai + 1u32;
+                    if ai >= argc { db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all(); return 4u32; }
+                    if !db_args_load_buf(ai, abp) || !sed_append_script(db_buf_ptr(abp), db_buf_len(abp)) {
+                        db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                        return 4u32;
+                    }
+                    has_explicit_script = true;
+                } else if db_starts_with(sptr, slen, bytes_ptr(b"--file="), 7usize) {
+                    var ftmp: [U64; 3] = zeroed;
+                    let ftp = addr_of_mut(ftmp);
+                    db_buf_init(ftp);
+                    if !db_read_file_to_buf(sptr + 7usize, ftp) {
+                        db_err_msg(bytes_ptr(b"sed"), 3usize, sptr + 7usize, slen - 7usize, bytes_ptr(b"cannot read script file"), 23usize);
+                        db_buf_free(ftp); db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                        return 4u32;
+                    }
+                    if !sed_append_script(db_buf_ptr(ftp), db_buf_len(ftp)) {
+                        db_buf_free(ftp); db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                        return 4u32;
+                    }
+                    db_buf_free(ftp);
+                    has_explicit_script = true;
+                } else if db_streq_lit(sptr, slen, bytes_ptr(b"--file"), 6usize) {
+                    ai = ai + 1u32;
+                    if ai >= argc { db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all(); return 4u32; }
+                    if !db_args_load_buf(ai, abp) {
+                        db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+                        db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                        return 4u32;
+                    }
+                    var ftmp: [U64; 3] = zeroed;
+                    let ftp = addr_of_mut(ftmp);
+                    db_buf_init(ftp);
+                    if !db_read_file_to_buf(db_buf_ptr(abp), ftp) {
+                        db_err_msg(bytes_ptr(b"sed"), 3usize, db_buf_ptr(abp), db_buf_len(abp), bytes_ptr(b"cannot read script file"), 23usize);
+                        db_buf_free(ftp); db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                        return 4u32;
+                    }
+                    if !sed_append_script(db_buf_ptr(ftp), db_buf_len(ftp)) {
+                        db_buf_free(ftp); db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                        return 4u32;
+                    }
+                    db_buf_free(ftp);
+                    has_explicit_script = true;
+                } else {
+                    db_err_msg(bytes_ptr(b"sed"), 3usize, sptr, slen, bytes_ptr(b"unrecognized option"), 19usize);
+                    db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                    return 4u32;
+                }
+                if ai < ai_start || ai >= argc { break; }
+                ai = ai + 1u32;
+                continue;
+            }
+            var j = 1usize;
+            while j < slen {
+                invariant j <= slen
+                decreases slen - j
+                prove j < slen;
+                let c = db_rd_u8(sptr + j);
+                if c == b'n' { sed_rt_set(4usize, 1u64); }
+                else if c == b'E' || c == b'r' { sed_rt_set(3usize, 1u64); }
+                else if c == b'z' { sed_rt_set(5usize, 0u64); }
+                else if c == b'i' {
+                    inplace = true;
+                    db_buf_clear(isbp);
+                    if j + 1usize < slen {
+                        if !db_buf_push_bytes(isbp, sptr + j + 1usize, slen - (j + 1usize)) {
+                            db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                            return 4u32;
+                        }
+                    }
+                    break;
+                } else if c == b'e' {
+                    var e_ok = false;
+                    if j + 1usize < slen {
+                        e_ok = sed_append_script(sptr + j + 1usize, slen - (j + 1usize));
+                    } else {
+                        ai = ai + 1u32;
+                        if ai >= argc { db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all(); return 4u32; }
+                        if db_args_load_buf(ai, abp) {
+                            e_ok = sed_append_script(db_buf_ptr(abp), db_buf_len(abp));
+                        } else {
+                            db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+                        }
+                    }
+                    if !e_ok { db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all(); return 4u32; }
+                    has_explicit_script = true;
+                    break;
+                } else if c == b'f' {
+                    var ftmp: [U64; 3] = zeroed;
+                    let ftp = addr_of_mut(ftmp);
+                    db_buf_init(ftp);
+                    var fpath = 0usize;
+                    var fplen = 0usize;
+                    if j + 1usize < slen {
+                        fpath = sptr + j + 1usize;
+                        fplen = slen - (j + 1usize);
+                    } else {
+                        ai = ai + 1u32;
+                        if ai >= argc { db_buf_free(ftp); db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all(); return 4u32; }
+                        if !db_args_load_buf(ai, abp) {
+                            db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+                            db_buf_free(ftp); db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                            return 4u32;
+                        }
+                        fpath = db_buf_ptr(abp);
+                        fplen = db_buf_len(abp);
+                    }
+                    if !db_read_file_to_buf(fpath, ftp) {
+                        db_err_msg(bytes_ptr(b"sed"), 3usize, fpath, fplen, bytes_ptr(b"cannot read script file"), 23usize);
+                        db_buf_free(ftp); db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                        return 4u32;
+                    }
+                    if !sed_append_script(db_buf_ptr(ftp), db_buf_len(ftp)) {
+                        db_buf_free(ftp); db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                        return 4u32;
+                    }
+                    db_buf_free(ftp);
+                    has_explicit_script = true;
+                    break;
+                } else {
+                    db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"invalid option"), 14usize, bytes_ptr(b""), 0usize);
+                    db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                    return 4u32;
+                }
+                j = j + 1usize;
+            }
+            if ai < ai_start || ai >= argc { break; }
+            ai = ai + 1u32;
+            continue;
+        }
+        // Positional argument: first one is script if no -e/-f given!
+        if !has_explicit_script {
+            if !sed_append_script(sptr, slen) {
+                db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                return 4u32;
+            }
+            has_explicit_script = true;
+        } else {
+            if !db_u32_vec_push(fvp, ai) {
+                db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"Cannot allocate memory"), 22usize, bytes_ptr(b""), 0usize);
+                db_buf_free(abp); db_buf_free(isbp); let _ = sed_cleanup_all();
+                return 4u32;
+            }
+        }
+        ai = ai + 1u32;
+    }
+    db_buf_free(abp);
+
+    if !has_explicit_script {
+        db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"no input script"), 15usize, bytes_ptr(b""), 0usize);
+        db_buf_free(isbp); let _ = sed_cleanup_all();
+        return 4u32;
+    }
+
+    // Validate COMPLETE script BEFORE opening ANY `w` files or modifying ANY `-i` targets!
+    if !sed_parse_script(db_buf_ptr(addr_of(SED_SCRIPT_BUF)), db_buf_len(addr_of(SED_SCRIPT_BUF))) {
+        let parse_rc = if sed_rt_get(27usize) == 4u64 { 4u32 } else { 1u32 };
+        if parse_rc != 4u32 {
+            db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"invalid script"), 14usize, bytes_ptr(b""), 0usize);
+        }
+        db_buf_free(isbp); let _ = sed_cleanup_all();
+        return parse_rc;
+    }
+
+    if !sed_open_wfiles() {
+        db_buf_free(isbp); let _ = sed_cleanup_all();
+        return 4u32;
+    }
+
+    let fcnt = db_u32_vec_len(fvp);
+    sed_rt_set(19usize, u64_from_usize(fcnt));
+    sed_rt_set(20usize, if inplace { 1u64 } else { 0u64 });
+
+    var any_err = false;
+    var ip_err_rc = 0u32;
+    if inplace {
+        if fcnt == 0usize {
+            db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"-i requires input files"), 23usize, bytes_ptr(b""), 0usize);
+            db_buf_free(isbp); let _ = sed_cleanup_all();
+            return 4u32;
+        }
+        let tmp_p = addr_of_mut(SED_PATH_TMP2);
+        var st: [U8; 144] = zeroed;
+        let stp = addr_of_mut(st);
+
+        var fi = 0usize;
+        while fi < fcnt {
+            invariant fi <= fcnt
+            decreases fcnt - fi
+            let idx = db_u32_vec_get(fvp, fi);
+            var plen = 0usize;
+            if !db_load_path_checked(idx, ap, 4128usize, addr_of_mut(plen), bytes_ptr(b"sed"), 3usize) {
+                any_err = true;
+                if ip_err_rc == 0u32 { ip_err_rc = 2u32; }
+                fi = fi + 1usize;
+                continue;
+            }
+            let infd = db_open(ap, DB_O_RDONLY | DB_O_CLOEXEC, 0u64);
+            if infd < 0i64 {
+                db_err_errno(bytes_ptr(b"sed"), 3usize, ap, plen, infd);
+                any_err = true;
+                if ip_err_rc == 0u32 { ip_err_rc = 2u32; }
+                fi = fi + 1usize;
+                continue;
+            }
+            // Reject non-regular inputs (directories, FIFOs, devices) BEFORE creating temp or backup (fatal -> stop loop)!
+            if db_fstat(infd, stp) != 0i64 || (db_st_mode(stp) & DB_S_IFMT) != DB_S_IFREG {
+                let _ = db_close(infd);
+                db_err_msg(bytes_ptr(b"sed"), 3usize, ap, plen, bytes_ptr(b"not a regular file"), 18usize);
+                any_err = true;
+                ip_err_rc = 4u32;
+                break;
+            }
+            let islen = db_buf_len(isbp);
+            if islen > 0usize && plen + islen >= DB_PATH_LIMIT {
+                let _ = db_close(infd);
+                db_err_msg(bytes_ptr(b"sed"), 3usize, ap, plen, bytes_ptr(b"File name too long"), 18usize);
+                any_err = true;
+                ip_err_rc = 4u32;
+                break;
+            }
+            let orig_mode = db_st_mode(stp) & 0x0FFFu32;
+            var t_end = 0usize;
+            let outfd = sed_open_excl_tmp(ap, plen, orig_mode, tmp_p, addr_of_mut(t_end));
+            if outfd < 0i64 {
+                db_err_errno(bytes_ptr(b"sed"), 3usize, ap, plen, outfd);
+                let _ = db_close(infd);
+                any_err = true;
+                ip_err_rc = 4u32;
+                break;
+            }
+            let _ = db_fchmod(outfd, u64_from_u32(orig_mode));
+            sed_rt_set(6usize, u64_from_i64_bits(outfd));
+            sed_rt_set(7usize, 0u64);
+            sed_rt_set(8usize, 0u64);
+            sed_rt_set(15usize, u64_from_i64_bits(infd));
+            sed_rt_set(16usize, 0u64);
+            sed_rt_set(17usize, 0u64);
+            sed_rt_set(23usize, 0u64);
+            sed_rt_set(27usize, 0u64);
+
+            sed_run_stream();
+            // Single-owner input close (only close if sed_read_raw_line didn't already close on EOF!)
+            let rem_in = i64_from_u64_bits(sed_rt_get(15usize));
+            var in_close_ok = true;
+            if rem_in >= 0i64 {
+                in_close_ok = db_close(rem_in) == 0i64;
+                sed_rt_set(15usize, u64_from_i64_bits(-1i64));
+            }
+            let out_close_ok = db_close(outfd) == 0i64;
+            let is_explicit_quit = sed_rt_get(21usize) == 2u64;
+            // Verify ALL `w` destination flush/close errors BEFORE publishing EVERY `-i` edit!
+            // Keep original `w` FD open across non-final files (using dup+close flush check) so we never reopen by pathname
+            // (preserving backups sharing the same pathname AND write access under umask 0222!).
+            var w_pre_ok = true;
+            if sed_rt_get(2usize) > 0u64 {
+                if fi + 1usize == fcnt || is_explicit_quit {
+                    w_pre_ok = sed_close_wfiles();
+                } else {
+                    w_pre_ok = sed_check_wfiles_flush();
+                }
+            }
+            if sed_rt_get(8usize) != 0u64 || sed_rt_get(23usize) != 0u64 || !in_close_ok || !out_close_ok || !w_pre_ok {
+                // Any OOM, read error, `w` write/close error, regex error, or output error -> abort & preserve original + later files!
+                let _ = db_unlinkat(i64_from_u64_bits(DB_AT_FDCWD), tmp_p, 0u64);
+                any_err = true;
+                if sed_rt_get(8usize) != 0u64 || !in_close_ok || !out_close_ok || !w_pre_ok || sed_rt_get(27usize) == 4u64 {
+                    ip_err_rc = 4u32;
+                } else if ip_err_rc == 0u32 {
+                    ip_err_rc = if sed_rt_get(27usize) == 1u64 { 1u32 } else { 4u32 };
+                }
+                break;
+            } else {
+                var bak_ok = true;
+                var bak: [U8; 4128] = zeroed;
+                let bp = addr_of_mut(bak);
+                if islen > 0usize {
+                    db_memcpy_fast(bp, ap, plen);
+                    db_memcpy_fast(bp + plen, db_buf_ptr(isbp), islen);
+                    let bend = plen + islen;
+                    if bend < 4128usize {
+                        prove bend < 4128usize;
+                        db_wr_u8(bp + bend, 0u8);
+                    }
+                    let brc = db_renameat(i64_from_u64_bits(DB_AT_FDCWD), ap, i64_from_u64_bits(DB_AT_FDCWD), bp);
+                    if brc < 0i64 {
+                        db_err_errno(bytes_ptr(b"sed"), 3usize, bp, bend, brc);
+                        let _ = db_unlinkat(i64_from_u64_bits(DB_AT_FDCWD), tmp_p, 0u64);
+                        any_err = true;
+                        ip_err_rc = 4u32;
+                        bak_ok = false;
+                    }
+                }
+                if !bak_ok { break; }
+                let rrc = db_renameat(i64_from_u64_bits(DB_AT_FDCWD), tmp_p, i64_from_u64_bits(DB_AT_FDCWD), ap);
+                if rrc < 0i64 {
+                    db_err_errno(bytes_ptr(b"sed"), 3usize, ap, plen, rrc);
+                    let _ = db_unlinkat(i64_from_u64_bits(DB_AT_FDCWD), tmp_p, 0u64);
+                    if islen > 0usize {
+                        let _ = db_renameat(i64_from_u64_bits(DB_AT_FDCWD), bp, i64_from_u64_bits(DB_AT_FDCWD), ap);
+                    }
+                    any_err = true;
+                    ip_err_rc = 4u32;
+                    break;
+                }
+            }
+            if is_explicit_quit { break; }
+            fi = fi + 1usize;
+        }
+    } else {
+        if fcnt == 0usize {
+            sed_rt_set(15usize, 0u64); // stdin
+        } else {
+            sed_rt_set(15usize, u64_from_i64_bits(-1i64));
+            sed_rt_set(18usize, 0u64);
+        }
+        sed_run_stream();
+        let rem_in = i64_from_u64_bits(sed_rt_get(15usize));
+        if rem_in > 0i64 {
+            if db_close(rem_in) < 0i64 { sed_set_fatal(4u64); }
+            sed_rt_set(15usize, u64_from_i64_bits(-1i64));
+        }
+        if sed_rt_get(23usize) != 0u64 { any_err = true; }
+    }
+
+    let out_err = sed_rt_get(8usize) != 0u64;
+    let q_flag = sed_rt_get(21usize);
+    let q_code = u32_from_u64_trunc(sed_rt_get(22usize));
+    let fatal_err = sed_rt_get(23usize) != 0u64;
+    let input_err = sed_rt_get(26usize) != 0u64;
+    let fatal_rc = u32_from_u64_trunc(sed_rt_get(27usize));
+    db_buf_free(isbp);
+    let w_close_ok = sed_cleanup_all();
+
+    if out_err && !inplace {
+        db_err_msg(bytes_ptr(b"sed"), 3usize, bytes_ptr(b"write error"), 11usize, bytes_ptr(b"write failed"), 12usize);
+        return 4u32;
+    }
+    if !w_close_ok { return 4u32; }
+    if inplace && any_err {
+        return if ip_err_rc != 0u32 { ip_err_rc } else { 4u32 };
+    }
+    if fatal_err {
+        return if fatal_rc != 0u32 { fatal_rc } else { 4u32 };
+    }
+    if input_err { return 2u32; }
+    if q_flag == 2u64 { return q_code; }
+    0u32
+}

@@ -1,0 +1,1756 @@
+// DewCurl TLS 1.3 Transport Wrapper (`userspace/dewcurl/tls_wrap.dew`).
+// Reuses DewOS's formally verified `userspace/dewtls/tls13.dew` + `userspace/dewcrypto/*` stack
+// with a 256 KiB coalesced TCP RX buffer, zero-extra-copy record decryption, fail-closed X.509
+// Ed25519 certificate verification (notBefore/notAfter validity + SAN/CN hostname + multi-cert
+// PEM bundles + self-signed & CA-signed Ed25519 leaf chains!), strict `close_notify` enforcement,
+// and unified `--connect-timeout` coverage across the TLS handshake!
+// 100% pure Dew, zero libc, --prove-strict verified, 0 assume, 0 warnings.
+
+local const DC_RAW_RX_CAP: USize  = 262144usize
+local const DC_WIRE_CAP: USize    = 20480usize
+local const DC_PEEK_CAP: USize    = 32768usize
+local const DC_CHAIN_MAX: USize   = 8usize
+
+// Documented byte offsets inside DewTLS `TLS13_CTX_BYTES` (userspace/dewtls/tls13.dew):
+local const DC_TLS_OFF_RX_SEQ: USize = 24usize
+local const DC_TLS_OFF_RX_KEY: USize = 368usize
+local const DC_TLS_OFF_RX_IV: USize  = 400usize
+
+// X.509 DER OID constants
+local static DC_OID_ED25519: [U8; 5] = [0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8] // 1.3.101.112
+local static DC_OID_CN: [U8; 5]      = [0x06u8, 0x03u8, 0x55u8, 0x04u8, 0x03u8] // 2.5.4.3
+local static DC_OID_KU: [U8; 5]      = [0x06u8, 0x03u8, 0x55u8, 0x1du8, 0x0fu8] // 2.5.29.15 (keyUsage)
+local static DC_OID_SAN: [U8; 5]     = [0x06u8, 0x03u8, 0x55u8, 0x1du8, 0x11u8] // 2.5.29.17 (subjectAltName)
+local static DC_OID_BC: [U8; 5]      = [0x06u8, 0x03u8, 0x55u8, 0x1du8, 0x13u8] // 2.5.29.19 (basicConstraints)
+
+#align(16)
+static mut DC_TLS_CTX: [U8; 33792] = zeroed
+#align(64)
+static mut DC_TLS_RAW_RX: [U8; 262144] = zeroed
+#align(16)
+static mut DC_TLS_TX_WIRE: [U8; 20480] = zeroed
+#align(16)
+static mut DC_TLS_APP_RX: [U8; 20480] = zeroed
+#align(8)
+static mut DC_TLS_RAND64: [U8; 64] = zeroed
+// Temporary buffers for read-only handshake Certificate chain DER capture (volatile-wiped after verify!)
+#align(16)
+static mut DC_TLS_PEEK_PT: [U8; 16640] = zeroed
+#align(16)
+static mut DC_TLS_PEEK_HS: [U8; 32768] = zeroed
+#align(16)
+static mut DC_TLS_CHAIN_DER: [U8; 32768] = zeroed
+#align(8)
+static mut DC_TLS_CHAIN_OFF: [U64; 8] = zeroed
+#align(8)
+static mut DC_TLS_CHAIN_LEN: [U64; 8] = zeroed
+// [0]=peek_hs_len, [1]=chain_count, [2]=got_chain (0/1)
+#align(8)
+static mut DC_TLS_CERT_META: [U64; 3] = zeroed
+
+// Connection state metadata:
+//   [0]=fd (I64 as U64), [1]=is_tls (0/1), [2]=deadline_ms, [3]=raw_pos,
+//   [4]=raw_len, [5]=app_pos, [6]=app_len, [7]=tls_eof (0=open, 1=close_notify, 2=unclean_eof)
+#align(8)
+static mut DC_CONN_META: [U64; 8] = zeroed
+
+// TLS open config layout in caller `[U64; 6]`:
+//   [0]=conn_deadline_ms, [1]=max_deadline_ms, [2]=insecure(0/1),
+//   [3]=verbose(0/1), [4]=show_err(0/1), [5]=cacert_buf_meta (USize as U64, or 0)
+pub const DC_TLS_CFG_CONN_DEAD: USize  = 0usize
+pub const DC_TLS_CFG_MAX_DEAD: USize   = 8usize
+pub const DC_TLS_CFG_INSECURE: USize   = 16usize
+pub const DC_TLS_CFG_VERBOSE: USize    = 24usize
+pub const DC_TLS_CFG_SHOW_ERR: USize   = 32usize
+pub const DC_TLS_CFG_CACERT: USize     = 40usize
+
+local fn conn_r64(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 8usize { return 0u64; }
+    prove idx < 8usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 8 == DC_CONN_META.len.
+    // Alignment: #align(8) static U64 array.
+    // Aliasing: Single-threaded connection state.
+    // Context: Reading connection metadata field.
+    // Proof: idx < 8 proved above.
+    unsafe { raw_read::<U64>(addr_of(DC_CONN_META) + idx * 8usize) }
+}
+
+local fn conn_w64(idx: USize, v: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 8usize { return; }
+    prove idx < 8usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 8 == DC_CONN_META.len.
+    // Alignment: #align(8) static U64 array.
+    // Aliasing: Single-threaded connection state.
+    // Context: Writing connection metadata field.
+    // Proof: idx < 8 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DC_CONN_META) + idx * 8usize, v); }
+}
+
+pub fn dc_conn_fd() -> I64 {
+    returns(_ => true)
+    i64_from_u64_bits(conn_r64(0usize))
+}
+
+local fn tw_rb(p: USize, off: USize) -> U8 {
+    returns(_ => true)
+    if p == 0usize { return 0u8; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller verifies off < len before calling tw_rb.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only DER/PEM buffer.
+    // Context: X.509 DER/PEM byte read.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_read::<U8>(p + off) }
+}
+
+local fn tw_wb(p: USize, off: USize, v: U8) -> Unit {
+    returns(_ => true)
+    if p == 0usize { return; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller verifies off < cap before calling tw_wb.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive destination buffer.
+    // Context: TLS nonce/handshake scratch byte write.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_write::<U8>(p + off, v); }
+}
+
+local fn tw_r64(p: USize, off: USize) -> U64 {
+    returns(_ => true)
+    if p == 0usize { return 0u64; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides fixed-size [U64; N] array with in-bounds offset.
+    // Alignment: 8-byte aligned U64 array.
+    // Aliasing: Read-only struct field load.
+    // Context: Reading TLS config or TLV bounds.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_read::<U64>(p + off) }
+}
+
+local fn tw_w64(p: USize, off: USize, v: U64) -> Unit {
+    returns(_ => true)
+    if p == 0usize { return; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides fixed-size [U64; N] array with in-bounds offset.
+    // Alignment: 8-byte aligned U64 array.
+    // Aliasing: Exclusive local TLV output array.
+    // Context: Writing parsed ASN.1 DER TLV bounds.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_write::<U64>(p + off, v); }
+}
+
+local fn conn_reset(fd: I64, is_tls: Bool, deadline_ms: U64) -> Unit {
+    returns(_ => true)
+    conn_w64(0usize, u64_from_i64_bits(fd));
+    conn_w64(1usize, if is_tls { 1u64 } else { 0u64 });
+    conn_w64(2usize, deadline_ms);
+    conn_w64(3usize, 0u64);
+    conn_w64(4usize, 0u64);
+    conn_w64(5usize, 0u64);
+    conn_w64(6usize, 0u64);
+    conn_w64(7usize, 0u64);
+}
+
+local fn cert_capture_wipe() -> Unit {
+    returns(_ => true)
+    ct_secure_zero(addr_of_mut(DC_TLS_PEEK_PT), 16640u32);
+    ct_secure_zero(addr_of_mut(DC_TLS_PEEK_HS), 32768u32);
+    ct_secure_zero(addr_of_mut(DC_TLS_CHAIN_DER), 32768u32);
+    var i = 0usize;
+    while i < DC_CHAIN_MAX {
+        invariant i <= DC_CHAIN_MAX
+        decreases DC_CHAIN_MAX - i
+        tw_w64(addr_of_mut(DC_TLS_CHAIN_OFF), i * 8usize, 0u64);
+        tw_w64(addr_of_mut(DC_TLS_CHAIN_LEN), i * 8usize, 0u64);
+        i = i + 1usize;
+    }
+    tw_w64(addr_of_mut(DC_TLS_CERT_META), 0usize, 0u64);
+    tw_w64(addr_of_mut(DC_TLS_CERT_META), 8usize, 0u64);
+    tw_w64(addr_of_mut(DC_TLS_CERT_META), 16usize, 0u64);
+}
+
+// ============================================================================
+// Pure-Dew ASN.1/DER X.509 Certificate Verification
+// (Validity UTCTime/GeneralizedTime, Issuer/Subject DN, Ed25519 Sig, SAN/CN Host Match)
+// ============================================================================
+
+local fn x509_der_tlv(der: USize, end: USize, pos: USize, out3: USize) -> USize {
+    returns(_ => true)
+    if der == 0usize || out3 == 0usize || pos >= end || end - pos < 2usize { return 0usize; }
+    let tag = u64_from_u32(u32_from_u8(tw_rb(der, pos)));
+    let b0 = u32_from_u8(tw_rb(der, pos + 1usize));
+    var vlen = 0usize;
+    var ll = 0usize;
+    if b0 < 128u32 {
+        vlen = usize_from_u32(b0);
+        ll = 1usize;
+    } else if b0 == 0x81u32 {
+        if end - pos < 3usize { return 0usize; }
+        let b1 = u32_from_u8(tw_rb(der, pos + 2usize));
+        if b1 < 128u32 { return 0usize; }
+        vlen = usize_from_u32(b1);
+        ll = 2usize;
+    } else if b0 == 0x82u32 {
+        if end - pos < 4usize { return 0usize; }
+        let b1 = u32_from_u8(tw_rb(der, pos + 2usize));
+        let b2 = u32_from_u8(tw_rb(der, pos + 3usize));
+        let v = (b1 << 8u32) | b2;
+        if v < 256u32 { return 0usize; }
+        vlen = usize_from_u32(v);
+        ll = 3usize;
+    } else {
+        return 0usize;
+    }
+    let vstart = pos + 1usize + ll;
+    if vstart > end || vlen > end - vstart { return 0usize; }
+    tw_w64(out3, 0usize, tag);
+    tw_w64(out3, 8usize, u64_from_usize(vstart));
+    tw_w64(out3, 16usize, u64_from_usize(vlen));
+    vstart + vlen
+}
+
+local fn x509_parse_2dec(der: USize, off: USize, out_v: USize) -> Bool {
+    returns(_ => true)
+    let c0 = tw_rb(der, off);
+    let c1 = tw_rb(der, off + 1usize);
+    if c0 < b'0' || c0 > b'9' || c1 < b'0' || c1 > b'9' { return false; }
+    let v = u64_from_u32(u32_from_u8(c0 - b'0') * 10u32 + u32_from_u8(c1 - b'0'));
+    tw_w64(out_v, 0usize, v);
+    true
+}
+
+local fn x509_days_in_month(y: U64, m: U64) -> U64 {
+    returns(_ => true)
+    if m == 1u64 || m == 3u64 || m == 5u64 || m == 7u64 || m == 8u64 || m == 10u64 || m == 12u64 { return 31u64; }
+    if m == 4u64 || m == 6u64 || m == 9u64 || m == 11u64 { return 30u64; }
+    if m == 2u64 {
+        let leap = (y % 4u64 == 0u64) && ((y % 100u64 != 0u64) || (y % 400u64 == 0u64));
+        return if leap { 29u64 } else { 28u64 };
+    }
+    0u64
+}
+
+// Parse ASN.1 UTCTime (tag 0x17, YYMMDDHHMMSSZ) or GeneralizedTime (tag 0x18, YYYYMMDDHHMMSSZ)
+// into signed Unix epoch seconds (I64 stored as U64 bits in `out_sec`).
+pub fn dc_x509_parse_time(tag: U64, der: USize, vs: USize, vl: USize, out_sec: USize) -> Bool {
+    returns(_ => true)
+    if der == 0usize || out_sec == 0usize { return false; }
+    var y = 0u64;
+    var p = vs;
+    var b: [U64; 1] = zeroed;
+    let bp = addr_of_mut(b);
+
+    if tag == 0x17u64 {
+        // UTCTime: YYMMDDHHMMSSZ (13 bytes)
+        if vl != 13usize || tw_rb(der, vs + 12usize) != b'Z' { return false; }
+        if !x509_parse_2dec(der, p, bp) { return false; }
+        let yy = tw_r64(bp, 0usize);
+        y = if yy >= 50u64 { 1900u64 + yy } else { 2000u64 + yy };
+        p = p + 2usize;
+    } else if tag == 0x18u64 {
+        // GeneralizedTime: YYYYMMDDHHMMSSZ (15 bytes)
+        if vl != 15usize || tw_rb(der, vs + 14usize) != b'Z' { return false; }
+        if !x509_parse_2dec(der, p, bp) { return false; }
+        let hi = tw_r64(bp, 0usize);
+        if !x509_parse_2dec(der, p + 2usize, bp) { return false; }
+        let lo = tw_r64(bp, 0usize);
+        y = hi * 100u64 + lo;
+        p = p + 4usize;
+    } else {
+        return false;
+    }
+
+    if y < 1900u64 || y > 9999u64 { return false; }
+    if !x509_parse_2dec(der, p, bp) { return false; }
+    let mon = tw_r64(bp, 0usize);
+    if !x509_parse_2dec(der, p + 2usize, bp) { return false; }
+    let day = tw_r64(bp, 0usize);
+    if !x509_parse_2dec(der, p + 4usize, bp) { return false; }
+    let hr = tw_r64(bp, 0usize);
+    if !x509_parse_2dec(der, p + 6usize, bp) { return false; }
+    let mn = tw_r64(bp, 0usize);
+    if !x509_parse_2dec(der, p + 8usize, bp) { return false; }
+    let sc = tw_r64(bp, 0usize);
+
+    if mon < 1u64 || mon > 12u64 { return false; }
+    let dim = x509_days_in_month(y, mon);
+    if day < 1u64 || day > dim { return false; }
+    if hr > 23u64 || mn > 59u64 || sc > 60u64 { return false; }
+
+    // Howard Hinnant civil-to-days (exact for 1900..9999; 1970-01-01 == 719468)
+    let yr = if mon <= 2u64 { y - 1u64 } else { y };
+    let era = yr / 400u64;
+    let yoe = yr - era * 400u64;
+    let mp = if mon > 2u64 { mon - 3u64 } else { mon + 9u64 };
+    let doy = (153u64 * mp + 2u64) / 5u64 + (day - 1u64);
+    let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy;
+    let days_abs = era * 146097u64 + doe;
+    let days_unix = i64_from_u64_bits(days_abs) - 719468i64;
+    let sec_of_day = i64_from_u64_bits(hr * 3600u64 + mn * 60u64 + sc);
+    let epoch = days_unix * 86400i64 + sec_of_day;
+    tw_w64(out_sec, 0usize, u64_from_i64_bits(epoch));
+    true
+}
+
+// Validate X.509 DER certificate `notBefore <= now_sec <= notAfter` (P1 #1).
+pub fn dc_x509_check_validity(der: USize, der_len: USize, now_sec: I64) -> Bool {
+    returns(_ => true)
+    if der == 0usize || der_len < 48usize || der_len > 16384usize { return false; }
+    var tlv: [U64; 3] = zeroed;
+    let tp = addr_of_mut(tlv);
+
+    let cert_end = x509_der_tlv(der, der_len, 0usize, tp);
+    if cert_end != der_len || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let tbs_next = x509_der_tlv(der, cert_end, usize_from_u64(tw_r64(tp, 8usize)), tp);
+    if tbs_next == 0usize || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let tbs_end = usize_from_u64(tw_r64(tp, 8usize)) + usize_from_u64(tw_r64(tp, 16usize));
+    var cur = usize_from_u64(tw_r64(tp, 8usize));
+
+    if cur < tbs_end && tw_rb(der, cur) == 0xA0u8 {
+        cur = x509_der_tlv(der, tbs_end, cur, tp);
+        if cur == 0usize { return false; }
+    }
+    // Skip 3 fields: serialNumber, signature, issuer -> next is validity SEQUENCE!
+    var f = 0u32;
+    while f < 3u32 {
+        invariant f <= 3u32
+        decreases 3u32 - f
+        cur = x509_der_tlv(der, tbs_end, cur, tp);
+        if cur == 0usize { return false; }
+        f = f + 1u32;
+    }
+    let val_next = x509_der_tlv(der, tbs_end, cur, tp);
+    if val_next == 0usize || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let val_vs = usize_from_u64(tw_r64(tp, 8usize));
+    let val_end = val_vs + usize_from_u64(tw_r64(tp, 16usize));
+
+    // notBefore
+    let nb_next = x509_der_tlv(der, val_end, val_vs, tp);
+    if nb_next == 0usize { return false; }
+    var nb_box: [U64; 1] = zeroed;
+    if !dc_x509_parse_time(tw_r64(tp, 0usize), der, usize_from_u64(tw_r64(tp, 8usize)), usize_from_u64(tw_r64(tp, 16usize)), addr_of_mut(nb_box)) {
+        return false;
+    }
+    // notAfter
+    let na_next = x509_der_tlv(der, val_end, nb_next, tp);
+    if na_next != val_end { return false; }
+    var na_box: [U64; 1] = zeroed;
+    if !dc_x509_parse_time(tw_r64(tp, 0usize), der, usize_from_u64(tw_r64(tp, 8usize)), usize_from_u64(tw_r64(tp, 16usize)), addr_of_mut(na_box)) {
+        return false;
+    }
+
+    let nb_sec = i64_from_u64_bits(tw_r64(addr_of(nb_box), 0usize));
+    let na_sec = i64_from_u64_bits(tw_r64(addr_of(na_box), 0usize));
+    now_sec >= nb_sec && now_sec <= na_sec
+}
+
+// Extract full DER TLV span `(start, total_len)` of `issuer` (`want_issuer=true`) or `subject` (`want_issuer=false`).
+local fn x509_extract_dn_tlv(der: USize, der_len: USize, want_issuer: Bool, out2: USize) -> Bool {
+    returns(_ => true)
+    if der == 0usize || out2 == 0usize || der_len < 48usize || der_len > 16384usize { return false; }
+    var tlv: [U64; 3] = zeroed;
+    let tp = addr_of_mut(tlv);
+
+    let cert_end = x509_der_tlv(der, der_len, 0usize, tp);
+    if cert_end != der_len || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let tbs_next = x509_der_tlv(der, cert_end, usize_from_u64(tw_r64(tp, 8usize)), tp);
+    if tbs_next == 0usize || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let tbs_end = usize_from_u64(tw_r64(tp, 8usize)) + usize_from_u64(tw_r64(tp, 16usize));
+    var cur = usize_from_u64(tw_r64(tp, 8usize));
+
+    if cur < tbs_end && tw_rb(der, cur) == 0xA0u8 {
+        cur = x509_der_tlv(der, tbs_end, cur, tp);
+        if cur == 0usize { return false; }
+    }
+    // Skip serial, signature -> issuer is field 2, validity is field 3, subject is field 4
+    let skip_n = if want_issuer { 2u32 } else { 4u32 };
+    var f = 0u32;
+    while f < skip_n {
+        invariant f <= skip_n
+        decreases skip_n - f
+        cur = x509_der_tlv(der, tbs_end, cur, tp);
+        if cur == 0usize { return false; }
+        f = f + 1u32;
+    }
+    let dn_start = cur;
+    let dn_end = x509_der_tlv(der, tbs_end, cur, tp);
+    if dn_end == 0usize || dn_end <= dn_start || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    tw_w64(out2, 0usize, u64_from_usize(dn_start));
+    tw_w64(out2, 8usize, u64_from_usize(dn_end - dn_start));
+    true
+}
+
+// Match DNS pattern (exact case-insensitive or RFC 6125 single-label wildcard "*.example.com").
+local fn x509_match_dns_name(pat: USize, plen: USize, host: USize, hlen: USize) -> Bool {
+    returns(_ => true)
+    if pat == 0usize || host == 0usize || plen == 0usize || hlen == 0usize { return false; }
+    if plen == hlen && dc_memeq_ci_swar(pat, host, plen) { return true; }
+    if plen >= 3usize && tw_rb(pat, 0usize) == b'*' && tw_rb(pat, 1usize) == b'.' {
+        let suffix_len = plen - 2usize;
+        if hlen > suffix_len + 1usize {
+            let dot_off = dc_memchr_avx2(host, hlen, b'.');
+            if dot_off > 0usize && dot_off < hlen {
+                let rem_len = hlen - (dot_off + 1usize);
+                if rem_len == suffix_len {
+                    return dc_memeq_ci_swar(pat + 2usize, host + dot_off + 1usize, suffix_len);
+                }
+            }
+        }
+    }
+    false
+}
+
+// Verify X.509 certificate Ed25519 signature over tbsCertificate DER bytes using issuer `pub32`.
+local fn x509_verify_ed25519_sig(der: USize, der_len: USize, issuer_pub32: USize) -> Bool {
+    returns(_ => true)
+    if der == 0usize || issuer_pub32 == 0usize || der_len < 48usize || der_len > 16384usize { return false; }
+    var tlv: [U64; 3] = zeroed;
+    let tp = addr_of_mut(tlv);
+
+    let cert_end = x509_der_tlv(der, der_len, 0usize, tp);
+    if cert_end != der_len || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let tbs_start = usize_from_u64(tw_r64(tp, 8usize));
+
+    let tbs_end = x509_der_tlv(der, cert_end, tbs_start, tp);
+    if tbs_end == 0usize || tw_r64(tp, 0usize) != 0x30u64 || tbs_end <= tbs_start { return false; }
+    let tbs_len = tbs_end - tbs_start;
+
+    let alg_end = x509_der_tlv(der, cert_end, tbs_end, tp);
+    if alg_end == 0usize || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let alg_vs = usize_from_u64(tw_r64(tp, 8usize));
+    let alg_vl = usize_from_u64(tw_r64(tp, 16usize));
+    if alg_vl != 5usize || !dc_memeq_exact(der + alg_vs, addr_of(DC_OID_ED25519), 5usize) { return false; }
+
+    let sig_end = x509_der_tlv(der, cert_end, alg_end, tp);
+    if sig_end != cert_end || tw_r64(tp, 0usize) != 0x03u64 { return false; }
+    let sig_vs = usize_from_u64(tw_r64(tp, 8usize));
+    let sig_vl = usize_from_u64(tw_r64(tp, 16usize));
+    if sig_vl != 65usize || tw_rb(der, sig_vs) != 0u8 { return false; }
+
+    dew_ed25519_verify(der + sig_vs + 1usize, der + tbs_start, u32_from_usize_trunc(tbs_len), issuer_pub32) == 1u32
+}
+
+local fn x509_subject_matches_cn(der: USize, subj_start: USize, subj_end: USize, host: USize, hlen: USize) -> Bool {
+    returns(_ => true)
+    var tlv: [U64; 3] = zeroed;
+    var tlv2: [U64; 3] = zeroed;
+    var tlv3: [U64; 3] = zeroed;
+    let tp = addr_of_mut(tlv);
+    let tp2 = addr_of_mut(tlv2);
+    let tp3 = addr_of_mut(tlv3);
+
+    var rdn_pos = subj_start;
+    var steps = 0u32;
+    while rdn_pos < subj_end && steps < 64u32 {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        steps = steps + 1u32;
+        let rdn_next = x509_der_tlv(der, subj_end, rdn_pos, tp);
+        if rdn_next == 0usize || rdn_next <= rdn_pos { break; }
+        if tw_r64(tp, 0usize) == 0x31u64 {
+            let set_vs = usize_from_u64(tw_r64(tp, 8usize));
+            let set_end = set_vs + usize_from_u64(tw_r64(tp, 16usize));
+            let atv_next = x509_der_tlv(der, set_end, set_vs, tp2);
+            if atv_next != 0usize && tw_r64(tp2, 0usize) == 0x30u64 {
+                let atv_vs = usize_from_u64(tw_r64(tp2, 8usize));
+                let atv_end = atv_vs + usize_from_u64(tw_r64(tp2, 16usize));
+                if atv_end >= atv_vs && atv_end - atv_vs >= 7usize && dc_memeq_exact(der + atv_vs, addr_of(DC_OID_CN), 5usize) {
+                    let val_next = x509_der_tlv(der, atv_end, atv_vs + 5usize, tp3);
+                    if val_next != 0usize {
+                        let cn_vs = usize_from_u64(tw_r64(tp3, 8usize));
+                        let cn_vl = usize_from_u64(tw_r64(tp3, 16usize));
+                        if x509_match_dns_name(der + cn_vs, cn_vl, host, hlen) { return true; }
+                    }
+                }
+            }
+        }
+        rdn_pos = rdn_next;
+    }
+    false
+}
+
+local fn x509_san_seq_matches(der: USize, san_start: USize, san_end: USize, host: USize, hlen: USize) -> Bool {
+    returns(_ => true)
+    var v4: [U8; 4] = zeroed;
+    var v6: [U8; 16] = zeroed;
+    let is_v4 = dc_parse_ipv4(host, hlen, addr_of_mut(v4));
+    let is_v6 = if !is_v4 { dc_parse_ipv6(host, hlen, addr_of_mut(v6)) } else { false };
+
+    var tlv: [U64; 3] = zeroed;
+    let tp = addr_of_mut(tlv);
+    var pos = san_start;
+    var steps = 0u32;
+    while pos < san_end && steps < 128u32 {
+        invariant steps <= 128u32
+        decreases 128u32 - steps
+        steps = steps + 1u32;
+        let next = x509_der_tlv(der, san_end, pos, tp);
+        if next == 0usize || next <= pos { break; }
+        let tag = tw_r64(tp, 0usize);
+        let vs = usize_from_u64(tw_r64(tp, 8usize));
+        let vl = usize_from_u64(tw_r64(tp, 16usize));
+        if tag == 0x82u64 && !is_v4 && !is_v6 {
+            if x509_match_dns_name(der + vs, vl, host, hlen) { return true; }
+        } else if tag == 0x87u64 {
+            if is_v4 && vl == 4usize && dc_memeq_exact(der + vs, addr_of(v4), 4usize) { return true; }
+            if is_v6 && vl == 16usize && dc_memeq_exact(der + vs, addr_of(v6), 16usize) { return true; }
+        }
+        pos = next;
+    }
+    false
+}
+
+// Check X.509 DER certificate SAN (if present) or Subject CN against `host[0..hlen)`.
+pub fn dc_x509_match_host(der: USize, der_len: USize, host: USize, hlen: USize) -> Bool {
+    returns(_ => true)
+    if der == 0usize || host == 0usize || der_len < 48usize || der_len > 16384usize || hlen == 0usize {
+        return false;
+    }
+    var tlv: [U64; 3] = zeroed;
+    let tp = addr_of_mut(tlv);
+
+    let cert_end = x509_der_tlv(der, der_len, 0usize, tp);
+    if cert_end != der_len || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let tbs_next = x509_der_tlv(der, cert_end, usize_from_u64(tw_r64(tp, 8usize)), tp);
+    if tbs_next == 0usize || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let tbs_end = usize_from_u64(tw_r64(tp, 8usize)) + usize_from_u64(tw_r64(tp, 16usize));
+    var cur = usize_from_u64(tw_r64(tp, 8usize));
+
+    if cur < tbs_end && tw_rb(der, cur) == 0xA0u8 {
+        cur = x509_der_tlv(der, tbs_end, cur, tp);
+        if cur == 0usize { return false; }
+    }
+    var f = 0u32;
+    while f < 4u32 {
+        invariant f <= 4u32
+        decreases 4u32 - f
+        cur = x509_der_tlv(der, tbs_end, cur, tp);
+        if cur == 0usize { return false; }
+        f = f + 1u32;
+    }
+    let subj_next = x509_der_tlv(der, tbs_end, cur, tp);
+    if subj_next == 0usize || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let subj_vs = usize_from_u64(tw_r64(tp, 8usize));
+    let subj_end = subj_vs + usize_from_u64(tw_r64(tp, 16usize));
+    cur = subj_next;
+
+    cur = x509_der_tlv(der, tbs_end, cur, tp);
+    if cur == 0usize { return false; }
+
+    var saw_san = false;
+    var san_matched = false;
+    var ext_steps = 0u32;
+    while cur < tbs_end && ext_steps < 16u32 {
+        invariant ext_steps <= 16u32
+        decreases 16u32 - ext_steps
+        ext_steps = ext_steps + 1u32;
+        let next = x509_der_tlv(der, tbs_end, cur, tp);
+        if next == 0usize || next <= cur { break; }
+        if tw_r64(tp, 0usize) == 0xA3u64 {
+            let exts_wrap_vs = usize_from_u64(tw_r64(tp, 8usize));
+            let exts_wrap_end = exts_wrap_vs + usize_from_u64(tw_r64(tp, 16usize));
+            var t2: [U64; 3] = zeroed;
+            let tp2 = addr_of_mut(t2);
+            if x509_der_tlv(der, exts_wrap_end, exts_wrap_vs, tp2) != 0usize && tw_r64(tp2, 0usize) == 0x30u64 {
+                var ep = usize_from_u64(tw_r64(tp2, 8usize));
+                let e_end = ep + usize_from_u64(tw_r64(tp2, 16usize));
+                var k = 0u32;
+                while ep < e_end && k < 64u32 {
+                    invariant k <= 64u32
+                    decreases 64u32 - k
+                    k = k + 1u32;
+                    var t3: [U64; 3] = zeroed;
+                    let tp3 = addr_of_mut(t3);
+                    let enext = x509_der_tlv(der, e_end, ep, tp3);
+                    if enext == 0usize || enext <= ep { break; }
+                    if tw_r64(tp3, 0usize) == 0x30u64 {
+                        let evs = usize_from_u64(tw_r64(tp3, 8usize));
+                        let ev_end = evs + usize_from_u64(tw_r64(tp3, 16usize));
+                        if ev_end >= evs && ev_end - evs >= 7usize && dc_memeq_exact(der + evs, addr_of(DC_OID_SAN), 5usize) {
+                            saw_san = true;
+                            var oct_pos = evs + 5usize;
+                            var t4: [U64; 3] = zeroed;
+                            let tp4 = addr_of_mut(t4);
+                            if oct_pos < ev_end && tw_rb(der, oct_pos) == 0x01u8 {
+                                oct_pos = x509_der_tlv(der, ev_end, oct_pos, tp4);
+                            }
+                            if oct_pos != 0usize && x509_der_tlv(der, ev_end, oct_pos, tp4) != 0usize && tw_r64(tp4, 0usize) == 0x04u64 {
+                                let ovs = usize_from_u64(tw_r64(tp4, 8usize));
+                                let ov_end = ovs + usize_from_u64(tw_r64(tp4, 16usize));
+                                var t5: [U64; 3] = zeroed;
+                                let tp5 = addr_of_mut(t5);
+                                if x509_der_tlv(der, ov_end, ovs, tp5) != 0usize && tw_r64(tp5, 0usize) == 0x30u64 {
+                                    let svs = usize_from_u64(tw_r64(tp5, 8usize));
+                                    let sv_end = svs + usize_from_u64(tw_r64(tp5, 16usize));
+                                    if x509_san_seq_matches(der, svs, sv_end, host, hlen) {
+                                        san_matched = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ep = enext;
+                }
+            }
+        }
+        cur = next;
+    }
+
+    if saw_san { return san_matched; }
+    x509_subject_matches_cn(der, subj_vs, subj_end, host, hlen)
+}
+
+// Parse non-negative ASN.1 DER INTEGER (`0x02`) into `out_val` ([U64; 1]). Returns false on negative/malformed.
+local fn x509_parse_nonneg_int(der: USize, vs: USize, vlen: USize, out_val: USize) -> Bool {
+    returns(_ => true)
+    if vlen == 0usize || vlen > 8usize || out_val == 0usize { return false; }
+    let b0 = tw_rb(der, vs);
+    if (b0 & 0x80u8) != 0u8 { return false; } // negative INTEGER
+    var acc = 0u64;
+    var i = 0usize;
+    while i < vlen {
+        invariant i <= vlen
+        decreases vlen - i
+        acc = (acc << 8u64) | u64_from_u32(u32_from_u8(tw_rb(der, vs + i)));
+        i = i + 1usize;
+    }
+    tw_w64(out_val, 0usize, acc);
+    true
+}
+
+// R4 P1 #2: Enforce RFC 5280 X.509 v3 BasicConstraints (`cA == TRUE`, `pathLenConstraint`)
+// and KeyUsage (`keyCertSign` bit 5 = 0x04 if KeyUsage is present) on every signing CA/intermediate cert!
+local fn x509_check_ca_constraints(ca_der: USize, ca_len: USize, sub_inter_count: U64) -> Bool {
+    returns(_ => true)
+    if ca_der == 0usize || ca_len < 48usize || ca_len > 16384usize { return false; }
+    var tlv: [U64; 3] = zeroed;
+    let tp = addr_of_mut(tlv);
+
+    let cert_end = x509_der_tlv(ca_der, ca_len, 0usize, tp);
+    if cert_end != ca_len || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let tbs_next = x509_der_tlv(ca_der, cert_end, usize_from_u64(tw_r64(tp, 8usize)), tp);
+    if tbs_next == 0usize || tw_r64(tp, 0usize) != 0x30u64 { return false; }
+    let tbs_end = usize_from_u64(tw_r64(tp, 8usize)) + usize_from_u64(tw_r64(tp, 16usize));
+    var cur = usize_from_u64(tw_r64(tp, 8usize));
+
+    // Optional [0] version
+    if cur < tbs_end && tw_rb(ca_der, cur) == 0xA0u8 {
+        cur = x509_der_tlv(ca_der, tbs_end, cur, tp);
+        if cur == 0usize { return false; }
+    }
+    // Skip 6 mandatory TBS fields: serial, sigAlg, issuer, validity, subject, spki
+    var f = 0u32;
+    while f < 6u32 {
+        invariant f <= 6u32
+        decreases 6u32 - f
+        cur = x509_der_tlv(ca_der, tbs_end, cur, tp);
+        if cur == 0usize { return false; }
+        f = f + 1u32;
+    }
+
+    var is_ca = false;
+    var has_pathlen = false;
+    var max_pathlen = 0u64;
+    var saw_ku = false;
+    var ku_cert_sign = false;
+
+    var ext_steps = 0u32;
+    while cur < tbs_end && ext_steps < 16u32 {
+        invariant ext_steps <= 16u32
+        decreases 16u32 - ext_steps
+        ext_steps = ext_steps + 1u32;
+        let next = x509_der_tlv(ca_der, tbs_end, cur, tp);
+        if next == 0usize || next <= cur { break; }
+        if tw_r64(tp, 0usize) == 0xA3u64 {
+            let exts_wrap_vs = usize_from_u64(tw_r64(tp, 8usize));
+            let exts_wrap_end = exts_wrap_vs + usize_from_u64(tw_r64(tp, 16usize));
+            var t2: [U64; 3] = zeroed;
+            let tp2 = addr_of_mut(t2);
+            if x509_der_tlv(ca_der, exts_wrap_end, exts_wrap_vs, tp2) != 0usize && tw_r64(tp2, 0usize) == 0x30u64 {
+                var ep = usize_from_u64(tw_r64(tp2, 8usize));
+                let e_end = ep + usize_from_u64(tw_r64(tp2, 16usize));
+                var k = 0u32;
+                while ep < e_end && k < 64u32 {
+                    invariant k <= 64u32
+                    decreases 64u32 - k
+                    k = k + 1u32;
+                    var t3: [U64; 3] = zeroed;
+                    let tp3 = addr_of_mut(t3);
+                    let enext = x509_der_tlv(ca_der, e_end, ep, tp3);
+                    if enext == 0usize || enext <= ep { break; }
+                    if tw_r64(tp3, 0usize) == 0x30u64 {
+                        let evs = usize_from_u64(tw_r64(tp3, 8usize));
+                        let ev_end = evs + usize_from_u64(tw_r64(tp3, 16usize));
+                        if ev_end >= evs && ev_end - evs >= 7usize {
+                            let is_bc = dc_memeq_exact(ca_der + evs, addr_of(DC_OID_BC), 5usize);
+                            let is_ku = dc_memeq_exact(ca_der + evs, addr_of(DC_OID_KU), 5usize);
+                            if is_bc || is_ku {
+                                var oct_pos = evs + 5usize;
+                                var t4: [U64; 3] = zeroed;
+                                let tp4 = addr_of_mut(t4);
+                                if oct_pos < ev_end && tw_rb(ca_der, oct_pos) == 0x01u8 {
+                                    oct_pos = x509_der_tlv(ca_der, ev_end, oct_pos, tp4);
+                                }
+                                if oct_pos != 0usize && x509_der_tlv(ca_der, ev_end, oct_pos, tp4) != 0usize && tw_r64(tp4, 0usize) == 0x04u64 {
+                                    let ovs = usize_from_u64(tw_r64(tp4, 8usize));
+                                    let ov_end = ovs + usize_from_u64(tw_r64(tp4, 16usize));
+                                    var t5: [U64; 3] = zeroed;
+                                    let tp5 = addr_of_mut(t5);
+                                    if is_bc {
+                                        if x509_der_tlv(ca_der, ov_end, ovs, tp5) != 0usize && tw_r64(tp5, 0usize) == 0x30u64 {
+                                            let bvs = usize_from_u64(tw_r64(tp5, 8usize));
+                                            let bv_end = bvs + usize_from_u64(tw_r64(tp5, 16usize));
+                                            var t6: [U64; 3] = zeroed;
+                                            let tp6 = addr_of_mut(t6);
+                                            let b_next = x509_der_tlv(ca_der, bv_end, bvs, tp6);
+                                            if b_next != 0usize && tw_r64(tp6, 0usize) == 0x01u64 && tw_r64(tp6, 16usize) == 1u64 {
+                                                if tw_rb(ca_der, usize_from_u64(tw_r64(tp6, 8usize))) != 0u8 {
+                                                    is_ca = true;
+                                                    if b_next < bv_end {
+                                                        var t7: [U64; 3] = zeroed;
+                                                        let tp7 = addr_of_mut(t7);
+                                                        if x509_der_tlv(ca_der, bv_end, b_next, tp7) != 0usize && tw_r64(tp7, 0usize) == 0x02u64 {
+                                                            var pl_box: [U64; 1] = zeroed;
+                                                            if !x509_parse_nonneg_int(ca_der, usize_from_u64(tw_r64(tp7, 8usize)), usize_from_u64(tw_r64(tp7, 16usize)), addr_of_mut(pl_box)) {
+                                                                return false;
+                                                            }
+                                                            has_pathlen = true;
+                                                            max_pathlen = tw_r64(addr_of(pl_box), 0usize);
+                                                        } else {
+                                                            return false;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        saw_ku = true;
+                                        if x509_der_tlv(ca_der, ov_end, ovs, tp5) != 0usize && tw_r64(tp5, 0usize) == 0x03u64 {
+                                            let kvs = usize_from_u64(tw_r64(tp5, 8usize));
+                                            let kvlen = usize_from_u64(tw_r64(tp5, 16usize));
+                                            if kvlen >= 2usize {
+                                                let unused = tw_rb(ca_der, kvs);
+                                                let bits0 = tw_rb(ca_der, kvs + 1usize);
+                                                if (kvlen > 2usize || unused <= 2u8) && (bits0 & 0x04u8) != 0u8 {
+                                                    ku_cert_sign = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ep = enext;
+                }
+            }
+        }
+        cur = next;
+    }
+
+    if !is_ca { return false; }
+    if saw_ku && !ku_cert_sign { return false; }
+    if has_pathlen && sub_inter_count > max_pathlen { return false; }
+    true
+}
+
+// Return true iff `der[0..len)` is self-issued (Issuer DN == Subject DN) for RFC 5280 §6.1.4(l) pathLen accounting.
+local fn x509_is_self_issued(der: USize, len: USize) -> Bool {
+    returns(_ => true)
+    var iss: [U64; 2] = zeroed;
+    var subj: [U64; 2] = zeroed;
+    if !x509_extract_dn_tlv(der, len, true, addr_of_mut(iss)) { return false; }
+    if !x509_extract_dn_tlv(der, len, false, addr_of_mut(subj)) { return false; }
+    let io = usize_from_u64(tw_r64(addr_of(iss), 0usize));
+    let il = usize_from_u64(tw_r64(addr_of(iss), 8usize));
+    let so = usize_from_u64(tw_r64(addr_of(subj), 0usize));
+    let sl = usize_from_u64(tw_r64(addr_of(subj), 8usize));
+    il == sl && dc_memeq_exact(der + io, der + so, il)
+}
+
+// Check if ONE trusted CA/intermediate `ca_der[0..ca_len)` validly signs `leaf_der[0..leaf_len)`.
+// Checks CA validity, BasicConstraints (`cA=TRUE`, `pathLenConstraint`), KeyUsage (`keyCertSign`),
+// Issuer DN == CA Subject DN, AND Ed25519 signature over leaf TBS!
+local fn x509_ca_validates_leaf(leaf_der: USize, leaf_len: USize, ca_der: USize, ca_len: USize, now_sec: I64, sub_inter_count: U64) -> Bool {
+    returns(_ => true)
+    if ca_len < 48usize || ca_len > 16384usize { return false; }
+    var ca_pub32: [U8; 32] = zeroed;
+    let cpp = addr_of_mut(ca_pub32);
+    if dew_x509_extract_ed25519_pub(ca_der, u32_from_usize_trunc(ca_len), cpp) != 1u32 { return false; }
+    if !dc_x509_check_validity(ca_der, ca_len, now_sec) { return false; }
+    if !x509_check_ca_constraints(ca_der, ca_len, sub_inter_count) { return false; }
+
+    var leaf_iss: [U64; 2] = zeroed;
+    var ca_subj: [U64; 2] = zeroed;
+    if !x509_extract_dn_tlv(leaf_der, leaf_len, true, addr_of_mut(leaf_iss)) { return false; }
+    if !x509_extract_dn_tlv(ca_der, ca_len, false, addr_of_mut(ca_subj)) { return false; }
+    let li_off = usize_from_u64(tw_r64(addr_of(leaf_iss), 0usize));
+    let li_len = usize_from_u64(tw_r64(addr_of(leaf_iss), 8usize));
+    let cs_off = usize_from_u64(tw_r64(addr_of(ca_subj), 0usize));
+    let cs_len = usize_from_u64(tw_r64(addr_of(ca_subj), 8usize));
+    if li_len != cs_len || !dc_memeq_exact(leaf_der + li_off, ca_der + cs_off, li_len) { return false; }
+
+    x509_verify_ed25519_sig(leaf_der, leaf_len, cpp)
+}
+
+// Check if `cert_der[0..cert_len)` matches any cert in `--cacert` (raw DER or multi-cert PEM bundle):
+//   - Exact DER match succeeds (covers self-signed AND pinned leaf/intermediate without CA constraint check)
+//   - Otherwise succeeds if a valid CA in `--cacert` (meeting BasicConstraints/pathLen/KeyUsage) signed `cert_der`!
+local fn x509_bundle_matches_cert(cert_der: USize, cert_len: USize, bundle: USize, bundle_len: USize, now_sec: I64, sub_inter_count: U64) -> Bool {
+    returns(_ => true)
+    if cert_der == 0usize || cert_len < 48usize || cert_len > 16384usize { return false; }
+    if bundle == 0usize || bundle_len == 0usize { return false; }
+
+    // 1. Raw DER single-cert check
+    if tw_rb(bundle, 0usize) == 0x30u8 && bundle_len <= 16384usize {
+        if cert_len == bundle_len && dc_memeq_exact(cert_der, bundle, cert_len) {
+            return true;
+        }
+        return x509_ca_validates_leaf(cert_der, cert_len, bundle, bundle_len, now_sec, sub_inter_count);
+    }
+
+    // 2. Multi-cert PEM bundle scan (up to 256 certs, ignoring arbitrary dashes/comments!)
+    let hdr_lit = bytes_ptr(b"-----BEGIN CERTIFICATE-----");
+    let ftr_lit = bytes_ptr(b"-----END CERTIFICATE-----");
+    var pos = 0usize;
+    var certs_checked = 0u32;
+    while pos < bundle_len && certs_checked < 256u32 {
+        invariant pos <= bundle_len && certs_checked <= 256u32
+        decreases bundle_len - pos
+        let d_off = dc_memchr_avx2(bundle + pos, bundle_len - pos, b'-');
+        if d_off >= bundle_len - pos { break; }
+        let cand = pos + d_off;
+        if bundle_len - cand < 27usize { break; }
+        if dc_memeq_exact(bundle + cand, hdr_lit, 27usize) {
+            certs_checked = certs_checked + 1u32;
+            let b64_start = cand + 27usize;
+            var scan = b64_start;
+            var end_pos = bundle_len;
+            while scan < bundle_len {
+                invariant scan <= bundle_len
+                decreases bundle_len - scan
+                let e_off = dc_memchr_avx2(bundle + scan, bundle_len - scan, b'-');
+                if e_off >= bundle_len - scan { break; }
+                let ec = scan + e_off;
+                if bundle_len - ec >= 25usize && dc_memeq_exact(bundle + ec, ftr_lit, 25usize) {
+                    end_pos = ec;
+                    break;
+                }
+                let next_s = ec + 1usize;
+                if next_s > scan {
+                    if next_s <= bundle_len { scan = next_s; } else { break; }
+                } else {
+                    break;
+                }
+            }
+            if end_pos < bundle_len && end_pos > b64_start {
+                var der_buf: [U64; 3] = zeroed;
+                let dmp = addr_of_mut(der_buf);
+                let dec_ok = dc_base64_decode(bundle + b64_start, end_pos - b64_start, dmp);
+                let cp = dc_buf_ptr(dmp);
+                let cl = dc_buf_len(dmp);
+                let exact_ok = dec_ok && cert_len == cl && dc_memeq_exact(cert_der, cp, cert_len);
+                let matched = exact_ok || (dec_ok && x509_ca_validates_leaf(cert_der, cert_len, cp, cl, now_sec, sub_inter_count));
+                dc_buf_free(dmp);
+                if matched { return true; }
+                let adv = end_pos + 25usize;
+                if adv > pos {
+                    if adv <= bundle_len { pos = adv; } else { break; }
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            let adv = cand + 1usize;
+            if adv > pos {
+                if adv <= bundle_len { pos = adv; } else { break; }
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
+
+// Verify captured server X.509 certificate chain (`DC_TLS_CHAIN_DER[0..chain_count)`) against `--cacert`:
+//   1. Leaf's Ed25519 SPKI equals `leaf_pub32` verified in TLS 1.3 CertificateVerify
+//   2. Leaf is within `notBefore..notAfter` (now_sec)
+//   3. Leaf SAN/CN matches `host[0..hlen)`
+//   4. Either leaf directly matches/is issued by a valid CA in `--cacert`, OR
+//      leaf chains through 1..7 valid CA intermediates (BasicConstraints cA/pathLen + KeyUsage) up to a valid CA!
+local fn dc_verify_chain_against_cacert(bundle: USize, bundle_len: USize, host: USize, hlen: USize) -> Bool {
+    returns(_ => true)
+    let cm = addr_of(DC_TLS_CERT_META);
+    let chain_cnt = usize_from_u64(tw_r64(cm, 8usize));
+    if chain_cnt == 0usize || chain_cnt > DC_CHAIN_MAX { return false; }
+    if bundle == 0usize || bundle_len == 0usize || host == 0usize || hlen == 0usize { return false; }
+
+    let cbase = addr_of(DC_TLS_CHAIN_DER);
+    let off_arr = addr_of(DC_TLS_CHAIN_OFF);
+    let len_arr = addr_of(DC_TLS_CHAIN_LEN);
+    let leaf_off = usize_from_u64(tw_r64(off_arr, 0usize));
+    let leaf_len = usize_from_u64(tw_r64(len_arr, 0usize));
+    if leaf_len < 48usize || leaf_len > 16384usize || leaf_off > DC_PEEK_CAP || leaf_len > DC_PEEK_CAP - leaf_off {
+        return false;
+    }
+    let leaf_der = cbase + leaf_off;
+
+    // 1. Bind wire leaf DER to DewTLS-verified server Ed25519 pubkey
+    var wire_pub: [U8; 32] = zeroed;
+    var tls_pub: [U8; 32] = zeroed;
+    if dew_x509_extract_ed25519_pub(leaf_der, u32_from_usize_trunc(leaf_len), addr_of_mut(wire_pub)) != 1u32 { return false; }
+    if dew_tls13_get_server_pub(addr_of(DC_TLS_CTX), addr_of_mut(tls_pub)) != 1u32 { return false; }
+    if ct_mem_eq(addr_of(wire_pub), addr_of(tls_pub), 32u32) != 1u32 { return false; }
+
+    // 2. Check leaf validity interval (notBefore <= now <= notAfter)
+    let now_sec = dc_now_unix_sec();
+    if !dc_x509_check_validity(leaf_der, leaf_len, now_sec) { return false; }
+
+    // 3. Check leaf SAN / Subject CN against requested host/IP
+    if !dc_x509_match_host(leaf_der, leaf_len, host, hlen) { return false; }
+
+    // 4a. Direct match against `--cacert`: self-signed, pinned CA-signed leaf, or leaf issued by CA in bundle (0 intermediates below)!
+    if x509_bundle_matches_cert(leaf_der, leaf_len, bundle, bundle_len, now_sec, 0u64) {
+        return true;
+    }
+
+    // 4b. Walk 1..7 server-supplied intermediates (tracking non-self-issued intermediate count for pathLenConstraint!)
+    if chain_cnt < 2usize { return false; }
+    var cur_der = leaf_der;
+    var cur_len = leaf_len;
+    var sub_inter_cnt = 0u64;
+    var used_mask = 1u32; // bit 0 = leaf
+    var depth = 0u32;
+    while depth < 7u32 {
+        invariant depth <= 7u32
+        decreases 7u32 - depth
+        depth = depth + 1u32;
+        var next_idx = DC_CHAIN_MAX;
+        var ci = 1usize;
+        while ci < chain_cnt && ci < DC_CHAIN_MAX {
+            invariant ci <= DC_CHAIN_MAX
+            decreases DC_CHAIN_MAX - ci
+            let bit = 1u32 << u32_from_usize_trunc(ci);
+            if (used_mask & bit) == 0u32 {
+                let ioff = usize_from_u64(tw_r64(off_arr, ci * 8usize));
+                let ilen = usize_from_u64(tw_r64(len_arr, ci * 8usize));
+                if ilen >= 48usize && ilen <= 16384usize && ioff <= DC_PEEK_CAP && ilen <= DC_PEEK_CAP - ioff {
+                    if x509_ca_validates_leaf(cur_der, cur_len, cbase + ioff, ilen, now_sec, sub_inter_cnt) {
+                        next_idx = ci;
+                        break;
+                    }
+                }
+            }
+            ci = ci + 1usize;
+        }
+        if next_idx >= chain_cnt || next_idx >= DC_CHAIN_MAX { return false; }
+        used_mask = used_mask | (1u32 << u32_from_usize_trunc(next_idx));
+        let noff = usize_from_u64(tw_r64(off_arr, next_idx * 8usize));
+        let nlen = usize_from_u64(tw_r64(len_arr, next_idx * 8usize));
+        if noff > DC_PEEK_CAP || nlen > DC_PEEK_CAP - noff { return false; }
+        cur_der = cbase + noff;
+        cur_len = nlen;
+        if !x509_is_self_issued(cur_der, cur_len) {
+            sub_inter_cnt = sub_inter_cnt + 1u64;
+        }
+        if x509_bundle_matches_cert(cur_der, cur_len, bundle, bundle_len, now_sec, sub_inter_cnt) {
+            return true;
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Read-Only Handshake Certificate Chain DER Capture (before dew_tls13_feed_record)
+// ============================================================================
+
+local fn peek_parse_cert_list(hbp: USize, list_end: USize) -> USize {
+    returns(_ => true)
+    if hbp == 0usize || list_end < 8usize || list_end > DC_PEEK_CAP { return 0usize; }
+    var ep = 8usize;
+    var out_off = 0usize;
+    var cnt = 0usize;
+    let cbase = addr_of_mut(DC_TLS_CHAIN_DER);
+    let off_arr = addr_of_mut(DC_TLS_CHAIN_OFF);
+    let len_arr = addr_of_mut(DC_TLS_CHAIN_LEN);
+    while ep + 3usize <= list_end && cnt < DC_CHAIN_MAX {
+        invariant ep <= list_end && cnt <= DC_CHAIN_MAX && out_off <= DC_PEEK_CAP
+        decreases list_end - ep
+        let cb0 = u32_from_u8(tw_rb(hbp, ep));
+        let cb1 = u32_from_u8(tw_rb(hbp, ep + 1usize));
+        let cb2 = u32_from_u8(tw_rb(hbp, ep + 2usize));
+        let clen = usize_from_u32((cb0 << 16u32) | (cb1 << 8u32) | cb2);
+        let data_start = ep + 3usize;
+        if clen == 0usize || clen > list_end - data_start { break; }
+        let after_cert = data_start + clen;
+        if list_end - after_cert < 2usize { break; }
+        let ex0 = u32_from_u8(tw_rb(hbp, after_cert));
+        let ex1 = u32_from_u8(tw_rb(hbp, after_cert + 1usize));
+        let ex_len = usize_from_u32((ex0 << 8u32) | ex1);
+        if ex_len > list_end - (after_cert + 2usize) { break; }
+        let next_ep = after_cert + 2usize + ex_len;
+        if next_ep <= ep || next_ep > list_end { break; }
+
+        if clen >= 48usize && clen <= 16384usize && out_off <= DC_PEEK_CAP && clen <= DC_PEEK_CAP - out_off {
+            let avail = DC_PEEK_CAP - out_off;
+            if clen <= avail {
+                let next_off = out_off + clen;
+                if next_off <= DC_PEEK_CAP {
+                    prove clen <= avail;
+                    // SAFETY:
+                    // Validity/Bounds: data_start + clen <= list_end <= DC_PEEK_CAP;
+                    //   out_off + clen <= DC_PEEK_CAP == DC_TLS_CHAIN_DER.len.
+                    // Alignment: Byte copy via raw_mem_copy.
+                    // Aliasing: Disjoint static peek handshake buffer and chain DER buffer.
+                    // Context: Capturing server wire X.509 certificate entry (leaf or intermediate).
+                    // Proof: clen <= DC_PEEK_CAP - out_off proved above.
+                    unsafe { raw_mem_copy(cbase + out_off, hbp + data_start, clen); }
+                    tw_w64(off_arr, cnt * 8usize, u64_from_usize(out_off));
+                    tw_w64(len_arr, cnt * 8usize, u64_from_usize(clen));
+                    out_off = next_off;
+                    cnt = cnt + 1usize;
+                }
+            }
+        }
+        ep = next_ep;
+    }
+    cnt
+}
+
+local fn peek_drain_hs_for_cert() -> Unit {
+    returns(_ => true)
+    let cm = addr_of_mut(DC_TLS_CERT_META);
+    let hbp = addr_of_mut(DC_TLS_PEEK_HS);
+    var iter = 0u32;
+    while iter < 16u32 {
+        invariant iter <= 16u32
+        decreases 16u32 - iter
+        iter = iter + 1u32;
+        if tw_r64(cm, 16usize) != 0u64 { return; }
+        let hlen = usize_from_u64(tw_r64(cm, 0usize));
+        if hlen < 4usize || hlen > DC_PEEK_CAP { return; }
+        let htype = tw_rb(hbp, 0usize);
+        let b0 = u32_from_u8(tw_rb(hbp, 1usize));
+        let b1 = u32_from_u8(tw_rb(hbp, 2usize));
+        let b2 = u32_from_u8(tw_rb(hbp, 3usize));
+        let body_len = usize_from_u32((b0 << 16u32) | (b1 << 8u32) | b2);
+        if body_len > DC_PEEK_CAP - 4usize { return; }
+        let total = 4usize + body_len;
+        if total > hlen { return; }
+
+        if htype == 11u8 && body_len >= 4usize {
+            let ctx_len = usize_from_u32(u32_from_u8(tw_rb(hbp, 4usize)));
+            if ctx_len == 0usize {
+                let ll0 = u32_from_u8(tw_rb(hbp, 5usize));
+                let ll1 = u32_from_u8(tw_rb(hbp, 6usize));
+                let ll2 = u32_from_u8(tw_rb(hbp, 7usize));
+                let list_len = usize_from_u32((ll0 << 16u32) | (ll1 << 8u32) | ll2);
+                if list_len <= total - 8usize {
+                    let cnt = peek_parse_cert_list(hbp, 8usize + list_len);
+                    if cnt > 0usize {
+                        tw_w64(cm, 8usize, u64_from_usize(cnt));
+                        tw_w64(cm, 16usize, 1u64);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Shift remaining handshake bytes left
+        let rem = hlen - total;
+        var i = 0usize;
+        while i < rem {
+            invariant i <= rem && rem <= DC_PEEK_CAP
+            decreases rem - i
+            tw_wb(hbp, i, tw_rb(hbp, total + i));
+            i = i + 1usize;
+        }
+        tw_w64(cm, 0usize, u64_from_usize(rem));
+    }
+}
+
+// Read-only peek of encrypted handshake record BEFORE dew_tls13_feed_record consumes it.
+// Captures the server's wire X.509 leaf DER certificate without altering DC_TLS_CTX state!
+local fn peek_handshake_record_for_cert(rec_in: USize, rec_len: U32) -> Unit {
+    returns(_ => true)
+    let cm = addr_of_mut(DC_TLS_CERT_META);
+    if tw_r64(cm, 16usize) != 0u64 { return; }
+    let ctx = addr_of(DC_TLS_CTX);
+    let st = dew_tls13_state(ctx);
+    if st != TLS_ST_WAIT_EE && st != TLS_ST_WAIT_CERT { return; }
+    if rec_len < 22u32 || rec_len > 5u32 + TLS_MAX_CIPHERTEXT { return; }
+    if tw_rb(rec_in, 0usize) != 0x17u8 { return; }
+
+    let body_len = rec_len - 5u32;
+    if body_len < 17u32 { return; }
+    let inner_len = body_len - 16u32;
+
+    // Read rx_seq from DC_TLS_CTX + 24 and build per-record nonce = rx_iv ^ (0||seq_be64)
+    let seq = tw_r64(ctx, DC_TLS_OFF_RX_SEQ);
+    var seq_bytes: [U8; 12] = zeroed;
+    var nonce: [U8; 12] = zeroed;
+    let sbp = addr_of_mut(seq_bytes);
+    let np = addr_of_mut(nonce);
+    ct_store_be64(sbp + 4usize, seq);
+    var i = 0usize;
+    while i < 12usize {
+        invariant i <= 12usize
+        decreases 12usize - i
+        tw_wb(np, i, tw_rb(ctx + DC_TLS_OFF_RX_IV, i) ^ tw_rb(sbp, i));
+        i = i + 1usize;
+    }
+
+    let ptp = addr_of_mut(DC_TLS_PEEK_PT);
+    let ok = dew_chacha20_poly1305_open(
+        ctx + DC_TLS_OFF_RX_KEY,
+        np,
+        rec_in,
+        5u32,
+        rec_in + 5usize,
+        inner_len,
+        rec_in + usize_from_u32(5u32 + inner_len),
+        ptp
+    );
+    ct_secure_zero(np, 12u32);
+    if ok == 0u32 {
+        ct_secure_zero(ptp, inner_len);
+        return;
+    }
+
+    // Strip RFC 8446 §5.4 zero padding to recover inner ContentType
+    var end = inner_len;
+    var found = 0u32;
+    var inner_ct = 0u32;
+    while end > 0u32 && found == 0u32 {
+        invariant end <= inner_len && found <= 1u32
+        decreases end
+        end = end - 1u32;
+        let b = tw_rb(ptp, usize_from_u32(end));
+        if b != 0u8 {
+            inner_ct = u32_from_u8(b);
+            found = 1u32;
+        }
+    }
+    if found == 1u32 && inner_ct == TLS_CT_HANDSHAKE && end > 0u32 {
+        let cur_h = usize_from_u64(tw_r64(cm, 0usize));
+        let add_n = usize_from_u32(end);
+        if cur_h <= DC_PEEK_CAP && add_n <= DC_PEEK_CAP - cur_h {
+            let max_add = DC_PEEK_CAP - cur_h;
+            if add_n <= max_add {
+                prove add_n <= max_add;
+                // SAFETY:
+                // Validity/Bounds: cur_h + add_n <= DC_PEEK_CAP == DC_TLS_PEEK_HS.len; add_n <= TLS_MAX_CIPHERTEXT < 16640.
+                // Alignment: Byte copy via raw_mem_copy.
+                // Aliasing: Disjoint static peek plaintext and handshake reassembly buffers.
+                // Context: Reassembling encrypted server Certificate handshake message.
+                // Proof: add_n <= DC_PEEK_CAP - cur_h proved above.
+                unsafe { raw_mem_copy(addr_of_mut(DC_TLS_PEEK_HS) + cur_h, ptp, add_n); }
+                tw_w64(cm, 0usize, u64_from_usize(cur_h + add_n));
+                peek_drain_hs_for_cert();
+            }
+        }
+    }
+    ct_secure_zero(ptp, inner_len);
+}
+
+pub fn dc_tls_err_report(err: U32) -> Unit {
+    returns(_ => true)
+    if err == TLS_ERR_PIN {
+        dc_err_bytes(bytes_ptr(b"dewcurl: (60) SSL certificate problem: certificate does not match --cacert\n"), 75usize);
+        return;
+    }
+    dc_err_bytes(bytes_ptr(b"dewcurl: (35) TLS 1.3 error: "), 29usize);
+    if err == TLS_ERR_DECRYPT {
+        dc_err_bytes(bytes_ptr(b"bad record MAC / decryption failed\n"), 35usize);
+    } else if err == TLS_ERR_DOWNGRADE {
+        dc_err_bytes(bytes_ptr(b"TLS downgrade detected\n"), 23usize);
+    } else if err == TLS_ERR_SH {
+        dc_err_bytes(bytes_ptr(b"invalid ServerHello (requires TLS 1.3 X25519 + ChaCha20-Poly1305)\n"), 66usize);
+    } else if err == TLS_ERR_CERT {
+        dc_err_bytes(bytes_ptr(b"invalid server X.509 Ed25519 certificate\n"), 41usize);
+    } else if err == TLS_ERR_VERIFY {
+        dc_err_bytes(bytes_ptr(b"server CertificateVerify Ed25519 signature failed\n"), 50usize);
+    } else if err == TLS_ERR_FINISHED {
+        dc_err_bytes(bytes_ptr(b"server Finished HMAC mismatch\n"), 30usize);
+    } else if err == TLS_ERR_ALERT {
+        dc_err_bytes(bytes_ptr(b"received fatal TLS alert from peer\n"), 35usize);
+    } else if err == TLS_ERR_RECORD {
+        dc_err_bytes(bytes_ptr(b"malformed TLS record\n"), 21usize);
+    } else if err == TLS_ERR_X25519 {
+        dc_err_bytes(bytes_ptr(b"X25519 key exchange failed\n"), 27usize);
+    } else {
+        dc_err_bytes(bytes_ptr(b"protocol failure (code "), 23usize);
+        dc_err_u64(u64_from_u32(err));
+        dc_err_bytes(bytes_ptr(b")\n"), 2usize);
+    }
+}
+
+// ============================================================================
+// Coalesced 256 KiB Raw TCP RX Buffer & TLS Record Layer
+// ============================================================================
+
+local fn dc_tls_ensure_raw(need: USize) -> I64 {
+    returns(_ => true)
+    if need > DC_RAW_RX_CAP { return -35i64; }
+    let fd = i64_from_u64_bits(conn_r64(0usize));
+    let deadline_ms = conn_r64(2usize);
+    let rx_base = addr_of_mut(DC_TLS_RAW_RX);
+
+    var steps = 0u32;
+    while steps < 4096u32 {
+        invariant steps <= 4096u32
+        decreases 4096u32 - steps
+        steps = steps + 1u32;
+        var pos = usize_from_u64(conn_r64(3usize));
+        var len = usize_from_u64(conn_r64(4usize));
+        if pos > len || len > DC_RAW_RX_CAP { return -35i64; }
+        let avail = len - pos;
+        if avail >= need { return 1i64; }
+
+        if avail == 0usize || DC_RAW_RX_CAP - pos < need || DC_RAW_RX_CAP - len < 16384usize {
+            if avail > 0usize && pos > 0usize {
+                var i = 0usize;
+                while i < avail {
+                    invariant i <= avail && avail <= DC_RAW_RX_CAP
+                    decreases avail - i
+                    if i < DC_RAW_RX_CAP && pos <= DC_RAW_RX_CAP - 1usize - i {
+                        let src_off = pos + i;
+                        if src_off < DC_RAW_RX_CAP {
+                            prove i < DC_RAW_RX_CAP && src_off < DC_RAW_RX_CAP;
+                            // SAFETY:
+                            // Validity/Bounds: i < avail <= DC_RAW_RX_CAP and src_off = pos + i < DC_RAW_RX_CAP.
+                            // Alignment: 1-byte U8 shift left (overlapping safe since i < src_off).
+                            // Aliasing: Single-threaded raw RX buffer compaction.
+                            // Context: Shifting unread TLS bytes to start of 256 KiB buffer.
+                            // Proof: Both offsets < DC_RAW_RX_CAP proved above.
+                            unsafe {
+                                let b = raw_read::<U8>(rx_base + src_off);
+                                raw_write::<U8>(rx_base + i, b);
+                            }
+                        }
+                    }
+                    i = i + 1usize;
+                }
+            }
+            pos = 0usize;
+            len = avail;
+            conn_w64(3usize, 0u64);
+            conn_w64(4usize, u64_from_usize(len));
+        }
+
+        if len >= DC_RAW_RX_CAP { return -35i64; }
+        let rc = dc_net_read(fd, rx_base + len, DC_RAW_RX_CAP - len, deadline_ms);
+        if rc == 0i64 { return 0i64; }
+        if rc < 0i64 { return rc; }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        if n == 0usize || n > DC_RAW_RX_CAP - len { return -56i64; }
+        conn_w64(4usize, u64_from_usize(len + n));
+    }
+    -28i64
+}
+
+local fn dc_tls_step_record(out_buf: USize, out_cap: U32, info2: USize, show_err: Bool, capture_cert: Bool) -> I64 {
+    returns(_ => true)
+    let r5 = dc_tls_ensure_raw(5usize);
+    if r5 <= 0i64 {
+        if r5 == 0i64 {
+            let pos0 = usize_from_u64(conn_r64(3usize));
+            let len0 = usize_from_u64(conn_r64(4usize));
+            if len0 > pos0 {
+                dew_tls13_wipe(addr_of_mut(DC_TLS_CTX));
+                if show_err { dc_tls_err_report(TLS_ERR_RECORD); }
+                return -35i64;
+            }
+            if conn_r64(7usize) == 1u64 { return 0i64; }
+            conn_w64(7usize, 2u64);
+            dew_tls13_wipe(addr_of_mut(DC_TLS_CTX));
+            if show_err {
+                dc_err_bytes(bytes_ptr(b"dewcurl: (56) TLS connection closed without close_notify\n"), 57usize);
+            }
+            return -56i64;
+        }
+        return r5;
+    }
+
+    let rx_base = addr_of(DC_TLS_RAW_RX);
+    let pos = usize_from_u64(conn_r64(3usize));
+    let len = usize_from_u64(conn_r64(4usize));
+    if pos > len || len - pos < 5usize || len > DC_RAW_RX_CAP || pos > DC_RAW_RX_CAP - 5usize { return -35i64; }
+    prove pos <= DC_RAW_RX_CAP - 5usize;
+    // SAFETY:
+    // Validity/Bounds: pos + 3 < DC_RAW_RX_CAP; inside 5-byte TLS record header.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded raw RX buffer.
+    // Context: Reading high byte of 16-bit big-endian TLS record length.
+    // Proof: pos <= DC_RAW_RX_CAP - 5 proved above.
+    let b3 = u32_from_u8(unsafe { raw_read::<U8>(rx_base + pos + 3usize) });
+    prove pos <= DC_RAW_RX_CAP - 5usize;
+    // SAFETY:
+    // Validity/Bounds: pos + 4 < DC_RAW_RX_CAP; inside 5-byte TLS record header.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded raw RX buffer.
+    // Context: Reading low byte of 16-bit big-endian TLS record length.
+    // Proof: pos <= DC_RAW_RX_CAP - 5 proved above.
+    let b4 = u32_from_u8(unsafe { raw_read::<U8>(rx_base + pos + 4usize) });
+    let body_len = (b3 << 8u32) | b4;
+    if body_len > TLS_MAX_CIPHERTEXT {
+        dew_tls13_wipe(addr_of_mut(DC_TLS_CTX));
+        if show_err { dc_tls_err_report(TLS_ERR_RECORD); }
+        return -35i64;
+    }
+    let rec_len = 5u32 + body_len;
+    let rec_sz = usize_from_u32(rec_len);
+
+    let rf = dc_tls_ensure_raw(rec_sz);
+    if rf <= 0i64 {
+        if rf == 0i64 {
+            dew_tls13_wipe(addr_of_mut(DC_TLS_CTX));
+            if show_err { dc_tls_err_report(TLS_ERR_RECORD); }
+            return -35i64;
+        }
+        return rf;
+    }
+
+    let pos2 = usize_from_u64(conn_r64(3usize));
+    let len2 = usize_from_u64(conn_r64(4usize));
+    if pos2 > len2 || len2 - pos2 < rec_sz || len2 > DC_RAW_RX_CAP { return -35i64; }
+
+    if capture_cert {
+        peek_handshake_record_for_cert(rx_base + pos2, rec_len);
+    }
+
+    let ctx = addr_of_mut(DC_TLS_CTX);
+    let err = dew_tls13_feed_record(ctx, rx_base + pos2, rec_len, out_buf, out_cap, info2);
+    conn_w64(3usize, u64_from_usize(pos2 + rec_sz));
+    if err != TLS_OK {
+        if show_err { dc_tls_err_report(err); }
+        if err == TLS_ERR_PIN { return -60i64; }
+        return -35i64;
+    }
+    1i64
+}
+
+pub fn dc_conn_open_plain(fd: I64, deadline_ms: U64) -> Unit {
+    returns(_ => true)
+    conn_reset(fd, false, deadline_ms);
+}
+
+// Perform full TLS 1.3 handshake over connected TCP `fd` using DewOS `dewtls/tls13.dew`.
+// Enforces `--connect-timeout` across handshake AND fail-closed X.509 certificate verification
+// (notBefore/notAfter validity + SAN/CN hostname + multi-cert PEM / CA-signed leaf chain) -> exit 60!
+pub fn dc_conn_open_tls(fd: I64, host: USize, host_len: USize, cfg: USize) -> I32 {
+    returns(_ => true)
+    if cfg == 0usize { return DC_EXIT_TLS; }
+    let conn_deadline_ms = tw_r64(cfg, DC_TLS_CFG_CONN_DEAD);
+    let max_deadline_ms = tw_r64(cfg, DC_TLS_CFG_MAX_DEAD);
+    let insecure = tw_r64(cfg, DC_TLS_CFG_INSECURE) != 0u64;
+    let verbose = tw_r64(cfg, DC_TLS_CFG_VERBOSE) != 0u64;
+    let show_err = tw_r64(cfg, DC_TLS_CFG_SHOW_ERR) != 0u64;
+    let cacert_meta = usize_from_u64(tw_r64(cfg, DC_TLS_CFG_CACERT));
+
+    cert_capture_wipe();
+    conn_reset(fd, true, conn_deadline_ms);
+    if conn_deadline_ms != 0u64 && dc_remaining_ms(conn_deadline_ms) == 0i32 {
+        if show_err { dc_err_bytes(bytes_ptr(b"dewcurl: (28) TLS handshake timed out\n"), 38usize); }
+        return DC_EXIT_TIMEOUT;
+    }
+
+    let rp = addr_of_mut(DC_TLS_RAND64);
+    let gr = dc_getrandom(rp, 64u64);
+    if gr != 64i64 {
+        if show_err { dc_err_bytes(bytes_ptr(b"dewcurl: (35) getrandom failed\n"), 31usize); }
+        return DC_EXIT_TLS;
+    }
+
+    let ctx = addr_of_mut(DC_TLS_CTX);
+    let tx = addr_of_mut(DC_TLS_TX_WIRE);
+    if dew_tls13_init(ctx, rp, 0usize) != TLS_OK {
+        ct_secure_zero(rp, 64u32);
+        if show_err { dc_tls_err_report(dew_tls13_last_err(ctx)); }
+        return DC_EXIT_TLS;
+    }
+
+    var v4tmp: [U8; 4] = zeroed;
+    var v6tmp: [U8; 16] = zeroed;
+    let is_ip = dc_parse_ipv4(host, host_len, addr_of_mut(v4tmp)) ||
+        dc_parse_ipv6(host, host_len, addr_of_mut(v6tmp));
+    let sni_ptr = if is_ip || host_len > 200usize { 0usize } else { host };
+    let sni_len = if is_ip || host_len > 200usize { 0u32 } else { u32_from_usize_trunc(host_len) };
+
+    let ch_len = dew_tls13_build_client_hello(ctx, rp + 32usize, sni_ptr, sni_len, tx, u32_from_usize_trunc(DC_WIRE_CAP));
+    ct_secure_zero(rp, 64u32);
+    if ch_len == 0u32 {
+        dew_tls13_wipe(ctx);
+        if show_err { dc_tls_err_report(TLS_ERR_ARG); }
+        return DC_EXIT_TLS;
+    }
+
+    let wrc = dc_net_write_all(fd, tx, usize_from_u32(ch_len), conn_deadline_ms);
+    if wrc < 0i64 {
+        dew_tls13_wipe(ctx);
+        if wrc == -28i64 {
+            if show_err { dc_err_bytes(bytes_ptr(b"dewcurl: (28) TLS handshake timed out\n"), 38usize); }
+            return DC_EXIT_TIMEOUT;
+        }
+        if show_err { dc_err_bytes(bytes_ptr(b"dewcurl: (35) TLS ClientHello send failed\n"), 42usize); }
+        return DC_EXIT_TLS;
+    }
+
+    var info: [U32; 2] = zeroed;
+    let ip = addr_of_mut(info);
+    if ip == 0usize { dew_tls13_wipe(ctx); return DC_EXIT_TLS; }
+
+    let want_verify = !insecure;
+    var hs_steps = 0u32;
+    while dew_tls13_state(ctx) != TLS_ST_ESTABLISHED && hs_steps < 64u32 {
+        invariant hs_steps <= 64u32
+        decreases 64u32 - hs_steps
+        hs_steps = hs_steps + 1u32;
+        let sr = dc_tls_step_record(tx, u32_from_usize_trunc(DC_WIRE_CAP), ip, show_err, want_verify);
+        if sr <= 0i64 {
+            cert_capture_wipe();
+            dew_tls13_wipe(ctx);
+            if sr == -28i64 {
+                if show_err { dc_err_bytes(bytes_ptr(b"dewcurl: (28) TLS handshake timed out\n"), 38usize); }
+                return DC_EXIT_TIMEOUT;
+            }
+            if sr == -60i64 { return DC_EXIT_SSL_CACERT; }
+            return DC_EXIT_TLS;
+        }
+        prove ip != 0usize;
+        // SAFETY:
+        // Validity/Bounds: info is [U32; 2] (8 bytes); offset 0 is out_n.
+        // Alignment: 4-byte aligned stack array.
+        // Aliasing: Exclusive local stack metadata.
+        // Context: Reading TLS handshake reply byte count.
+        // Proof: ip != 0usize proved above.
+        let out_n = unsafe { raw_read::<U32>(ip) };
+        prove ip != 0usize;
+        // SAFETY:
+        // Validity/Bounds: info is [U32; 2] (8 bytes); offset 4 is out_k.
+        // Alignment: 4-byte aligned stack array.
+        // Aliasing: Exclusive local stack metadata.
+        // Context: Reading TLS handshake reply kind.
+        // Proof: ip != 0usize proved above.
+        let out_k = unsafe { raw_read::<U32>(ip + 4usize) };
+        if out_k == 1u32 && out_n > 0u32 {
+            let sw = dc_net_write_all(fd, tx, usize_from_u32(out_n), conn_deadline_ms);
+            if sw < 0i64 {
+                cert_capture_wipe();
+                dew_tls13_wipe(ctx);
+                if sw == -28i64 {
+                    if show_err { dc_err_bytes(bytes_ptr(b"dewcurl: (28) TLS handshake timed out\n"), 38usize); }
+                    return DC_EXIT_TIMEOUT;
+                }
+                return DC_EXIT_TLS;
+            }
+        }
+    }
+
+    if dew_tls13_state(ctx) != TLS_ST_ESTABLISHED {
+        cert_capture_wipe();
+        dew_tls13_wipe(ctx);
+        if show_err { dc_err_bytes(bytes_ptr(b"dewcurl: (35) TLS 1.3 handshake did not complete\n"), 49usize); }
+        return DC_EXIT_TLS;
+    }
+
+    // P0 #1 + P1 #1 + P2 #5 + R3 P2 #6: Verify captured wire certificate chain against `--cacert`!
+    if want_verify {
+        var cert_ok = false;
+        let cm = addr_of(DC_TLS_CERT_META);
+        if tw_r64(cm, 16usize) != 0u64 && cacert_meta != 0usize && dc_buf_len(cacert_meta) > 0usize {
+            cert_ok = dc_verify_chain_against_cacert(
+                dc_buf_ptr(cacert_meta),
+                dc_buf_len(cacert_meta),
+                host,
+                host_len
+            );
+        }
+        cert_capture_wipe();
+        if !cert_ok {
+            let cn = dew_tls13_close_notify(ctx, tx, u32_from_usize_trunc(DC_WIRE_CAP));
+            if cn > 0u32 {
+                let _ = dc_net_write_all(fd, tx, usize_from_u32(cn), conn_deadline_ms);
+            }
+            dew_tls13_wipe(ctx);
+            if show_err {
+                dc_err_bytes(bytes_ptr(b"dewcurl: (60) SSL certificate problem: untrusted, expired, or mismatched certificate (use -k or --cacert)\n"), 106usize);
+            }
+            return DC_EXIT_SSL_CACERT;
+        }
+    } else {
+        cert_capture_wipe();
+    }
+
+    // Handshake complete & verified: switch deadline from connect-timeout to overall max-time!
+    conn_w64(2usize, max_deadline_ms);
+    if verbose {
+        dc_err_bytes(bytes_ptr(b"* TLS 1.3 established (X25519 + TLS_CHACHA20_POLY1305_SHA256 + Ed25519)\n"), 72usize);
+    }
+    DC_EXIT_OK
+}
+
+pub fn dc_conn_write_all(buf: USize, len: USize) -> I64 {
+    returns(_ => true)
+    if len == 0usize { return 0i64; }
+    if buf == 0usize { return -56i64; }
+    let fd = i64_from_u64_bits(conn_r64(0usize));
+    let is_tls = conn_r64(1usize) != 0u64;
+    let deadline_ms = conn_r64(2usize);
+
+    if !is_tls {
+        return dc_net_write_all(fd, buf, len, deadline_ms);
+    }
+
+    let ctx = addr_of_mut(DC_TLS_CTX);
+    let tx = addr_of_mut(DC_TLS_TX_WIRE);
+    var off = 0usize;
+    while off < len {
+        invariant off <= len
+        decreases len - off
+        let rem = len - off;
+        let chunk = if rem > 16384usize { 16384usize } else { rem };
+        let wlen = dew_tls13_write_app(ctx, buf + off, u32_from_usize_trunc(chunk), tx, u32_from_usize_trunc(DC_WIRE_CAP));
+        if wlen == 0u32 { return -35i64; }
+        let rc = dc_net_write_all(fd, tx, usize_from_u32(wlen), deadline_ms);
+        if rc < 0i64 { return rc; }
+        off = off + chunk;
+    }
+    0i64
+}
+
+pub fn dc_conn_read(dst: USize, cap: USize, show_err: Bool) -> I64 {
+    returns(_ => true)
+    if dst == 0usize || cap == 0usize { return -56i64; }
+    let fd = i64_from_u64_bits(conn_r64(0usize));
+    let is_tls = conn_r64(1usize) != 0u64;
+    let deadline_ms = conn_r64(2usize);
+
+    if !is_tls {
+        return dc_net_read(fd, dst, cap, deadline_ms);
+    }
+
+    let app_pos = usize_from_u64(conn_r64(5usize));
+    let app_len = usize_from_u64(conn_r64(6usize));
+    if app_pos < app_len && app_len <= DC_WIRE_CAP {
+        let avail = app_len - app_pos;
+        let take = if cap < avail { cap } else { avail };
+        let max_take = DC_WIRE_CAP - app_pos;
+        if take <= max_take {
+            prove take <= max_take && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: app_pos + take <= app_len <= DC_WIRE_CAP; take <= cap inside caller dst.
+            // Alignment: Byte copy via raw_mem_copy.
+            // Aliasing: Disjoint static app buffer and caller dst.
+            // Context: Draining leftover decrypted TLS plaintext.
+            // Proof: take <= DC_WIRE_CAP - app_pos proved above.
+            unsafe { raw_mem_copy(dst, addr_of(DC_TLS_APP_RX) + app_pos, take); }
+            conn_w64(5usize, u64_from_usize(app_pos + take));
+            return i64_from_u64_bits(u64_from_usize(take));
+        }
+    }
+    let eof_st = conn_r64(7usize);
+    if eof_st == 1u64 { return 0i64; }
+    if eof_st == 2u64 { return -56i64; }
+
+    var info: [U32; 2] = zeroed;
+    let ip = addr_of_mut(info);
+    if ip == 0usize { return -35i64; }
+
+    var steps = 0u32;
+    while steps < 256u32 {
+        invariant steps <= 256u32
+        decreases 256u32 - steps
+        steps = steps + 1u32;
+
+        let direct = cap >= 16640usize;
+        let target_buf = if direct { dst } else { addr_of_mut(DC_TLS_APP_RX) };
+        let target_cap = if direct { 16640u32 } else { u32_from_usize_trunc(DC_WIRE_CAP) };
+
+        let sr = dc_tls_step_record(target_buf, target_cap, ip, show_err, false);
+        if sr <= 0i64 { return sr; }
+
+        prove ip != 0usize;
+        // SAFETY:
+        // Validity/Bounds: info is [U32; 2] (8 bytes); offset 0 is out_n.
+        // Alignment: 4-byte aligned stack array.
+        // Aliasing: Exclusive local metadata.
+        // Context: Reading decrypted TLS record byte count.
+        // Proof: ip != 0usize proved above.
+        let out_n = unsafe { raw_read::<U32>(ip) };
+        prove ip != 0usize;
+        // SAFETY:
+        // Validity/Bounds: info is [U32; 2] (8 bytes); offset 4 is out_k.
+        // Alignment: 4-byte aligned stack array.
+        // Aliasing: Exclusive local metadata.
+        // Context: Reading decrypted TLS record kind.
+        // Proof: ip != 0usize proved above.
+        let out_k = unsafe { raw_read::<U32>(ip + 4usize) };
+        if out_k == 2u32 && out_n > 0u32 {
+            let nsz = usize_from_u32(out_n);
+            if direct {
+                return i64_from_u64_bits(u64_from_usize(nsz));
+            }
+            if nsz <= DC_WIRE_CAP {
+                let take = if cap < nsz { cap } else { nsz };
+                if take <= DC_WIRE_CAP {
+                    prove take <= DC_WIRE_CAP && dst != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: take <= nsz <= DC_WIRE_CAP == DC_TLS_APP_RX.len and take <= cap.
+                    // Alignment: Byte copy via raw_mem_copy.
+                    // Aliasing: Disjoint static app buffer and caller dst.
+                    // Context: Returning decrypted TLS plaintext chunk to caller.
+                    // Proof: take <= DC_WIRE_CAP proved above.
+                    unsafe { raw_mem_copy(dst, addr_of(DC_TLS_APP_RX), take); }
+                    conn_w64(5usize, u64_from_usize(take));
+                    conn_w64(6usize, u64_from_usize(nsz));
+                    return i64_from_u64_bits(u64_from_usize(take));
+                }
+            }
+            return -35i64;
+        } else if out_k == 3u32 {
+            conn_w64(7usize, 1u64);
+            return 0i64;
+        } else if out_k == 1u32 && out_n > 0u32 {
+            let wrc = dc_net_write_all(fd, target_buf, usize_from_u32(out_n), deadline_ms);
+            if wrc < 0i64 { return wrc; }
+        }
+    }
+    -35i64
+}
+
+// Non-blocking read of available application bytes (plaintext HTTP or TLS 1.3).
+// Returns > 0 (bytes read into dst), 0 (clean EOF / close_notify), DC_EAGAIN (-11) if no
+// application bytes are ready yet (after draining TLS NewSessionTicket/KeyUpdate), or < 0 on error.
+pub fn dc_conn_read_nonblock(dst: USize, cap: USize) -> I64 {
+    returns(_ => true)
+    if dst == 0usize || cap == 0usize { return -56i64; }
+    let fd = i64_from_u64_bits(conn_r64(0usize));
+    if fd < 0i64 { return -56i64; }
+    let is_tls = conn_r64(1usize) != 0u64;
+
+    if !is_tls {
+        let pr = dc_poll_fd(fd, DC_POLLIN, 0i32);
+        if pr <= 0i64 { return DC_EAGAIN; }
+        let r = dc_read(fd, dst, u64_from_usize(cap));
+        if r == DC_EINTR { return DC_EAGAIN; }
+        return r;
+    }
+
+    let app_pos = usize_from_u64(conn_r64(5usize));
+    let app_len = usize_from_u64(conn_r64(6usize));
+    if app_pos < app_len && app_len <= DC_WIRE_CAP {
+        let avail = app_len - app_pos;
+        let take = if cap < avail { cap } else { avail };
+        let max_take = DC_WIRE_CAP - app_pos;
+        if take <= max_take {
+            prove take <= max_take && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: app_pos + take <= app_len <= DC_WIRE_CAP; take <= cap inside caller dst.
+            // Alignment: Byte copy via raw_mem_copy.
+            // Aliasing: Disjoint static app buffer and caller dst.
+            // Context: Draining buffered decrypted TLS plaintext during upload early-response probe.
+            // Proof: take <= DC_WIRE_CAP - app_pos proved above.
+            unsafe { raw_mem_copy(dst, addr_of(DC_TLS_APP_RX) + app_pos, take); }
+            conn_w64(5usize, u64_from_usize(app_pos + take));
+            return i64_from_u64_bits(u64_from_usize(take));
+        }
+    }
+    let eof_st = conn_r64(7usize);
+    if eof_st == 1u64 { return 0i64; }
+    if eof_st == 2u64 { return -56i64; }
+
+    var info: [U32; 2] = zeroed;
+    let ip = addr_of_mut(info);
+    if ip == 0usize { return -35i64; }
+
+    var iter = 0u32;
+    while iter < 16u32 {
+        invariant iter <= 16u32
+        decreases 16u32 - iter
+        let rpos = conn_r64(3usize);
+        let rlen = conn_r64(4usize);
+        if rpos >= rlen {
+            if dc_poll_fd(fd, DC_POLLIN, 0i32) <= 0i64 { return DC_EAGAIN; }
+        }
+        iter = iter + 1u32;
+        let sr = dc_tls_step_record(addr_of_mut(DC_TLS_APP_RX), u32_from_usize_trunc(DC_WIRE_CAP), ip, false, false);
+        if sr <= 0i64 { return sr; }
+        prove ip != 0usize;
+        // SAFETY:
+        // Validity/Bounds: info is [U32; 2] (8 bytes); offset 0 is out_n.
+        // Alignment: 4-byte aligned stack array.
+        // Aliasing: Exclusive local metadata.
+        // Context: Checking decrypted TLS record length during non-blocking upload probe.
+        // Proof: ip != 0usize proved above.
+        let out_n = unsafe { raw_read::<U32>(ip) };
+        prove ip != 0usize;
+        // SAFETY:
+        // Validity/Bounds: info is [U32; 2] (8 bytes); offset 4 is out_k.
+        // Alignment: 4-byte aligned stack array.
+        // Aliasing: Exclusive local metadata.
+        // Context: Checking decrypted TLS record kind during non-blocking upload probe.
+        // Proof: ip != 0usize proved above.
+        let out_k = unsafe { raw_read::<U32>(ip + 4usize) };
+        if out_k == 2u32 && out_n > 0u32 {
+            let nsz = usize_from_u32(out_n);
+            if nsz <= DC_WIRE_CAP {
+                let take = if cap < nsz { cap } else { nsz };
+                if take <= DC_WIRE_CAP {
+                    prove take <= DC_WIRE_CAP && dst != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: take <= nsz <= DC_WIRE_CAP == DC_TLS_APP_RX.len and take <= cap.
+                    // Alignment: Byte copy via raw_mem_copy.
+                    // Aliasing: Disjoint static app buffer and caller dst.
+                    // Context: Returning decrypted TLS plaintext bytes to non-blocking upload probe.
+                    // Proof: take <= DC_WIRE_CAP proved above.
+                    unsafe { raw_mem_copy(dst, addr_of(DC_TLS_APP_RX), take); }
+                    conn_w64(5usize, u64_from_usize(take));
+                    conn_w64(6usize, u64_from_usize(nsz));
+                    return i64_from_u64_bits(u64_from_usize(take));
+                }
+            }
+            return -35i64;
+        }
+        if out_k == 3u32 {
+            conn_w64(7usize, 1u64);
+            return 0i64;
+        }
+        if out_k == 1u32 && out_n > 0u32 {
+            let _ = dc_net_write_all(fd, addr_of(DC_TLS_APP_RX), usize_from_u32(out_n), conn_r64(2usize));
+        }
+    }
+    DC_EAGAIN
+}
+
+pub fn dc_conn_close() -> Unit {
+    returns(_ => true)
+    let fd = i64_from_u64_bits(conn_r64(0usize));
+    let is_tls = conn_r64(1usize) != 0u64;
+    if is_tls {
+        let ctx = addr_of_mut(DC_TLS_CTX);
+        if fd >= 0i64 && dew_tls13_state(ctx) == TLS_ST_ESTABLISHED {
+            let tx = addr_of_mut(DC_TLS_TX_WIRE);
+            let cn = dew_tls13_close_notify(ctx, tx, u32_from_usize_trunc(DC_WIRE_CAP));
+            if cn > 0u32 {
+                let _ = dc_net_write_all(fd, tx, usize_from_u32(cn), conn_r64(2usize));
+            }
+        }
+        dew_tls13_wipe(ctx);
+        ct_secure_zero(addr_of_mut(DC_TLS_APP_RX), u32_from_usize_trunc(DC_WIRE_CAP));
+    }
+    if fd >= 0i64 {
+        let _ = dc_close(fd);
+    }
+    conn_reset(-1i64, false, 0u64);
+}

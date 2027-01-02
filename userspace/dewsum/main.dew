@@ -1,0 +1,2086 @@
+// DewSum CLI Driver — 100% GNU sha256sum / sha512sum / b3sum Compatible Cryptographic Checksum Tool
+// (`userspace/dewsum/main.dew`).
+// Pure Dew, zero libc, zero heap allocations in hot paths, --prove-strict verified, 0 assume.
+
+local const ALG_SHA256: U64 = 0u64
+local const ALG_SHA512: U64 = 1u64
+local const ALG_BLAKE3: U64 = 2u64
+
+// Indices into DS_CFG: [U64; 20]
+local const CF_ALG: USize = 0usize
+local const CF_BINARY: USize = 1usize         // -b / --binary active
+local const CF_TEXT_EXPLICIT: USize = 2usize  // -t / --text explicitly passed
+local const CF_TAG: USize = 3usize            // --tag
+local const CF_ZERO: USize = 4usize           // -z / --zero
+local const CF_CHECK: USize = 5usize          // -c / --check
+local const CF_QUIET: USize = 6usize          // --quiet
+local const CF_STATUS: USize = 7usize         // --status
+local const CF_WARN: USize = 8usize           // -w / --warn
+local const CF_STRICT: USize = 9usize         // --strict
+local const CF_IGNORE_MISSING: USize = 10usize
+local const CF_OUT_LEN: USize = 11usize       // Digest bytes (32, 64, or custom XOF for BLAKE3)
+local const CF_HAS_LEN: USize = 12usize       // -l / --length explicitly specified
+local const CF_HAD_ERR: USize = 13usize       // Exit 1 flag
+local const CF_PROG_LEN: USize = 14usize      // Basename length in DS_PROG_NAME
+local const CF_ARGV0_LEN: USize = 15usize     // Full argv[0] length in DS_ARGV0
+local const CF_BIN_EXPLICIT: USize = 16usize  // -b / --binary explicitly passed
+
+local const DS_MMAP_MIN: U64 = 262144u64      // 256 KiB
+local const DS_MMAP_MAX: U64 = 536870912u64   // 512 MiB
+local const DS_IO_BUF_CAP: USize = 1048576usize // 1 MiB streaming buffer
+local const DS_MAX_XOF_LEN: USize = 65536usize
+
+#align(16)
+static mut DS_CFG: [U64; 20] = zeroed
+#align(64)
+static mut DS_IO_BUF: [U8; 1048576] = zeroed
+#align(16)
+static mut DS_ARG_BUF: [U8; 8192] = zeroed
+#align(16)
+static mut DS_ARGV0: [U8; 4096] = zeroed
+#align(16)
+static mut DS_PROG_NAME: [U8; 256] = zeroed
+#align(16)
+static mut DS_DIGEST_BUF: [U8; 65536] = zeroed
+#align(16)
+static mut DS_EXPECTED_BUF: [U8; 65536] = zeroed
+#align(16)
+static mut DS_SHA256_CTX: [U32; 28] = zeroed
+#align(16)
+static mut DS_SHA512_CTX: [U64; 26] = zeroed
+#align(64)
+static mut DS_B3_CTX: [U32; 468] = zeroed
+
+// Growable anonymous mmap buffers for --check lines & unescaped target paths
+// [0]=ptr, [1]=cap
+#align(16)
+static mut DS_LINE_MM: [U64; 2] = zeroed
+#align(16)
+static mut DS_PATH_MM: [U64; 2] = zeroed
+
+local static HEX_DIGITS: [U8; 16] = [
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
+    b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f'
+]
+
+#inline
+local fn cfg_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 20usize { return 0u64; }
+    prove idx < 20usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 20 == DS_CFG.len.
+    // Alignment: #align(16) [U64; 20]; idx << 3 is 8-byte aligned.
+    // Aliasing: Single-threaded CLI config state.
+    // Context: Reading CLI config option.
+    // Proof: idx < 20 proved above.
+    unsafe { raw_read::<U64>(addr_of(DS_CFG) + (idx << 3usize)) }
+}
+
+#inline
+local fn cfg_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 20usize { return; }
+    prove idx < 20usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 20 == DS_CFG.len.
+    // Alignment: #align(16) [U64; 20].
+    // Aliasing: Single-threaded CLI config state.
+    // Context: Updating CLI config option.
+    // Proof: idx < 20 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DS_CFG) + (idx << 3usize), val); }
+}
+
+// ============================================================================
+// Byte Slice Comparison & Integer Parsing Helpers
+// ============================================================================
+local fn bytes_eq_lit(ptr: USize, len: USize, lit: StrView) -> Bool {
+    returns(ok => !ok || ptr != 0usize)
+    if ptr == 0usize || len != usize_from_u32(lit.len) { return false; }
+    var i = 0u32;
+    while i < lit.len {
+        invariant i <= lit.len && ptr != 0usize
+        decreases lit.len - i
+        prove ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: len == lit.len and i < lit.len => offset i < len inside caller ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only byte buffer.
+        // Context: Comparing CLI option or keyword against literal.
+        // Proof: ptr != 0usize proved above.
+        let b = unsafe { raw_read::<U8>(ptr + usize_from_u32(i)) };
+        if b != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn bytes_starts_with(ptr: USize, len: USize, lit: StrView) -> Bool {
+    returns(ok => !ok || ptr != 0usize)
+    let plen = usize_from_u32(lit.len);
+    if ptr == 0usize || len < plen { return false; }
+    bytes_eq_lit(ptr, plen, lit)
+}
+
+local fn parse_u64_dec(ptr: USize, len: USize, out_val: USize) -> Bool {
+    returns(ok => !ok || (ptr != 0usize && len > 0usize && out_val != 0usize))
+    if ptr == 0usize || len == 0usize || out_val == 0usize { return false; }
+    var acc = 0u64;
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside caller ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only CLI arg bytes.
+        // Context: Parsing arbitrary-length decimal integer argument (handles leading zeroes without truncation).
+        // Proof: i < len && ptr != 0usize proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch < b'0' || ch > b'9' { return false; }
+        let d = u64_from_u32(u32_from_u8(ch - b'0'));
+        if acc > 1000000000u64 { return false; }
+        acc = acc * 10u64 + d;
+        i = i + 1usize;
+    }
+    prove out_val != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides valid U64 out slot.
+    // Alignment: Naturally aligned U64 store.
+    // Aliasing: Exclusive output slot.
+    // Context: Returning parsed decimal integer.
+    // Proof: out_val != 0usize proved above.
+    unsafe { raw_write::<U64>(out_val, acc); }
+    true
+}
+
+// Parse `--length` / `-l` directly from full untruncated argv[idx][prefix_skip..full_len).
+// Returns: 1i32 = valid, 0i32 = invalid syntax, -1i32 = OOM allocation failure.
+local fn parse_length_from_argv(idx: U32, prefix_skip: USize, out_val: USize) -> I32 {
+    returns(r => r >= -1i32 && r <= 1i32)
+    if out_val == 0usize { return 0i32; }
+    let abuf = addr_of_mut(DS_ARG_BUF);
+    let true_len = ds_args_copy_to_buf(idx, abuf, 8192usize);
+    if true_len < 8192usize {
+        if prefix_skip >= true_len { return 0i32; }
+        return if parse_u64_dec(abuf + prefix_skip, true_len - prefix_skip, out_val) { 1i32 } else { 0i32 };
+    }
+    var mptr = 0usize;
+    var mcap = 0usize;
+    let mlen = ds_args_copy_mmap(idx, addr_of_mut(mptr), addr_of_mut(mcap));
+    if mptr == 0usize || mcap == 0usize { return -1i32; }
+    var ok = false;
+    if prefix_skip < mlen {
+        ok = parse_u64_dec(mptr + prefix_skip, mlen - prefix_skip, out_val);
+    }
+    let _ = ds_munmap(mptr, u64_from_usize(mcap));
+    if ok { 1i32 } else { 0i32 }
+}
+
+#inline
+local fn hex_nibble(ch: U8) -> U32 {
+    returns(r => r <= 15u32 || r == 255u32)
+    if ch >= b'0' && ch <= b'9' { return u32_from_u8(ch - b'0'); }
+    if ch >= b'a' && ch <= b'f' { return 10u32 + u32_from_u8(ch - b'a'); }
+    if ch >= b'A' && ch <= b'F' { return 10u32 + u32_from_u8(ch - b'A'); }
+    255u32
+}
+
+local fn parse_hex_bytes(hex_ptr: USize, nbytes: USize, out_ptr: USize) -> Bool {
+    returns(ok => !ok || (hex_ptr != 0usize && out_ptr != 0usize))
+    if hex_ptr == 0usize || out_ptr == 0usize { return false; }
+    var i = 0usize;
+    while i < nbytes {
+        invariant i <= nbytes && hex_ptr != 0usize && out_ptr != 0usize
+        decreases nbytes - i
+        let off = i << 1usize;
+        prove hex_ptr != 0usize && out_ptr != 0usize && i < nbytes;
+        // SAFETY:
+        // Validity/Bounds: Caller provides 2*nbytes readable bytes at hex_ptr and nbytes writable at out_ptr.
+        // Alignment: 1-byte U8 loads/stores.
+        // Aliasing: Disjoint line buffer and expected digest buffer.
+        // Context: Parsing hex checksum from checkfile line.
+        // Proof: Non-null and i < nbytes proved above.
+        let hi = hex_nibble(unsafe { raw_read::<U8>(hex_ptr + off) });
+        let lo = hex_nibble(unsafe { raw_read::<U8>(hex_ptr + off + 1usize) });
+        if hi >= 16u32 || lo >= 16u32 { return false; }
+        let byte = u8_from_u32_trunc((hi << 4u32) | lo);
+        unsafe { raw_write::<U8>(out_ptr + i, byte); }
+        i = i + 1usize;
+    }
+    true
+}
+
+// ============================================================================
+// Program Name & Error Helpers
+// ============================================================================
+local fn init_prog_name() -> Unit {
+    returns(_ => true)
+    let a0_len = ds_args_copy_to_buf(0u32, addr_of_mut(DS_ARGV0), 4096usize);
+    let eff0 = if a0_len < 4096usize { a0_len } else { 4095usize };
+    cfg_set(CF_ARGV0_LEN, u64_from_usize(eff0));
+
+    // Find basename after last '/'
+    var base_start = 0usize;
+    var i = 0usize;
+    while i < eff0 {
+        invariant i <= eff0 && eff0 < 4096usize
+        decreases eff0 - i
+        prove i < 4096usize;
+        // SAFETY:
+        // Validity/Bounds: i < eff0 < 4096 == DS_ARGV0.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded startup.
+        // Context: Finding argv[0] basename for algorithm auto-detection and diagnostics.
+        // Proof: i < 4096 proved above.
+        if unsafe { raw_read::<U8>(addr_of(DS_ARGV0) + i) } == b'/' {
+            base_start = i + 1usize;
+        }
+        i = i + 1usize;
+    }
+    let blen = if base_start <= eff0 { eff0 - base_start } else { 0usize };
+    let copy_n = if blen == 0usize {
+        0usize
+    } else if blen < 255usize {
+        blen
+    } else {
+        254usize
+    };
+
+    if copy_n == 0usize {
+        // Default to "dewsum"
+        let p = addr_of_mut(DS_PROG_NAME);
+        // SAFETY:
+        // Validity/Bounds: 7 bytes < 256 == DS_PROG_NAME.len.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Single-threaded startup.
+        // Context: Fallback program name.
+        // Proof: Constant offsets 0..6 < 256.
+        unsafe {
+            raw_write::<U8>(p + 0usize, b'd');
+            raw_write::<U8>(p + 1usize, b'e');
+            raw_write::<U8>(p + 2usize, b'w');
+            raw_write::<U8>(p + 3usize, b's');
+            raw_write::<U8>(p + 4usize, b'u');
+            raw_write::<U8>(p + 5usize, b'm');
+            raw_write::<U8>(p + 6usize, 0u8);
+        }
+        cfg_set(CF_PROG_LEN, 6u64);
+    } else if copy_n < 255usize && base_start <= eff0 && copy_n <= eff0 - base_start && eff0 < 4096usize {
+        prove copy_n < 255usize && base_start <= eff0 && eff0 < 4096usize;
+        // SAFETY:
+        // Validity/Bounds: base_start + copy_n <= eff0 < 4096 == DS_ARGV0.len; copy_n < 255 < 256 == DS_PROG_NAME.len.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint static buffers.
+        // Context: Copying basename into DS_PROG_NAME.
+        // Proof: Bounds proved above.
+        unsafe {
+            raw_mem_copy(addr_of_mut(DS_PROG_NAME), addr_of(DS_ARGV0) + base_start, copy_n);
+            raw_write::<U8>(addr_of_mut(DS_PROG_NAME) + copy_n, 0u8);
+        }
+        cfg_set(CF_PROG_LEN, u64_from_usize(copy_n));
+    }
+
+    // Auto-detect default algorithm from argv[0] basename
+    let bp = addr_of(DS_PROG_NAME);
+    let plen = usize_from_u64(cfg_get(CF_PROG_LEN));
+    if bytes_eq_lit(bp, plen, "sha512sum") {
+        cfg_set(CF_ALG, ALG_SHA512);
+        cfg_set(CF_OUT_LEN, 64u64);
+    } else if bytes_eq_lit(bp, plen, "b3sum") {
+        cfg_set(CF_ALG, ALG_BLAKE3);
+        cfg_set(CF_OUT_LEN, 32u64);
+    } else {
+        cfg_set(CF_ALG, ALG_SHA256);
+        cfg_set(CF_OUT_LEN, 32u64);
+    }
+}
+
+local fn err_prog_prefix() -> Unit {
+    returns(_ => true)
+    let plen = usize_from_u64(cfg_get(CF_PROG_LEN));
+    if plen > 0usize && plen < 256usize {
+        ds_err_bytes(addr_of(DS_PROG_NAME), plen);
+    } else {
+        ds_err_str("dewsum");
+    }
+    ds_err_str(": ");
+}
+
+local fn err_try_help() -> Unit {
+    returns(_ => true)
+    ds_err_str("Try '");
+    let a0len = usize_from_u64(cfg_get(CF_ARGV0_LEN));
+    if a0len > 0usize && a0len < 4096usize {
+        ds_err_bytes(addr_of(DS_ARGV0), a0len);
+    } else {
+        ds_err_str("dewsum");
+    }
+    ds_err_str(" --help' for more information.\n");
+}
+
+local fn alg_tag_name() -> StrView {
+    returns(_ => true)
+    let alg = cfg_get(CF_ALG);
+    if alg == ALG_SHA512 { return "SHA512"; }
+    if alg == ALG_BLAKE3 { return "BLAKE3"; }
+    "SHA256"
+}
+
+local fn parse_algorithm(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if bytes_eq_lit(ptr, len, "sha256") || bytes_eq_lit(ptr, len, "256") || bytes_eq_lit(ptr, len, "SHA256") {
+        cfg_set(CF_ALG, ALG_SHA256);
+        if cfg_get(CF_HAS_LEN) == 0u64 { cfg_set(CF_OUT_LEN, 32u64); }
+        return true;
+    }
+    if bytes_eq_lit(ptr, len, "sha512") || bytes_eq_lit(ptr, len, "512") || bytes_eq_lit(ptr, len, "SHA512") {
+        cfg_set(CF_ALG, ALG_SHA512);
+        if cfg_get(CF_HAS_LEN) == 0u64 { cfg_set(CF_OUT_LEN, 64u64); }
+        return true;
+    }
+    if bytes_eq_lit(ptr, len, "blake3") || bytes_eq_lit(ptr, len, "b3") || bytes_eq_lit(ptr, len, "BLAKE3") {
+        cfg_set(CF_ALG, ALG_BLAKE3);
+        if cfg_get(CF_HAS_LEN) == 0u64 { cfg_set(CF_OUT_LEN, 32u64); }
+        return true;
+    }
+    false
+}
+
+// ============================================================================
+// Filename Escaping (GNU Output Mode) & Shell-Escape Quoting (GNU --check Mode)
+// ============================================================================
+local fn name_needs_gnu_escape(ptr: USize, len: USize) -> Bool {
+    returns(ok => !ok || ptr != 0usize)
+    if ptr == 0usize { return false; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside caller ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only filename bytes.
+        // Context: Checking if filename needs GNU backslash escaping.
+        // Proof: i < len && ptr != 0usize proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch == b'\n' || ch == b'\r' || ch == b'\\' { return true; }
+        i = i + 1usize;
+    }
+    false
+}
+
+local fn out_filename_gnu_escaped(ptr: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if ptr == 0usize { return; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside caller ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only filename bytes.
+        // Context: Emitting GNU-escaped filename (\n, \r, \\).
+        // Proof: i < len && ptr != 0usize proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch == b'\n' {
+            ds_out_byte(b'\\');
+            ds_out_byte(b'n');
+        } else if ch == b'\r' {
+            ds_out_byte(b'\\');
+            ds_out_byte(b'r');
+        } else if ch == b'\\' {
+            ds_out_byte(b'\\');
+            ds_out_byte(b'\\');
+        } else {
+            ds_out_byte(ch);
+        }
+        i = i + 1usize;
+    }
+}
+
+// GNU coreutils `quotearg_n_style_colon(..., shell_escape_quoting_style, s)` exact parity!
+local fn is_shell_safe_char(ch: U8) -> Bool {
+    returns(ok => !ok || (ch >= 37u8 && ch <= 122u8))
+    if ch >= b'a' && ch <= b'z' { return true; }
+    if ch >= b'A' && ch <= b'Z' { return true; }
+    if ch >= b'0' && ch <= b'9' { return true; }
+    if ch == b'/' || ch == b'.' || ch == b'_' || ch == b'-' || ch == b'+' || ch == b',' || ch == b'%' || ch == b'@' {
+        return true;
+    }
+    false
+}
+
+local static DS_DASH_STR: [U8; 2] = [b'-', 0u8]
+
+local fn emit_octal_escape(to_stderr: Bool, ch: U8) -> Unit {
+    returns(_ => true)
+    let v = u32_from_u8(ch);
+    let d2 = 48u8 + u8_from_u32_trunc((v >> 6u32) & 7u32);
+    let d1 = 48u8 + u8_from_u32_trunc((v >> 3u32) & 7u32);
+    let d0 = 48u8 + u8_from_u32_trunc(v & 7u32);
+    var tmp: [U8; 4] = zeroed;
+    let tp = addr_of_mut(tmp);
+    // SAFETY:
+    // Validity/Bounds: Offsets 0..3 strictly within [U8; 4] tmp.
+    // Alignment: 1-byte U8 stores.
+    // Aliasing: Exclusive local stack buffer.
+    // Context: Formatting octal escape sequence for shell-escape quoting.
+    // Proof: Constant offsets 0..3 < 4.
+    unsafe {
+        raw_write::<U8>(tp + 0usize, b'\\');
+        raw_write::<U8>(tp + 1usize, d2);
+        raw_write::<U8>(tp + 2usize, d1);
+        raw_write::<U8>(tp + 3usize, d0);
+    }
+    if to_stderr {
+        ds_err_bytes(tp, 4usize);
+    } else {
+        ds_out_bytes(tp, 4usize);
+    }
+}
+
+local fn emit_byte_sel(to_stderr: Bool, ch: U8) -> Unit {
+    returns(_ => true)
+    if to_stderr {
+        var b: [U8; 1] = zeroed;
+        let bp = addr_of_mut(b);
+        // SAFETY:
+        // Validity/Bounds: Offset 0 < 1 == b.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack byte.
+        // Context: Emitting single diagnostic byte to stderr.
+        // Proof: 0 < 1.
+        unsafe { raw_write::<U8>(bp, ch); }
+        ds_err_bytes(bp, 1usize);
+    } else {
+        ds_out_byte(ch);
+    }
+}
+
+local fn emit_str_sel(to_stderr: Bool, s: StrView) -> Unit {
+    returns(_ => true)
+    if to_stderr {
+        ds_err_str(s);
+    } else {
+        ds_out_str(s);
+    }
+}
+
+local fn emit_shell_quoted(to_stderr: Bool, ptr: USize, len: USize, quote_colon: Bool) -> Unit {
+    returns(_ => true)
+    if ptr == 0usize || len == 0usize {
+        emit_str_sel(to_stderr, "''");
+        return;
+    }
+    var needs_quote = false;
+    var has_ctrl = false;
+    var has_sq = false;
+    var has_dq_special = false;
+
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside caller ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only filename bytes.
+        // Context: Classifying filename characters for GNU shell-escape quoting.
+        // Proof: i < len && ptr != 0usize proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch < 32u8 || ch >= 127u8 {
+            needs_quote = true;
+            has_ctrl = true;
+        } else if ch == b'\'' {
+            needs_quote = true;
+            has_sq = true;
+        } else if ch == b':' {
+            if quote_colon { needs_quote = true; }
+        } else if !is_shell_safe_char(ch) {
+            needs_quote = true;
+        }
+        if ch == b'"' || ch == b'$' || ch == b'`' || ch == b'\\' {
+            has_dq_special = true;
+        }
+        i = i + 1usize;
+    }
+
+    if !needs_quote {
+        if to_stderr {
+            ds_err_bytes(ptr, len);
+        } else {
+            ds_out_bytes(ptr, len);
+        }
+        return;
+    }
+
+    // Use double quotes iff single-quote present, no control chars, and no ", $, `, \
+    if has_sq && !has_ctrl && !has_dq_special {
+        emit_byte_sel(to_stderr, b'"');
+        if to_stderr {
+            ds_err_bytes(ptr, len);
+        } else {
+            ds_out_bytes(ptr, len);
+        }
+        emit_byte_sel(to_stderr, b'"');
+        return;
+    }
+
+    // Shell-escape single/dollar-single quoting (`'abc'$'\n''def'`, `'\''` for single quote)
+    var in_dollar = false;
+    var started = false;
+    var j = 0usize;
+    while j < len {
+        invariant j <= len && ptr != 0usize
+        decreases len - j
+        prove j < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: j < len inside caller ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only filename bytes.
+        // Context: Emitting GNU shell-escape quoted filename.
+        // Proof: j < len && ptr != 0usize proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + j) };
+        let is_ctrl = ch < 32u8 || ch >= 127u8;
+        if is_ctrl {
+            if !started {
+                emit_str_sel(to_stderr, "$'");
+                started = true;
+                in_dollar = true;
+            } else if !in_dollar {
+                emit_str_sel(to_stderr, "'$'");
+                in_dollar = true;
+            }
+            if ch == 7u8 { emit_str_sel(to_stderr, "\\a"); }
+            else if ch == 8u8 { emit_str_sel(to_stderr, "\\b"); }
+            else if ch == 9u8 { emit_str_sel(to_stderr, "\\t"); }
+            else if ch == 10u8 { emit_str_sel(to_stderr, "\\n"); }
+            else if ch == 11u8 { emit_str_sel(to_stderr, "\\v"); }
+            else if ch == 12u8 { emit_str_sel(to_stderr, "\\f"); }
+            else if ch == 13u8 { emit_str_sel(to_stderr, "\\r"); }
+            else { emit_octal_escape(to_stderr, ch); }
+        } else if ch == b'\'' {
+            if !started {
+                emit_str_sel(to_stderr, "\\'");
+            } else if in_dollar {
+                emit_str_sel(to_stderr, "\\'");
+            } else {
+                emit_str_sel(to_stderr, "'\\''");
+            }
+        } else {
+            if !started {
+                emit_byte_sel(to_stderr, b'\'');
+                started = true;
+                in_dollar = false;
+            } else if in_dollar {
+                emit_str_sel(to_stderr, "''");
+                in_dollar = false;
+            }
+            emit_byte_sel(to_stderr, ch);
+        }
+        j = j + 1usize;
+    }
+    if started {
+        emit_byte_sel(to_stderr, b'\'');
+    }
+}
+
+// ============================================================================
+// Unified Streaming Hasher Abstraction (SHA-256 SHA-NI, SHA-512, BLAKE3 AVX2)
+// ============================================================================
+local fn hash_init() -> Unit {
+    returns(_ => true)
+    let alg = cfg_get(CF_ALG);
+    if alg == ALG_SHA512 {
+        dew_sha512_init(addr_of_mut(DS_SHA512_CTX));
+    } else if alg == ALG_BLAKE3 {
+        b3_init(addr_of_mut(DS_B3_CTX));
+    } else {
+        ds_sha256_init(addr_of_mut(DS_SHA256_CTX));
+    }
+}
+
+local fn hash_update(data: USize, len: U64) -> Bool {
+    returns(_ => true)
+    if data == 0usize || len == 0u64 { return true; }
+    let alg = cfg_get(CF_ALG);
+    if alg == ALG_SHA512 {
+        // dew_sha512_update takes U32 len; slice in <= 1 GiB chunks so >4 GiB streams never truncate!
+        var rem = len;
+        let ctxp = addr_of_mut(DS_SHA512_CTX);
+        while rem > 0u64 {
+            invariant rem <= len && data != 0usize
+            decreases rem
+            let step64 = if rem < 1073741824u64 { rem } else { 1073741824u64 };
+            let step32 = u32_from_u64_trunc(step64);
+            if step32 == 0u32 || step64 == 0u64 { break; }
+            let off = len - rem;
+            dew_sha512_update(ctxp, data + usize_from_u64(off), step32);
+            rem = rem - step64;
+        }
+        return true;
+    } else if alg == ALG_BLAKE3 {
+        b3_update(addr_of_mut(DS_B3_CTX), data, len);
+        return true;
+    } else {
+        return ds_sha256_update(addr_of_mut(DS_SHA256_CTX), data, len);
+    }
+}
+
+local fn hash_final(out_buf: USize, out_len: USize) -> Bool {
+    returns(_ => true)
+    let alg = cfg_get(CF_ALG);
+    if alg == ALG_SHA512 {
+        dew_sha512_final(addr_of_mut(DS_SHA512_CTX), out_buf);
+        return true;
+    } else if alg == ALG_BLAKE3 {
+        b3_final_xof(addr_of_mut(DS_B3_CTX), out_buf, out_len);
+        return true;
+    } else {
+        return ds_sha256_final(addr_of_mut(DS_SHA256_CTX), out_buf);
+    }
+}
+
+// Hash an open fd into `out_buf[0..out_len)`. Returns 0i64 on success or negative errno.
+local fn hash_fd(fd: I64, is_stdin: Bool, out_buf: USize, out_len: USize) -> I64 {
+    returns(r => r <= 0i64)
+    if fd < 0i64 || out_buf == 0usize { return -9i64; }
+
+    var st_mode = 0u32;
+    var st_size = 0u64;
+    let st_rc = ds_fstat_info(fd, addr_of_mut(st_mode), addr_of_mut(st_size));
+    if st_rc == 0i64 {
+        if (st_mode & DS_S_IFMT) == DS_S_IFDIR {
+            return -21i64; // EISDIR
+        }
+        // Fast zero-copy mmap path for regular files in [256 KiB .. 512 MiB] (never mmap stdin!)
+        if !is_stdin && (st_mode & DS_S_IFMT) == DS_S_IFREG && st_size >= DS_MMAP_MIN && st_size <= DS_MMAP_MAX {
+            let map_i = ds_mmap_ro(fd, st_size, true);
+            if map_i >= 0i64 {
+                let mptr = usize_from_u64(u64_from_i64_bits(map_i));
+                if mptr != 0usize {
+                    let _ = ds_madvise(mptr, st_size, DS_MADV_SEQUENTIAL);
+                    hash_init();
+                    let ok_u = hash_update(mptr, st_size);
+                    let ok_f = if ok_u { hash_final(out_buf, out_len) } else { false };
+                    let _ = ds_munmap(mptr, st_size);
+                    return if ok_f { 0i64 } else { -75i64 };
+                }
+            }
+        }
+    }
+
+    // Streaming read() path (stdin, pipes, /proc/*, < 256 KiB files, > 512 MiB files)
+    hash_init();
+    let iobuf = addr_of_mut(DS_IO_BUF);
+    var saw_eof = false;
+    var loop_guard = 0u64;
+    while loop_guard < 0xFFFF_FFFF_FFFF_FFFEu64 {
+        invariant loop_guard <= 0xFFFF_FFFF_FFFF_FFFEu64
+        decreases 0xFFFF_FFFF_FFFF_FFFEu64 - loop_guard
+        loop_guard = loop_guard + 1u64;
+        let rc = ds_read(fd, iobuf, u64_from_usize(DS_IO_BUF_CAP));
+        if rc > 0i64 {
+            let n = u64_from_i64_bits(rc);
+            if !hash_update(iobuf, n) {
+                return -75i64; // EOVERFLOW
+            }
+        } else if rc == 0i64 {
+            saw_eof = true;
+            break;
+        } else if rc == -4i64 {
+            // EINTR: retry
+        } else {
+            return rc;
+        }
+    }
+    if !saw_eof { return -5i64; } // EIO: read loop terminated without observing true EOF
+    if !hash_final(out_buf, out_len) { return -75i64; }
+    0i64
+}
+
+// Hash a file path (or "-" for stdin) into DS_DIGEST_BUF. Returns 0i64 or negative errno.
+local fn hash_path(path_ptr: USize, path_len: USize, out_buf: USize, out_len: USize) -> I64 {
+    returns(r => r <= 0i64)
+    if path_len == 1usize && path_ptr != 0usize {
+        prove path_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: path_len == 1 inside caller path_ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only path string.
+        // Context: Detecting "-" stdin sentinel.
+        // Proof: path_ptr != 0usize proved above.
+        if unsafe { raw_read::<U8>(path_ptr) } == b'-' {
+            return hash_fd(0i64, true, out_buf, out_len);
+        }
+    }
+    let fd = ds_openat(path_ptr, DS_O_RDONLY | DS_O_CLOEXEC);
+    if fd < 0i64 { return fd; }
+    let rc = hash_fd(fd, false, out_buf, out_len);
+    let _ = ds_close(fd);
+    rc
+}
+
+local fn out_hex_digest(buf: USize, nbytes: USize) -> Unit {
+    returns(_ => true)
+    if buf == 0usize { return; }
+    let hexp = addr_of(HEX_DIGITS);
+    var i = 0usize;
+    while i < nbytes {
+        invariant i <= nbytes && buf != 0usize
+        decreases nbytes - i
+        prove i < nbytes && buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < nbytes inside buf; nibble indices hi, lo <= 15 < 16 == HEX_DIGITS.len.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Disjoint digest buf and read-only HEX_DIGITS.
+        // Context: Formatting binary digest as lowercase hexadecimal.
+        // Proof: i < nbytes && buf != 0usize proved above.
+        let b = unsafe { raw_read::<U8>(buf + i) };
+        let hi = usize_from_u32(u32_from_u8(b >> 4u8) & 15u32);
+        let lo = usize_from_u32(u32_from_u8(b) & 15u32);
+        prove hi < 16usize && lo < 16usize;
+        ds_out_byte(unsafe { raw_read::<U8>(hexp + hi) });
+        ds_out_byte(unsafe { raw_read::<U8>(hexp + lo) });
+        i = i + 1usize;
+    }
+}
+
+// Hash and print checksum line for a single operand
+local fn process_hash_file(path_ptr: USize, path_len: USize) -> Unit {
+    returns(_ => true)
+    let out_len = usize_from_u64(cfg_get(CF_OUT_LEN));
+    let dbuf = addr_of_mut(DS_DIGEST_BUF);
+    let rc = hash_path(path_ptr, path_len, dbuf, out_len);
+    if rc < 0i64 {
+        err_prog_prefix();
+        emit_shell_quoted(true, path_ptr, path_len, true);
+        ds_err_str(": ");
+        ds_err_str(ds_errno_str(rc));
+        ds_err_str("\n");
+        cfg_set(CF_HAD_ERR, 1u64);
+        return;
+    }
+
+    let zero_mode = cfg_get(CF_ZERO) != 0u64;
+    let tag_mode = cfg_get(CF_TAG) != 0u64;
+    let bin_mode = cfg_get(CF_BINARY) != 0u64;
+    let need_esc = !zero_mode && name_needs_gnu_escape(path_ptr, path_len);
+
+    if need_esc {
+        ds_out_byte(b'\\');
+    }
+
+    if tag_mode {
+        ds_out_str(alg_tag_name());
+        ds_out_str(" (");
+        if need_esc {
+            out_filename_gnu_escaped(path_ptr, path_len);
+        } else {
+            ds_out_bytes(path_ptr, path_len);
+        }
+        ds_out_str(") = ");
+        out_hex_digest(dbuf, out_len);
+    } else {
+        out_hex_digest(dbuf, out_len);
+        ds_out_byte(b' ');
+        ds_out_byte(if bin_mode { b'*' } else { b' ' });
+        if need_esc {
+            out_filename_gnu_escaped(path_ptr, path_len);
+        } else {
+            ds_out_bytes(path_ptr, path_len);
+        }
+    }
+
+    ds_out_byte(if zero_mode { 0u8 } else { b'\n' });
+    // Flush per output line so write failures (e.g. /dev/full, EPIPE) abort immediately before hashing next operand!
+    ds_out_flush();
+}
+
+// ============================================================================
+// Growable mmap Buffers for Arbitrarily Long --check Lines & Unescaped Paths
+// ============================================================================
+local fn mm_buf_ensure(meta_ptr: USize, need: USize) -> USize {
+    returns(_ => true)
+    if meta_ptr == 0usize { return 0usize; }
+    prove meta_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: meta_ptr points to [U64; 2] (ptr, cap).
+    // Alignment: #align(16) static array.
+    // Aliasing: Single-threaded check-mode buffer manager.
+    // Context: Reading growable buffer address and capacity.
+    // Proof: meta_ptr != 0usize proved above.
+    let cur_ptr = usize_from_u64(unsafe { raw_read::<U64>(meta_ptr) });
+    let cur_cap = usize_from_u64(unsafe { raw_read::<U64>(meta_ptr + 8usize) });
+    if cur_ptr != 0usize && need <= cur_cap {
+        return cur_ptr;
+    }
+    var new_cap = if cur_cap >= 65536usize { cur_cap } else { 65536usize };
+    var guard_n = 0u32;
+    while new_cap < need && new_cap < 1073741824usize && guard_n < 32u32 {
+        invariant guard_n <= 32u32
+        decreases 32u32 - guard_n
+        guard_n = guard_n + 1u32;
+        new_cap = new_cap << 1usize;
+    }
+    if new_cap < need { return 0usize; }
+    let addr_i = ds_mmap_anon(u64_from_usize(new_cap));
+    if addr_i < 0i64 { return 0usize; }
+    let new_ptr = usize_from_u64(u64_from_i64_bits(addr_i));
+    if new_ptr == 0usize { return 0usize; }
+    if cur_ptr != 0usize && cur_cap > 0usize && cur_cap <= new_cap {
+        prove cur_cap <= new_cap && new_ptr != 0usize && cur_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: cur_cap <= new_cap; both regions are live mmap'd anonymous buffers.
+        // Alignment: Byte copy.
+        // Aliasing: Newly mapped buffer disjoint from old buffer.
+        // Context: Growing checkfile line/path buffer.
+        // Proof: Bounds proved above.
+        unsafe { raw_mem_copy(new_ptr, cur_ptr, cur_cap); }
+        let _ = ds_munmap(cur_ptr, u64_from_usize(cur_cap));
+    }
+    prove meta_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: meta_ptr is [U64; 2].
+    // Alignment: #align(16) static array.
+    // Aliasing: Exclusive buffer metadata.
+    // Context: Saving grown buffer address and capacity.
+    // Proof: meta_ptr != 0usize proved above.
+    unsafe {
+        raw_write::<U64>(meta_ptr, u64_from_usize(new_ptr));
+        raw_write::<U64>(meta_ptr + 8usize, u64_from_usize(new_cap));
+    }
+    new_ptr
+}
+
+// Unescape GNU checksum filename (\\, \n, \r) into DS_PATH_MM, NUL-terminated.
+// Rejects any embedded NUL (0u8) in BOTH escaped and unescaped paths to prevent openat truncation!
+// Writes unescaped byte length to `*out_len`; returns true on valid path, false if invalid/embedded-NUL.
+local fn unescape_path(src: USize, src_len: USize, escaped: Bool, out_len: USize) -> Bool {
+    returns(ok => !ok || (src != 0usize && out_len != 0usize))
+    if src == 0usize || src_len == 0usize || out_len == 0usize { return false; }
+    let dst = mm_buf_ensure(addr_of_mut(DS_PATH_MM), src_len + 1usize);
+    if dst == 0usize { return false; }
+
+    if !escaped {
+        var i0 = 0usize;
+        while i0 < src_len {
+            invariant i0 <= src_len && dst != 0usize && src != 0usize
+            decreases src_len - i0
+            prove i0 < src_len && dst != 0usize && src != 0usize;
+            // SAFETY:
+            // Validity/Bounds: i0 < src_len inside src and inside dst (cap >= src_len + 1).
+            // Alignment: 1-byte U8 load/store.
+            // Aliasing: Disjoint line buffer and path buffer.
+            // Context: Copying unescaped filename while rejecting embedded NUL bytes.
+            // Proof: i0 < src_len && dst != 0usize && src != 0usize proved above.
+            let ch = unsafe { raw_read::<U8>(src + i0) };
+            if ch == 0u8 { return false; }
+            unsafe { raw_write::<U8>(dst + i0, ch); }
+            i0 = i0 + 1usize;
+        }
+        prove dst != 0usize && out_len != 0usize;
+        // SAFETY:
+        // Validity/Bounds: dst + src_len < src_len + 1 <= cap; out_len is valid USize slot.
+        // Alignment: 1-byte U8 / natural USize store.
+        // Aliasing: Exclusive destination buffers.
+        // Context: NUL-terminating target path.
+        // Proof: Non-null proved above.
+        unsafe {
+            raw_write::<U8>(dst + src_len, 0u8);
+            raw_write::<USize>(out_len, src_len);
+        }
+        return true;
+    }
+
+    var i = 0usize;
+    var w = 0usize;
+    while i < src_len {
+        invariant i <= src_len && w <= src_len && dst != 0usize && src != 0usize
+        decreases src_len - i
+        if w >= src_len { return false; }
+        prove i < src_len && w < src_len && dst != 0usize && src != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < src_len inside src; w < src_len < cap inside dst.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint src and dst.
+        // Context: Unescaping GNU checksum filename (\\, \n, \r) while rejecting embedded NUL bytes.
+        // Proof: Bounds proved above.
+        let ch = unsafe { raw_read::<U8>(src + i) };
+        if ch == 0u8 { return false; }
+        if ch == b'\\' {
+            if src_len - i < 2usize { return false; }
+            let nxt = unsafe { raw_read::<U8>(src + i + 1usize) };
+            if nxt == b'n' {
+                unsafe { raw_write::<U8>(dst + w, b'\n'); }
+            } else if nxt == b'r' {
+                unsafe { raw_write::<U8>(dst + w, b'\r'); }
+            } else if nxt == b'\\' {
+                unsafe { raw_write::<U8>(dst + w, b'\\'); }
+            } else {
+                return false;
+            }
+            w = w + 1usize;
+            i = i + 2usize;
+        } else {
+            unsafe { raw_write::<U8>(dst + w, ch); }
+            w = w + 1usize;
+            i = i + 1usize;
+        }
+    }
+    if w == 0usize { return false; }
+    prove w <= src_len && dst != 0usize && out_len != 0usize;
+    // SAFETY:
+    // Validity/Bounds: w <= src_len < src_len + 1 <= cap.
+    // Alignment: 1-byte U8 / natural USize store.
+    // Aliasing: Exclusive destination buffers.
+    // Context: NUL-terminating unescaped path.
+    // Proof: Bounds proved above.
+    unsafe {
+        raw_write::<U8>(dst + w, 0u8);
+        raw_write::<USize>(out_len, w);
+    }
+    true
+}
+
+// Parse BSD `--tag` line: `<ALG>[ ](<filename>)[ \t]*=[ \t]*<hex>` (exact GNU coreutils 9.12 grammar).
+// Returns: 0u32 = not a BSD tag line, 1u32 = valid BSD tag line, 2u32 = malformed BSD tag line.
+local fn parse_bsd_tag_line(
+    rem_ptr: USize,
+    rem_len: USize,
+    escaped: Bool,
+    chk_is_stdin: Bool,
+    out_plen: USize
+) -> U32 {
+    returns(r => r <= 2u32)
+    if rem_ptr == 0usize || out_plen == 0usize { return 0u32; }
+    let digest_bytes = usize_from_u64(cfg_get(CF_OUT_LEN));
+    if digest_bytes == 0usize || digest_bytes > DS_MAX_XOF_LEN { return 0u32; }
+    let hex_len = digest_bytes + digest_bytes;
+    let tag = alg_tag_name();
+    let tag_len = usize_from_u32(tag.len);
+    if tag_len > 16usize || rem_len < tag_len + 3usize + hex_len { return 0u32; }
+    if !bytes_starts_with(rem_ptr, rem_len, tag) { return 0u32; }
+
+    var open_off = tag_len;
+    if open_off >= rem_len { return 0u32; }
+    prove rem_ptr != 0usize && open_off < rem_len;
+    // SAFETY:
+    // Validity/Bounds: open_off < rem_len inside rem_ptr.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only line buffer.
+    // Context: Optional single space between algorithm name and '(' in BSD tag format.
+    // Proof: Bounds proved above.
+    if unsafe { raw_read::<U8>(rem_ptr + open_off) } == b' ' {
+        open_off = open_off + 1usize;
+    }
+    if open_off >= rem_len { return 0u32; }
+    prove rem_ptr != 0usize && open_off < rem_len;
+    // SAFETY:
+    // Validity/Bounds: open_off < rem_len inside rem_ptr.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only line buffer.
+    // Context: Checking opening '(' of BSD tag format.
+    // Proof: Bounds proved above.
+    if unsafe { raw_read::<U8>(rem_ptr + open_off) } != b'(' { return 0u32; }
+
+    let fn_start = open_off + 1usize;
+    if rem_len <= hex_len + fn_start + 1usize { return 2u32; }
+    let hex_off = rem_len - hex_len;
+    var cur = hex_off;
+    if cur < fn_start || cur > rem_len { return 2u32; }
+
+    // Skip arbitrary spaces and tabs after '=' (before hex digest)
+    while cur > fn_start && cur <= rem_len {
+        invariant cur >= fn_start && cur <= rem_len && rem_ptr != 0usize
+        decreases cur
+        let p1 = cur - 1usize;
+        prove rem_ptr != 0usize && p1 < rem_len;
+        // SAFETY:
+        // Validity/Bounds: p1 = cur - 1 < rem_len inside rem_ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line buffer.
+        // Context: Skipping horizontal whitespace after '=' in BSD tag format.
+        // Proof: Bounds proved above.
+        let ch1 = unsafe { raw_read::<U8>(rem_ptr + p1) };
+        if ch1 != b' ' && ch1 != b'\t' { break; }
+        cur = p1;
+    }
+
+    // Required '='
+    if cur <= fn_start || cur > rem_len { return 2u32; }
+    let p2 = cur - 1usize;
+    prove rem_ptr != 0usize && p2 < rem_len;
+    // SAFETY:
+    // Validity/Bounds: p2 = cur - 1 < rem_len inside rem_ptr.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only line buffer.
+    // Context: Required '=' separator in BSD tag format.
+    // Proof: Bounds proved above.
+    if unsafe { raw_read::<U8>(rem_ptr + p2) } != b'=' { return 2u32; }
+    cur = p2;
+    if cur < fn_start || cur > rem_len { return 2u32; }
+
+    // Skip arbitrary spaces and tabs before '='
+    while cur > fn_start && cur <= rem_len {
+        invariant cur >= fn_start && cur <= rem_len && rem_ptr != 0usize
+        decreases cur
+        let p3 = cur - 1usize;
+        prove rem_ptr != 0usize && p3 < rem_len;
+        // SAFETY:
+        // Validity/Bounds: p3 = cur - 1 < rem_len inside rem_ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line buffer.
+        // Context: Skipping horizontal whitespace before '=' in BSD tag format.
+        // Proof: Bounds proved above.
+        let ch3 = unsafe { raw_read::<U8>(rem_ptr + p3) };
+        if ch3 != b' ' && ch3 != b'\t' { break; }
+        cur = p3;
+    }
+
+    // Required closing ')' (empty filename allowed to match GNU coreutils 9.12 `SHA256 () = <hex>`)
+    if cur <= fn_start || cur > rem_len { return 2u32; }
+    let close_pos = cur - 1usize;
+    prove rem_ptr != 0usize && close_pos < rem_len;
+    // SAFETY:
+    // Validity/Bounds: close_pos = cur - 1 < rem_len inside rem_ptr.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only line buffer.
+    // Context: Required closing ')' of BSD tag filename.
+    // Proof: Bounds proved above.
+    if unsafe { raw_read::<U8>(rem_ptr + close_pos) } != b')' { return 2u32; }
+
+    let exp_buf = addr_of_mut(DS_EXPECTED_BUF);
+    if !parse_hex_bytes(rem_ptr + hex_off, digest_bytes, exp_buf) { return 2u32; }
+    let fn_len = close_pos - fn_start;
+    if fn_len == 0usize {
+        let dst0 = mm_buf_ensure(addr_of_mut(DS_PATH_MM), 1usize);
+        if dst0 == 0usize { return 2u32; }
+        prove dst0 != 0usize && out_plen != 0usize;
+        // SAFETY:
+        // Validity/Bounds: dst0 has capacity >= 1; out_plen is valid USize slot.
+        // Alignment: 1-byte U8 / natural USize store.
+        // Aliasing: Exclusive destination buffers.
+        // Context: Writing empty NUL-terminated filename for BSD tag `ALG () = <hex>`.
+        // Proof: Non-null proved above.
+        unsafe {
+            raw_write::<U8>(dst0, 0u8);
+            raw_write::<USize>(out_plen, 0usize);
+        }
+        return 1u32;
+    }
+    if !unescape_path(rem_ptr + fn_start, fn_len, escaped, out_plen) { return 2u32; }
+
+    prove out_plen != 0usize;
+    // SAFETY:
+    // Validity/Bounds: out_plen valid USize; DS_PATH_MM holds live path buffer with ulen bytes.
+    // Alignment: Naturally aligned loads.
+    // Aliasing: Single-threaded check-line parser.
+    // Context: Rejecting "-" target when checkfile itself is standard input.
+    // Proof: out_plen != 0usize proved above.
+    let ulen = unsafe { raw_read::<USize>(out_plen) };
+    let up = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_PATH_MM)) });
+    if chk_is_stdin && ulen == 1usize && up != 0usize && unsafe { raw_read::<U8>(up) } == b'-' {
+        return 2u32;
+    }
+    1u32
+}
+
+// Parse one checkfile line (trailing \n already stripped).
+// Return codes:
+//   0u32 = comment line (ignore completely)
+//   1u32 = valid checksum line (expected bytes in DS_EXPECTED_BUF, target path in DS_PATH_MM, length in *out_plen)
+//   2u32 = improperly formatted line
+local fn parse_check_line(
+    line_ptr: USize,
+    line_len_in: USize,
+    chk_is_stdin: Bool,
+    out_plen: USize,
+    sep_mode_ptr: USize
+) -> U32 {
+    returns(r => r <= 2u32)
+    if line_ptr == 0usize || out_plen == 0usize || sep_mode_ptr == 0usize { return 2u32; }
+
+    var len = line_len_in;
+    // Strip trailing '\r' (CRLF support)
+    if len > 0usize {
+        prove line_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: len - 1 < len inside line_ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line buffer.
+        // Context: Stripping optional CR from CRLF line endings.
+        // Proof: len > 0 && line_ptr != 0usize proved above.
+        if unsafe { raw_read::<U8>(line_ptr + len - 1usize) } == b'\r' {
+            len = len - 1usize;
+        }
+    }
+
+    // GNU coreutils ignores completely empty lines (after stripping \r\n) and column-0 '#' comment lines!
+    if len == 0usize { return 0u32; }
+    prove line_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: 0 < len inside line_ptr.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only line buffer.
+    // Context: Checking column-0 '#' comment prefix.
+    // Proof: len > 0 && line_ptr != 0usize proved above.
+    if unsafe { raw_read::<U8>(line_ptr) } == b'#' { return 0u32; }
+
+    // Skip leading spaces and tabs
+    var pos = 0usize;
+    while pos < len {
+        invariant pos <= len && line_ptr != 0usize
+        decreases len - pos
+        prove pos < len && line_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: pos < len inside line_ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line buffer.
+        // Context: Skipping leading whitespace on checkfile line.
+        // Proof: pos < len && line_ptr != 0usize proved above.
+        let c = unsafe { raw_read::<U8>(line_ptr + pos) };
+        if c != b' ' && c != b'\t' { break; }
+        pos = pos + 1usize;
+    }
+
+    if pos >= len { return 2u32; } // Blank line -> improperly formatted (matches GNU!)
+
+    prove pos < len && line_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: pos < len inside line_ptr.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only line buffer.
+    // Context: Checking for '\' escape indicator.
+    // Proof: pos < len && line_ptr != 0usize proved above.
+    let first = unsafe { raw_read::<U8>(line_ptr + pos) };
+    var escaped = false;
+    if first == b'\\' {
+        escaped = true;
+        pos = pos + 1usize;
+    }
+
+    let rem_ptr = line_ptr + pos;
+    let rem_len = if pos <= len { len - pos } else { 0usize };
+    let digest_bytes = usize_from_u64(cfg_get(CF_OUT_LEN));
+    if rem_ptr == 0usize || digest_bytes == 0usize || digest_bytes > DS_MAX_XOF_LEN { return 2u32; }
+    let hex_len = digest_bytes + digest_bytes;
+    let exp_buf = addr_of_mut(DS_EXPECTED_BUF);
+
+    // 1. Try BSD `--tag` format: `<ALG>[ ](<filename>)[ ]=[ ]<hex>` (exact GNU coreutils 9.12 grammar)
+    let bsd_rc = parse_bsd_tag_line(rem_ptr, rem_len, escaped, chk_is_stdin, out_plen);
+    if bsd_rc != 0u32 { return bsd_rc; }
+
+    // 2. GNU format: `<hex>  <file>`, `<hex> *<file>`, `<hex>\t <file>`, `<hex>\t*<file>`, `<hex> <file>`, or `<hex>\t<file>`
+    if rem_len <= hex_len + 1usize { return 2u32; }
+    if !parse_hex_bytes(rem_ptr, digest_bytes, exp_buf) { return 2u32; }
+
+    prove rem_ptr != 0usize && hex_len < rem_len && sep_mode_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: rem_len > hex_len + 1 => hex_len and hex_len + 1 are inside rem_ptr[0..rem_len).
+    // Alignment: 1-byte U8 loads and natural U32 load.
+    // Aliasing: Read-only line buffer and caller sep_mode slot.
+    // Context: Parsing GNU separator between hex digest and filename with sticky 1-char/2-char mode.
+    // Proof: Bounds proved above.
+    let sep1 = unsafe { raw_read::<U8>(rem_ptr + hex_len) };
+    if sep1 != b' ' && sep1 != b'\t' { return 2u32; }
+
+    let cur_mode = unsafe { raw_read::<U32>(sep_mode_ptr) };
+    var fn_off = hex_len + 1usize;
+    if cur_mode == 2u32 {
+        if fn_off + 1usize >= rem_len { return 2u32; }
+        let sep2 = unsafe { raw_read::<U8>(rem_ptr + fn_off) };
+        if sep2 != b' ' && sep2 != b'*' { return 2u32; }
+        fn_off = fn_off + 1usize;
+    } else if cur_mode == 0u32 {
+        // GNU digest.c:split_3 requires >= 1 filename byte AFTER sep2 to select 2-char separator mode,
+        // and locks sep_mode immediately BEFORE filename unescaping / stdin-dash checks.
+        if fn_off + 1usize < rem_len {
+            let sep2 = unsafe { raw_read::<U8>(rem_ptr + fn_off) };
+            if sep2 == b' ' || sep2 == b'*' {
+                fn_off = fn_off + 1usize;
+                unsafe { raw_write::<U32>(sep_mode_ptr, 2u32); }
+            } else {
+                unsafe { raw_write::<U32>(sep_mode_ptr, 1u32); }
+            }
+        } else {
+            unsafe { raw_write::<U32>(sep_mode_ptr, 1u32); }
+        }
+    }
+    if fn_off >= rem_len { return 2u32; }
+    let fn_ptr = rem_ptr + fn_off;
+    let fn_len = rem_len - fn_off;
+    if !unescape_path(fn_ptr, fn_len, escaped, out_plen) { return 2u32; }
+
+    prove out_plen != 0usize;
+    // SAFETY:
+    // Validity/Bounds: out_plen valid USize; DS_PATH_MM holds live path buffer with ulen bytes.
+    // Alignment: Naturally aligned USize/U64/U8 accesses.
+    // Aliasing: Single-threaded check-line parser.
+    // Context: Rejecting "-" target when checkfile itself is standard input.
+    // Proof: out_plen != 0usize proved above.
+    let ulen = unsafe { raw_read::<USize>(out_plen) };
+    let up = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_PATH_MM)) });
+    if chk_is_stdin && ulen == 1usize && up != 0usize && unsafe { raw_read::<U8>(up) } == b'-' {
+        return 2u32;
+    }
+    1u32
+}
+
+local fn err_checkfile_name(chk_ptr: USize, chk_len: USize, chk_is_stdin: Bool) -> Unit {
+    returns(_ => true)
+    if chk_is_stdin {
+        ds_err_str("'standard input'");
+    } else {
+        emit_shell_quoted(true, chk_ptr, chk_len, true);
+    }
+}
+
+local fn find_eol(data_ptr: USize, start: USize, total_len: USize) -> USize {
+    returns(r => r <= total_len)
+    if data_ptr == 0usize || start >= total_len { return total_len; }
+    var p = start;
+    while p < total_len {
+        invariant p <= total_len && data_ptr != 0usize
+        decreases total_len - p
+        prove p < total_len && data_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: p < total_len inside mmap'd checkfile buffer data_ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only checkfile buffer.
+        // Context: Scanning for newline delimiter in checkfile.
+        // Proof: p < total_len && data_ptr != 0usize proved above.
+        if unsafe { raw_read::<U8>(data_ptr + p) } == b'\n' { break; }
+        p = p + 1usize;
+    }
+    p
+}
+
+local fn process_check_file(chk_ptr: USize, chk_len: USize) -> Unit {
+    returns(_ => true)
+    var chk_is_stdin = false;
+    if chk_len == 1usize && chk_ptr != 0usize {
+        prove chk_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: chk_len == 1 inside chk_ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only checkfile path.
+        // Context: Detecting "-" stdin checkfile.
+        // Proof: chk_ptr != 0usize proved above.
+        if unsafe { raw_read::<U8>(chk_ptr) } == b'-' { chk_is_stdin = true; }
+    }
+
+    var fd = 0i64;
+    if !chk_is_stdin {
+        fd = ds_openat(chk_ptr, DS_O_RDONLY | DS_O_CLOEXEC);
+        if fd < 0i64 {
+            err_prog_prefix();
+            emit_shell_quoted(true, chk_ptr, chk_len, true);
+            ds_err_str(": ");
+            ds_err_str(ds_errno_str(fd));
+            ds_err_str("\n");
+            cfg_set(CF_HAD_ERR, 1u64);
+            return;
+        }
+        var st_mode = 0u32;
+        var st_size = 0u64;
+        if ds_fstat_info(fd, addr_of_mut(st_mode), addr_of_mut(st_size)) == 0i64 {
+            if (st_mode & DS_S_IFMT) == DS_S_IFDIR {
+                let _ = ds_close(fd);
+                err_prog_prefix();
+                emit_shell_quoted(true, chk_ptr, chk_len, true);
+                ds_err_str(": Is a directory\n");
+                cfg_set(CF_HAD_ERR, 1u64);
+                return;
+            }
+        }
+    }
+
+    // Read entire checkfile into growable anonymous mmap buffer DS_LINE_MM so lines of ANY length work!
+    var total_len = 0usize;
+    var read_err = 0i64;
+    var saw_eof = false;
+    var chunk_buf: [U8; 65536] = zeroed;
+    let cbp = addr_of_mut(chunk_buf);
+    var rguard = 0u64;
+    while rguard < 0xFFFF_FFFF_FFFF_FFFEu64 {
+        invariant rguard <= 0xFFFF_FFFF_FFFF_FFFEu64
+        decreases 0xFFFF_FFFF_FFFF_FFFEu64 - rguard
+        rguard = rguard + 1u64;
+        let rc = ds_read(fd, cbp, 65536u64);
+        if rc > 0i64 {
+            let n = usize_from_u64(u64_from_i64_bits(rc));
+            if n > 65536usize {
+                read_err = -5i64;
+                break;
+            }
+            let buf_ptr = mm_buf_ensure(addr_of_mut(DS_LINE_MM), total_len + n + 1usize);
+            if buf_ptr == 0usize {
+                read_err = -12i64;
+                break;
+            }
+            prove buf_ptr != 0usize && n <= 65536usize;
+            // SAFETY:
+            // Validity/Bounds: buf_ptr has capacity >= total_len + n + 1; chunk_buf has n <= 65536 valid bytes.
+            // Alignment: Byte copy.
+            // Aliasing: Disjoint stack chunk_buf and anonymous mmap checkfile buffer.
+            // Context: Accumulating checkfile contents without line length cap.
+            // Proof: Bounds proved above.
+            unsafe { raw_mem_copy(buf_ptr + total_len, cbp, n); }
+            total_len = total_len + n;
+        } else if rc == 0i64 {
+            saw_eof = true;
+            break;
+        } else if rc == -4i64 {
+            // EINTR: retry
+        } else {
+            read_err = rc;
+            break;
+        }
+    }
+    if !chk_is_stdin {
+        let _ = ds_close(fd);
+    }
+    if read_err == 0i64 && !saw_eof {
+        read_err = -5i64; // EIO: read loop terminated without observing true EOF
+    }
+
+    if read_err < 0i64 {
+        err_prog_prefix();
+        err_checkfile_name(chk_ptr, chk_len, chk_is_stdin);
+        ds_err_str(": ");
+        ds_err_str(ds_errno_str(read_err));
+        ds_err_str("\n");
+        cfg_set(CF_HAD_ERR, 1u64);
+        return;
+    }
+
+    let quiet = cfg_get(CF_QUIET) != 0u64;
+    let status_only = cfg_get(CF_STATUS) != 0u64;
+    let warn_mode = cfg_get(CF_WARN) != 0u64;
+    let strict_mode = cfg_get(CF_STRICT) != 0u64;
+    let ignore_missing = cfg_get(CF_IGNORE_MISSING) != 0u64;
+    let digest_bytes = usize_from_u64(cfg_get(CF_OUT_LEN));
+
+    var valid_lines = 0u64;
+    var verified_files = 0u64;
+    var malformed = 0u64;
+    var read_failures = 0u64;
+    var mismatches = 0u64;
+    var line_no = 0u64;
+    var sep_mode = 0u32;
+
+    let data_ptr = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_LINE_MM)) });
+    if data_ptr != 0usize && total_len > 0usize {
+    var pos = 0usize;
+    while pos < total_len {
+        invariant pos <= total_len && data_ptr != 0usize
+        decreases total_len - pos
+        let line_start = pos;
+        let eol = find_eol(data_ptr, pos, total_len);
+        if eol < line_start || eol > total_len { break; }
+        let line_len = eol - line_start;
+        pos = eol;
+        if pos < total_len { pos = pos + 1usize; }
+        if pos <= line_start { break; }
+        line_no = line_no + 1u64;
+
+        var target_len = 0usize;
+        let kind = parse_check_line(data_ptr + line_start, line_len, chk_is_stdin, addr_of_mut(target_len), addr_of_mut(sep_mode));
+        if kind == 0u32 {
+            // Comment line
+        } else if kind == 2u32 {
+            malformed = malformed + 1u64;
+            if warn_mode && !status_only {
+                err_prog_prefix();
+                err_checkfile_name(chk_ptr, chk_len, chk_is_stdin);
+                ds_err_str(": ");
+                ds_err_u64(line_no);
+                ds_err_str(": improperly formatted ");
+                ds_err_str(alg_tag_name());
+                ds_err_str(" checksum line\n");
+            }
+        } else {
+            valid_lines = valid_lines + 1u64;
+            // SAFETY:
+            // Validity/Bounds: DS_PATH_MM was populated by parse_check_line -> unescape_path.
+            // Alignment: #align(16) static U64 array.
+            // Aliasing: Single-threaded check loop.
+            // Context: Retrieving NUL-terminated target path pointer.
+            // Proof: Offset 0 < 16.
+            let target_ptr = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_PATH_MM)) });
+            let dbuf = addr_of_mut(DS_DIGEST_BUF);
+            let hrc = hash_path(target_ptr, target_len, dbuf, digest_bytes);
+            if hrc < 0i64 {
+                if ignore_missing && hrc == -2i64 {
+                    // ENOENT ignored silently
+                } else {
+                    read_failures = read_failures + 1u64;
+                    err_prog_prefix();
+                    emit_shell_quoted(true, target_ptr, target_len, true);
+                    ds_err_str(": ");
+                    ds_err_str(ds_errno_str(hrc));
+                    ds_err_str("\n");
+                    if !status_only {
+                        emit_shell_quoted(false, target_ptr, target_len, true);
+                        ds_out_str(": FAILED open or read\n");
+                        ds_out_flush();
+                    }
+                }
+            } else {
+                verified_files = verified_files + 1u64;
+                let eq = ct_mem_eq(dbuf, addr_of(DS_EXPECTED_BUF), u32_from_usize_trunc(digest_bytes));
+                if eq == 1u32 {
+                    if !quiet && !status_only {
+                        emit_shell_quoted(false, target_ptr, target_len, true);
+                        ds_out_str(": OK\n");
+                        ds_out_flush();
+                    }
+                } else {
+                    mismatches = mismatches + 1u64;
+                    if !status_only {
+                        emit_shell_quoted(false, target_ptr, target_len, true);
+                        ds_out_str(": FAILED\n");
+                        ds_out_flush();
+                    }
+                }
+            }
+            if ds_out_get_err() != 0u32 { break; }
+        }
+    }
+    }
+
+    ds_out_flush();
+    if ds_out_get_err() != 0u32 { return; }
+
+    if valid_lines == 0u64 {
+        err_prog_prefix();
+        err_checkfile_name(chk_ptr, chk_len, chk_is_stdin);
+        ds_err_str(": no properly formatted checksum lines found\n");
+        cfg_set(CF_HAD_ERR, 1u64);
+        return;
+    }
+
+    if !status_only {
+        if malformed > 0u64 {
+            err_prog_prefix();
+            ds_err_str("WARNING: ");
+            ds_err_u64(malformed);
+            if malformed == 1u64 {
+                ds_err_str(" line is improperly formatted\n");
+            } else {
+                ds_err_str(" lines are improperly formatted\n");
+            }
+        }
+        if read_failures > 0u64 {
+            err_prog_prefix();
+            ds_err_str("WARNING: ");
+            ds_err_u64(read_failures);
+            if read_failures == 1u64 {
+                ds_err_str(" listed file could not be read\n");
+            } else {
+                ds_err_str(" listed files could not be read\n");
+            }
+        }
+        if mismatches > 0u64 {
+            err_prog_prefix();
+            ds_err_str("WARNING: ");
+            ds_err_u64(mismatches);
+            if mismatches == 1u64 {
+                ds_err_str(" computed checksum did NOT match\n");
+            } else {
+                ds_err_str(" computed checksums did NOT match\n");
+            }
+        }
+    }
+
+    if ignore_missing && verified_files == 0u64 && read_failures == 0u64 {
+        if !status_only {
+            err_prog_prefix();
+            err_checkfile_name(chk_ptr, chk_len, chk_is_stdin);
+            ds_err_str(": no file was verified\n");
+        }
+        cfg_set(CF_HAD_ERR, 1u64);
+    }
+
+    if read_failures > 0u64 || mismatches > 0u64 || (strict_mode && malformed > 0u64) {
+        cfg_set(CF_HAD_ERR, 1u64);
+    }
+}
+
+// ============================================================================
+// Help & Version Output
+// ============================================================================
+local fn print_help() -> Unit {
+    returns(_ => true)
+    ds_out_str("Usage: dewsum [OPTION]... [FILE]...\n");
+    ds_out_str("Print or check SHA-256, SHA-512, or BLAKE3 cryptographic checksums.\n\n");
+    ds_out_str("With no FILE, or when FILE is -, read standard input.\n");
+    ds_out_str("  -a, --algorithm=ALG  select algorithm: sha256 (default), sha512, blake3\n");
+    ds_out_str("  -b, --binary         read in binary mode\n");
+    ds_out_str("  -c, --check          read checksums from the FILEs and check them\n");
+    ds_out_str("  -l, --length=N       output length in bytes (BLAKE3 XOF, default 32)\n");
+    ds_out_str("      --tag            create a BSD-style checksum\n");
+    ds_out_str("  -t, --text           read in text mode (default)\n");
+    ds_out_str("  -z, --zero           end each output line with NUL, not newline,\n");
+    ds_out_str("                       and disable file name escaping\n\n");
+    ds_out_str("The following five options are useful only when verifying checksums:\n");
+    ds_out_str("      --ignore-missing don't fail or report status for missing files\n");
+    ds_out_str("      --quiet          don't print OK for each successfully verified file\n");
+    ds_out_str("      --status         don't output anything, status code shows success\n");
+    ds_out_str("      --strict         exit non-zero for improperly formatted checksum lines\n");
+    ds_out_str("  -w, --warn           warn about improperly formatted checksum lines\n");
+    ds_out_str("      --help           display this help and exit\n");
+    ds_out_str("      --version        output version information and exit\n");
+    ds_out_flush();
+}
+
+local fn print_version() -> Unit {
+    returns(_ => true)
+    ds_out_str("dewsum (DewOS coreutils) 1.0.0\n");
+    ds_out_str("Pure Dew, zero-libc, --prove-strict verified (SHA-NI SHA-256, SHA-512, 8-way AVX2 BLAKE3).\n");
+    ds_out_flush();
+}
+
+// ============================================================================
+// CLI Argument Parser (2-Pass Zero-Allocation Unlimited Operands!)
+// ============================================================================
+// Returns:
+//   0u32 = OK, continue execution
+//   1u32 = exited cleanly (--help / --version)
+//   2u32 = CLI error (already printed to stderr, exit 1)
+// Parse a short option bundle `-...` at argv[i] (arbitrary length, never truncated!).
+// Returns 0u32 on error, 1u32 or 2u32 = argv advance.
+local fn parse_short_bundle(argc: U32, i: U32, abuf: USize, eff_len: USize) -> U32 {
+    returns(r => r <= 2u32)
+    if abuf == 0usize || eff_len < 2usize || i >= argc { return 0u32; }
+    var k = 1usize;
+    while k < eff_len {
+        invariant k <= eff_len && abuf != 0usize
+        decreases eff_len - k
+        prove k < eff_len && abuf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: k < eff_len inside caller-provided argv buffer abuf (DS_ARG_BUF or mmap).
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded CLI parser.
+        // Context: Reading short option character.
+        // Proof: k < eff_len && abuf != 0usize proved above.
+        let opt = unsafe { raw_read::<U8>(abuf + k) };
+        if opt == b'b' {
+            cfg_set(CF_BINARY, 1u64);
+            cfg_set(CF_BIN_EXPLICIT, 1u64);
+            cfg_set(CF_TEXT_EXPLICIT, 0u64);
+            k = k + 1usize;
+        } else if opt == b't' {
+            cfg_set(CF_BINARY, 0u64);
+            cfg_set(CF_TEXT_EXPLICIT, 1u64);
+            k = k + 1usize;
+        } else if opt == b'c' {
+            cfg_set(CF_CHECK, 1u64);
+            k = k + 1usize;
+        } else if opt == b'w' {
+            cfg_set(CF_WARN, 1u64);
+            cfg_set(CF_QUIET, 0u64);
+            cfg_set(CF_STATUS, 0u64);
+            k = k + 1usize;
+        } else if opt == b'z' {
+            cfg_set(CF_ZERO, 1u64);
+            k = k + 1usize;
+        } else if opt == b'a' {
+            if k + 1usize < eff_len {
+                if !parse_algorithm(abuf + k + 1usize, eff_len - (k + 1usize)) {
+                    err_prog_prefix();
+                    ds_err_str("invalid argument for '-a'\n");
+                    err_try_help();
+                    return 0u32;
+                }
+                return 1u32;
+            }
+            if argc - i < 2u32 {
+                err_prog_prefix();
+                ds_err_str("option requires an argument -- 'a'\n");
+                err_try_help();
+                return 0u32;
+            }
+            let tmp_buf = addr_of_mut(DS_ARG_BUF);
+            let vlen_raw = ds_args_copy_to_buf(i + 1u32, tmp_buf, 8192usize);
+            if vlen_raw >= 8192usize || !parse_algorithm(tmp_buf, vlen_raw) {
+                err_prog_prefix();
+                ds_err_str("invalid argument for '-a'\n");
+                err_try_help();
+                return 0u32;
+            }
+            return 2u32;
+        } else if opt == b'l' {
+            var lv = 0u64;
+            if k + 1usize < eff_len {
+                if !parse_u64_dec(abuf + k + 1usize, eff_len - (k + 1usize), addr_of_mut(lv)) || lv == 0u64 || lv > u64_from_usize(DS_MAX_XOF_LEN) {
+                    err_prog_prefix();
+                    ds_err_str("invalid length for '-l'\n");
+                    err_try_help();
+                    return 0u32;
+                }
+                cfg_set(CF_OUT_LEN, lv);
+                cfg_set(CF_HAS_LEN, 1u64);
+                return 1u32;
+            }
+            if argc - i < 2u32 {
+                err_prog_prefix();
+                ds_err_str("option requires an argument -- 'l'\n");
+                err_try_help();
+                return 0u32;
+            }
+            let lrc = parse_length_from_argv(i + 1u32, 0usize, addr_of_mut(lv));
+            if lrc < 0i32 {
+                err_prog_prefix();
+                ds_err_str("Cannot allocate memory\n");
+                return 0u32;
+            }
+            if lrc == 0i32 || lv == 0u64 || lv > u64_from_usize(DS_MAX_XOF_LEN) {
+                err_prog_prefix();
+                ds_err_str("invalid length for '-l'\n");
+                err_try_help();
+                return 0u32;
+            }
+            cfg_set(CF_OUT_LEN, lv);
+            cfg_set(CF_HAS_LEN, 1u64);
+            return 2u32;
+        } else {
+            err_prog_prefix();
+            ds_err_str("invalid option -- '");
+            emit_byte_sel(true, opt);
+            ds_err_str("'\n");
+            err_try_help();
+            return 0u32;
+        }
+    }
+    1u32
+}
+
+// Parse a long option `--...` at argv[i] (arbitrary length, never truncated!).
+// Returns: 0u32 = error, 1u32 = adv 1, 2u32 = adv 2, 3u32 = printed help/version (exit 0), 4u32 = "--"
+local fn parse_long_option(argc: U32, i: U32, abuf: USize, eff_len: USize) -> U32 {
+    returns(r => r <= 4u32)
+    if abuf == 0usize || eff_len < 2usize || i >= argc { return 0u32; }
+    if eff_len == 2usize { return 4u32; }
+    if bytes_eq_lit(abuf, eff_len, "--help") { print_help(); return 3u32; }
+    if bytes_eq_lit(abuf, eff_len, "--version") { print_version(); return 3u32; }
+    if bytes_eq_lit(abuf, eff_len, "--binary") { cfg_set(CF_BINARY, 1u64); cfg_set(CF_BIN_EXPLICIT, 1u64); cfg_set(CF_TEXT_EXPLICIT, 0u64); return 1u32; }
+    if bytes_eq_lit(abuf, eff_len, "--text") { cfg_set(CF_BINARY, 0u64); cfg_set(CF_TEXT_EXPLICIT, 1u64); return 1u32; }
+    if bytes_eq_lit(abuf, eff_len, "--tag") { cfg_set(CF_TAG, 1u64); return 1u32; }
+    if bytes_eq_lit(abuf, eff_len, "--zero") { cfg_set(CF_ZERO, 1u64); return 1u32; }
+    if bytes_eq_lit(abuf, eff_len, "--check") { cfg_set(CF_CHECK, 1u64); return 1u32; }
+    if bytes_eq_lit(abuf, eff_len, "--quiet") { cfg_set(CF_QUIET, 1u64); cfg_set(CF_STATUS, 0u64); cfg_set(CF_WARN, 0u64); return 1u32; }
+    if bytes_eq_lit(abuf, eff_len, "--status") { cfg_set(CF_STATUS, 1u64); cfg_set(CF_QUIET, 0u64); cfg_set(CF_WARN, 0u64); return 1u32; }
+    if bytes_eq_lit(abuf, eff_len, "--warn") { cfg_set(CF_WARN, 1u64); cfg_set(CF_QUIET, 0u64); cfg_set(CF_STATUS, 0u64); return 1u32; }
+    if bytes_eq_lit(abuf, eff_len, "--strict") { cfg_set(CF_STRICT, 1u64); return 1u32; }
+    if bytes_eq_lit(abuf, eff_len, "--ignore-missing") { cfg_set(CF_IGNORE_MISSING, 1u64); return 1u32; }
+    if bytes_starts_with(abuf, eff_len, "--algorithm=") {
+        if !parse_algorithm(abuf + 12usize, eff_len - 12usize) {
+            err_prog_prefix();
+            ds_err_str("invalid argument for '--algorithm'\n");
+            err_try_help();
+            return 0u32;
+        }
+        return 1u32;
+    }
+    if bytes_eq_lit(abuf, eff_len, "--algorithm") {
+        if argc - i < 2u32 {
+            err_prog_prefix();
+            ds_err_str("option '--algorithm' requires an argument\n");
+            err_try_help();
+            return 0u32;
+        }
+        let tmp_buf = addr_of_mut(DS_ARG_BUF);
+        let vlen_raw = ds_args_copy_to_buf(i + 1u32, tmp_buf, 8192usize);
+        if vlen_raw >= 8192usize || !parse_algorithm(tmp_buf, vlen_raw) {
+            err_prog_prefix();
+            ds_err_str("invalid argument for '--algorithm'\n");
+            err_try_help();
+            return 0u32;
+        }
+        return 2u32;
+    }
+    if bytes_starts_with(abuf, eff_len, "--length=") {
+        var lv = 0u64;
+        if !parse_u64_dec(abuf + 9usize, eff_len - 9usize, addr_of_mut(lv)) || lv == 0u64 || lv > u64_from_usize(DS_MAX_XOF_LEN) {
+            err_prog_prefix();
+            ds_err_str("invalid length for '--length'\n");
+            err_try_help();
+            return 0u32;
+        }
+        cfg_set(CF_OUT_LEN, lv);
+        cfg_set(CF_HAS_LEN, 1u64);
+        return 1u32;
+    }
+    if bytes_eq_lit(abuf, eff_len, "--length") {
+        if argc - i < 2u32 {
+            err_prog_prefix();
+            ds_err_str("option '--length' requires an argument\n");
+            err_try_help();
+            return 0u32;
+        }
+        var lv = 0u64;
+        let lrc = parse_length_from_argv(i + 1u32, 0usize, addr_of_mut(lv));
+        if lrc < 0i32 {
+            err_prog_prefix();
+            ds_err_str("Cannot allocate memory\n");
+            return 0u32;
+        }
+        if lrc == 0i32 || lv == 0u64 || lv > u64_from_usize(DS_MAX_XOF_LEN) {
+            err_prog_prefix();
+            ds_err_str("invalid length for '--length'\n");
+            err_try_help();
+            return 0u32;
+        }
+        cfg_set(CF_OUT_LEN, lv);
+        cfg_set(CF_HAS_LEN, 1u64);
+        return 2u32;
+    }
+    err_prog_prefix();
+    ds_err_str("unrecognized option '");
+    ds_err_bytes(abuf, eff_len);
+    ds_err_str("'\n");
+    err_try_help();
+    0u32
+}
+
+// Parse an overlong (>= 8192B) option argument via anonymous mmap so nothing truncates.
+local fn parse_option_mmap(argc: U32, i: U32, is_long: Bool) -> U32 {
+    returns(r => r <= 4u32)
+    var mptr = 0usize;
+    var mcap = 0usize;
+    let mlen = ds_args_copy_mmap(i, addr_of_mut(mptr), addr_of_mut(mcap));
+    if mptr == 0usize || mcap == 0usize {
+        err_prog_prefix();
+        ds_err_str("Cannot allocate memory\n");
+        return 0u32;
+    }
+    let rc = if is_long {
+        parse_long_option(argc, i, mptr, mlen)
+    } else {
+        parse_short_bundle(argc, i, mptr, mlen)
+    };
+    let _ = ds_munmap(mptr, u64_from_usize(mcap));
+    rc
+}
+
+local fn parse_cli_options(argc: U32, out_num_files: USize) -> U32 {
+    returns(r => r <= 2u32)
+    let abuf = addr_of_mut(DS_ARG_BUF);
+    var num_files = 0u64;
+    var after_ddash = false;
+    if argc > 1u32 {
+        var skip_next = false;
+        var i = 1u32;
+        while i < argc {
+            invariant i <= argc
+            decreases argc - i
+            if skip_next {
+                skip_next = false;
+            } else {
+                let true_len = ds_args_copy_to_buf(i, abuf, 8192usize);
+                if after_ddash || true_len < 2usize {
+                    num_files = num_files + 1u64;
+                } else {
+                    // SAFETY:
+                    // Validity/Bounds: true_len >= 2 => first 2 bytes are always copied into DS_ARG_BUF[0..2).
+                    // Alignment: 1-byte U8 loads.
+                    // Aliasing: Single-threaded CLI parser.
+                    // Context: Inspecting leading option dashes.
+                    // Proof: 0, 1 < 8192.
+                    let c0 = unsafe { raw_read::<U8>(abuf) };
+                    let c1 = unsafe { raw_read::<U8>(abuf + 1usize) };
+                    if c0 != b'-' {
+                        num_files = num_files + 1u64;
+                    } else if c1 == b'-' {
+                        let lr = if true_len < 8192usize {
+                            parse_long_option(argc, i, abuf, true_len)
+                        } else {
+                            parse_option_mmap(argc, i, true)
+                        };
+                        if lr == 0u32 { return 2u32; }
+                        if lr == 3u32 { return 1u32; }
+                        if lr == 4u32 { after_ddash = true; }
+                        if lr == 2u32 { skip_next = true; }
+                    } else {
+                        let sr = if true_len < 8192usize {
+                            parse_short_bundle(argc, i, abuf, true_len)
+                        } else {
+                            parse_option_mmap(argc, i, false)
+                        };
+                        if sr == 0u32 { return 2u32; }
+                        if sr == 2u32 { skip_next = true; }
+                    }
+                }
+            }
+            i = i + 1u32;
+        }
+    }
+
+    // Validate GNU option combinations in exact GNU coreutils 9.12 precedence order
+    let is_chk = cfg_get(CF_CHECK) != 0u64;
+    let is_tag = cfg_get(CF_TAG) != 0u64;
+    let is_zero = cfg_get(CF_ZERO) != 0u64;
+
+    if is_chk && is_zero {
+        err_prog_prefix();
+        ds_err_str("the --zero option is not supported when verifying checksums\n");
+        err_try_help();
+        return 2u32;
+    }
+    if is_chk && is_tag {
+        err_prog_prefix();
+        ds_err_str("the --tag option is meaningless when verifying checksums\n");
+        err_try_help();
+        return 2u32;
+    }
+    if is_chk && (cfg_get(CF_BIN_EXPLICIT) != 0u64 || cfg_get(CF_TEXT_EXPLICIT) != 0u64) {
+        err_prog_prefix();
+        ds_err_str("the --binary and --text options are meaningless when verifying checksums\n");
+        err_try_help();
+        return 2u32;
+    }
+    if !is_chk {
+        if cfg_get(CF_IGNORE_MISSING) != 0u64 {
+            err_prog_prefix();
+            ds_err_str("the --ignore-missing option is meaningful only when verifying checksums\n");
+            err_try_help();
+            return 2u32;
+        }
+        if cfg_get(CF_STATUS) != 0u64 {
+            err_prog_prefix();
+            ds_err_str("the --status option is meaningful only when verifying checksums\n");
+            err_try_help();
+            return 2u32;
+        }
+        if cfg_get(CF_WARN) != 0u64 {
+            err_prog_prefix();
+            ds_err_str("the --warn option is meaningful only when verifying checksums\n");
+            err_try_help();
+            return 2u32;
+        }
+        if cfg_get(CF_QUIET) != 0u64 {
+            err_prog_prefix();
+            ds_err_str("the --quiet option is meaningful only when verifying checksums\n");
+            err_try_help();
+            return 2u32;
+        }
+        if cfg_get(CF_STRICT) != 0u64 {
+            err_prog_prefix();
+            ds_err_str("the --strict option is meaningful only when verifying checksums\n");
+            err_try_help();
+            return 2u32;
+        }
+    }
+    if is_tag && cfg_get(CF_TEXT_EXPLICIT) != 0u64 {
+        err_prog_prefix();
+        ds_err_str("--tag does not support --text mode\n");
+        err_try_help();
+        return 2u32;
+    }
+
+    // Validate --length against selected algorithm
+    if cfg_get(CF_HAS_LEN) != 0u64 {
+        let alg = cfg_get(CF_ALG);
+        let olen = cfg_get(CF_OUT_LEN);
+        if alg == ALG_SHA256 && olen != 32u64 {
+            err_prog_prefix();
+            ds_err_str("--length is only supported for variable-length algorithms (blake3)\n");
+            err_try_help();
+            return 2u32;
+        }
+        if alg == ALG_SHA512 && olen != 64u64 {
+            err_prog_prefix();
+            ds_err_str("--length is only supported for variable-length algorithms (blake3)\n");
+            err_try_help();
+            return 2u32;
+        }
+    }
+
+    if out_num_files != 0usize {
+        prove out_num_files != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid U64 out slot.
+        // Alignment: Naturally aligned U64 store.
+        // Aliasing: Exclusive output slot.
+        // Context: Returning operand count.
+        // Proof: out_num_files != 0usize proved above.
+        unsafe { raw_write::<U64>(out_num_files, num_files); }
+    }
+    0u32
+}
+
+// Dispatch one positional operand at argv[idx] (handles arbitrarily long paths without truncation!)
+local fn dispatch_operand(idx: U32, is_check: Bool) -> Unit {
+    returns(_ => true)
+    let abuf = addr_of_mut(DS_ARG_BUF);
+    let true_len = ds_args_copy_to_buf(idx, abuf, 8192usize);
+    if true_len < 8192usize {
+        if is_check {
+            process_check_file(abuf, true_len);
+        } else {
+            process_hash_file(abuf, true_len);
+        }
+    } else {
+        // Arbitrarily long path (>= 8192 bytes): copy via anonymous mmap so nothing truncates!
+        var mptr = 0usize;
+        var mcap = 0usize;
+        let mlen = ds_args_copy_mmap(idx, addr_of_mut(mptr), addr_of_mut(mcap));
+        if mptr != 0usize && mcap > 0usize {
+            if is_check {
+                process_check_file(mptr, mlen);
+            } else {
+                process_hash_file(mptr, mlen);
+            }
+            let _ = ds_munmap(mptr, u64_from_usize(mcap));
+        } else {
+            err_prog_prefix();
+            ds_err_str("Cannot allocate memory\n");
+            cfg_set(CF_HAD_ERR, 1u64);
+        }
+    }
+}
+
+// Check if short option bundle at abuf[1..eff_len) consumes the next argv token (-a or -l at end)
+local fn short_bundle_takes_next(abuf: USize, eff_len: USize) -> Bool {
+    returns(ok => !ok || (abuf != 0usize && eff_len >= 1usize))
+    if abuf == 0usize || eff_len < 1usize { return false; }
+    var k = 1usize;
+    while k < eff_len {
+        invariant k <= eff_len && abuf != 0usize
+        decreases eff_len - k
+        prove k < eff_len && abuf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: k < eff_len inside abuf.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only CLI arg buffer.
+        // Context: Pass-2 option skipping for unlimited positional operands.
+        // Proof: k < eff_len && abuf != 0usize proved above.
+        let opt = unsafe { raw_read::<U8>(abuf + k) };
+        if opt == b'a' || opt == b'l' {
+            return k + 1usize >= eff_len;
+        }
+        k = k + 1usize;
+    }
+    false
+}
+
+// Check if overlong (>= 8192B) short option bundle at argv[i] consumes the next argv token.
+// Returns: 0i32 = no, 1i32 = consumes next arg, -1i32 = OOM allocation failure.
+local fn short_bundle_takes_next_mmap(idx: U32) -> I32 {
+    returns(r => r >= -1i32 && r <= 1i32)
+    var mptr = 0usize;
+    var mcap = 0usize;
+    let mlen = ds_args_copy_mmap(idx, addr_of_mut(mptr), addr_of_mut(mcap));
+    if mptr == 0usize || mcap == 0usize { return -1i32; }
+    let res = if short_bundle_takes_next(mptr, mlen) { 1i32 } else { 0i32 };
+    let _ = ds_munmap(mptr, u64_from_usize(mcap));
+    res
+}
+
+pub fn main() -> U32 {
+    returns(r => r <= 1u32)
+    init_prog_name();
+    let argc = ds_args_count();
+
+    var num_files = 0u64;
+    let parse_rc = parse_cli_options(argc, addr_of_mut(num_files));
+    if parse_rc == 1u32 {
+        ds_out_flush();
+        if ds_out_get_err() != 0u32 {
+            err_prog_prefix();
+            ds_err_str("write error: ");
+            ds_err_str(ds_errno_str(ds_out_get_errno()));
+            ds_err_str("\n");
+            return 1u32;
+        }
+        return 0u32;
+    }
+    if parse_rc == 2u32 {
+        return 1u32;
+    }
+
+    let is_check = cfg_get(CF_CHECK) != 0u64;
+    if num_files == 0u64 {
+        // Default operand: "-" (standard input)
+        if is_check {
+            process_check_file(addr_of(DS_DASH_STR), 1usize);
+        } else {
+            process_hash_file(addr_of(DS_DASH_STR), 1usize);
+        }
+    } else {
+        // Pass 2: iterate all argv[1..argc) and dispatch every positional operand (unlimited!)
+        let abuf = addr_of_mut(DS_ARG_BUF);
+        var after_ddash = false;
+        if argc > 1u32 {
+            var skip_next = false;
+            var i = 1u32;
+            while i < argc {
+                invariant i <= argc
+                decreases argc - i
+                if skip_next {
+                    skip_next = false;
+                } else {
+                    let true_len = ds_args_copy_to_buf(i, abuf, 8192usize);
+                    if after_ddash || true_len < 2usize {
+                        dispatch_operand(i, is_check);
+                        if ds_out_get_err() != 0u32 { break; }
+                    } else {
+                        // SAFETY:
+                        // Validity/Bounds: true_len >= 2 => first 2 bytes are always copied into DS_ARG_BUF[0..2).
+                        // Alignment: 1-byte U8 loads.
+                        // Aliasing: Single-threaded CLI dispatcher.
+                        // Context: Skipping options in Pass 2 to reach positional operands.
+                        // Proof: 0, 1 < 8192.
+                        let c0 = unsafe { raw_read::<U8>(abuf) };
+                        let c1 = unsafe { raw_read::<U8>(abuf + 1usize) };
+                        if c0 != b'-' {
+                            dispatch_operand(i, is_check);
+                            if ds_out_get_err() != 0u32 { break; }
+                        } else if c1 == b'-' {
+                            if true_len == 2usize {
+                                after_ddash = true;
+                            } else if true_len < 8192usize && (bytes_eq_lit(abuf, true_len, "--algorithm") || bytes_eq_lit(abuf, true_len, "--length")) {
+                                skip_next = true;
+                            }
+                        } else {
+                            let takes_next = if true_len < 8192usize {
+                                if short_bundle_takes_next(abuf, true_len) { 1i32 } else { 0i32 }
+                            } else {
+                                short_bundle_takes_next_mmap(i)
+                            };
+                            if takes_next < 0i32 {
+                                err_prog_prefix();
+                                ds_err_str("Cannot allocate memory\n");
+                                cfg_set(CF_HAD_ERR, 1u64);
+                                break;
+                            }
+                            if takes_next > 0i32 {
+                                skip_next = true;
+                            }
+                        }
+                    }
+                }
+                i = i + 1u32;
+            }
+        }
+    }
+
+    ds_out_flush();
+    if ds_out_get_err() != 0u32 {
+        err_prog_prefix();
+        ds_err_str("write error: ");
+        ds_err_str(ds_errno_str(ds_out_get_errno()));
+        ds_err_str("\n");
+        return 1u32;
+    }
+
+    if cfg_get(CF_HAD_ERR) != 0u64 { 1u32 } else { 0u32 }
+}

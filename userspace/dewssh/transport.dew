@@ -1,0 +1,1675 @@
+// DewSSH Transport Layer (RFC 4253): Banner Exchange, KEXINIT Negotiation,
+// `kex-strict-c-v00@openssh.com` (Terrapin), `curve25519-sha256` ECDH + `ssh-ed25519` Host Verification,
+// `known_hosts` Policy Enforcement, Buffered High-Throughput Socket I/O, and Mid-Session Rekeying
+// (`userspace/dewssh/transport.dew`).
+// 100% pure Dew, zero libc, zero heap allocations, --prove-strict verified, 0 assume.
+
+// Strict Host Key Checking policies
+pub const SSH_HK_YES: U32 = 0u32
+pub const SSH_HK_NO: U32 = 1u32
+pub const SSH_HK_ACCEPT_NEW: U32 = 2u32
+
+// KEX algorithm preference order (honors exact -o KexAlgorithms=... list and order)
+pub const SSH_KEX_ORDER_STD_FIRST: U32 = 0u32     // curve25519-sha256,curve25519-sha256@libssh.org
+pub const SSH_KEX_ORDER_STD_ONLY: U32 = 1u32      // curve25519-sha256
+pub const SSH_KEX_ORDER_LIBSSH_ONLY: U32 = 2u32   // curve25519-sha256@libssh.org
+pub const SSH_KEX_ORDER_LIBSSH_FIRST: U32 = 3u32  // curve25519-sha256@libssh.org,curve25519-sha256
+
+// Transport limits
+pub const SSH_MAX_PKT_LEN: U32 = 262144u32       // 256 KiB max SSH packet body
+pub const SSH_RAW_BUF_CAP: U32 = 524288u32       // 512 KiB coalesced socket RX/TX buffer
+pub const SSH_CLIENT_BANNER_LEN: U32 = 18u32     // "SSH-2.0-DewSSH_1.0" (without \r\n)
+
+// Transport state arrays (single-threaded client; all secrets zeroized via `ssh_tr_zeroize()`)
+// TR_U64 slots:
+//   [0] = sock_fd (I64 bits)
+//   [1] = tx_seq (U64)
+//   [2] = rx_seq (U64)
+//   [3] = tx_encrypted (0/1)
+//   [4] = rx_encrypted (0/1)
+//   [5] = strict_kex (0/1)
+//   [6] = has_session_id (0/1)
+//   [7] = rx_head (U32)
+//   [8] = rx_tail (U32)
+//   [9] = tx_head (U32)
+//   [10] = tx_tail (U32)
+//   [11] = vs_len (U32)
+//   [12] = ic_len (U32)
+//   [13] = is_len (U32)
+//   [14] = last_pkt_len (U32)
+//   [15] = hk_policy (0=yes, 1=no, 2=accept-new)
+//   [16] = host_ptr (USize)
+//   [17] = host_len (U32)
+//   [18] = port (U32)
+//   [19] = kh_path_ptr (USize)
+//   [20] = kh_path_len (U32)
+//   [21] = in_kex (0/1)
+//   [22] = rx_eof (0/1)
+//   [23] = conn_deadline_ms (U64)
+//   [24] = kex_order (0=std,libssh; 1=std; 2=libssh; 3=libssh,std)
+#align(16)
+static mut TR_META: [U64; 28] = zeroed
+
+#align(64)
+static mut TR_RX_RAW: [U8; 524288] = zeroed
+#align(64)
+static mut TR_TX_RAW: [U8; 524288] = zeroed
+#align(64)
+static mut TR_RX_PKT: [U8; 262208] = zeroed
+#align(64)
+static mut TR_TX_PKT: [U8; 262208] = zeroed
+
+// Secret cryptographic state (wiped on exit via `ssh_tr_zeroize()`)
+#align(16)
+static mut TR_TX_KEY: [U8; 64] = zeroed
+#align(16)
+static mut TR_RX_KEY: [U8; 64] = zeroed
+#align(16)
+static mut TR_SESSION_ID: [U8; 32] = zeroed
+#align(16)
+static mut TR_SRV_HOST_PUB: [U8; 32] = zeroed
+
+// Handshake transcript buffers
+#align(16)
+static mut TR_VS_BUF: [U8; 264] = zeroed
+#align(16)
+static mut TR_IC_BUF: [U8; 4096] = zeroed
+#align(16)
+static mut TR_IS_BUF: [U8; 32768] = zeroed
+#align(16)
+static mut TR_KH_STREAM_BUF: [U8; 65536] = zeroed
+
+local const TR_F_SOCK: U32 = 0u32
+local const TR_F_TX_SEQ: U32 = 1u32
+local const TR_F_RX_SEQ: U32 = 2u32
+local const TR_F_TX_ENC: U32 = 3u32
+local const TR_F_RX_ENC: U32 = 4u32
+local const TR_F_STRICT: U32 = 5u32
+local const TR_F_HAS_SID: U32 = 6u32
+local const TR_F_RX_HEAD: U32 = 7u32
+local const TR_F_RX_TAIL: U32 = 8u32
+local const TR_F_TX_HEAD: U32 = 9u32
+local const TR_F_TX_TAIL: U32 = 10u32
+local const TR_F_VS_LEN: U32 = 11u32
+local const TR_F_IC_LEN: U32 = 12u32
+local const TR_F_IS_LEN: U32 = 13u32
+local const TR_F_LAST_PKT_LEN: U32 = 14u32
+local const TR_F_HK_POLICY: U32 = 15u32
+local const TR_F_HOST_PTR: U32 = 16u32
+local const TR_F_HOST_LEN: U32 = 17u32
+local const TR_F_PORT: U32 = 18u32
+local const TR_F_KH_PTR: U32 = 19u32
+local const TR_F_KH_LEN: U32 = 20u32
+local const TR_F_IN_KEX: U32 = 21u32
+local const TR_F_RX_EOF: U32 = 22u32
+local const TR_F_CONN_DEADLINE: U32 = 23u32
+local const TR_F_KEX_ORDER: U32 = 24u32
+
+pub fn ssh_tr_set_deadline(deadline_ms: U64) -> Unit {
+    returns(_ => true)
+    tr_set(TR_F_CONN_DEADLINE, deadline_ms);
+}
+
+pub fn ssh_tr_set_kex_order(order: U32) -> Unit {
+    returns(_ => true)
+    tr_set(TR_F_KEX_ORDER, u64_from_u32(order & 3u32));
+}
+
+// Compute remaining poll timeout in ms. Returns 0 if ConnectTimeout deadline has already expired.
+// Supports ConnectTimeout > 30s without premature 30s truncation.
+local fn tr_poll_timeout_ms() -> I64 {
+    returns(_ => true)
+    let dl = tr_get(TR_F_CONN_DEADLINE);
+    if dl == 0u64 { return 30000i64; }
+    let now = dssh_monotonic_ms();
+    if now >= dl { return 0i64; }
+    let rem = dl - now;
+    if rem > 2147483647u64 { 2147483647i64 } else { i64_from_u64_bits(rem) }
+}
+
+// Poll socket `fd` for `events` while respecting ConnectTimeout (including >30s) and active signalfd.
+// Returns >0 on socket ready, -4 on EINTR/re-poll before deadline, 0 on timeout, <0 on error/signal.
+local fn tr_poll_sock(fd: I64, events: U16) -> I64 {
+    returns(_ => true)
+    let tmo = tr_poll_timeout_ms();
+    if tmo <= 0i64 { return 0i64; }
+    let sfd = dssh_get_active_sigfd();
+    var pfd: [U8; 16] = zeroed;
+    let pp = addr_of_mut(pfd);
+    var nfds = 1u64;
+    // SAFETY:
+    // Validity/Bounds: pfd is 16 bytes (2 x struct pollfd); slot 0 is 0..7, slot 1 is 8..15.
+    // Alignment: Unaligned struct pollfd stores.
+    // Aliasing: Exclusive local pfd.
+    // Context: Polling socket (and optional active signalfd) during transport I/O.
+    // Proof: Offsets 0..15 < 16.
+    unsafe {
+        raw_write_unaligned::<I32>(pp + 0usize, i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(fd))));
+        raw_write_unaligned::<U16>(pp + 4usize, events);
+        raw_write_unaligned::<U16>(pp + 6usize, 0u16);
+        if sfd >= 0i64 {
+            raw_write_unaligned::<I32>(pp + 8usize, i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(sfd))));
+            raw_write_unaligned::<U16>(pp + 12usize, DSSH_POLLIN);
+            raw_write_unaligned::<U16>(pp + 14usize, 0u16);
+            nfds = 2u64;
+        }
+    }
+    let pr = dssh_poll(pp, nfds, tmo);
+    if pr == -4i64 { return -4i64; }
+    if pr < 0i64 { return pr; }
+    if pr == 0i64 {
+        let dl = tr_get(TR_F_CONN_DEADLINE);
+        if dl != 0u64 && dssh_monotonic_ms() < dl { return -4i64; }
+        return 0i64;
+    }
+    if sfd >= 0i64 {
+        // SAFETY:
+        // Validity/Bounds: Offset 14..16 < 16 == pfd.len.
+        // Alignment: Unaligned U16 load.
+        // Aliasing: Exclusive local pfd.
+        // Context: Checking if termination signal arrived during blocking transport poll.
+        // Proof: 14 + 2 <= 16.
+        let srev = unsafe { raw_read_unaligned::<U16>(pp + 14usize) };
+        if srev != 0u16 { return -2i64; }
+    }
+    pr
+}
+
+#inline
+local fn tr_get(idx: U32) -> U64 {
+    returns(_ => true)
+    if idx >= 28u32 { return 0u64; }
+    prove idx < 28u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 28 == TR_META.len.
+    // Alignment: #align(16) U64 array.
+    // Aliasing: Single-threaded transport state.
+    // Context: Reading transport metadata slot.
+    // Proof: idx < 28 proved above.
+    unsafe { raw_read::<U64>(addr_of(TR_META) + usize_from_u32(idx << 3u32)) }
+}
+
+#inline
+local fn tr_set(idx: U32, v: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 28u32 { return; }
+    prove idx < 28u32;
+    // SAFETY:
+    // Validity/Bounds: idx < 28 == TR_META.len.
+    // Alignment: #align(16) U64 array.
+    // Aliasing: Single-threaded transport state.
+    // Context: Writing transport metadata slot.
+    // Proof: idx < 28 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(TR_META) + usize_from_u32(idx << 3u32), v); }
+}
+
+pub fn ssh_tr_get_sock() -> I64 {
+    returns(_ => true)
+    i64_from_u64_bits(tr_get(TR_F_SOCK))
+}
+
+pub fn ssh_tr_session_id_ptr() -> USize {
+    returns(_ => true)
+    addr_of(TR_SESSION_ID)
+}
+
+pub fn ssh_tr_rx_pkt_ptr() -> USize {
+    returns(_ => true)
+    addr_of(TR_RX_PKT)
+}
+
+pub fn ssh_tr_rx_pkt_len() -> U32 {
+    returns(_ => true)
+    u32_from_u64_trunc(tr_get(TR_F_LAST_PKT_LEN))
+}
+
+pub fn ssh_tr_tx_pending() -> U32 {
+    returns(_ => true)
+    let h = u32_from_u64_trunc(tr_get(TR_F_TX_HEAD));
+    let t = u32_from_u64_trunc(tr_get(TR_F_TX_TAIL));
+    if t >= h { t - h } else { 0u32 }
+}
+
+pub fn ssh_tr_tx_can_accept(payload_len: U32) -> Bool {
+    returns(_ => true)
+    let pend = ssh_tr_tx_pending();
+    let need = payload_len + 64u32;
+    pend <= SSH_RAW_BUF_CAP && (SSH_RAW_BUF_CAP - pend) >= need
+}
+
+pub fn ssh_tr_rx_buffered() -> U32 {
+    returns(_ => true)
+    let h = u32_from_u64_trunc(tr_get(TR_F_RX_HEAD));
+    let t = u32_from_u64_trunc(tr_get(TR_F_RX_TAIL));
+    if t >= h { t - h } else { 0u32 }
+}
+
+pub fn ssh_tr_init(
+    sock_fd: I64,
+    host_ptr: USize,
+    host_len: U32,
+    port: U32,
+    hk_policy: U32,
+    kh_path_ptr: USize
+) -> Unit {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: TR_META is [U64; 28] (224 bytes).
+    // Alignment: #align(16) static array.
+    // Aliasing: Single-threaded init.
+    // Context: Zeroing transport metadata.
+    // Proof: 224 == sizeof(TR_META).
+    unsafe { raw_mem_set(addr_of_mut(TR_META), 0u8, 224usize); }
+    tr_set(TR_F_KEX_ORDER, u64_from_u32(SSH_KEX_ORDER_STD_FIRST));
+    tr_set(TR_F_SOCK, u64_from_i64_bits(sock_fd));
+    tr_set(TR_F_HOST_PTR, u64_from_usize(host_ptr));
+    tr_set(TR_F_HOST_LEN, u64_from_u32(host_len));
+    tr_set(TR_F_PORT, u64_from_u32(port));
+    tr_set(TR_F_HK_POLICY, u64_from_u32(hk_policy));
+    tr_set(TR_F_KH_PTR, u64_from_usize(kh_path_ptr));
+    // Compute NUL-terminated kh_path length (up to 4096)
+    var kh_l = 0u32;
+    if kh_path_ptr != 0usize {
+        while kh_l < 4096u32 {
+            invariant kh_l <= 4096u32 && kh_path_ptr != 0usize
+            decreases 4096u32 - kh_l
+            prove kh_l < 4096u32 && kh_path_ptr != 0usize;
+            if ssh_rd_u8(kh_path_ptr, usize_from_u32(kh_l)) == 0u8 { break; }
+            kh_l = kh_l + 1u32;
+        }
+    }
+    tr_set(TR_F_KH_LEN, u64_from_u32(kh_l));
+}
+
+pub fn ssh_tr_zeroize() -> Unit {
+    returns(_ => true)
+    ct_secure_zero(addr_of_mut(TR_TX_KEY), 64u32);
+    ct_secure_zero(addr_of_mut(TR_RX_KEY), 64u32);
+    ct_secure_zero(addr_of_mut(TR_SESSION_ID), 32u32);
+    ct_secure_zero(addr_of_mut(TR_SRV_HOST_PUB), 32u32);
+    ct_secure_zero(addr_of_mut(TR_RX_PKT), 262208u32);
+    ct_secure_zero(addr_of_mut(TR_TX_PKT), 262208u32);
+}
+
+// ============================================================================
+// Buffered Non-Blocking / Blocking Socket RX & TX
+// ============================================================================
+
+local fn tr_tx_compact() -> Unit {
+    returns(_ => true)
+    let h = u32_from_u64_trunc(tr_get(TR_F_TX_HEAD));
+    let t = u32_from_u64_trunc(tr_get(TR_F_TX_TAIL));
+    if h == 0u32 { return; }
+    if h >= t || t > SSH_RAW_BUF_CAP {
+        tr_set(TR_F_TX_HEAD, 0u64);
+        tr_set(TR_F_TX_TAIL, 0u64);
+        return;
+    }
+    let rem = t - h;
+    let base = addr_of_mut(TR_TX_RAW);
+    var i = 0u32;
+    while i < rem {
+        invariant i <= rem && rem <= SSH_RAW_BUF_CAP && h <= SSH_RAW_BUF_CAP
+        decreases rem - i
+        let si = h + i;
+        if si < SSH_RAW_BUF_CAP && i < SSH_RAW_BUF_CAP {
+            prove i < SSH_RAW_BUF_CAP && si < SSH_RAW_BUF_CAP;
+            // SAFETY:
+            // Validity/Bounds: h > 0 so i < h + i < t <= SSH_RAW_BUF_CAP; forward copy is overlap-safe.
+            // Alignment: 1-byte U8 copy.
+            // Aliasing: Single-threaded TX buffer compaction.
+            // Context: Sliding pending TX bytes to start of buffer.
+            // Proof: i < SSH_RAW_BUF_CAP && si < SSH_RAW_BUF_CAP proved above.
+            unsafe {
+                let b = raw_read::<U8>(base + usize_from_u32(si));
+                raw_write::<U8>(base + usize_from_u32(i), b);
+            }
+        }
+        i = i + 1u32;
+    }
+    tr_set(TR_F_TX_HEAD, 0u64);
+    tr_set(TR_F_TX_TAIL, u64_from_u32(rem));
+}
+
+local fn tr_rx_compact() -> Unit {
+    returns(_ => true)
+    let h = u32_from_u64_trunc(tr_get(TR_F_RX_HEAD));
+    let t = u32_from_u64_trunc(tr_get(TR_F_RX_TAIL));
+    if h == 0u32 { return; }
+    if h >= t || t > SSH_RAW_BUF_CAP {
+        tr_set(TR_F_RX_HEAD, 0u64);
+        tr_set(TR_F_RX_TAIL, 0u64);
+        return;
+    }
+    let rem = t - h;
+    let base = addr_of_mut(TR_RX_RAW);
+    var i = 0u32;
+    while i < rem {
+        invariant i <= rem && rem <= SSH_RAW_BUF_CAP && h <= SSH_RAW_BUF_CAP
+        decreases rem - i
+        let si = h + i;
+        if si < SSH_RAW_BUF_CAP && i < SSH_RAW_BUF_CAP {
+            prove i < SSH_RAW_BUF_CAP && si < SSH_RAW_BUF_CAP;
+            // SAFETY:
+            // Validity/Bounds: h > 0 so i < h + i < t <= SSH_RAW_BUF_CAP; forward copy is overlap-safe.
+            // Alignment: 1-byte U8 copy.
+            // Aliasing: Single-threaded RX buffer compaction.
+            // Context: Sliding unread RX bytes to start of buffer.
+            // Proof: i < SSH_RAW_BUF_CAP && si < SSH_RAW_BUF_CAP proved above.
+            unsafe {
+                let b = raw_read::<U8>(base + usize_from_u32(si));
+                raw_write::<U8>(base + usize_from_u32(i), b);
+            }
+        }
+        i = i + 1u32;
+    }
+    tr_set(TR_F_RX_HEAD, 0u64);
+    tr_set(TR_F_RX_TAIL, u64_from_u32(rem));
+}
+
+// Non-blocking drain of pending TX buffer to socket. Returns true on ok (even EAGAIN), false on fatal error.
+pub fn ssh_tr_tx_flush_nb() -> Bool {
+    returns(_ => true)
+    let fd = ssh_tr_get_sock();
+    if fd < 0i64 { return false; }
+    var guard_n = 0u32;
+    while guard_n < 128u32 {
+        invariant guard_n <= 128u32
+        decreases 128u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let h = u32_from_u64_trunc(tr_get(TR_F_TX_HEAD));
+        let t = u32_from_u64_trunc(tr_get(TR_F_TX_TAIL));
+        if h >= t || t > SSH_RAW_BUF_CAP {
+            tr_set(TR_F_TX_HEAD, 0u64);
+            tr_set(TR_F_TX_TAIL, 0u64);
+            return true;
+        }
+        let rem = t - h;
+        let rc = dssh_write(fd, addr_of(TR_TX_RAW) + usize_from_u32(h), u64_from_u32(rem));
+        if rc > 0i64 {
+            let n = u32_from_u64_trunc(u64_from_i64_bits(rc));
+            if n == 0u32 || n > rem { return false; }
+            let nh = h + n;
+            if nh == t {
+                tr_set(TR_F_TX_HEAD, 0u64);
+                tr_set(TR_F_TX_TAIL, 0u64);
+                return true;
+            }
+            tr_set(TR_F_TX_HEAD, u64_from_u32(nh));
+        } else if rc == -4i64 {
+            // EINTR: retry
+        } else if rc == -11i64 {
+            // EAGAIN: socket buffer full, return true and let poll(POLLOUT) wake us
+            return true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// Blocking flush of all pending TX bytes to socket.
+pub fn ssh_tr_tx_flush_blocking() -> Bool {
+    returns(_ => true)
+    let fd = ssh_tr_get_sock();
+    if fd < 0i64 { return false; }
+    var guard_n = 0u32;
+    while ssh_tr_tx_pending() > 0u32 && guard_n < 16384u32 {
+        invariant guard_n <= 16384u32
+        decreases 16384u32 - guard_n
+        guard_n = guard_n + 1u32;
+        if !ssh_tr_tx_flush_nb() { return false; }
+        if ssh_tr_tx_pending() == 0u32 { return true; }
+        let pr = tr_poll_sock(fd, DSSH_POLLOUT);
+        if pr == -4i64 { continue; }
+        if pr <= 0i64 { return false; }
+    }
+    ssh_tr_tx_pending() == 0u32
+}
+
+// Non-blocking read from socket into TR_RX_RAW.
+// Returns: >0 bytes read, 0 on EAGAIN (no data right now), -1 on EOF, -2 on fatal error.
+pub fn ssh_tr_rx_fill_nb() -> I32 {
+    returns(_ => true)
+    let fd = ssh_tr_get_sock();
+    if fd < 0i64 { return -2i32; }
+    let h = u32_from_u64_trunc(tr_get(TR_F_RX_HEAD));
+    let t = u32_from_u64_trunc(tr_get(TR_F_RX_TAIL));
+    if t >= SSH_RAW_BUF_CAP - 65536u32 && h > 0u32 {
+        tr_rx_compact();
+    }
+    let t2 = u32_from_u64_trunc(tr_get(TR_F_RX_TAIL));
+    if t2 >= SSH_RAW_BUF_CAP { return 0i32; }
+    let avail = SSH_RAW_BUF_CAP - t2;
+    let want = if avail > 262144u32 { 262144u32 } else { avail };
+    let rc = dssh_read(fd, addr_of_mut(TR_RX_RAW) + usize_from_u32(t2), u64_from_u32(want));
+    if rc > 0i64 {
+        let n = u32_from_u64_trunc(u64_from_i64_bits(rc));
+        if n == 0u32 || n > want { return -2i32; }
+        tr_set(TR_F_RX_TAIL, u64_from_u32(t2 + n));
+        return i32_from_u32_bits(n);
+    }
+    if rc == 0i64 {
+        tr_set(TR_F_RX_EOF, 1u64);
+        return -1i32;
+    }
+    if rc == -11i64 || rc == -4i64 { return 0i32; }
+    -2i32
+}
+
+// Ensure at least `need` unread bytes exist in TR_RX_RAW (blocking via poll with 30s timeout).
+local fn tr_rx_ensure_blocking(need: U32) -> Bool {
+    returns(_ => true)
+    if need > SSH_RAW_BUF_CAP { return false; }
+    let fd = ssh_tr_get_sock();
+    if fd < 0i64 { return false; }
+    var guard_n = 0u32;
+    while ssh_tr_rx_buffered() < need && guard_n < 16384u32 {
+        invariant guard_n <= 16384u32
+        decreases 16384u32 - guard_n
+        guard_n = guard_n + 1u32;
+        if ssh_tr_rx_buffered() < need {
+            let h = u32_from_u64_trunc(tr_get(TR_F_RX_HEAD));
+            let t = u32_from_u64_trunc(tr_get(TR_F_RX_TAIL));
+            if SSH_RAW_BUF_CAP - t < need && h > 0u32 {
+                tr_rx_compact();
+            }
+        }
+        let r = ssh_tr_rx_fill_nb();
+        if r < 0i32 { return false; }
+        if ssh_tr_rx_buffered() >= need { return true; }
+        if r == 0i32 {
+            let pr = tr_poll_sock(fd, DSSH_POLLIN);
+            if pr == -4i64 { continue; }
+            if pr <= 0i64 { return false; }
+        }
+    }
+    ssh_tr_rx_buffered() >= need
+}
+
+// ============================================================================
+// SSH Binary Packet Framing (Plaintext & `chacha20-poly1305@openssh.com` AEAD)
+// ============================================================================
+
+// Queue an SSH binary packet with payload `payload[0..plen)` into TR_TX_RAW.
+// Does NOT flush socket (caller may queue multiple packets or call `ssh_tr_tx_flush_nb`/`blocking`).
+pub fn ssh_tr_queue_packet(payload: USize, plen: U32) -> Bool {
+    returns(_ => true)
+    if payload == 0usize || plen == 0u32 || plen > SSH_MAX_PKT_LEN - 32u32 { return false; }
+    let encrypted = tr_get(TR_F_TX_ENC) != 0u64;
+
+    // Padding alignment:
+    //   - Unencrypted (RFC 4253 §6): (4 + 1 + plen + padlen) % 8 == 0, padlen >= 4
+    //   - chacha20-poly1305@openssh.com: (1 + plen + padlen) % 8 == 0, padlen >= 4
+    let rem_base = if encrypted { (1u32 + plen) & 7u32 } else { (5u32 + plen) & 7u32 };
+    var padlen = (8u32 - rem_base) & 7u32;
+    if padlen < 4u32 { padlen = padlen + 8u32; }
+    let pkt_len = 1u32 + plen + padlen;
+    let wire_len = if encrypted { 4u32 + pkt_len + 16u32 } else { 4u32 + pkt_len };
+    if pkt_len > SSH_MAX_PKT_LEN || wire_len > SSH_RAW_BUF_CAP { return false; }
+
+    // Ensure space in TR_TX_RAW
+    let h0 = u32_from_u64_trunc(tr_get(TR_F_TX_HEAD));
+    let t0 = u32_from_u64_trunc(tr_get(TR_F_TX_TAIL));
+    if SSH_RAW_BUF_CAP - t0 < wire_len {
+        tr_tx_compact();
+    }
+    let t = u32_from_u64_trunc(tr_get(TR_F_TX_TAIL));
+    if t > SSH_RAW_BUF_CAP { return false; }
+    let end_t = t + wire_len;
+    if end_t > SSH_RAW_BUF_CAP {
+        return false;
+    }
+
+    // Build plaintext body in TR_TX_PKT: [padlen: U8] [payload: plen] [random_padding: padlen]
+    let pt = addr_of_mut(TR_TX_PKT);
+    prove pkt_len <= 262144u32 && plen < 262144u32;
+    // SAFETY:
+    // Validity/Bounds: TR_TX_PKT is 262208 B >= pkt_len; payload has plen readable bytes.
+    // Alignment: Byte accesses / raw_mem_copy.
+    // Aliasing: Disjoint payload and TR_TX_PKT.
+    // Context: Assembling SSH packet body before encryption/framing.
+    // Proof: pkt_len <= 262144 && plen < 262144 proved above.
+    unsafe {
+        raw_write::<U8>(pt, u8_from_u32_trunc(padlen));
+        raw_mem_copy(pt + 1usize, payload, usize_from_u32(plen));
+    }
+    // Fill padding with random bytes per RFC 4253 §6
+    if !dssh_getrandom(pt + 1usize + usize_from_u32(plen), padlen) {
+        return false;
+    }
+
+    let dst = addr_of_mut(TR_TX_RAW) + usize_from_u32(t);
+    let seq = tr_get(TR_F_TX_SEQ);
+    if encrypted {
+        ssh_chachapoly_seal(addr_of(TR_TX_KEY), seq, pt, pkt_len, dst);
+    } else {
+        ct_store_be32(dst, pkt_len);
+        prove end_t <= SSH_RAW_BUF_CAP && pkt_len <= SSH_MAX_PKT_LEN;
+        // SAFETY:
+        // Validity/Bounds: t + wire_len <= SSH_RAW_BUF_CAP == TR_TX_RAW.len.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint TR_TX_PKT and TR_TX_RAW.
+        // Context: Writing plaintext SSH packet to TX buffer.
+        // Proof: t + 4 + pkt_len <= SSH_RAW_BUF_CAP proved above.
+        unsafe { raw_mem_copy(dst + 4usize, pt, usize_from_u32(pkt_len)); }
+    }
+    tr_set(TR_F_TX_TAIL, u64_from_u32(t + wire_len));
+    tr_set(TR_F_TX_SEQ, (seq + 1u64) & 0xFFFF_FFFFu64);
+    true
+}
+
+pub fn ssh_tr_send_packet_blocking(payload: USize, plen: U32) -> Bool {
+    returns(_ => true)
+    if !ssh_tr_queue_packet(payload, plen) { return false; }
+    ssh_tr_tx_flush_blocking()
+}
+
+// Try to parse & decrypt ONE complete SSH packet already present in TR_RX_RAW.
+// Returns:
+//   1  = complete valid packet placed in TR_RX_PKT[0..last_pkt_len) (msg_type = TR_RX_PKT[0])
+//   0  = incomplete (need more bytes from socket)
+//  -1  = fatal protocol / length / Poly1305 authentication error!
+pub fn ssh_tr_try_pop_packet() -> I32 {
+    returns(_ => true)
+    let h = u32_from_u64_trunc(tr_get(TR_F_RX_HEAD));
+    let t = u32_from_u64_trunc(tr_get(TR_F_RX_TAIL));
+    if t <= h || t > SSH_RAW_BUF_CAP { return 0i32; }
+    let avail = t - h;
+    if avail < 4u32 { return 0i32; }
+
+    let raw_p = addr_of(TR_RX_RAW) + usize_from_u32(h);
+    let encrypted = tr_get(TR_F_RX_ENC) != 0u64;
+    let seq = tr_get(TR_F_RX_SEQ);
+
+    let pkt_len = if encrypted {
+        ssh_chachapoly_decrypt_len(addr_of(TR_RX_KEY), seq, raw_p)
+    } else {
+        ct_load_be32(raw_p)
+    };
+
+    if pkt_len < 5u32 || pkt_len > SSH_MAX_PKT_LEN {
+        dssh_err_bytes(bytes_ptr(b"dewssh: invalid SSH packet length\n"), 34usize);
+        return -1i32;
+    }
+    let wire_len = if encrypted { 4u32 + pkt_len + 16u32 } else { 4u32 + pkt_len };
+    if avail < wire_len { return 0i32; }
+
+    // Decrypt (or copy) packet body into TR_RX_PKT[0..pkt_len)
+    let dst = addr_of_mut(TR_RX_PKT);
+    if encrypted {
+        let ok = ssh_chachapoly_open(addr_of(TR_RX_KEY), seq, raw_p, pkt_len, dst);
+        if ok == 0u32 {
+            dssh_err_bytes(bytes_ptr(b"dewssh: chacha20-poly1305 authentication failed\n"), 48usize);
+            return -1i32;
+        }
+    } else {
+        prove pkt_len <= SSH_MAX_PKT_LEN;
+        // SAFETY:
+        // Validity/Bounds: avail >= 4 + pkt_len inside TR_RX_RAW; pkt_len <= 262144 < 262208 == TR_RX_PKT.len.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint TR_RX_RAW and TR_RX_PKT.
+        // Context: Copying plaintext SSH packet body.
+        // Proof: pkt_len <= SSH_MAX_PKT_LEN proved above.
+        unsafe { raw_mem_copy(dst, raw_p + 4usize, usize_from_u32(pkt_len)); }
+    }
+
+    // Advance RX buffer & seqno
+    let nh = h + wire_len;
+    if nh == t {
+        tr_set(TR_F_RX_HEAD, 0u64);
+        tr_set(TR_F_RX_TAIL, 0u64);
+    } else {
+        tr_set(TR_F_RX_HEAD, u64_from_u32(nh));
+    }
+    tr_set(TR_F_RX_SEQ, (seq + 1u64) & 0xFFFF_FFFFu64);
+
+    // Validate padding_length and shift payload to start of TR_RX_PKT[0..payload_len)
+    prove 0u32 < 262208u32;
+    // SAFETY:
+    // Validity/Bounds: TR_RX_PKT has pkt_len >= 5 bytes.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Exclusive TR_RX_PKT.
+    // Context: Reading SSH packet padding_length byte.
+    // Proof: 0 < 262208 proved above.
+    let padlen = u32_from_u8(unsafe { raw_read::<U8>(dst) });
+    if padlen < 4u32 || 1u32 + padlen >= pkt_len {
+        dssh_err_bytes(bytes_ptr(b"dewssh: invalid SSH padding length\n"), 35usize);
+        return -1i32;
+    }
+    let payload_len = pkt_len - 1u32 - padlen;
+    // Shift payload down by 1 byte in-place so TR_RX_PKT[0] is msg_type
+    var i = 0u32;
+    while i < payload_len {
+        invariant i <= payload_len && payload_len < pkt_len && pkt_len <= SSH_MAX_PKT_LEN
+        decreases payload_len - i
+        prove i + 1u32 < 262208u32;
+        // SAFETY:
+        // Validity/Bounds: i + 1 < pkt_len <= 262144 < 262208 == TR_RX_PKT.len; forward copy by -1 is overlap-safe.
+        // Alignment: 1-byte U8 copy.
+        // Aliasing: Exclusive TR_RX_PKT.
+        // Context: Stripping 1-byte padding_length prefix.
+        // Proof: i + 1 < 262208 proved above.
+        unsafe { raw_write::<U8>(dst + usize_from_u32(i), raw_read::<U8>(dst + usize_from_u32(i + 1u32))); }
+        i = i + 1u32;
+    }
+    tr_set(TR_F_LAST_PKT_LEN, u64_from_u32(payload_len));
+    1i32
+}
+
+// Blocking receive of next raw SSH packet into TR_RX_PKT[0..last_pkt_len).
+pub fn ssh_tr_recv_raw_packet_blocking() -> Bool {
+    returns(_ => true)
+    let fd = ssh_tr_get_sock();
+    if fd < 0i64 { return false; }
+    var guard_n = 0u32;
+    while guard_n < 16384u32 {
+        invariant guard_n <= 16384u32
+        decreases 16384u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let pop = ssh_tr_try_pop_packet();
+        if pop == 1i32 { return true; }
+        if pop < 0i32 { return false; }
+
+        let h = u32_from_u64_trunc(tr_get(TR_F_RX_HEAD));
+        let t = u32_from_u64_trunc(tr_get(TR_F_RX_TAIL));
+        if SSH_RAW_BUF_CAP - t < 65536u32 && h > 0u32 {
+            tr_rx_compact();
+        }
+        let r = ssh_tr_rx_fill_nb();
+        if r < 0i32 { return false; }
+        if r == 0i32 {
+            let pr = tr_poll_sock(fd, DSSH_POLLIN);
+            if pr == -4i64 { continue; }
+            if pr <= 0i64 { return false; }
+        }
+    }
+    false
+}
+
+// Handle transport-level housekeeping messages (`IGNORE`, `DEBUG`, `EXT_INFO`, `GLOBAL_REQUEST`,
+// `DISCONNECT`, and mid-session `KEXINIT` rekeying).
+// Returns:
+//   0 = packet NOT handled (caller should process TR_RX_PKT[0..last_pkt_len))
+//   1 = packet handled cleanly (caller should read next packet)
+//  -1 = fatal disconnect or protocol error
+pub fn ssh_tr_handle_transport_msg(msg_type: U8, pkt: USize, plen: U32) -> I32 {
+    returns(_ => true)
+    if msg_type == SSH_MSG_DISCONNECT {
+        // Parse reason_code and description for diagnostic
+        var pos = 1u32;
+        var reason = 0u32;
+        var desc_p = 0usize; var desc_l = 0u32;
+        if ssh_get_u32(pkt, plen, addr_of_mut(pos), addr_of_mut(reason)) &&
+           ssh_get_str(pkt, plen, addr_of_mut(pos), addr_of_mut(desc_p), addr_of_mut(desc_l)) {
+            dssh_err_bytes(bytes_ptr(b"dewssh: server disconnected: "), 29usize);
+            if desc_l > 0u32 && desc_l < 512u32 {
+                dssh_err_bytes(desc_p, usize_from_u32(desc_l));
+            }
+            dssh_err_bytes(bytes_ptr(b"\n"), 1usize);
+        }
+        return -1i32;
+    }
+    if msg_type == SSH_MSG_IGNORE || msg_type == SSH_MSG_DEBUG || msg_type == SSH_MSG_EXT_INFO {
+        if tr_get(TR_F_IN_KEX) != 0u64 && tr_get(TR_F_STRICT) != 0u64 {
+            dssh_err_bytes(bytes_ptr(b"dewssh: strict-kex violation during initial KEX\n"), 48usize);
+            return -1i32;
+        }
+        return 1i32;
+    }
+    if msg_type == SSH_MSG_GLOBAL_REQUEST {
+        if tr_get(TR_F_IN_KEX) != 0u64 && tr_get(TR_F_STRICT) != 0u64 { return -1i32; }
+        var pos = 1u32;
+        var rname_p = 0usize; var rname_l = 0u32;
+        var want_reply = 0u8;
+        if ssh_get_str(pkt, plen, addr_of_mut(pos), addr_of_mut(rname_p), addr_of_mut(rname_l)) &&
+           ssh_get_u8(pkt, plen, addr_of_mut(pos), addr_of_mut(want_reply)) {
+            if want_reply != 0u8 {
+                var rep: [U8; 1] = zeroed;
+                // SAFETY:
+                // Validity/Bounds: Offset 0 < 1 == rep.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive local rep.
+                // Context: Building SSH_MSG_REQUEST_FAILURE reply.
+                // Proof: 0 < 1.
+                unsafe { raw_write::<U8>(addr_of_mut(rep), SSH_MSG_REQUEST_FAILURE); }
+                let _ = ssh_tr_queue_packet(addr_of(rep), 1u32);
+            }
+        }
+        return 1i32;
+    }
+    if msg_type == SSH_MSG_KEXINIT && tr_get(TR_F_HAS_SID) != 0u64 && tr_get(TR_F_IN_KEX) == 0u64 {
+        // Server-initiated mid-session rekeying!
+        if !ssh_tr_do_kex(true) { return -1i32; }
+        return 1i32;
+    }
+    0i32
+}
+
+// Blocking receive during KEX (non-recursive: handles DISCONNECT/IGNORE/DEBUG only, rejects nested KEXINIT).
+local fn tr_recv_kex_packet_blocking() -> Bool {
+    returns(_ => true)
+    var guard_n = 0u32;
+    while guard_n < 64u32 {
+        invariant guard_n <= 64u32
+        decreases 64u32 - guard_n
+        guard_n = guard_n + 1u32;
+        if !ssh_tr_recv_raw_packet_blocking() { return false; }
+        let pkt = ssh_tr_rx_pkt_ptr();
+        let plen = ssh_tr_rx_pkt_len();
+        if plen == 0u32 { return false; }
+        prove 0u32 < 262208u32;
+        let mt = ssh_rd_u8(pkt, 0usize);
+        if mt == SSH_MSG_DISCONNECT {
+            dssh_err_bytes(bytes_ptr(b"dewssh: server disconnected during KEX\n"), 39usize);
+            return false;
+        }
+        if mt == SSH_MSG_IGNORE || mt == SSH_MSG_DEBUG {
+            if tr_get(TR_F_STRICT) != 0u64 && tr_get(TR_F_HAS_SID) == 0u64 {
+                dssh_err_bytes(bytes_ptr(b"dewssh: strict-kex violation during initial KEX\n"), 48usize);
+                return false;
+            }
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+// Blocking receive of next higher-layer SSH packet (auto-handles IGNORE/DEBUG/EXT_INFO/GLOBAL_REQUEST/rekey).
+pub fn ssh_tr_recv_packet_blocking() -> Bool {
+    returns(_ => true)
+    var guard_n = 0u32;
+    while guard_n < 1024u32 {
+        invariant guard_n <= 1024u32
+        decreases 1024u32 - guard_n
+        guard_n = guard_n + 1u32;
+        if !ssh_tr_recv_raw_packet_blocking() { return false; }
+        let pkt = ssh_tr_rx_pkt_ptr();
+        let plen = ssh_tr_rx_pkt_len();
+        if plen == 0u32 { return false; }
+        prove 0u32 < 262208u32;
+        let mt = ssh_rd_u8(pkt, 0usize);
+        let hr = ssh_tr_handle_transport_msg(mt, pkt, plen);
+        if hr < 0i32 { return false; }
+        if hr == 0i32 { return true; }
+    }
+    false
+}
+
+// ============================================================================
+// RFC 4253 §4.2 Version Banner Exchange
+// ============================================================================
+
+pub fn ssh_tr_exchange_banners() -> Bool {
+    returns(_ => true)
+    // Send "SSH-2.0-DewSSH_1.0\r\n" honoring ConnectTimeout deadline
+    let banner = bytes_ptr(b"SSH-2.0-DewSSH_1.0\r\n");
+    let fd = ssh_tr_get_sock();
+    if !dssh_write_all_fd_deadline(fd, banner, 20usize, tr_get(TR_F_CONN_DEADLINE)) {
+        dssh_err_bytes(bytes_ptr(b"dewssh: failed to send SSH version banner\n"), 42usize);
+        return false;
+    }
+    dssh_verbose_bytes(bytes_ptr(b"debug1: Local version string SSH-2.0-DewSSH_1.0\n"), 48usize);
+
+    // Read server lines (up to 100 pre-banner lines, max 255 bytes each per RFC 4253 §4.2)
+    var line_cnt = 0u32;
+    while line_cnt < 100u32 {
+        invariant line_cnt <= 100u32
+        decreases 100u32 - line_cnt
+        line_cnt = line_cnt + 1u32;
+        let vs = addr_of_mut(TR_VS_BUF);
+        var llen = 0u32;
+        var got_nl = false;
+        while llen < 256u32 && !got_nl {
+            invariant llen <= 256u32
+            decreases 256u32 - llen
+            if !tr_rx_ensure_blocking(1u32) {
+                dssh_err_bytes(bytes_ptr(b"dewssh: connection closed during banner exchange\n"), 49usize);
+                return false;
+            }
+            let h = u32_from_u64_trunc(tr_get(TR_F_RX_HEAD));
+            let t = u32_from_u64_trunc(tr_get(TR_F_RX_TAIL));
+            if h >= t || h >= SSH_RAW_BUF_CAP { return false; }
+            prove h < SSH_RAW_BUF_CAP;
+            // SAFETY:
+            // Validity/Bounds: h < t <= SSH_RAW_BUF_CAP == TR_RX_RAW.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Single-threaded RX buffer.
+            // Context: Reading server SSH banner byte.
+            // Proof: h < SSH_RAW_BUF_CAP proved above.
+            let b = unsafe { raw_read::<U8>(addr_of(TR_RX_RAW) + usize_from_u32(h)) };
+            if h + 1u32 == t {
+                tr_set(TR_F_RX_HEAD, 0u64);
+                tr_set(TR_F_RX_TAIL, 0u64);
+            } else {
+                tr_set(TR_F_RX_HEAD, u64_from_u32(h + 1u32));
+            }
+            if b == b'\n' {
+                got_nl = true;
+                break;
+            } else {
+                if llen >= 255u32 {
+                    dssh_err_bytes(bytes_ptr(b"dewssh: server banner line too long\n"), 36usize);
+                    return false;
+                }
+                prove llen < 264u32;
+                // SAFETY:
+                // Validity/Bounds: llen < 255 < 264 == TR_VS_BUF.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Single-threaded banner buffer.
+                // Context: Buffering server SSH banner line.
+                // Proof: llen < 264 proved above.
+                unsafe { raw_write::<U8>(vs + usize_from_u32(llen), b); }
+                llen = llen + 1u32;
+            }
+        }
+        if !got_nl { return false; }
+        // Strip trailing '\r'
+        if llen > 0u32 {
+            prove llen - 1u32 < 264u32;
+            if ssh_rd_u8(vs, usize_from_u32(llen - 1u32)) == b'\r' {
+                llen = llen - 1u32;
+            }
+        }
+        if llen >= 4u32 && ssh_bytes_eq(vs, 4u32, bytes_ptr(b"SSH-"), 4u32) {
+            if llen < 8u32 || !ssh_bytes_eq(vs, 8u32, bytes_ptr(b"SSH-2.0-"), 8u32) {
+                dssh_err_bytes(bytes_ptr(b"dewssh: unsupported SSH protocol version (require SSH-2.0)\n"), 59usize);
+                return false;
+            }
+            tr_set(TR_F_VS_LEN, u64_from_u32(llen));
+            dssh_verbose_bytes(bytes_ptr(b"debug1: Remote version string "), 30usize);
+            dssh_verbose_bytes(vs, usize_from_u32(llen));
+            dssh_verbose_bytes(bytes_ptr(b"\n"), 1usize);
+            return true;
+        }
+    }
+    dssh_err_bytes(bytes_ptr(b"dewssh: too many pre-banner lines from server\n"), 46usize);
+    false
+}
+
+// ============================================================================
+// RFC 4253 / RFC 8731 Key Exchange (`curve25519-sha256` + `ssh-ed25519`)
+// ============================================================================
+
+local fn tr_build_kexinit(is_rekey: Bool) -> Bool {
+    returns(_ => true)
+    let ic = addr_of_mut(TR_IC_BUF);
+    var pos = 0u32;
+    let pp = addr_of_mut(pos);
+
+    if !ssh_put_u8(ic, 4096u32, pp, SSH_MSG_KEXINIT) { return false; }
+    // 16-byte random cookie
+    var cookie: [U8; 16] = zeroed;
+    if !dssh_getrandom(addr_of_mut(cookie), 16u32) { return false; }
+    if !ssh_put_bytes(ic, 4096u32, pp, addr_of(cookie), 16u32) { return false; }
+
+    // kex_algorithms (honor exact -o KexAlgorithms restriction & preference order; ext-info-c & kex-strict ONLY on initial KEX!)
+    let ko = u32_from_u64_trunc(tr_get(TR_F_KEX_ORDER)) & 3u32;
+    if is_rekey {
+        if ko == SSH_KEX_ORDER_STD_ONLY {
+            if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"curve25519-sha256"), 17u32) { return false; }
+        } else if ko == SSH_KEX_ORDER_LIBSSH_ONLY {
+            if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"curve25519-sha256@libssh.org"), 28u32) { return false; }
+        } else if ko == SSH_KEX_ORDER_LIBSSH_FIRST {
+            if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"curve25519-sha256@libssh.org,curve25519-sha256"), 46u32) { return false; }
+        } else {
+            if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"curve25519-sha256,curve25519-sha256@libssh.org"), 46u32) { return false; }
+        }
+    } else {
+        if ko == SSH_KEX_ORDER_STD_ONLY {
+            if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"curve25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com"), 57u32) { return false; }
+        } else if ko == SSH_KEX_ORDER_LIBSSH_ONLY {
+            if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com"), 68u32) { return false; }
+        } else if ko == SSH_KEX_ORDER_LIBSSH_FIRST {
+            if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"curve25519-sha256@libssh.org,curve25519-sha256,ext-info-c,kex-strict-c-v00@openssh.com"), 86u32) { return false; }
+        } else {
+            if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com"), 86u32) { return false; }
+        }
+    }
+
+    // server_host_key_algorithms
+    if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"ssh-ed25519"), 11u32) { return false; }
+    // encryption_algorithms c2s & s2c
+    let ciph = bytes_ptr(b"chacha20-poly1305@openssh.com");
+    if !ssh_put_str(ic, 4096u32, pp, ciph, 29u32) { return false; }
+    if !ssh_put_str(ic, 4096u32, pp, ciph, 29u32) { return false; }
+    // mac_algorithms c2s & s2c (ignored for AEAD, cleanly present per RFC 4253)
+    let mac = bytes_ptr(b"hmac-sha2-256");
+    if !ssh_put_str(ic, 4096u32, pp, mac, 13u32) { return false; }
+    if !ssh_put_str(ic, 4096u32, pp, mac, 13u32) { return false; }
+    // compression_algorithms c2s & s2c
+    if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"none"), 4u32) { return false; }
+    if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b"none"), 4u32) { return false; }
+    // languages c2s & s2c
+    if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b""), 0u32) { return false; }
+    if !ssh_put_str(ic, 4096u32, pp, bytes_ptr(b""), 0u32) { return false; }
+    // first_kex_packet_follows (0) + reserved (0)
+    if !ssh_put_u8(ic, 4096u32, pp, 0u8) { return false; }
+    if !ssh_put_u32(ic, 4096u32, pp, 0u32) { return false; }
+
+    tr_set(TR_F_IC_LEN, u64_from_u32(pos));
+    true
+}
+
+// Validate one streamed base64 Ed25519 key token `b64[0..b64_len)` against `srv_pub32`.
+// Returns: 0 = invalid/unrelated, 1 = match, 2 = mismatch, 3 = revoked match.
+local fn tr_kh_eval_b64_token(b64: USize, b64_len: U32, is_revoked: Bool, srv_pub32: USize) -> U32 {
+    returns(r => r <= 3u32)
+    if b64 == 0usize || b64_len == 0u32 || b64_len > 128u32 || srv_pub32 == 0usize { return 0u32; }
+    var blob: [U8; 128] = zeroed;
+    var blob_len = 0u32;
+    if !ssh_b64_decode(b64, b64_len, addr_of_mut(blob), 128u32, addr_of_mut(blob_len), false) {
+        return 0u32;
+    }
+    var kh_pub: [U8; 32] = zeroed;
+    if !ssh_parse_ed25519_pubkey_blob(addr_of(blob), blob_len, addr_of_mut(kh_pub)) {
+        return 0u32;
+    }
+    let eq = ct_mem_eq(addr_of(kh_pub), srv_pub32, 32u32);
+    if eq == 1u32 {
+        if is_revoked { 3u32 } else { 1u32 }
+    } else if !is_revoked {
+        2u32
+    } else {
+        0u32
+    }
+}
+
+// Stream `known_hosts` file incrementally byte-by-byte in O(1) memory (64 KiB static read buffer,
+// ZERO file-size cap AND ZERO line-length cliff — handles arbitrarily long comments & host lists!).
+// Strictly distinguishes absent file (-ENOENT -> 0) from open/read errors (returns -1).
+// Returns: -1 = hard I/O error, 0 = SSH_KH_NOT_FOUND, 1 = SSH_KH_MATCH, 2 = SSH_KH_MISMATCH (incl. @revoked).
+local fn tr_stream_check_known_hosts(
+    kh_path_cstr: USize,
+    host_p: USize,
+    host_l: U32,
+    port: U32,
+    srv_pub32: USize
+) -> I32 {
+    returns(_ => true)
+    if kh_path_cstr == 0usize || host_p == 0usize || host_l == 0u32 || srv_pub32 == 0usize { return -1i32; }
+    var spec: [U8; 320] = zeroed;
+    let spec_p = addr_of_mut(spec);
+    let spec_len = ssh_format_host_spec(host_p, host_l, port, spec_p, 320u32);
+    if spec_len == 0u32 || spec_len > 320u32 { return -1i32; }
+
+    let fd = dssh_openat(kh_path_cstr, DSSH_O_RDONLY | DSSH_O_CLOEXEC, 0u64);
+    if fd == -2i64 { return 0i32; } // ENOENT: file does not exist yet
+    if fd < 0i64 { return -1i32; }  // EACCES / EMFILE / ENOTDIR / etc.: hard error!
+
+    let buf = addr_of_mut(TR_KH_STREAM_BUF);
+    var tok: [U8; 128] = zeroed;
+    let tok_p = addr_of_mut(tok);
+
+    // Streaming states:
+    //   0 = LEAD_WS, 1 = MARKER, 2 = WS_AFTER_MARKER, 3 = HOST,
+    //   4 = WS_BEFORE_TYPE, 5 = KEYTYPE, 6 = WS_BEFORE_B64, 7 = B64, 8 = SKIP_LINE
+    var st = 0u32;
+    var is_revoked = false;
+    var host_matched = false;
+    var hpos = 0u32;
+    var hmatch = true;
+    var tlen = 0u32;
+    var saw_match = false;
+    var saw_mismatch = false;
+
+    var guard_n = 0u64;
+    while guard_n < 1000000000u64 {
+        invariant guard_n <= 1000000000u64 && spec_len <= 320u32
+        decreases 1000000000u64 - guard_n
+        guard_n = guard_n + 1u64;
+
+        let rc = dssh_read(fd, buf, 65536u64);
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            let _ = dssh_close(fd);
+            return -1i32;
+        }
+        if rc == 0i64 {
+            if st == 7u32 && tlen > 0u32 {
+                let res = tr_kh_eval_b64_token(tok_p, tlen, is_revoked, srv_pub32);
+                if res == 3u32 { let _ = dssh_close(fd); return 2i32; }
+                if res == 1u32 { saw_match = true; }
+                if res == 2u32 { saw_mismatch = true; }
+            }
+            let _ = dssh_close(fd);
+            if saw_match { return 1i32; }
+            if saw_mismatch { return 2i32; }
+            return 0i32;
+        }
+
+        let got = u32_from_u64_trunc(u64_from_i64_bits(rc));
+        if got == 0u32 || got > 65536u32 {
+            let _ = dssh_close(fd);
+            return -1i32;
+        }
+
+        var i = 0u32;
+        while i < got {
+            invariant i <= got && got <= 65536u32 && spec_len <= 320u32
+            decreases got - i
+            prove i < 65536u32;
+            let c = ssh_rd_u8(buf, usize_from_u32(i));
+            i = i + 1u32;
+
+            if st == 8u32 {
+                if c == b'\n' {
+                    st = 0u32;
+                    is_revoked = false;
+                    host_matched = false;
+                    tlen = 0u32;
+                }
+            } else if st == 0u32 {
+                if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+                    // skip leading whitespace / blank lines
+                } else if c == b'#' {
+                    st = 8u32;
+                } else if c == b'@' {
+                    ssh_wr_u8(tok_p, 0usize, c);
+                    tlen = 1u32;
+                    st = 1u32;
+                } else {
+                    is_revoked = false;
+                    host_matched = false;
+                    let lc = if c >= b'A' && c <= b'Z' { c + 32u8 } else { c };
+                    hmatch = spec_len > 0u32 && lc == ssh_rd_u8(spec_p, 0usize);
+                    hpos = 1u32;
+                    st = 3u32;
+                }
+            } else if st == 1u32 {
+                if c == b'\n' {
+                    st = 0u32; is_revoked = false; host_matched = false; tlen = 0u32;
+                } else if c == b' ' || c == b'\t' {
+                    if ssh_bytes_eq(tok_p, tlen, bytes_ptr(b"@revoked"), 8u32) {
+                        is_revoked = true;
+                        tlen = 0u32;
+                        st = 2u32;
+                    } else {
+                        st = 8u32;
+                    }
+                } else if c == b'\r' || tlen >= 32u32 {
+                    st = 8u32;
+                } else {
+                    prove tlen < 128u32;
+                    ssh_wr_u8(tok_p, usize_from_u32(tlen), c);
+                    tlen = tlen + 1u32;
+                }
+            } else if st == 2u32 {
+                if c == b'\n' {
+                    st = 0u32; is_revoked = false; host_matched = false; tlen = 0u32;
+                } else if c == b' ' || c == b'\t' {
+                    // skip whitespace after @revoked
+                } else if c == b'\r' {
+                    st = 8u32;
+                } else {
+                    host_matched = false;
+                    let lc = if c >= b'A' && c <= b'Z' { c + 32u8 } else { c };
+                    hmatch = spec_len > 0u32 && lc == ssh_rd_u8(spec_p, 0usize);
+                    hpos = 1u32;
+                    st = 3u32;
+                }
+            } else if st == 3u32 {
+                if c == b'\n' {
+                    st = 0u32; is_revoked = false; host_matched = false; tlen = 0u32;
+                } else if c == b',' {
+                    if hmatch && hpos == spec_len { host_matched = true; }
+                    hpos = 0u32;
+                    hmatch = true;
+                } else if c == b' ' || c == b'\t' {
+                    if hmatch && hpos == spec_len { host_matched = true; }
+                    st = if host_matched { 4u32 } else { 8u32 };
+                } else if c == b'\r' {
+                    st = 8u32;
+                } else {
+                    if hmatch && hpos < spec_len {
+                        let lc = if c >= b'A' && c <= b'Z' { c + 32u8 } else { c };
+                        prove hpos < 320u32;
+                        if lc != ssh_rd_u8(spec_p, usize_from_u32(hpos)) { hmatch = false; }
+                    } else {
+                        hmatch = false;
+                    }
+                    if hpos < 1024u32 { hpos = hpos + 1u32; }
+                }
+            } else if st == 4u32 {
+                if c == b'\n' {
+                    st = 0u32; is_revoked = false; host_matched = false; tlen = 0u32;
+                } else if c == b' ' || c == b'\t' {
+                    // skip whitespace before key type
+                } else if c == b'\r' {
+                    st = 8u32;
+                } else {
+                    ssh_wr_u8(tok_p, 0usize, c);
+                    tlen = 1u32;
+                    st = 5u32;
+                }
+            } else if st == 5u32 {
+                if c == b'\n' {
+                    st = 0u32; is_revoked = false; host_matched = false; tlen = 0u32;
+                } else if c == b' ' || c == b'\t' {
+                    if ssh_bytes_eq(tok_p, tlen, bytes_ptr(b"ssh-ed25519"), 11u32) {
+                        tlen = 0u32;
+                        st = 6u32;
+                    } else {
+                        st = 8u32;
+                    }
+                } else if c == b'\r' || tlen >= 32u32 {
+                    st = 8u32;
+                } else {
+                    prove tlen < 128u32;
+                    ssh_wr_u8(tok_p, usize_from_u32(tlen), c);
+                    tlen = tlen + 1u32;
+                }
+            } else if st == 6u32 {
+                if c == b'\n' {
+                    st = 0u32; is_revoked = false; host_matched = false; tlen = 0u32;
+                } else if c == b' ' || c == b'\t' {
+                    // skip whitespace before base64 key
+                } else if c == b'\r' {
+                    st = 8u32;
+                } else {
+                    ssh_wr_u8(tok_p, 0usize, c);
+                    tlen = 1u32;
+                    st = 7u32;
+                }
+            } else {
+                // st == 7u32: accumulating base64 key blob
+                if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+                    let res = tr_kh_eval_b64_token(tok_p, tlen, is_revoked, srv_pub32);
+                    if res == 3u32 {
+                        let _ = dssh_close(fd);
+                        return 2i32;
+                    }
+                    if res == 1u32 { saw_match = true; }
+                    if res == 2u32 { saw_mismatch = true; }
+                    if c == b'\n' {
+                        st = 0u32; is_revoked = false; host_matched = false; tlen = 0u32;
+                    } else {
+                        // Ignore arbitrarily long trailing comment until '\n'!
+                        tlen = 0u32;
+                        st = 8u32;
+                    }
+                } else if tlen >= 128u32 {
+                    tlen = 0u32;
+                    st = 8u32;
+                } else {
+                    prove tlen < 128u32;
+                    ssh_wr_u8(tok_p, usize_from_u32(tlen), c);
+                    tlen = tlen + 1u32;
+                }
+            }
+            if tlen > 128u32 { tlen = 0u32; st = 8u32; }
+        }
+        if tlen > 128u32 { tlen = 0u32; st = 8u32; }
+    }
+    let _ = dssh_close(fd);
+    -1i32
+}
+
+// Enforce `StrictHostKeyChecking=yes|no|accept-new` against `known_hosts` file.
+local fn tr_verify_host_key_policy(srv_pub32: USize) -> Bool {
+    returns(_ => true)
+    let policy = u32_from_u64_trunc(tr_get(TR_F_HK_POLICY));
+    if policy == SSH_HK_NO { return true; }
+
+    let host_p = usize_from_u64(tr_get(TR_F_HOST_PTR));
+    let host_l = u32_from_u64_trunc(tr_get(TR_F_HOST_LEN));
+    let port = u32_from_u64_trunc(tr_get(TR_F_PORT));
+    let kh_p = usize_from_u64(tr_get(TR_F_KH_PTR));
+    let kh_l = u32_from_u64_trunc(tr_get(TR_F_KH_LEN));
+
+    var status = SSH_KH_NOT_FOUND;
+    if kh_p != 0usize && kh_l > 0u32 && !ssh_bytes_eq(kh_p, kh_l, bytes_ptr(b"none"), 4u32) {
+        let rc = tr_stream_check_known_hosts(kh_p, host_p, host_l, port, srv_pub32);
+        if rc < 0i32 {
+            dssh_err_always(bytes_ptr(b"dewssh: failed to read known_hosts file\n"), 40usize);
+            return false;
+        }
+        status = if rc == 1i32 { SSH_KH_MATCH } else if rc == 2i32 { SSH_KH_MISMATCH } else { SSH_KH_NOT_FOUND };
+    }
+
+    if status == SSH_KH_MATCH {
+        dssh_verbose_bytes(bytes_ptr(b"debug1: Host key verified against known_hosts\n"), 46usize);
+        return true;
+    }
+    if status == SSH_KH_MISMATCH {
+        dssh_err_always(bytes_ptr(b"@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"), 60usize);
+        dssh_err_always(bytes_ptr(b"@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n"), 60usize);
+        dssh_err_always(bytes_ptr(b"@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"), 60usize);
+        dssh_err_always(bytes_ptr(b"IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\n"), 54usize);
+        dssh_err_always(bytes_ptr(b"Host key verification failed.\n"), 30usize);
+        return false;
+    }
+
+    // SSH_KH_NOT_FOUND
+    if policy == SSH_HK_ACCEPT_NEW {
+        if kh_p != 0usize && kh_l > 0u32 &&
+           !ssh_bytes_eq(kh_p, kh_l, bytes_ptr(b"/dev/null"), 9u32) &&
+           !ssh_bytes_eq(kh_p, kh_l, bytes_ptr(b"none"), 4u32) {
+            var line: [U8; 512] = zeroed;
+            let ll = ssh_format_known_host_line(host_p, host_l, port, srv_pub32, addr_of_mut(line), 512u32);
+            if ll > 0u32 && dssh_append_known_host(kh_p, addr_of(line), usize_from_u32(ll)) {
+                dssh_err_bytes(bytes_ptr(b"Warning: Permanently added host key (ED25519) to known hosts.\n"), 62usize);
+            } else {
+                dssh_err_always(bytes_ptr(b"Warning: Failed to add host key (ED25519) to known hosts.\n"), 58usize);
+            }
+        }
+        return true;
+    }
+
+    dssh_err_always(bytes_ptr(b"No ED25519 host key is known for host and StrictHostKeyChecking=yes.\n"), 69usize);
+    dssh_err_always(bytes_ptr(b"Host key verification failed.\n"), 30usize);
+    false
+}
+
+// Perform initial KEX (`server_kexinit_already_in_rx == false`) or server-initiated rekey (`true`).
+#zeroed
+pub fn ssh_tr_do_kex(server_kexinit_already_in_rx: Bool) -> Bool {
+    returns(_ => true)
+    let is_rekey = tr_get(TR_F_HAS_SID) != 0u64;
+    tr_set(TR_F_IN_KEX, 1u64);
+
+    // 1. Build and send client SSH_MSG_KEXINIT
+    if !tr_build_kexinit(is_rekey) {
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+    let ic_len = u32_from_u64_trunc(tr_get(TR_F_IC_LEN));
+    if !ssh_tr_send_packet_blocking(addr_of(TR_IC_BUF), ic_len) {
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+
+    // 2. Obtain server SSH_MSG_KEXINIT into TR_IS_BUF
+    var server_kexinit_seq0 = false;
+    if !server_kexinit_already_in_rx {
+        var got_ki = false;
+        var kguard = 0u32;
+        while !got_ki && kguard < 64u32 {
+            invariant kguard <= 64u32
+            decreases 64u32 - kguard
+            kguard = kguard + 1u32;
+            let seq_before = tr_get(TR_F_RX_SEQ);
+            if !ssh_tr_recv_raw_packet_blocking() {
+                tr_set(TR_F_IN_KEX, 0u64);
+                return false;
+            }
+            let rp = ssh_tr_rx_pkt_ptr();
+            let rl = ssh_tr_rx_pkt_len();
+            if rl == 0u32 { tr_set(TR_F_IN_KEX, 0u64); return false; }
+            prove 0u32 < 262208u32;
+            let mt = ssh_rd_u8(rp, 0usize);
+            if mt == SSH_MSG_KEXINIT {
+                server_kexinit_seq0 = seq_before == 0u64;
+                got_ki = true;
+            } else if mt == SSH_MSG_IGNORE || mt == SSH_MSG_DEBUG {
+                // Allowed only if server does NOT negotiate strict-kex (checked below!)
+            } else {
+                dssh_err_bytes(bytes_ptr(b"dewssh: unexpected message while awaiting KEXINIT\n"), 50usize);
+                tr_set(TR_F_IN_KEX, 0u64);
+                return false;
+            }
+        }
+        if !got_ki { tr_set(TR_F_IN_KEX, 0u64); return false; }
+    }
+
+    let is_len = ssh_tr_rx_pkt_len();
+    if is_len < 17u32 || is_len > 32768u32 {
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+    prove is_len <= 32768u32;
+    // SAFETY:
+    // Validity/Bounds: is_len <= 32768 == TR_IS_BUF.len and <= 262208 == TR_RX_PKT.len.
+    // Alignment: Byte copy.
+    // Aliasing: Disjoint TR_RX_PKT and TR_IS_BUF.
+    // Context: Saving server SSH_MSG_KEXINIT payload for exchange hash H.
+    // Proof: is_len <= 32768 proved above.
+    unsafe { raw_mem_copy(addr_of_mut(TR_IS_BUF), ssh_tr_rx_pkt_ptr(), usize_from_u32(is_len)); }
+    tr_set(TR_F_IS_LEN, u64_from_u32(is_len));
+
+    // 3. Parse server KEXINIT name-lists & negotiate algorithms
+    let isp = addr_of(TR_IS_BUF);
+    var pos = 17u32; // skip msg_type (1) + cookie (16)
+    let pp = addr_of_mut(pos);
+    var s_kex_p = 0usize; var s_kex_l = 0u32;
+    var s_hk_p = 0usize; var s_hk_l = 0u32;
+    var s_ec2s_p = 0usize; var s_ec2s_l = 0u32;
+    var s_es2c_p = 0usize; var s_es2c_l = 0u32;
+    var s_mc2s_p = 0usize; var s_mc2s_l = 0u32;
+    var s_ms2c_p = 0usize; var s_ms2c_l = 0u32;
+    var s_cc2s_p = 0usize; var s_cc2s_l = 0u32;
+    var s_cs2c_p = 0usize; var s_cs2c_l = 0u32;
+    var s_lc2s_p = 0usize; var s_lc2s_l = 0u32;
+    var s_ls2c_p = 0usize; var s_ls2c_l = 0u32;
+    var first_follows = 0u8;
+    var reserved = 0u32;
+    if !ssh_get_str(isp, is_len, pp, addr_of_mut(s_kex_p), addr_of_mut(s_kex_l)) ||
+       !ssh_get_str(isp, is_len, pp, addr_of_mut(s_hk_p), addr_of_mut(s_hk_l)) ||
+       !ssh_get_str(isp, is_len, pp, addr_of_mut(s_ec2s_p), addr_of_mut(s_ec2s_l)) ||
+       !ssh_get_str(isp, is_len, pp, addr_of_mut(s_es2c_p), addr_of_mut(s_es2c_l)) ||
+       !ssh_get_str(isp, is_len, pp, addr_of_mut(s_mc2s_p), addr_of_mut(s_mc2s_l)) ||
+       !ssh_get_str(isp, is_len, pp, addr_of_mut(s_ms2c_p), addr_of_mut(s_ms2c_l)) ||
+       !ssh_get_str(isp, is_len, pp, addr_of_mut(s_cc2s_p), addr_of_mut(s_cc2s_l)) ||
+       !ssh_get_str(isp, is_len, pp, addr_of_mut(s_cs2c_p), addr_of_mut(s_cs2c_l)) ||
+       !ssh_get_str(isp, is_len, pp, addr_of_mut(s_lc2s_p), addr_of_mut(s_lc2s_l)) ||
+       !ssh_get_str(isp, is_len, pp, addr_of_mut(s_ls2c_p), addr_of_mut(s_ls2c_l)) ||
+       !ssh_get_u8(isp, is_len, pp, addr_of_mut(first_follows)) ||
+       !ssh_get_u32(isp, is_len, pp, addr_of_mut(reserved)) {
+        dssh_err_bytes(bytes_ptr(b"dewssh: malformed server KEXINIT\n"), 33usize);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+
+    // Terrapin / strict-KEX check on initial KEX
+    if !is_rekey {
+        let srv_strict = ssh_namelist_contains(s_kex_p, s_kex_l, bytes_ptr(b"kex-strict-s-v00@openssh.com"), 28u32);
+        if srv_strict {
+            if !server_kexinit_seq0 {
+                dssh_err_bytes(bytes_ptr(b"dewssh: strict-kex violation (KEXINIT not seq 0)\n"), 49usize);
+                tr_set(TR_F_IN_KEX, 0u64);
+                return false;
+            }
+            tr_set(TR_F_STRICT, 1u64);
+            dssh_verbose_bytes(bytes_ptr(b"debug1: kex-strict-s-v00@openssh.com active\n"), 44usize);
+        }
+    }
+
+    // Verify all required algorithms negotiate cleanly (honoring exact -o KexAlgorithms restriction & preference order!)
+    var m_p = 0usize; var m_l = 0u32;
+    let ko = u32_from_u64_trunc(tr_get(TR_F_KEX_ORDER)) & 3u32;
+    let c_kex = if ko == SSH_KEX_ORDER_STD_ONLY {
+        bytes_ptr(b"curve25519-sha256")
+    } else if ko == SSH_KEX_ORDER_LIBSSH_ONLY {
+        bytes_ptr(b"curve25519-sha256@libssh.org")
+    } else if ko == SSH_KEX_ORDER_LIBSSH_FIRST {
+        bytes_ptr(b"curve25519-sha256@libssh.org,curve25519-sha256")
+    } else {
+        bytes_ptr(b"curve25519-sha256,curve25519-sha256@libssh.org")
+    };
+    let c_kex_l = if ko == SSH_KEX_ORDER_STD_ONLY {
+        17u32
+    } else if ko == SSH_KEX_ORDER_LIBSSH_ONLY {
+        28u32
+    } else {
+        46u32
+    };
+    if !ssh_namelist_negotiate(c_kex, c_kex_l, s_kex_p, s_kex_l, addr_of_mut(m_p), addr_of_mut(m_l)) {
+        dssh_err_bytes(bytes_ptr(b"dewssh: no matching KEX algorithm\n"), 34usize);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+    if !ssh_namelist_contains(s_hk_p, s_hk_l, bytes_ptr(b"ssh-ed25519"), 11u32) {
+        dssh_err_bytes(bytes_ptr(b"dewssh: server does not offer ssh-ed25519 host key\n"), 51usize);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+    let ciph = bytes_ptr(b"chacha20-poly1305@openssh.com");
+    if !ssh_namelist_contains(s_ec2s_p, s_ec2s_l, ciph, 29u32) ||
+       !ssh_namelist_contains(s_es2c_p, s_es2c_l, ciph, 29u32) {
+        dssh_err_bytes(bytes_ptr(b"dewssh: server does not offer chacha20-poly1305@openssh.com\n"), 60usize);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+    if !ssh_namelist_contains(s_cc2s_p, s_cc2s_l, bytes_ptr(b"none"), 4u32) ||
+       !ssh_namelist_contains(s_cs2c_p, s_cs2c_l, bytes_ptr(b"none"), 4u32) {
+        dssh_err_bytes(bytes_ptr(b"dewssh: server does not offer compression=none\n"), 47usize);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+
+    // Discard guessed KEX packet if server set first_kex_packet_follows=1 and guessed wrong
+    if first_follows != 0u8 {
+        let sk_len = s_kex_l;
+        let sk_ptr = s_kex_p;
+        var s_first_kex_l = 0u32;
+        while s_first_kex_l < sk_len {
+            invariant s_first_kex_l <= sk_len
+            decreases sk_len - s_first_kex_l
+            prove s_first_kex_l < sk_len;
+            if ssh_rd_u8(sk_ptr, usize_from_u32(s_first_kex_l)) == b',' { break; }
+            s_first_kex_l = s_first_kex_l + 1u32;
+        }
+        let sh_len = s_hk_l;
+        let sh_ptr = s_hk_p;
+        var s_first_hk_l = 0u32;
+        while s_first_hk_l < sh_len {
+            invariant s_first_hk_l <= sh_len
+            decreases sh_len - s_first_hk_l
+            prove s_first_hk_l < sh_len;
+            if ssh_rd_u8(sh_ptr, usize_from_u32(s_first_hk_l)) == b',' { break; }
+            s_first_hk_l = s_first_hk_l + 1u32;
+        }
+        let kex_guess_ok = ssh_bytes_eq(sk_ptr, s_first_kex_l, m_p, m_l);
+        let hk_guess_ok = ssh_bytes_eq(sh_ptr, s_first_hk_l, bytes_ptr(b"ssh-ed25519"), 11u32);
+        if !kex_guess_ok || !hk_guess_ok {
+            if !ssh_tr_recv_raw_packet_blocking() {
+                tr_set(TR_F_IN_KEX, 0u64);
+                return false;
+            }
+        }
+    }
+
+    // 4. Generate ephemeral X25519 keypair and send SSH_MSG_KEX_ECDH_INIT (30)
+    var priv_c: [U8; 32] = zeroed;
+    var qc: [U8; 32] = zeroed;
+    let priv_p = addr_of_mut(priv_c);
+    let qc_p = addr_of_mut(qc);
+    if !dssh_getrandom(priv_p, 32u32) || dew_x25519_pubkey(qc_p, priv_p) == 0u32 {
+        ct_secure_zero(priv_p, 32u32);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+
+    var ecdh_init: [U8; 40] = zeroed;
+    var epos = 0u32;
+    let epp = addr_of_mut(epos);
+    if !ssh_put_u8(addr_of_mut(ecdh_init), 40u32, epp, SSH_MSG_KEX_ECDH_INIT) ||
+       !ssh_put_str(addr_of_mut(ecdh_init), 40u32, epp, qc_p, 32u32) ||
+       !ssh_tr_send_packet_blocking(addr_of(ecdh_init), epos) {
+        ct_secure_zero(priv_p, 32u32);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+
+    // 5. Receive SSH_MSG_KEX_ECDH_REPLY (31)
+    if !tr_recv_kex_packet_blocking() {
+        ct_secure_zero(priv_p, 32u32);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+    let rep = ssh_tr_rx_pkt_ptr();
+    let rlen = ssh_tr_rx_pkt_len();
+    var is_ecdh_rep = false;
+    if rlen >= 16u32 {
+        prove 0u32 < rlen;
+        // SAFETY:
+        // Validity/Bounds: rlen >= 16 so offset 0 is strictly within TR_RX_PKT.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded RX packet buffer.
+        // Context: Checking SSH_MSG_KEX_ECDH_REPLY message type.
+        // Proof: 0 < rlen proved above.
+        is_ecdh_rep = unsafe { raw_read::<U8>(rep) } == SSH_MSG_KEX_ECDH_REPLY;
+    }
+    if !is_ecdh_rep {
+        dssh_err_bytes(bytes_ptr(b"dewssh: expected SSH_MSG_KEX_ECDH_REPLY\n"), 40usize);
+        ct_secure_zero(priv_p, 32u32);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+    var rpos = 1u32;
+    let rpp = addr_of_mut(rpos);
+    var ks_p = 0usize; var ks_l = 0u32;
+    var qs_p = 0usize; var qs_l = 0u32;
+    var sig_p = 0usize; var sig_l = 0u32;
+    if !ssh_get_str(rep, rlen, rpp, addr_of_mut(ks_p), addr_of_mut(ks_l)) ||
+       !ssh_get_str(rep, rlen, rpp, addr_of_mut(qs_p), addr_of_mut(qs_l)) ||
+       !ssh_get_str(rep, rlen, rpp, addr_of_mut(sig_p), addr_of_mut(sig_l)) ||
+       qs_l != 32u32 || rpos != rlen {
+        dssh_err_bytes(bytes_ptr(b"dewssh: malformed SSH_MSG_KEX_ECDH_REPLY\n"), 41usize);
+        ct_secure_zero(priv_p, 32u32);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+
+    // 6. Compute X25519 shared secret K (dew_x25519 rejects all-zero low-order points in CT!)
+    var shared_k: [U8; 32] = zeroed;
+    let kp = addr_of_mut(shared_k);
+    let k_ok = dew_x25519(kp, priv_p, qs_p);
+    ct_secure_zero(priv_p, 32u32);
+    if k_ok == 0u32 {
+        dssh_err_bytes(bytes_ptr(b"dewssh: X25519 low-order shared secret rejected\n"), 48usize);
+        ct_secure_zero(kp, 32u32);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+
+    // 7. Compute exchange hash H
+    var h32: [U8; 32] = zeroed;
+    var desc: [U64; 14] = zeroed;
+    let dp = addr_of_mut(desc);
+    // SAFETY:
+    // Validity/Bounds: desc is [U64; 14] (112 bytes); offsets 0..104 are in-bounds.
+    // Alignment: 8-byte aligned local stack array.
+    // Aliasing: Exclusive local desc.
+    // Context: Packing exchange hash descriptor.
+    // Proof: Constant offsets 0..104 < 112.
+    unsafe {
+        raw_write::<U64>(dp + 0usize, u64_from_usize(bytes_ptr(b"SSH-2.0-DewSSH_1.0")));
+        raw_write::<U64>(dp + 8usize, u64_from_u32(SSH_CLIENT_BANNER_LEN));
+        raw_write::<U64>(dp + 16usize, u64_from_usize(addr_of(TR_VS_BUF)));
+        raw_write::<U64>(dp + 24usize, tr_get(TR_F_VS_LEN));
+        raw_write::<U64>(dp + 32usize, u64_from_usize(addr_of(TR_IC_BUF)));
+        raw_write::<U64>(dp + 40usize, tr_get(TR_F_IC_LEN));
+        raw_write::<U64>(dp + 48usize, u64_from_usize(addr_of(TR_IS_BUF)));
+        raw_write::<U64>(dp + 56usize, tr_get(TR_F_IS_LEN));
+        raw_write::<U64>(dp + 64usize, u64_from_usize(ks_p));
+        raw_write::<U64>(dp + 72usize, u64_from_u32(ks_l));
+        raw_write::<U64>(dp + 80usize, u64_from_usize(qc_p));
+        raw_write::<U64>(dp + 88usize, u64_from_usize(qs_p));
+        raw_write::<U64>(dp + 96usize, u64_from_usize(kp));
+        raw_write::<U64>(dp + 104usize, u64_from_usize(addr_of_mut(h32)));
+    }
+    ssh_compute_exchange_hash(dp);
+
+    // 8. Cryptographically verify server's Ed25519 signature over H!
+    var srv_pub: [U8; 32] = zeroed;
+    if ssh_verify_kex_host_sig(ks_p, ks_l, addr_of(h32), sig_p, sig_l, addr_of_mut(srv_pub)) == 0u32 {
+        dssh_err_always(bytes_ptr(b"dewssh: server Ed25519 host key signature verification FAILED!\n"), 63usize);
+        ct_secure_zero(kp, 32u32);
+        ct_secure_zero(addr_of_mut(h32), 32u32);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+
+    // 9. Enforce known_hosts policy (initial KEX) or constant-time host key pinning (rekey)
+    if !is_rekey {
+        if !tr_verify_host_key_policy(addr_of(srv_pub)) {
+            ct_secure_zero(kp, 32u32);
+            ct_secure_zero(addr_of_mut(h32), 32u32);
+            tr_set(TR_F_IN_KEX, 0u64);
+            return false;
+        }
+        // Save session_id = H and pinned host pubkey
+        // SAFETY:
+        // Validity/Bounds: 32-byte copies into TR_SESSION_ID[32] and TR_SRV_HOST_PUB[32].
+        // Alignment: Byte copies.
+        // Aliasing: Disjoint stack and static buffers.
+        // Context: Recording session_id and server host key on initial KEX.
+        // Proof: Constant 32 <= 32.
+        unsafe {
+            raw_mem_copy(addr_of_mut(TR_SESSION_ID), addr_of(h32), 32usize);
+            raw_mem_copy(addr_of_mut(TR_SRV_HOST_PUB), addr_of(srv_pub), 32usize);
+        }
+        tr_set(TR_F_HAS_SID, 1u64);
+    } else {
+        if ct_mem_eq(addr_of(srv_pub), addr_of(TR_SRV_HOST_PUB), 32u32) == 0u32 {
+            dssh_err_always(bytes_ptr(b"dewssh: server host key changed during rekey!\n"), 46usize);
+            ct_secure_zero(kp, 32u32);
+            ct_secure_zero(addr_of_mut(h32), 32u32);
+            tr_set(TR_F_IN_KEX, 0u64);
+            return false;
+        }
+    }
+
+    // 10. Derive 64-byte C2S ('C') and S2C ('D') chacha20-poly1305@openssh.com keys
+    var new_tx_key: [U8; 64] = zeroed;
+    var new_rx_key: [U8; 64] = zeroed;
+    ssh_kdf_sha256_64(kp, addr_of(h32), b'C', addr_of(TR_SESSION_ID), addr_of_mut(new_tx_key));
+    ssh_kdf_sha256_64(kp, addr_of(h32), b'D', addr_of(TR_SESSION_ID), addr_of_mut(new_rx_key));
+    ct_secure_zero(kp, 32u32);
+    ct_secure_zero(addr_of_mut(h32), 32u32);
+
+    // 11. Send SSH_MSG_NEWKEYS (21) and activate new TX key immediately after
+    var nk_pkt: [U8; 1] = zeroed;
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 1 == nk_pkt.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive local nk_pkt.
+    // Context: Building SSH_MSG_NEWKEYS packet.
+    // Proof: 0 < 1.
+    unsafe { raw_write::<U8>(addr_of_mut(nk_pkt), SSH_MSG_NEWKEYS); }
+    if !ssh_tr_send_packet_blocking(addr_of(nk_pkt), 1u32) {
+        ct_secure_zero(addr_of_mut(new_tx_key), 64u32);
+        ct_secure_zero(addr_of_mut(new_rx_key), 64u32);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+    // SAFETY:
+    // Validity/Bounds: 64-byte copy into TR_TX_KEY[64].
+    // Alignment: Byte copy.
+    // Aliasing: Disjoint stack new_tx_key and static TR_TX_KEY.
+    // Context: Installing newly derived C2S cipher key after NEWKEYS.
+    // Proof: 64 == TR_TX_KEY.len.
+    unsafe { raw_mem_copy(addr_of_mut(TR_TX_KEY), addr_of(new_tx_key), 64usize); }
+    ct_secure_zero(addr_of_mut(new_tx_key), 64u32);
+    tr_set(TR_F_TX_ENC, 1u64);
+    if tr_get(TR_F_STRICT) != 0u64 {
+        tr_set(TR_F_TX_SEQ, 0u64);
+    }
+
+    // 12. Receive server SSH_MSG_NEWKEYS (21) and activate new RX key
+    if !tr_recv_kex_packet_blocking() {
+        ct_secure_zero(addr_of_mut(new_rx_key), 64u32);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+    let nk_rp = ssh_tr_rx_pkt_ptr();
+    let nk_rl = ssh_tr_rx_pkt_len();
+    var is_nk = false;
+    if nk_rl == 1u32 {
+        prove 0u32 < nk_rl;
+        // SAFETY:
+        // Validity/Bounds: nk_rl == 1 so offset 0 is strictly within TR_RX_PKT.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded RX packet buffer.
+        // Context: Checking SSH_MSG_NEWKEYS message type.
+        // Proof: 0 < nk_rl proved above.
+        is_nk = unsafe { raw_read::<U8>(nk_rp) } == SSH_MSG_NEWKEYS;
+    }
+    if !is_nk {
+        dssh_err_bytes(bytes_ptr(b"dewssh: expected SSH_MSG_NEWKEYS from server\n"), 45usize);
+        ct_secure_zero(addr_of_mut(new_rx_key), 64u32);
+        tr_set(TR_F_IN_KEX, 0u64);
+        return false;
+    }
+    // SAFETY:
+    // Validity/Bounds: 64-byte copy into TR_RX_KEY[64].
+    // Alignment: Byte copy.
+    // Aliasing: Disjoint stack new_rx_key and static TR_RX_KEY.
+    // Context: Installing newly derived S2C cipher key after server NEWKEYS.
+    // Proof: 64 == TR_RX_KEY.len.
+    unsafe { raw_mem_copy(addr_of_mut(TR_RX_KEY), addr_of(new_rx_key), 64usize); }
+    ct_secure_zero(addr_of_mut(new_rx_key), 64u32);
+    tr_set(TR_F_RX_ENC, 1u64);
+    if tr_get(TR_F_STRICT) != 0u64 {
+        tr_set(TR_F_RX_SEQ, 0u64);
+    }
+
+    tr_set(TR_F_IN_KEX, 0u64);
+    if !is_rekey {
+        tr_set(TR_F_CONN_DEADLINE, 0u64);
+    }
+    dssh_verbose_bytes(bytes_ptr(b"debug1: SSH_MSG_NEWKEYS complete (chacha20-poly1305@openssh.com active)\n"), 72usize);
+    true
+}

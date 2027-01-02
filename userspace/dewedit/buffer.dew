@@ -1,0 +1,2878 @@
+// DewEdit Verified Gap-Buffer Document Engine (`userspace/dewedit/buffer.dew`).
+// Dynamically growable anonymous mmap storage (ZERO fixed cap on file size, line count, or undo depth!),
+// O(1) split-delta incremental line index, full multi-level lossless Undo/Redo transaction log,
+// AVX2+SWAR forward/backward search & replace across the gap, and safe atomic file saving.
+// Pure Dew, zero libc, --prove-strict verified, 0 assume.
+
+// Undo operation kinds
+pub const DEB_OP_INSERT: U64 = 1u64
+pub const DEB_OP_DELETE: U64 = 2u64
+
+local const DEB_INIT_BUF_CAP: USize = 65536usize
+local const DEB_INIT_LINES_CAP: USize = 4096usize
+local const DEB_INIT_UNDO_OPS: USize = 1024usize
+local const DEB_INIT_UNDO_DATA: USize = 65536usize
+local const DEB_INIT_KILL_CAP: USize = 4096usize
+local const DEB_INIT_HL_CAP: USize = 4096usize
+local const DEB_CLEAN_INVALID: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+local const DEB_MAX_ALLOC: USize = 0x0FFF_FFFF_FFFF_F000usize
+local const DEB_SYMLOOP_MAX: U32 = 40u32
+
+// State table indices inside #align(8) static mut DEB_ST: [U64; 36]
+local const S_BUF_PTR: USize = 0usize
+local const S_BUF_CAP: USize = 1usize
+local const S_GAP_START: USize = 2usize
+local const S_GAP_END: USize = 3usize
+local const S_CURSOR: USize = 4usize
+local const S_DESIRED_COL: USize = 5usize
+local const S_LINES_PTR: USize = 6usize
+local const S_LINES_CAP: USize = 7usize
+local const S_LINE_COUNT: USize = 8usize
+local const S_LINE_SPLIT: USize = 9usize
+local const S_LINE_DELTA: USize = 10usize
+local const S_UOPS_PTR: USize = 11usize
+local const S_UOPS_CAP: USize = 12usize
+local const S_UOPS_LEN: USize = 13usize
+local const S_UOPS_CUR: USize = 14usize
+local const S_UDATA_PTR: USize = 15usize
+local const S_UDATA_CAP: USize = 16usize
+local const S_UDATA_LEN: USize = 17usize
+local const S_UGROUP_ID: USize = 18usize
+local const S_UGROUP_LOCK: USize = 19usize
+local const S_CLEAN_CUR: USize = 20usize
+local const S_KILL_PTR: USize = 21usize
+local const S_KILL_CAP: USize = 22usize
+local const S_KILL_LEN: USize = 23usize
+local const S_FILE_MODE: USize = 24usize
+local const S_HAS_FILE: USize = 25usize
+local const S_READ_ONLY: USize = 26usize
+local const S_IS_CRLF: USize = 27usize
+local const S_HL_PTR: USize = 28usize
+local const S_HL_CAP: USize = 29usize
+local const S_HL_VALID: USize = 30usize
+local const S_SAVE_SEQ: USize = 31usize
+local const S_HAS_MODE: USize = 32usize
+local const S_TAB_WIDTH: USize = 33usize
+local const S_LAST_ERR: USize = 34usize
+
+#align(8)
+static mut DEB_ST: [U64; 36] = zeroed
+// Target filename (untruncated up to Linux PATH_MAX = 4096 bytes)
+#align(8)
+static mut DEB_PATH_BUF: [U8; 4096] = zeroed
+#align(8)
+static mut DEB_PATH_LEN: [U64; 1] = zeroed
+// Scratch buffers for atomic save temp path & iterative symlink chain resolution
+#align(8)
+static mut DEB_TMP_PATH: [U8; 4200] = zeroed
+#align(8)
+static mut DEB_REAL_PATH: [U8; 4096] = zeroed
+#align(8)
+static mut DEB_NEXT_PATH: [U8; 4096] = zeroed
+#align(8)
+static mut DEB_LINK_BUF: [U8; 4096] = zeroed
+// Dynamic scratch buffer for gap-straddling search & multiline highlight scanning
+#align(8)
+static mut DEB_SCRATCH: [U64; 2] = zeroed // [0] = ptr, [1] = cap
+
+// ============================================================================
+// State Table Accessors
+// ============================================================================
+#inline
+local fn deb_st_get(idx: USize) -> U64 {
+    if idx >= 36usize { return 0u64; }
+    prove idx < 36usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 36 == DEB_ST.len (288 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded editor document state.
+    // Context: Reading document engine state field.
+    // Proof: idx < 36 proved above.
+    unsafe { raw_read::<U64>(addr_of(DEB_ST) + (idx << 3usize)) }
+}
+
+#inline
+local fn deb_st_set(idx: USize, v: U64) -> Unit {
+    if idx >= 36usize { return; }
+    prove idx < 36usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 36 == DEB_ST.len (288 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded editor document state.
+    // Context: Updating document engine state field.
+    // Proof: idx < 36 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DEB_ST) + (idx << 3usize), v); }
+}
+
+#inline
+local fn deb_get_u(idx: USize) -> USize {
+    if idx >= 36usize { return 0usize; }
+    prove idx < 36usize;
+    usize_from_u64(deb_st_get(idx))
+}
+
+#inline
+local fn deb_set_u(idx: USize, v: USize) -> Unit {
+    if idx >= 36usize { return; }
+    prove idx < 36usize;
+    deb_st_set(idx, u64_from_usize(v));
+}
+
+// Checked page alignment: returns 0 on overflow (`n > DEB_MAX_ALLOC`), else page-aligned >= n.
+#inline
+local fn deb_page_align(n: USize) -> USize {
+    returns(r => r == 0usize || r >= n)
+    if n > DEB_MAX_ALLOC { return 0usize; }
+    if n == 0usize { return 4096usize; }
+    let rem = n & 4095usize;
+    if rem == 0usize { n } else { n + (4096usize - rem) }
+}
+
+// Checked exponential capacity growth: returns 0 on overflow (`need > DEB_MAX_ALLOC`), else >= need.
+local fn deb_grow_cap(cur: USize, min_init: USize, need: USize) -> USize {
+    returns(r => r == 0usize || r >= need)
+    if need > DEB_MAX_ALLOC { return 0usize; }
+    var cap = if cur >= min_init { cur } else { min_init };
+    if cap > DEB_MAX_ALLOC { cap = need; }
+    var steps = 0u32;
+    while cap < need && steps < 32u32 {
+        invariant steps <= 32u32 && need <= DEB_MAX_ALLOC
+        decreases 32u32 - steps
+        steps = steps + 1u32;
+        if cap >= 0x4000_0000usize {
+            cap = need;
+            break;
+        }
+        cap = cap + cap;
+    }
+    if cap < need { need } else { cap }
+}
+
+local fn deb_scratch_get(idx: USize) -> USize {
+    if idx >= 2usize { return 0usize; }
+    prove idx < 2usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 2 == DEB_SCRATCH.len (16 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded scratch allocator.
+    // Context: Reading scratch pointer or capacity.
+    // Proof: idx < 2 proved above.
+    usize_from_u64(unsafe { raw_read::<U64>(addr_of(DEB_SCRATCH) + (idx << 3usize)) })
+}
+
+local fn deb_scratch_set(ptr: USize, cap: USize) -> Unit {
+    let sp = addr_of_mut(DEB_SCRATCH);
+    if sp == 0usize { return; }
+    prove sp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: DEB_SCRATCH is [U64; 2] (16 bytes); offsets 0 and 8 in bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded scratch allocator.
+    // Context: Updating scratch buffer pointer and capacity.
+    // Proof: sp != 0 proved above; 0+8 <= 16 and 8+8 <= 16.
+    unsafe {
+        raw_write::<U64>(sp, u64_from_usize(ptr));
+        raw_write::<U64>(sp + 8usize, u64_from_usize(cap));
+    }
+}
+
+local fn deb_ensure_scratch(need: USize) -> USize {
+    if need > DEB_MAX_ALLOC { return 0usize; }
+    let cur_ptr = deb_scratch_get(0usize);
+    let cur_cap = deb_scratch_get(1usize);
+    if cur_ptr != 0usize && cur_cap >= need { return cur_ptr; }
+    let grown = deb_grow_cap(cur_cap, 4096usize, need);
+    if grown == 0usize { return 0usize; }
+    let new_cap = deb_page_align(grown);
+    if new_cap == 0usize || new_cap < need { return 0usize; }
+    prove new_cap >= need;
+    let mp = de_mmap_anon(u64_from_usize(new_cap));
+    if mp <= 0i64 { return 0usize; }
+    let nptr = usize_from_u64(u64_from_i64_bits(mp));
+    if cur_ptr != 0usize && cur_cap > 0usize {
+        let _ = de_munmap(cur_ptr, u64_from_usize(cur_cap));
+    }
+    deb_scratch_set(nptr, new_cap);
+    nptr
+}
+
+// ============================================================================
+// Lifecycle: Init & Free
+// ============================================================================
+pub fn deb_free() -> Unit {
+    let bp = deb_get_u(S_BUF_PTR);
+    let bc = deb_get_u(S_BUF_CAP);
+    if bp != 0usize && bc > 0usize { let _ = de_munmap(bp, u64_from_usize(bc)); }
+
+    let lp = deb_get_u(S_LINES_PTR);
+    let lc = deb_get_u(S_LINES_CAP);
+    if lp != 0usize && lc > 0usize { let _ = de_munmap(lp, u64_from_usize(lc << 3usize)); }
+
+    let uop = deb_get_u(S_UOPS_PTR);
+    let uoc = deb_get_u(S_UOPS_CAP);
+    if uop != 0usize && uoc > 0usize { let _ = de_munmap(uop, u64_from_usize(uoc << 6usize)); }
+
+    let udp = deb_get_u(S_UDATA_PTR);
+    let udc = deb_get_u(S_UDATA_CAP);
+    if udp != 0usize && udc > 0usize { let _ = de_munmap(udp, u64_from_usize(udc)); }
+
+    let kp = deb_get_u(S_KILL_PTR);
+    let kc = deb_get_u(S_KILL_CAP);
+    if kp != 0usize && kc > 0usize { let _ = de_munmap(kp, u64_from_usize(kc)); }
+
+    let hp = deb_get_u(S_HL_PTR);
+    let hc = deb_get_u(S_HL_CAP);
+    if hp != 0usize && hc > 0usize { let _ = de_munmap(hp, u64_from_usize(hc)); }
+
+    let sp = deb_scratch_get(0usize);
+    let sc = deb_scratch_get(1usize);
+    if sp != 0usize && sc > 0usize { let _ = de_munmap(sp, u64_from_usize(sc)); }
+    deb_scratch_set(0usize, 0usize);
+
+    var i = 0usize;
+    while i < 36usize {
+        invariant i <= 36usize
+        decreases 36usize - i
+        deb_st_set(i, 0u64);
+        i = i + 1usize;
+    }
+    // SAFETY:
+    // Validity/Bounds: DEB_PATH_LEN is [U64; 1] (8 bytes); offset 0 in bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded teardown.
+    // Context: Clearing stored path length on document free.
+    // Proof: 0 + 8 <= 8.
+    unsafe { raw_write::<U64>(addr_of_mut(DEB_PATH_LEN), 0u64); }
+}
+
+pub fn deb_init() -> Bool {
+    deb_free();
+
+    let mp_buf = de_mmap_anon(u64_from_usize(DEB_INIT_BUF_CAP));
+    if mp_buf <= 0i64 { return false; }
+    let mp_lines = de_mmap_anon(u64_from_usize(DEB_INIT_LINES_CAP << 3usize));
+    if mp_lines <= 0i64 {
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_buf)), u64_from_usize(DEB_INIT_BUF_CAP));
+        return false;
+    }
+    let mp_uops = de_mmap_anon(u64_from_usize(DEB_INIT_UNDO_OPS << 6usize));
+    if mp_uops <= 0i64 {
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_buf)), u64_from_usize(DEB_INIT_BUF_CAP));
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_lines)), u64_from_usize(DEB_INIT_LINES_CAP << 3usize));
+        return false;
+    }
+    let mp_udata = de_mmap_anon(u64_from_usize(DEB_INIT_UNDO_DATA));
+    if mp_udata <= 0i64 {
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_buf)), u64_from_usize(DEB_INIT_BUF_CAP));
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_lines)), u64_from_usize(DEB_INIT_LINES_CAP << 3usize));
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_uops)), u64_from_usize(DEB_INIT_UNDO_OPS << 6usize));
+        return false;
+    }
+    let mp_kill = de_mmap_anon(u64_from_usize(DEB_INIT_KILL_CAP));
+    if mp_kill <= 0i64 {
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_buf)), u64_from_usize(DEB_INIT_BUF_CAP));
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_lines)), u64_from_usize(DEB_INIT_LINES_CAP << 3usize));
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_uops)), u64_from_usize(DEB_INIT_UNDO_OPS << 6usize));
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_udata)), u64_from_usize(DEB_INIT_UNDO_DATA));
+        return false;
+    }
+    let mp_hl = de_mmap_anon(u64_from_usize(DEB_INIT_HL_CAP));
+    if mp_hl <= 0i64 {
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_buf)), u64_from_usize(DEB_INIT_BUF_CAP));
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_lines)), u64_from_usize(DEB_INIT_LINES_CAP << 3usize));
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_uops)), u64_from_usize(DEB_INIT_UNDO_OPS << 6usize));
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_udata)), u64_from_usize(DEB_INIT_UNDO_DATA));
+        let _ = de_munmap(usize_from_u64(u64_from_i64_bits(mp_kill)), u64_from_usize(DEB_INIT_KILL_CAP));
+        return false;
+    }
+
+    let lines_ptr = usize_from_u64(u64_from_i64_bits(mp_lines));
+    deb_set_u(S_BUF_PTR, usize_from_u64(u64_from_i64_bits(mp_buf)));
+    deb_set_u(S_BUF_CAP, DEB_INIT_BUF_CAP);
+    deb_set_u(S_GAP_START, 0usize);
+    deb_set_u(S_GAP_END, DEB_INIT_BUF_CAP);
+    deb_set_u(S_CURSOR, 0usize);
+    deb_set_u(S_DESIRED_COL, 0usize);
+    deb_set_u(S_LINES_PTR, lines_ptr);
+    deb_set_u(S_LINES_CAP, DEB_INIT_LINES_CAP);
+    deb_set_u(S_LINE_COUNT, 1usize);
+    deb_set_u(S_LINE_SPLIT, 0usize);
+    deb_st_set(S_LINE_DELTA, 0u64);
+    deb_set_u(S_UOPS_PTR, usize_from_u64(u64_from_i64_bits(mp_uops)));
+    deb_set_u(S_UOPS_CAP, DEB_INIT_UNDO_OPS);
+    deb_set_u(S_UOPS_LEN, 0usize);
+    deb_set_u(S_UOPS_CUR, 0usize);
+    deb_set_u(S_UDATA_PTR, usize_from_u64(u64_from_i64_bits(mp_udata)));
+    deb_set_u(S_UDATA_CAP, DEB_INIT_UNDO_DATA);
+    deb_set_u(S_UDATA_LEN, 0usize);
+    deb_st_set(S_UGROUP_ID, 1u64);
+    deb_st_set(S_UGROUP_LOCK, 0u64);
+    deb_st_set(S_CLEAN_CUR, 0u64);
+    deb_set_u(S_KILL_PTR, usize_from_u64(u64_from_i64_bits(mp_kill)));
+    deb_set_u(S_KILL_CAP, DEB_INIT_KILL_CAP);
+    deb_set_u(S_KILL_LEN, 0usize);
+    deb_st_set(S_FILE_MODE, 0u64);
+    deb_st_set(S_HAS_MODE, 0u64);
+    deb_st_set(S_HAS_FILE, 0u64);
+    deb_st_set(S_READ_ONLY, 0u64);
+    deb_st_set(S_IS_CRLF, 0u64);
+    deb_set_u(S_HL_PTR, usize_from_u64(u64_from_i64_bits(mp_hl)));
+    deb_set_u(S_HL_CAP, DEB_INIT_HL_CAP);
+    deb_set_u(S_HL_VALID, 0usize);
+    deb_st_set(S_SAVE_SEQ, 0u64);
+    deb_set_u(S_TAB_WIDTH, 4usize);
+
+    if lines_ptr != 0usize {
+        prove lines_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: lines_ptr has DEB_INIT_LINES_CAP (4096) I64 slots; index 0 is valid.
+        // Alignment: Page-aligned mmap base.
+        // Aliasing: Exclusive line-index array.
+        // Context: Setting line 0 start offset to 0.
+        // Proof: lines_ptr != 0 proved above.
+        unsafe { raw_write::<I64>(lines_ptr, 0i64); }
+    }
+    true
+}
+
+// ============================================================================
+// Basic Document Getters & Path Management
+// ============================================================================
+#inline
+pub fn deb_doc_len() -> USize {
+    let gs = deb_get_u(S_GAP_START);
+    let ge = deb_get_u(S_GAP_END);
+    let cap = deb_get_u(S_BUF_CAP);
+    if ge <= cap {
+        prove ge <= cap;
+        gs + (cap - ge)
+    } else {
+        gs
+    }
+}
+
+#inline
+pub fn deb_line_count() -> USize {
+    returns(r => r >= 1usize)
+    let n = deb_get_u(S_LINE_COUNT);
+    if n >= 1usize { n } else { 1usize }
+}
+
+#inline
+pub fn deb_tab_width() -> USize {
+    returns(r => r >= 1usize)
+    returns(r => r <= 16usize)
+    let tw = deb_get_u(S_TAB_WIDTH);
+    if tw >= 1usize && tw <= 16usize { tw } else { 4usize }
+}
+
+pub fn deb_set_tab_width(tw: USize) -> Unit {
+    let eff = if tw >= 1usize && tw <= 16usize { tw } else { 4usize };
+    prove S_TAB_WIDTH < 36usize;
+    deb_set_u(S_TAB_WIDTH, eff);
+}
+
+#inline
+pub fn deb_cursor() -> USize {
+    let c = deb_get_u(S_CURSOR);
+    let n = deb_doc_len();
+    let res = if c <= n { c } else { n };
+    prove res <= n;
+    res
+}
+
+pub fn deb_set_cursor(pos: USize) -> Unit {
+    let n = deb_doc_len();
+    let eff = if pos <= n { pos } else { n };
+    prove eff <= n;
+    deb_set_u(S_CURSOR, eff);
+}
+
+pub fn deb_set_cursor_sync(pos: USize) -> Unit {
+    deb_set_cursor(pos);
+    let tw = deb_tab_width();
+    if tw < 1usize { return; }
+    prove tw >= 1usize;
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(tw));
+}
+
+pub fn deb_is_modified() -> Bool {
+    prove S_UOPS_CUR < 36usize && S_CLEAN_CUR < 36usize;
+    deb_st_get(S_UOPS_CUR) != deb_st_get(S_CLEAN_CUR)
+}
+
+pub fn deb_is_read_only() -> Bool {
+    prove S_READ_ONLY < 36usize;
+    deb_st_get(S_READ_ONLY) != 0u64
+}
+
+local fn deb_clear_err() -> Unit {
+    prove S_LAST_ERR < 36usize;
+    deb_st_set(S_LAST_ERR, 0u64);
+}
+
+local fn deb_set_err(err: I64) -> Unit {
+    prove S_LAST_ERR < 36usize;
+    let e = if err < 0i64 { err } else { 0i64 };
+    deb_st_set(S_LAST_ERR, u64_from_i64_bits(e));
+}
+
+pub fn deb_last_err() -> I64 {
+    returns(r => r <= 0i64)
+    let v = i64_from_u64_bits(deb_st_get(S_LAST_ERR));
+    if v < 0i64 { v } else { 0i64 }
+}
+
+pub fn deb_set_read_only(ro: Bool) -> Unit {
+    let v = if ro { 1u64 } else { 0u64 };
+    prove v <= 1u64;
+    deb_st_set(S_READ_ONLY, v);
+}
+
+pub fn deb_is_crlf() -> Bool {
+    prove S_IS_CRLF < 36usize;
+    deb_st_get(S_IS_CRLF) != 0u64
+}
+
+pub fn deb_undo_cur() -> USize {
+    prove S_UOPS_CUR < 36usize;
+    deb_get_u(S_UOPS_CUR)
+}
+
+pub fn deb_undo_len() -> USize {
+    prove S_UOPS_LEN < 36usize;
+    deb_get_u(S_UOPS_LEN)
+}
+
+pub fn deb_path_ptr() -> USize {
+    prove DE_PATH_MAX == 4096usize;
+    addr_of(DEB_PATH_BUF)
+}
+
+pub fn deb_path_len() -> USize {
+    returns(r => r < DE_PATH_MAX)
+    // SAFETY:
+    // Validity/Bounds: DEB_PATH_LEN is [U64; 1] (8 bytes); offset 0 in bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded document path state.
+    // Context: Reading stored document filename length.
+    // Proof: 0 + 8 <= 8.
+    let n = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DEB_PATH_LEN)) });
+    if n < DE_PATH_MAX { n } else { DE_PATH_MAX - 1usize }
+}
+
+pub fn deb_set_path(ptr: USize, len: USize) -> Bool {
+    returns(ok => !ok || len < DE_PATH_MAX)
+    if len >= DE_PATH_MAX { return false; }
+    if ptr == 0usize || len == 0usize {
+        // SAFETY:
+        // Validity/Bounds: Offset 0 of DEB_PATH_BUF (4096B) and DEB_PATH_LEN (8B) in bounds.
+        // Alignment: #align(8) static arrays.
+        // Aliasing: Single-threaded document path state.
+        // Context: Clearing stored document filename.
+        // Proof: 0 < 4096 and 0 + 8 <= 8.
+        unsafe {
+            raw_write::<U8>(addr_of_mut(DEB_PATH_BUF), 0u8);
+            raw_write::<U64>(addr_of_mut(DEB_PATH_LEN), 0u64);
+        }
+        deb_st_set(S_HAS_FILE, 0u64);
+        return true;
+    }
+    if len >= DE_PATH_MAX { return false; }
+    // Reject embedded NUL bytes inside filenames!
+    if det_memchr(ptr, len, 0u8) < len { return false; }
+    let dst = addr_of_mut(DEB_PATH_BUF);
+    de_memcpy_fast(dst, ptr, len);
+    prove len < DE_PATH_MAX;
+    // SAFETY:
+    // Validity/Bounds: len < 4096 == DEB_PATH_BUF.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive filename static buffer.
+    // Context: NUL-terminating stored document path.
+    // Proof: len < DE_PATH_MAX proved above.
+    unsafe {
+        raw_write::<U8>(dst + len, 0u8);
+        raw_write::<U64>(addr_of_mut(DEB_PATH_LEN), u64_from_usize(len));
+    }
+    deb_st_set(S_HAS_FILE, 1u64);
+    true
+}
+
+// ============================================================================
+// Gap Buffer Core Operations
+// ============================================================================
+#inline
+pub fn deb_byte_at(pos: USize) -> U8 {
+    let bp = deb_get_u(S_BUF_PTR);
+    let cap = deb_get_u(S_BUF_CAP);
+    let gs = deb_get_u(S_GAP_START);
+    let ge = deb_get_u(S_GAP_END);
+    if bp == 0usize || ge > cap || gs > ge { return 0u8; }
+    let phys = if pos < gs { pos } else { pos + (ge - gs) };
+    if phys >= cap { return 0u8; }
+    prove phys < cap && bp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: phys < cap inside live gap buffer [bp, bp+cap).
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded document read.
+    // Context: Reading logical byte at offset pos.
+    // Proof: phys < cap && bp != 0 proved above.
+    unsafe { raw_read::<U8>(bp + phys) }
+}
+
+pub fn deb_copy_range(pos: USize, len: USize, dst: USize) -> USize {
+    returns(r => r <= len)
+    if dst == 0usize || len == 0usize { return 0usize; }
+    let dlen = deb_doc_len();
+    if pos >= dlen { return 0usize; }
+    let avail = dlen - pos;
+    let take = if len <= avail { len } else { avail };
+    let bp = deb_get_u(S_BUF_PTR);
+    let gs = deb_get_u(S_GAP_START);
+    let ge = deb_get_u(S_GAP_END);
+    if bp == 0usize { return 0usize; }
+
+    if pos + take <= gs {
+        de_memcpy_fast(dst, bp + pos, take);
+    } else if pos >= gs {
+        de_memcpy_fast(dst, bp + ge + (pos - gs), take);
+    } else {
+        let left = gs - pos;
+        let right = take - left;
+        de_memcpy_fast(dst, bp + pos, left);
+        de_memcpy_fast(dst + left, bp + ge, right);
+    }
+    take
+}
+
+local fn deb_move_gap(target: USize) -> Unit {
+    let bp = deb_get_u(S_BUF_PTR);
+    let cap = deb_get_u(S_BUF_CAP);
+    let gs = deb_get_u(S_GAP_START);
+    let ge = deb_get_u(S_GAP_END);
+    if bp == 0usize || ge > cap || gs > ge { return; }
+    let dlen = gs + (cap - ge);
+    let pos = if target <= dlen { target } else { dlen };
+    prove pos <= dlen && gs <= ge && ge <= cap;
+    if pos == gs { return; }
+
+    if pos < gs {
+        let n = gs - pos;
+        let new_ge = ge - n;
+        de_memmove_safe(bp + new_ge, bp + pos, n);
+        deb_set_u(S_GAP_START, pos);
+        deb_set_u(S_GAP_END, new_ge);
+    } else {
+        let n = pos - gs;
+        if ge + n <= cap {
+            de_memmove_safe(bp + gs, bp + ge, n);
+            deb_set_u(S_GAP_START, gs + n);
+            deb_set_u(S_GAP_END, ge + n);
+        }
+    }
+}
+
+local fn deb_ensure_gap(need: USize) -> Bool {
+    if need > DEB_MAX_ALLOC { return false; }
+    let bp = deb_get_u(S_BUF_PTR);
+    let cap = deb_get_u(S_BUF_CAP);
+    let gs = deb_get_u(S_GAP_START);
+    let ge = deb_get_u(S_GAP_END);
+    if bp == 0usize || ge > cap || gs > ge { return false; }
+    let gap = ge - gs;
+    if gap >= need { return true; }
+
+    let dlen = gs + (cap - ge);
+    if dlen > DEB_MAX_ALLOC - need { return false; }
+    let sum = dlen + need;
+    let min_cap = if sum <= DEB_MAX_ALLOC - 65536usize { sum + 65536usize } else { sum };
+    let grown = deb_grow_cap(cap, DEB_INIT_BUF_CAP, min_cap);
+    if grown == 0usize { return false; }
+    let new_cap = deb_page_align(grown);
+    if new_cap == 0usize || new_cap < sum { return false; }
+    prove new_cap >= sum;
+
+    let mp = de_mmap_anon(u64_from_usize(new_cap));
+    if mp <= 0i64 { return false; }
+    let nptr = usize_from_u64(u64_from_i64_bits(mp));
+    if nptr == 0usize { return false; }
+
+    let after_len = cap - ge;
+    let new_ge = new_cap - after_len;
+    if gs > 0usize { de_memcpy_fast(nptr, bp, gs); }
+    if after_len > 0usize { de_memcpy_fast(nptr + new_ge, bp + ge, after_len); }
+    let _ = de_munmap(bp, u64_from_usize(cap));
+
+    deb_set_u(S_BUF_PTR, nptr);
+    deb_set_u(S_BUF_CAP, new_cap);
+    deb_set_u(S_GAP_END, new_ge);
+    true
+}
+
+// ============================================================================
+// Split-Delta Line Index Cache (O(1) line start/end, O(1) same-line edits!)
+// ============================================================================
+local fn deb_lines_ensure_cap(need_lines: USize) -> Bool {
+    if need_lines > (DEB_MAX_ALLOC >> 3usize) { return false; }
+    let lp = deb_get_u(S_LINES_PTR);
+    let cap = deb_get_u(S_LINES_CAP);
+    if lp != 0usize && cap >= need_lines { return true; }
+    let new_cap = deb_grow_cap(cap, DEB_INIT_LINES_CAP, need_lines);
+    if new_cap == 0usize || new_cap < need_lines || new_cap > (DEB_MAX_ALLOC >> 3usize) { return false; }
+    prove new_cap >= need_lines;
+    let mp = de_mmap_anon(u64_from_usize(new_cap << 3usize));
+    if mp <= 0i64 { return false; }
+    let nptr = usize_from_u64(u64_from_i64_bits(mp));
+    let lcnt = deb_get_u(S_LINE_COUNT);
+    if lp != 0usize && lcnt > 0usize {
+        de_memcpy_fast(nptr, lp, lcnt << 3usize);
+    }
+    if lp != 0usize && cap > 0usize {
+        let _ = de_munmap(lp, u64_from_usize(cap << 3usize));
+    }
+    deb_set_u(S_LINES_PTR, nptr);
+    deb_set_u(S_LINES_CAP, new_cap);
+    true
+}
+
+#inline
+local fn deb_line_raw_get(idx: USize) -> I64 {
+    let lp = deb_get_u(S_LINES_PTR);
+    let cap = deb_get_u(S_LINES_CAP);
+    if lp == 0usize || idx >= cap { return 0i64; }
+    prove idx < cap && lp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < cap inside [I64; cap] line-start array.
+    // Alignment: Page-aligned mmap base, idx << 3 is 8-byte aligned.
+    // Aliasing: Single-threaded line index.
+    // Context: Reading raw line start offset.
+    // Proof: idx < cap && lp != 0 proved above.
+    unsafe { raw_read::<I64>(lp + (idx << 3usize)) }
+}
+
+#inline
+local fn deb_line_raw_set(idx: USize, val: I64) -> Unit {
+    let lp = deb_get_u(S_LINES_PTR);
+    let cap = deb_get_u(S_LINES_CAP);
+    if lp == 0usize || idx >= cap { return; }
+    prove idx < cap && lp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < cap inside [I64; cap] line-start array.
+    // Alignment: 8-byte aligned I64 slot.
+    // Aliasing: Single-threaded line index.
+    // Context: Writing raw line start offset.
+    // Proof: idx < cap && lp != 0 proved above.
+    unsafe { raw_write::<I64>(lp + (idx << 3usize), val); }
+}
+
+// O(1) logical byte offset where 0-based `line` starts.
+#inline
+pub fn deb_line_start(line: USize) -> USize {
+    let lcnt = deb_line_count();
+    if line == 0usize { return 0usize; }
+    if line >= lcnt { return deb_doc_len(); }
+    let split = deb_get_u(S_LINE_SPLIT);
+    let raw = deb_line_raw_get(line);
+    let eff = if line <= split {
+        raw
+    } else {
+        raw + i64_from_u64_bits(deb_st_get(S_LINE_DELTA))
+    };
+    prove lcnt >= 1usize;
+    if eff > 0i64 { usize_from_u64(u64_from_i64_bits(eff)) } else { 0usize }
+}
+
+// O(1) logical byte offset of end of 0-based `line` (EXCLUDING trailing '\n').
+pub fn deb_line_end_excl_nl(line: USize) -> USize {
+    let lcnt = deb_line_count();
+    prove lcnt >= 1usize;
+    if line + 1usize < lcnt {
+        let nxt = deb_line_start(line + 1usize);
+        return if nxt > 0usize { nxt - 1usize } else { 0usize };
+    }
+    deb_doc_len()
+}
+
+// O(1) logical byte offset of end of 0-based `line` (EXCLUDING trailing '\r\n' or '\n').
+// Untouched trailing '\r' at EOF without '\n' is preserved as content.
+pub fn deb_line_content_end(line: USize) -> USize {
+    let lcnt = deb_line_count();
+    prove lcnt >= 1usize;
+    let ls = deb_line_start(line);
+    let le = deb_line_end_excl_nl(line);
+    if line + 1usize < lcnt && le > ls && deb_byte_at(le - 1usize) == b'\r' {
+        return le - 1usize;
+    }
+    le
+}
+
+// O(1) logical byte offset of end of 0-based `line` (INCLUDING trailing '\n' if present).
+pub fn deb_line_end_incl_nl(line: USize) -> USize {
+    let lcnt = deb_line_count();
+    prove lcnt >= 1usize;
+    if line + 1usize < lcnt { return deb_line_start(line + 1usize); }
+    deb_doc_len()
+}
+
+// Move `line_split` to `target_line` in O(|target_line - old_split|) without touching the rest.
+local fn deb_lines_move_split(target_line: USize) -> Unit {
+    let lcnt = deb_line_count();
+    let tgt = if target_line < lcnt { target_line } else { lcnt - 1usize };
+    let old_split = deb_get_u(S_LINE_SPLIT);
+    let delta = i64_from_u64_bits(deb_st_get(S_LINE_DELTA));
+    if delta == 0i64 || tgt == old_split {
+        deb_set_u(S_LINE_SPLIT, tgt);
+        return;
+    }
+    if tgt > old_split {
+        let count = tgt - old_split;
+        var k = 0usize;
+        while k < count {
+            invariant k <= count
+            decreases count - k
+            let idx = old_split + 1usize + k;
+            deb_line_raw_set(idx, deb_line_raw_get(idx) + delta);
+            k = k + 1usize;
+        }
+    } else {
+        var i = old_split;
+        while i > tgt {
+            invariant i >= tgt
+            decreases i - tgt
+            deb_line_raw_set(i, deb_line_raw_get(i) - delta);
+            i = i - 1usize;
+        }
+    }
+    deb_set_u(S_LINE_SPLIT, tgt);
+}
+
+local fn deb_lines_flush_delta() -> Unit {
+    let lcnt = deb_line_count();
+    prove lcnt >= 1usize;
+    deb_lines_move_split(lcnt - 1usize);
+    deb_st_set(S_LINE_DELTA, 0u64);
+}
+
+// O(log N) binary search mapping logical byte offset `pos` to 0-based line index.
+pub fn deb_offset_to_line(pos: USize) -> USize {
+    let lcnt = deb_line_count();
+    if lcnt <= 1usize || pos == 0usize { return 0usize; }
+    var lo = 0usize;
+    var hi = lcnt - 1usize;
+    var steps = 64u32;
+    while lo < hi && steps > 0u32 {
+        invariant steps <= 64u32
+        decreases steps
+        steps = steps - 1u32;
+        let diff = hi - lo;
+        let step = (diff + 1usize) / 2usize;
+        let mid = lo + step;
+        if mid > lo && mid <= hi {
+            if deb_line_start(mid) <= pos {
+                lo = mid;
+            } else {
+                hi = mid - 1usize;
+            }
+        } else {
+            break;
+        }
+    }
+    lo
+}
+
+// Full AVX2+SWAR rebuild of line index (used on initial file load!).
+local fn deb_lines_rebuild_all() -> Bool {
+    let bp = deb_get_u(S_BUF_PTR);
+    let cap = deb_get_u(S_BUF_CAP);
+    let gs = deb_get_u(S_GAP_START);
+    let ge = deb_get_u(S_GAP_END);
+    if bp == 0usize || ge > cap { return false; }
+    prove ge <= cap && bp != 0usize;
+
+    let nl_left = det_count_newlines(bp, gs);
+    let after_len = cap - ge;
+    let nl_right = det_count_newlines(bp + ge, after_len);
+    let total_lines = 1usize + usize_from_u64(nl_left + nl_right);
+    if !deb_lines_ensure_cap(total_lines) { return false; }
+
+    let lp = deb_get_u(S_LINES_PTR);
+    deb_line_raw_set(0usize, 0i64);
+    var wrote = 1usize;
+    if nl_left > 0u64 {
+        let n1 = det_collect_line_starts(bp, gs, 0i64, lp + (wrote << 3usize), total_lines - wrote);
+        wrote = wrote + n1;
+    }
+    if nl_right > 0u64 && wrote < total_lines {
+        let base_r = i64_from_u64_bits(u64_from_usize(gs));
+        let n2 = det_collect_line_starts(bp + ge, after_len, base_r, lp + (wrote << 3usize), total_lines - wrote);
+        wrote = wrote + n2;
+    }
+    deb_set_u(S_LINE_COUNT, wrote);
+    deb_set_u(S_LINE_SPLIT, if wrote > 0usize { wrote - 1usize } else { 0usize });
+    deb_st_set(S_LINE_DELTA, 0u64);
+    deb_set_u(S_HL_VALID, 0usize);
+    true
+}
+
+local fn deb_invalidate_hl(from_line: USize) -> Unit {
+    let v = deb_get_u(S_HL_VALID);
+    if from_line < v {
+        prove from_line < v;
+        deb_set_u(S_HL_VALID, from_line);
+    }
+}
+
+// ============================================================================
+// Multiline Syntax Highlight State Cache (O(visible rows) on scroll!)
+// ============================================================================
+local fn deb_hl_ensure_cap(need: USize) -> Bool {
+    if need > DEB_MAX_ALLOC { return false; }
+    let hp = deb_get_u(S_HL_PTR);
+    let cap = deb_get_u(S_HL_CAP);
+    if hp != 0usize && cap >= need { return true; }
+    let grown = deb_grow_cap(cap, DEB_INIT_HL_CAP, need);
+    if grown == 0usize { return false; }
+    let new_cap = deb_page_align(grown);
+    if new_cap == 0usize || new_cap < need { return false; }
+    prove new_cap >= need;
+    let mp = de_mmap_anon(u64_from_usize(new_cap));
+    if mp <= 0i64 { return false; }
+    let nptr = usize_from_u64(u64_from_i64_bits(mp));
+    let valid = deb_get_u(S_HL_VALID);
+    if hp != 0usize && valid > 0usize {
+        let copy_n = if valid <= cap { valid } else { cap };
+        de_memcpy_fast(nptr, hp, copy_n);
+    }
+    if hp != 0usize && cap > 0usize { let _ = de_munmap(hp, u64_from_usize(cap)); }
+    deb_set_u(S_HL_PTR, nptr);
+    deb_set_u(S_HL_CAP, new_cap);
+    true
+}
+
+pub fn deb_hl_start_state(line: USize, lang: U32) -> U8 {
+    returns(r => r <= DEH_ST_MD_FENCE)
+    if lang == DEH_LANG_PLAIN || lang == DEH_LANG_JSON || line == 0usize { return DEH_ST_NORMAL; }
+    let lcnt = deb_line_count();
+    let target = if line < lcnt { line } else { lcnt - 1usize };
+    if !deb_hl_ensure_cap(target + 2usize) { return DEH_ST_NORMAL; }
+    let hp = deb_get_u(S_HL_PTR);
+    let hcap = deb_get_u(S_HL_CAP);
+    if hp == 0usize || target >= hcap { return DEH_ST_NORMAL; }
+
+    var valid = deb_get_u(S_HL_VALID);
+    if valid == 0usize {
+        prove 0usize < hcap && hp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: 0 < hcap inside highlight state cache.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded highlight cache.
+        // Context: Line 0 always starts in NORMAL syntax state.
+        // Proof: 0 < hcap proved above.
+        unsafe { raw_write::<U8>(hp, DEH_ST_NORMAL); }
+        valid = 1usize;
+        deb_set_u(S_HL_VALID, 1usize);
+    }
+
+    if valid <= target {
+        let todo = (target - valid) + 1usize;
+        var k = 0usize;
+        while k < todo {
+            invariant k <= todo && target < hcap && hp != 0usize
+            decreases todo - k
+            let cur_v = valid + k;
+            if cur_v > 0usize && cur_v < hcap {
+                let prev_line = cur_v - 1usize;
+                prove prev_line < hcap && hp != 0usize;
+                // SAFETY:
+                // Validity/Bounds: prev_line < cur_v < hcap.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Single-threaded highlight cache.
+                // Context: Reading start state of previous line.
+                // Proof: prev_line < hcap proved above.
+                let prev_st = unsafe { raw_read::<U8>(hp + prev_line) };
+                let ls = deb_line_start(prev_line);
+                let le = deb_line_end_excl_nl(prev_line);
+                let llen = if le >= ls { le - ls } else { 0usize };
+                var next_st = prev_st;
+                if llen > 0usize {
+                    let sp = deb_ensure_scratch(llen);
+                    if sp != 0usize {
+                        let got = deb_copy_range(ls, llen, sp);
+                        next_st = deh_highlight_line(lang, sp, got, prev_st, 0usize, 0usize);
+                    }
+                }
+                prove cur_v < hcap && hp != 0usize;
+                // SAFETY:
+                // Validity/Bounds: cur_v < hcap.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Single-threaded highlight cache.
+                // Context: Caching start state for line `cur_v`.
+                // Proof: cur_v < hcap proved above.
+                unsafe { raw_write::<U8>(hp + cur_v, next_st); }
+            }
+            k = k + 1usize;
+        }
+        valid = target + 1usize;
+    }
+    deb_set_u(S_HL_VALID, valid);
+
+    prove target < hcap && hp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: target < hcap.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded highlight cache.
+    // Context: Returning cached line-start syntax state.
+    // Proof: target < hcap proved above.
+    let res = unsafe { raw_read::<U8>(hp + target) };
+    if res <= DEH_ST_MD_FENCE { res } else { DEH_ST_NORMAL }
+}
+
+// ============================================================================
+// Raw Edit Primitives (No Undo Recording — called by both edit & undo/redo!)
+// Pre-reserves BOTH gap buffer AND line index capacity BEFORE any mutation so
+// OOM never leaves gap buffer and line index inconsistent!
+// ============================================================================
+local fn deb_raw_insert(pos_in: USize, src: USize, len: USize) -> Bool {
+    if len == 0usize { return true; }
+    if src == 0usize { return false; }
+    let dlen = deb_doc_len();
+    let pos = if pos_in <= dlen { pos_in } else { dlen };
+    let line_idx = deb_offset_to_line(pos);
+
+    // 1. Pre-count newlines & pre-reserve line-index capacity BEFORE mutating buffer!
+    var nl64 = 0u64;
+    if len == 1usize {
+        prove src != 0usize && len == 1usize;
+        // SAFETY:
+        // Validity/Bounds: len == 1 guarantees offset 0 of src is in bounds.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only input byte check.
+        // Context: Fast O(1) newline check on single-byte insert.
+        // Proof: src != 0 && len == 1 proved above.
+        if unsafe { raw_read::<U8>(src) } == b'\n' { nl64 = 1u64; }
+    } else {
+        nl64 = det_count_newlines(src, len);
+    }
+    let nl = usize_from_u64(nl64);
+    let lcnt = deb_line_count();
+    if nl > 0usize {
+        if nl > (DEB_MAX_ALLOC >> 3usize) || lcnt > (DEB_MAX_ALLOC >> 3usize) - nl { return false; }
+        if !deb_lines_ensure_cap(lcnt + nl) { return false; }
+    }
+
+    // 2. Pre-reserve gap buffer capacity BEFORE mutating!
+    if !deb_ensure_gap(len) { return false; }
+    deb_move_gap(pos);
+
+    let bp = deb_get_u(S_BUF_PTR);
+    let gs = deb_get_u(S_GAP_START);
+    let ge = deb_get_u(S_GAP_END);
+    if bp == 0usize || ge < gs || ge - gs < len { return false; }
+    prove ge >= gs && ge - gs >= len && bp != 0usize;
+
+    // 3. Commit bytes and update line index (both capacities already guaranteed!).
+    de_memcpy_fast(bp + gs, src, len);
+    deb_set_u(S_GAP_START, gs + len);
+
+    let delta_i = i64_from_u64_bits(u64_from_usize(len));
+    if nl == 0usize {
+        // O(1) fast path for same-line typing!
+        deb_lines_move_split(line_idx);
+        let cur_d = i64_from_u64_bits(deb_st_get(S_LINE_DELTA));
+        deb_st_set(S_LINE_DELTA, u64_from_i64_bits(cur_d + delta_i));
+    } else {
+        deb_lines_flush_delta();
+        let tail_start = line_idx + 1usize;
+        let tail_cnt = if lcnt > tail_start { lcnt - tail_start } else { 0usize };
+        let lp = deb_get_u(S_LINES_PTR);
+        if tail_cnt > 0usize {
+            // Shift tail right by nl and add `len` to each shifted line start!
+            var k = tail_cnt;
+            while k > 0usize {
+                invariant k <= tail_cnt
+                decreases k
+                k = k - 1usize;
+                let old_v = deb_line_raw_get(tail_start + k);
+                deb_line_raw_set(tail_start + nl + k, old_v + delta_i);
+            }
+        }
+        let base_i = i64_from_u64_bits(u64_from_usize(pos));
+        let _ = det_collect_line_starts(src, len, base_i, lp + (tail_start << 3usize), nl);
+        deb_set_u(S_LINE_COUNT, lcnt + nl);
+        deb_set_u(S_LINE_SPLIT, lcnt + nl - 1usize);
+        deb_st_set(S_LINE_DELTA, 0u64);
+    }
+    deb_invalidate_hl(line_idx);
+    true
+}
+
+local fn deb_raw_delete(pos_in: USize, len_in: USize) -> Bool {
+    let dlen = deb_doc_len();
+    if pos_in >= dlen || len_in == 0usize { return true; }
+    let avail = dlen - pos_in;
+    let len = if len_in <= avail { len_in } else { avail };
+
+    let l0 = deb_offset_to_line(pos_in);
+    let l1 = deb_offset_to_line(pos_in + len);
+    let nl = if l1 >= l0 { l1 - l0 } else { 0usize };
+
+    deb_move_gap(pos_in);
+    let ge = deb_get_u(S_GAP_END);
+    let cap = deb_get_u(S_BUF_CAP);
+    if ge + len > cap { return false; }
+    deb_set_u(S_GAP_END, ge + len);
+
+    let delta_i = i64_from_u64_bits(u64_from_usize(len));
+    if nl == 0usize {
+        // O(1) fast path for same-line backspace/delete!
+        deb_lines_move_split(l0);
+        let cur_d = i64_from_u64_bits(deb_st_get(S_LINE_DELTA));
+        deb_st_set(S_LINE_DELTA, u64_from_i64_bits(cur_d - delta_i));
+    } else {
+        deb_lines_flush_delta();
+        let lcnt = deb_line_count();
+        let tail_start = l1 + 1usize;
+        let tail_cnt = if lcnt > tail_start { lcnt - tail_start } else { 0usize };
+        var k = 0usize;
+        while k < tail_cnt {
+            invariant k <= tail_cnt
+            decreases tail_cnt - k
+            let old_v = deb_line_raw_get(tail_start + k);
+            deb_line_raw_set(l0 + 1usize + k, old_v - delta_i);
+            k = k + 1usize;
+        }
+        let new_cnt = if lcnt > nl { lcnt - nl } else { 1usize };
+        deb_set_u(S_LINE_COUNT, new_cnt);
+        deb_set_u(S_LINE_SPLIT, new_cnt - 1usize);
+        deb_st_set(S_LINE_DELTA, 0u64);
+    }
+    deb_invalidate_hl(l0);
+    true
+}
+
+// ============================================================================
+// Multi-Level Undo / Redo Transaction Log (Dynamic Growable mmap!)
+// ============================================================================
+local fn deb_uops_ensure_cap(need: USize) -> Bool {
+    if need > (DEB_MAX_ALLOC >> 6usize) { return false; }
+    let p = deb_get_u(S_UOPS_PTR);
+    let cap = deb_get_u(S_UOPS_CAP);
+    if p != 0usize && cap >= need { return true; }
+    let new_cap = deb_grow_cap(cap, DEB_INIT_UNDO_OPS, need);
+    if new_cap == 0usize || new_cap < need || new_cap > (DEB_MAX_ALLOC >> 6usize) { return false; }
+    prove new_cap >= need;
+    let mp = de_mmap_anon(u64_from_usize(new_cap << 6usize));
+    if mp <= 0i64 { return false; }
+    let nptr = usize_from_u64(u64_from_i64_bits(mp));
+    let ulen = deb_get_u(S_UOPS_LEN);
+    if p != 0usize && ulen > 0usize { de_memcpy_fast(nptr, p, ulen << 6usize); }
+    if p != 0usize && cap > 0usize { let _ = de_munmap(p, u64_from_usize(cap << 6usize)); }
+    deb_set_u(S_UOPS_PTR, nptr);
+    deb_set_u(S_UOPS_CAP, new_cap);
+    true
+}
+
+local fn deb_udata_ensure_cap(need: USize) -> Bool {
+    if need > DEB_MAX_ALLOC { return false; }
+    let p = deb_get_u(S_UDATA_PTR);
+    let cap = deb_get_u(S_UDATA_CAP);
+    if p != 0usize && cap >= need { return true; }
+    let grown = deb_grow_cap(cap, DEB_INIT_UNDO_DATA, need);
+    if grown == 0usize { return false; }
+    let new_cap = deb_page_align(grown);
+    if new_cap == 0usize || new_cap < need { return false; }
+    prove new_cap >= need;
+    let mp = de_mmap_anon(u64_from_usize(new_cap));
+    if mp <= 0i64 { return false; }
+    let nptr = usize_from_u64(u64_from_i64_bits(mp));
+    let ulen = deb_get_u(S_UDATA_LEN);
+    if p != 0usize && ulen > 0usize { de_memcpy_fast(nptr, p, ulen); }
+    if p != 0usize && cap > 0usize { let _ = de_munmap(p, u64_from_usize(cap)); }
+    deb_set_u(S_UDATA_PTR, nptr);
+    deb_set_u(S_UDATA_CAP, new_cap);
+    true
+}
+
+#inline
+local fn deb_uop_get(idx: USize, field: USize) -> U64 {
+    let p = deb_get_u(S_UOPS_PTR);
+    let cap = deb_get_u(S_UOPS_CAP);
+    if p == 0usize || idx >= cap || field >= 8usize { return 0u64; }
+    prove idx < cap && field < 8usize && p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < cap, each entry is 64 bytes (8 U64s), field < 8.
+    // Alignment: 8-byte aligned mmap array.
+    // Aliasing: Single-threaded undo log.
+    // Context: Reading undo op field.
+    // Proof: idx < cap && field < 8 proved above.
+    unsafe { raw_read::<U64>(p + (idx << 6usize) + (field << 3usize)) }
+}
+
+#inline
+local fn deb_uop_set(idx: USize, field: USize, val: U64) -> Unit {
+    let p = deb_get_u(S_UOPS_PTR);
+    let cap = deb_get_u(S_UOPS_CAP);
+    if p == 0usize || idx >= cap || field >= 8usize { return; }
+    prove idx < cap && field < 8usize && p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < cap, field < 8 inside 64B undo record.
+    // Alignment: 8-byte aligned mmap array.
+    // Aliasing: Single-threaded undo log.
+    // Context: Writing undo op field.
+    // Proof: idx < cap && field < 8 proved above.
+    unsafe { raw_write::<U64>(p + (idx << 6usize) + (field << 3usize), val); }
+}
+
+pub fn deb_undo_break() -> Unit {
+    prove S_UGROUP_LOCK < 36usize;
+    if deb_st_get(S_UGROUP_LOCK) == 0u64 {
+        deb_st_set(S_UGROUP_ID, deb_st_get(S_UGROUP_ID) + 1u64);
+    }
+}
+
+pub fn deb_begin_group() -> Unit {
+    prove S_UGROUP_LOCK < 36usize;
+    let lock = deb_st_get(S_UGROUP_LOCK);
+    if lock == 0u64 {
+        deb_st_set(S_UGROUP_ID, deb_st_get(S_UGROUP_ID) + 1u64);
+    }
+    deb_st_set(S_UGROUP_LOCK, lock + 1u64);
+}
+
+pub fn deb_end_group() -> Unit {
+    prove S_UGROUP_LOCK < 36usize;
+    let lock = deb_st_get(S_UGROUP_LOCK);
+    if lock > 0u64 {
+        deb_st_set(S_UGROUP_LOCK, lock - 1u64);
+        if lock == 1u64 {
+            deb_st_set(S_UGROUP_ID, deb_st_get(S_UGROUP_ID) + 1u64);
+        }
+    }
+}
+
+// Compute active undo byte-pool end at `S_UOPS_CUR` without mutating redo history.
+local fn deb_undo_active_data_len() -> USize {
+    let cur = deb_get_u(S_UOPS_CUR);
+    prove S_UOPS_CUR < 36usize;
+    if cur == 0usize { return 0usize; }
+    let prev_off = usize_from_u64(deb_uop_get(cur - 1usize, 4usize));
+    let prev_len = usize_from_u64(deb_uop_get(cur - 1usize, 3usize));
+    prev_off + prev_len
+}
+
+// Pre-reserve undo op slots AND byte-pool space BEFORE mutating the document or truncating redo!
+local fn deb_undo_reserve(extra_ops: USize, extra_bytes: USize) -> Bool {
+    let cur = deb_get_u(S_UOPS_CUR);
+    let dlen = deb_undo_active_data_len();
+    let max_ops = DEB_MAX_ALLOC >> 6usize;
+    if extra_ops > max_ops || cur > max_ops - extra_ops { return false; }
+    if extra_bytes > DEB_MAX_ALLOC || dlen > DEB_MAX_ALLOC - extra_bytes { return false; }
+    prove extra_ops <= max_ops;
+    if !deb_uops_ensure_cap(cur + extra_ops) { return false; }
+    if !deb_udata_ensure_cap(dlen + extra_bytes) { return false; }
+    true
+}
+
+local fn deb_undo_push(
+    kind: U64,
+    pos: USize,
+    data_src: USize,
+    len: USize,
+    cur_before: USize,
+    cur_after: USize
+) -> Bool {
+    // Ensure capacity BEFORE truncating redo history or invalidating S_CLEAN_CUR!
+    if !deb_undo_reserve(1usize, len) { return false; }
+    let cur = deb_get_u(S_UOPS_CUR);
+    let dlen = deb_undo_active_data_len();
+    let clean = deb_st_get(S_CLEAN_CUR);
+    if clean != DEB_CLEAN_INVALID && u64_from_usize(cur) < clean {
+        deb_st_set(S_CLEAN_CUR, DEB_CLEAN_INVALID);
+    }
+    deb_set_u(S_UDATA_LEN, dlen);
+    deb_set_u(S_UOPS_LEN, cur);
+
+    if len > 0usize && data_src != 0usize {
+        de_memcpy_fast(deb_get_u(S_UDATA_PTR) + dlen, data_src, len);
+    }
+    deb_set_u(S_UDATA_LEN, dlen + len);
+
+    let gid = deb_st_get(S_UGROUP_ID);
+    deb_uop_set(cur, 0usize, kind);
+    deb_uop_set(cur, 1usize, gid);
+    deb_uop_set(cur, 2usize, u64_from_usize(pos));
+    deb_uop_set(cur, 3usize, u64_from_usize(len));
+    deb_uop_set(cur, 4usize, u64_from_usize(dlen));
+    deb_uop_set(cur, 5usize, u64_from_usize(cur_before));
+    deb_uop_set(cur, 6usize, u64_from_usize(cur_after));
+    deb_uop_set(cur, 7usize, 0u64);
+    deb_set_u(S_UOPS_CUR, cur + 1usize);
+    deb_set_u(S_UOPS_LEN, cur + 1usize);
+    if deb_st_get(S_UGROUP_LOCK) == 0u64 {
+        deb_st_set(S_UGROUP_ID, gid + 1u64);
+    }
+    prove S_UOPS_CUR < 36usize;
+    true
+}
+
+pub fn deb_undo() -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    var cur = deb_get_u(S_UOPS_CUR);
+    if cur == 0usize { return false; }
+    let target_gid = deb_uop_get(cur - 1usize, 1usize);
+    let udata = deb_get_u(S_UDATA_PTR);
+
+    // Pre-reserve total gap & line capacity for all re-insertions in this undo group!
+    var scan_cur = cur;
+    var scan_steps = 0usize;
+    var need_bytes = 0usize;
+    var need_lines = 0usize;
+    let max_steps = cur;
+    while scan_cur > 0usize && scan_steps < max_steps {
+        invariant scan_cur <= max_steps && scan_steps <= max_steps
+        decreases max_steps - scan_steps
+        let idx = scan_cur - 1usize;
+        if deb_uop_get(idx, 1usize) != target_gid { break; }
+        let kind = deb_uop_get(idx, 0usize);
+        let len = usize_from_u64(deb_uop_get(idx, 3usize));
+        let doff = usize_from_u64(deb_uop_get(idx, 4usize));
+        if kind == DEB_OP_DELETE && len > 0usize {
+            if len > DEB_MAX_ALLOC || need_bytes > DEB_MAX_ALLOC - len { deb_set_err(-12i64); return false; }
+            need_bytes = need_bytes + len;
+            let nl = usize_from_u64(det_count_newlines(udata + doff, len));
+            if nl > (DEB_MAX_ALLOC >> 3usize) || need_lines > (DEB_MAX_ALLOC >> 3usize) - nl { deb_set_err(-12i64); return false; }
+            need_lines = need_lines + nl;
+        }
+        scan_cur = idx;
+        scan_steps = scan_steps + 1usize;
+    }
+    if need_bytes > 0usize && !deb_ensure_gap(need_bytes) { deb_set_err(-12i64); return false; }
+    if need_lines > 0usize {
+        let lcnt = deb_line_count();
+        if lcnt > (DEB_MAX_ALLOC >> 3usize) - need_lines { deb_set_err(-12i64); return false; }
+        if !deb_lines_ensure_cap(lcnt + need_lines) { deb_set_err(-12i64); return false; }
+    }
+
+    var steps = 0usize;
+    while cur > 0usize && steps < max_steps {
+        invariant cur <= max_steps && steps <= max_steps
+        decreases max_steps - steps
+        let idx = cur - 1usize;
+        if deb_uop_get(idx, 1usize) != target_gid { break; }
+        let kind = deb_uop_get(idx, 0usize);
+        let pos = usize_from_u64(deb_uop_get(idx, 2usize));
+        let len = usize_from_u64(deb_uop_get(idx, 3usize));
+        let doff = usize_from_u64(deb_uop_get(idx, 4usize));
+        let cur_before = usize_from_u64(deb_uop_get(idx, 5usize));
+        if kind == DEB_OP_INSERT {
+            if !deb_raw_delete(pos, len) { deb_set_err(-12i64); return false; }
+        } else if kind == DEB_OP_DELETE {
+            if !deb_raw_insert(pos, udata + doff, len) { deb_set_err(-12i64); return false; }
+        }
+        deb_set_cursor(cur_before);
+        cur = idx;
+        steps = steps + 1usize;
+    }
+    deb_set_u(S_UOPS_CUR, cur);
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(deb_tab_width()));
+    true
+}
+
+pub fn deb_redo() -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    var cur = deb_get_u(S_UOPS_CUR);
+    let total = deb_get_u(S_UOPS_LEN);
+    if cur >= total { return false; }
+    let target_gid = deb_uop_get(cur, 1usize);
+    let udata = deb_get_u(S_UDATA_PTR);
+
+    // Pre-reserve total gap & line capacity for all re-insertions in this redo group!
+    var scan_cur = cur;
+    var need_bytes = 0usize;
+    var need_lines = 0usize;
+    while scan_cur < total {
+        invariant scan_cur <= total
+        decreases total - scan_cur
+        if deb_uop_get(scan_cur, 1usize) != target_gid { break; }
+        let kind = deb_uop_get(scan_cur, 0usize);
+        let len = usize_from_u64(deb_uop_get(scan_cur, 3usize));
+        let doff = usize_from_u64(deb_uop_get(scan_cur, 4usize));
+        if kind == DEB_OP_INSERT && len > 0usize {
+            if len > DEB_MAX_ALLOC || need_bytes > DEB_MAX_ALLOC - len { deb_set_err(-12i64); return false; }
+            need_bytes = need_bytes + len;
+            let nl = usize_from_u64(det_count_newlines(udata + doff, len));
+            if nl > (DEB_MAX_ALLOC >> 3usize) || need_lines > (DEB_MAX_ALLOC >> 3usize) - nl { deb_set_err(-12i64); return false; }
+            need_lines = need_lines + nl;
+        }
+        scan_cur = scan_cur + 1usize;
+    }
+    if need_bytes > 0usize && !deb_ensure_gap(need_bytes) { deb_set_err(-12i64); return false; }
+    if need_lines > 0usize {
+        let lcnt = deb_line_count();
+        if lcnt > (DEB_MAX_ALLOC >> 3usize) - need_lines { deb_set_err(-12i64); return false; }
+        if !deb_lines_ensure_cap(lcnt + need_lines) { deb_set_err(-12i64); return false; }
+    }
+
+    while cur < total {
+        invariant cur <= total
+        decreases total - cur
+        if deb_uop_get(cur, 1usize) != target_gid { break; }
+        let kind = deb_uop_get(cur, 0usize);
+        let pos = usize_from_u64(deb_uop_get(cur, 2usize));
+        let len = usize_from_u64(deb_uop_get(cur, 3usize));
+        let doff = usize_from_u64(deb_uop_get(cur, 4usize));
+        let cur_after = usize_from_u64(deb_uop_get(cur, 6usize));
+        if kind == DEB_OP_INSERT {
+            if !deb_raw_insert(pos, udata + doff, len) { deb_set_err(-12i64); return false; }
+        } else if kind == DEB_OP_DELETE {
+            if !deb_raw_delete(pos, len) { deb_set_err(-12i64); return false; }
+        }
+        deb_set_cursor(cur_after);
+        cur = cur + 1usize;
+    }
+    deb_set_u(S_UOPS_CUR, cur);
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(deb_tab_width()));
+    true
+}
+
+// ============================================================================
+// Public Verified Edit Operations (Undo-Logged & OOM-Atomic!)
+// ============================================================================
+pub fn deb_insert_bytes(pos_in: USize, src: USize, len: USize) -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    if len == 0usize { return true; }
+    if src == 0usize { return false; }
+    let dlen = deb_doc_len();
+    let pos = if pos_in <= dlen { pos_in } else { dlen };
+    let cur_before = deb_cursor();
+    let cur_after = pos + len;
+    // Pre-reserve undo storage BEFORE mutating the gap buffer so OOM cannot lose dirty state or redo!
+    if !deb_undo_reserve(1usize, len) { deb_set_err(-12i64); return false; }
+    if !deb_raw_insert(pos, src, len) { deb_set_err(-12i64); return false; }
+    if !deb_undo_push(DEB_OP_INSERT, pos, src, len, cur_before, cur_after) {
+        let _ = deb_raw_delete(pos, len);
+        deb_set_err(-12i64);
+        return false;
+    }
+    prove pos <= dlen;
+    deb_set_cursor(cur_after);
+    true
+}
+
+pub fn deb_delete_range(pos_in: USize, len_in: USize) -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    let dlen = deb_doc_len();
+    if pos_in >= dlen || len_in == 0usize { return false; }
+    let avail = dlen - pos_in;
+    let len = if len_in <= avail { len_in } else { avail };
+    let cur_before = deb_cursor();
+
+    let sp = deb_ensure_scratch(len);
+    if sp == 0usize { deb_set_err(-12i64); return false; }
+    let copied = deb_copy_range(pos_in, len, sp);
+    if copied != len { deb_set_err(-12i64); return false; }
+
+    // Pre-reserve undo storage BEFORE mutating the gap buffer!
+    if !deb_undo_reserve(1usize, len) { deb_set_err(-12i64); return false; }
+    if !deb_raw_delete(pos_in, len) { deb_set_err(-12i64); return false; }
+    if !deb_undo_push(DEB_OP_DELETE, pos_in, sp, len, cur_before, pos_in) {
+        let _ = deb_raw_insert(pos_in, sp, len);
+        deb_set_err(-12i64);
+        return false;
+    }
+    prove len <= avail;
+    deb_set_cursor(pos_in);
+    true
+}
+
+pub fn deb_insert_at_cursor(src: USize, len: USize) -> Bool {
+    let tw = deb_tab_width();
+    if tw < 1usize { return false; }
+    prove tw >= 1usize;
+    let ok = deb_insert_bytes(deb_cursor(), src, len);
+    if ok { deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(tw)); }
+    ok
+}
+
+pub fn deb_insert_byte_at_cursor(ch: U8) -> Bool {
+    var b: [U8; 1] = zeroed;
+    // SAFETY:
+    // Validity/Bounds: index 0 of [U8; 1] stack array.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive local variable.
+    // Context: Inserting single byte at cursor.
+    // Proof: 0 < 1.
+    unsafe { raw_write::<U8>(addr_of_mut(b), ch); }
+    prove DE_PATH_MAX > 0usize;
+    deb_insert_at_cursor(addr_of(b), 1usize)
+}
+
+// Compute previous UTF-8 character or CRLF line-ending boundary before `pos` across the gap buffer.
+pub fn deb_prev_char_offset(pos: USize) -> USize {
+    returns(r => r <= pos)
+    if pos == 0usize { return 0usize; }
+    // Treat '\r\n' as one atomic line ending!
+    if pos >= 2usize && deb_byte_at(pos - 1usize) == b'\n' && deb_byte_at(pos - 2usize) == b'\r' {
+        return pos - 2usize;
+    }
+    let win = if pos >= 4usize { 4usize } else { pos };
+    let start = pos - win;
+    var tmp: [U8; 4] = zeroed;
+    let got = deb_copy_range(start, win, addr_of_mut(tmp));
+    let prev_rel = det_utf8_prev_char(addr_of(tmp), got);
+    let res = start + prev_rel;
+    if res <= pos { res } else { pos - 1usize }
+}
+
+// Compute next UTF-8 character or CRLF line-ending boundary after `pos` across the gap buffer.
+pub fn deb_next_char_offset(pos: USize) -> USize {
+    let dlen = deb_doc_len();
+    if pos >= dlen { return dlen; }
+    // Treat '\r\n' as one atomic line ending!
+    if dlen - pos >= 2usize && deb_byte_at(pos) == b'\r' && deb_byte_at(pos + 1usize) == b'\n' {
+        prove dlen - pos >= 2usize;
+        return pos + 2usize;
+    }
+    let rem = dlen - pos;
+    let win = if rem >= 4usize { 4usize } else { rem };
+    var tmp: [U8; 4] = zeroed;
+    let got = deb_copy_range(pos, win, addr_of_mut(tmp));
+    let next_rel = det_utf8_next_char(addr_of(tmp), got, 0usize);
+    let adv = if next_rel > 0usize { next_rel } else { 1usize };
+    let res = if pos + adv <= dlen { pos + adv } else { dlen };
+    prove res <= dlen;
+    res
+}
+
+pub fn deb_backspace() -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    let cur = deb_cursor();
+    if cur == 0usize { return false; }
+    let prev = deb_prev_char_offset(cur);
+    if prev >= cur { return false; }
+    prove prev < cur;
+    let ok = deb_delete_range(prev, cur - prev);
+    if ok { deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(deb_tab_width())); }
+    ok
+}
+
+pub fn deb_delete_fwd() -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    let cur = deb_cursor();
+    let dlen = deb_doc_len();
+    if cur >= dlen { return false; }
+    let nxt = deb_next_char_offset(cur);
+    let len = if nxt > cur { nxt - cur } else { 1usize };
+    if len == 0usize { return false; }
+    prove len >= 1usize;
+    let ok = deb_delete_range(cur, len);
+    if ok { deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(deb_tab_width())); }
+    ok
+}
+
+pub fn deb_insert_newline(auto_indent: Bool) -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    let cur = deb_cursor();
+    let crlf = deb_is_crlf();
+    if !auto_indent {
+        var nl: [U8; 2] = zeroed;
+        let np = addr_of_mut(nl);
+        if crlf {
+            // SAFETY:
+            // Validity/Bounds: Offsets 0 and 1 of local [U8; 2] array nl.
+            // Alignment: 1-byte U8 stores.
+            // Aliasing: Exclusive local stack buffer.
+            // Context: Preparing CRLF line ending for insert.
+            // Proof: 0 < 2 and 1 < 2.
+            unsafe {
+                raw_write::<U8>(np + 0usize, b'\r');
+                raw_write::<U8>(np + 1usize, b'\n');
+            }
+            let nl_len = 2usize;
+            if nl_len > 2usize { return false; }
+            prove nl_len <= 2usize;
+            return deb_insert_at_cursor(addr_of(nl), nl_len);
+        }
+        // SAFETY:
+        // Validity/Bounds: Offset 0 of local [U8; 2] array nl.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Preparing single LF newline byte for insert.
+        // Proof: 0 < 2.
+        unsafe { raw_write::<U8>(np, b'\n'); }
+        let nl_len1 = 1usize;
+        if nl_len1 > 2usize { return false; }
+        prove nl_len1 <= 2usize;
+        return deb_insert_at_cursor(addr_of(nl), nl_len1);
+    }
+    let line = deb_offset_to_line(cur);
+    let ls = deb_line_start(line);
+    var ind = 0usize;
+    let max_ind = if cur > ls { cur - ls } else { 0usize };
+    while ind < max_ind && ind < 256usize {
+        invariant ind <= max_ind && ind <= 256usize
+        decreases 256usize - ind
+        let ch = deb_byte_at(ls + ind);
+        if ch != b' ' && ch != b'\t' { break; }
+        ind = ind + 1usize;
+    }
+    var buf: [U8; 260] = zeroed;
+    let bp = addr_of_mut(buf);
+    var hdr = 1usize;
+    if crlf {
+        // SAFETY:
+        // Validity/Bounds: Offsets 0 and 1 of local [U8; 260] array buf.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Writing leading CRLF before auto-indent whitespace.
+        // Proof: 0 < 260 and 1 < 260.
+        unsafe {
+            raw_write::<U8>(bp + 0usize, b'\r');
+            raw_write::<U8>(bp + 1usize, b'\n');
+        }
+        hdr = 2usize;
+    } else {
+        // SAFETY:
+        // Validity/Bounds: Offset 0 of local [U8; 260] array buf.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Writing leading LF before auto-indent whitespace.
+        // Proof: 0 < 260.
+        unsafe { raw_write::<U8>(bp, b'\n'); }
+    }
+    if ind > 0usize {
+        let _ = deb_copy_range(ls, ind, bp + hdr);
+    }
+    deb_insert_at_cursor(bp, hdr + ind)
+}
+
+pub fn deb_insert_tab(expand_spaces: Bool, tab_width: USize) -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    if !expand_spaces {
+        return deb_insert_byte_at_cursor(b'\t');
+    }
+    let tw = if tab_width >= 1usize && tab_width <= 16usize { tab_width } else { deb_tab_width() };
+    let vcol = deb_cursor_visual_col(tw);
+    let spaces = tw - (vcol % tw);
+    if spaces == 0usize || spaces > 16usize { return false; }
+    prove spaces <= 16usize;
+    var buf: [U8; 16] = zeroed;
+    de_memset_safe(addr_of_mut(buf), b' ', spaces);
+    deb_insert_at_cursor(addr_of(buf), spaces)
+}
+
+// Kill buffer (clipboard) helpers
+local fn deb_kill_store(pos: USize, len: USize) -> Bool {
+    if len == 0usize {
+        deb_set_u(S_KILL_LEN, 0usize);
+        return true;
+    }
+    if len > DEB_MAX_ALLOC - 4096usize { return false; }
+    var kp = deb_get_u(S_KILL_PTR);
+    var kc = deb_get_u(S_KILL_CAP);
+    if kp == 0usize || kc < len {
+        let new_cap = deb_page_align(len + 4096usize);
+        if new_cap == 0usize || new_cap < len { return false; }
+        let mp = de_mmap_anon(u64_from_usize(new_cap));
+        if mp <= 0i64 { return false; }
+        if kp != 0usize && kc > 0usize { let _ = de_munmap(kp, u64_from_usize(kc)); }
+        kp = usize_from_u64(u64_from_i64_bits(mp));
+        kc = new_cap;
+        deb_set_u(S_KILL_PTR, kp);
+        deb_set_u(S_KILL_CAP, kc);
+    }
+    let got = deb_copy_range(pos, len, kp);
+    if got != len { return false; }
+    prove got == len;
+    deb_set_u(S_KILL_LEN, got);
+    true
+}
+
+// Cut current line (including trailing '\r\n' or '\n' if present) into kill buffer (Ctrl-K).
+// OOM-atomic: pre-reserves delete scratch AND undo capacity BEFORE touching the clipboard,
+// so OOM leaves BOTH document AND previous clipboard 100% intact!
+pub fn deb_delete_line() -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    let cur = deb_cursor();
+    let line = deb_offset_to_line(cur);
+    let ls = deb_line_start(line);
+    let le = deb_line_end_incl_nl(line);
+    let len = if le > ls { le - ls } else { 0usize };
+    if len == 0usize {
+        deb_set_u(S_KILL_LEN, 0usize);
+        return false;
+    }
+    if deb_ensure_scratch(len) == 0usize || !deb_undo_reserve(1usize, len) {
+        deb_set_err(-12i64);
+        return false;
+    }
+    if !deb_kill_store(ls, len) {
+        deb_set_err(-12i64);
+        return false;
+    }
+    prove len > 0usize;
+    let ok = deb_delete_range(ls, len);
+    if ok { deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(deb_tab_width())); }
+    ok
+}
+
+// Kill from cursor to end of line content (or delete CRLF/LF ending if already at EOL).
+// OOM-atomic: pre-reserves delete scratch AND undo capacity BEFORE touching the clipboard,
+// so OOM leaves BOTH document AND previous clipboard 100% intact!
+pub fn deb_kill_to_eol() -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    let cur = deb_cursor();
+    let dlen = deb_doc_len();
+    if cur >= dlen { return false; }
+    let line = deb_offset_to_line(cur);
+    let le = deb_line_content_end(line);
+    var del_len = 1usize;
+    if cur < le {
+        del_len = le - cur;
+    } else if cur + 1usize < dlen && deb_byte_at(cur) == b'\r' && deb_byte_at(cur + 1usize) == b'\n' {
+        del_len = 2usize;
+    }
+    if del_len == 0usize { return false; }
+    if deb_ensure_scratch(del_len) == 0usize || !deb_undo_reserve(1usize, del_len) {
+        deb_set_err(-12i64);
+        return false;
+    }
+    if !deb_kill_store(cur, del_len) {
+        deb_set_err(-12i64);
+        return false;
+    }
+    prove del_len >= 1usize;
+    let ok = deb_delete_range(cur, del_len);
+    if ok { deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(deb_tab_width())); }
+    ok
+}
+
+pub fn deb_paste_killbuf() -> Bool {
+    deb_clear_err();
+    if deb_is_read_only() { return false; }
+    let kp = deb_get_u(S_KILL_PTR);
+    let klen = deb_get_u(S_KILL_LEN);
+    if kp == 0usize || klen == 0usize { return false; }
+    prove kp != 0usize && klen > 0usize;
+    deb_insert_at_cursor(kp, klen)
+}
+
+// ============================================================================
+// Cursor Navigation & Visual Columns
+// ============================================================================
+pub fn deb_line_visual_col_at(line: USize, target_off: USize, tab_width: USize) -> USize {
+    let ls = deb_line_start(line);
+    let le = deb_line_content_end(line);
+    let lim = if target_off < le { target_off } else { le };
+    if lim <= ls { return 0usize; }
+    let llen = lim - ls;
+    let sp = deb_ensure_scratch(llen);
+    if sp == 0usize { return llen; }
+    let got = deb_copy_range(ls, llen, sp);
+    var i = 0usize;
+    var vcol = 0usize;
+    var steps = got;
+    while i < got && steps > 0usize {
+        invariant steps <= got
+        decreases steps
+        steps = steps - 1usize;
+        var cp: U32 = 0u32;
+        let step = det_utf8_decode(sp, got, i, addr_of_mut(cp));
+        let adv = if step > 0usize { step } else { 1usize };
+        vcol = vcol + det_display_width(cp, vcol, tab_width);
+        i = if i + adv <= got { i + adv } else { got };
+    }
+    vcol
+}
+
+pub fn deb_cursor_visual_col(tab_width: USize) -> USize {
+    let cur = deb_cursor();
+    let line = deb_offset_to_line(cur);
+    prove S_CURSOR < 36usize;
+    deb_line_visual_col_at(line, cur, tab_width)
+}
+
+pub fn deb_offset_for_visual_col(line: USize, want_vcol: USize, tab_width: USize) -> USize {
+    let ls = deb_line_start(line);
+    let le = deb_line_content_end(line);
+    if le <= ls || want_vcol == 0usize { return ls; }
+    let llen = le - ls;
+    let sp = deb_ensure_scratch(llen);
+    if sp == 0usize {
+        return if want_vcol <= llen { ls + want_vcol } else { le };
+    }
+    let got = deb_copy_range(ls, llen, sp);
+    var i = 0usize;
+    var vcol = 0usize;
+    var steps = got;
+    while i < got && steps > 0usize {
+        invariant steps <= got
+        decreases steps
+        steps = steps - 1usize;
+        if vcol >= want_vcol { return ls + i; }
+        var cp: U32 = 0u32;
+        let step = det_utf8_decode(sp, got, i, addr_of_mut(cp));
+        let adv = if step > 0usize { step } else { 1usize };
+        let w = det_display_width(cp, vcol, tab_width);
+        if vcol + w > want_vcol { return ls + i; }
+        vcol = vcol + w;
+        i = if i + adv <= got { i + adv } else { got };
+    }
+    ls + got
+}
+
+pub fn deb_move_left(tab_width: USize) -> Unit {
+    let cur = deb_cursor();
+    if cur > 0usize {
+        deb_set_cursor(deb_prev_char_offset(cur));
+    }
+    prove S_DESIRED_COL < 36usize;
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(tab_width));
+}
+
+pub fn deb_move_right(tab_width: USize) -> Unit {
+    let cur = deb_cursor();
+    let dlen = deb_doc_len();
+    if cur < dlen {
+        deb_set_cursor(deb_next_char_offset(cur));
+    }
+    prove S_DESIRED_COL < 36usize;
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(tab_width));
+}
+
+pub fn deb_move_word_left(tab_width: USize) -> Unit {
+    var cur = deb_cursor();
+    let max_s = cur;
+    var steps = max_s;
+    while cur > 0usize && steps > 0usize {
+        invariant steps <= max_s
+        decreases steps
+        steps = steps - 1usize;
+        let prev = deb_prev_char_offset(cur);
+        if prev >= cur { break; }
+        let ch = deb_byte_at(prev);
+        if ch != b' ' && ch != b'\t' && ch != b'\n' && ch != b'\r' { break; }
+        cur = prev;
+    }
+    let max_s2 = cur;
+    var steps2 = max_s2;
+    while cur > 0usize && steps2 > 0usize {
+        invariant steps2 <= max_s2
+        decreases steps2
+        steps2 = steps2 - 1usize;
+        let prev = deb_prev_char_offset(cur);
+        if prev >= cur { break; }
+        let ch = deb_byte_at(prev);
+        if ch == b' ' || ch == b'\t' || ch == b'\n' || ch == b'\r' { break; }
+        cur = prev;
+    }
+    deb_set_cursor(cur);
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(tab_width));
+}
+
+pub fn deb_move_word_right(tab_width: USize) -> Unit {
+    let dlen = deb_doc_len();
+    var cur = deb_cursor();
+    var steps = dlen;
+    while cur < dlen && steps > 0usize {
+        invariant steps <= dlen
+        decreases steps
+        steps = steps - 1usize;
+        let ch = deb_byte_at(cur);
+        if ch == b' ' || ch == b'\t' || ch == b'\n' || ch == b'\r' { break; }
+        let nxt = deb_next_char_offset(cur);
+        if nxt <= cur { break; }
+        cur = nxt;
+    }
+    var steps2 = dlen;
+    while cur < dlen && steps2 > 0usize {
+        invariant steps2 <= dlen
+        decreases steps2
+        steps2 = steps2 - 1usize;
+        let ch = deb_byte_at(cur);
+        if ch != b' ' && ch != b'\t' && ch != b'\n' && ch != b'\r' { break; }
+        let nxt = deb_next_char_offset(cur);
+        if nxt <= cur { break; }
+        cur = nxt;
+    }
+    deb_set_cursor(cur);
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(tab_width));
+}
+
+pub fn deb_move_up(tab_width: USize) -> Unit {
+    let cur = deb_cursor();
+    let line = deb_offset_to_line(cur);
+    if line == 0usize {
+        deb_set_cursor(0usize);
+        deb_set_u(S_DESIRED_COL, 0usize);
+        return;
+    }
+    prove line >= 1usize;
+    let want = deb_get_u(S_DESIRED_COL);
+    deb_set_cursor(deb_offset_for_visual_col(line - 1usize, want, tab_width));
+}
+
+pub fn deb_move_down(tab_width: USize) -> Unit {
+    let cur = deb_cursor();
+    let line = deb_offset_to_line(cur);
+    let lcnt = deb_line_count();
+    if line >= lcnt - 1usize {
+        let dlen = deb_doc_len();
+        deb_set_cursor(dlen);
+        deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(tab_width));
+        return;
+    }
+    prove line < lcnt;
+    let want = deb_get_u(S_DESIRED_COL);
+    deb_set_cursor(deb_offset_for_visual_col(line + 1usize, want, tab_width));
+}
+
+pub fn deb_move_home(tab_width: USize) -> Unit {
+    let line = deb_offset_to_line(deb_cursor());
+    prove S_DESIRED_COL < 36usize;
+    deb_set_cursor(deb_line_start(line));
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(tab_width));
+}
+
+pub fn deb_move_end(tab_width: USize) -> Unit {
+    let line = deb_offset_to_line(deb_cursor());
+    prove S_DESIRED_COL < 36usize;
+    deb_set_cursor(deb_line_content_end(line));
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(tab_width));
+}
+
+pub fn deb_move_page_up(rows: USize, tab_width: USize) -> Unit {
+    let cur = deb_cursor();
+    let line = deb_offset_to_line(cur);
+    let step = if rows > 0usize { rows } else { 1usize };
+    let tgt = if line > step { line - step } else { 0usize };
+    prove step >= 1usize;
+    let want = deb_get_u(S_DESIRED_COL);
+    deb_set_cursor(deb_offset_for_visual_col(tgt, want, tab_width));
+}
+
+pub fn deb_move_page_down(rows: USize, tab_width: USize) -> Unit {
+    let cur = deb_cursor();
+    let line = deb_offset_to_line(cur);
+    let lcnt = deb_line_count();
+    let step = if rows > 0usize { rows } else { 1usize };
+    var tgt = lcnt - 1usize;
+    if step < lcnt && line < lcnt - step { tgt = line + step; }
+    if tgt >= lcnt { return; }
+    prove tgt < lcnt;
+    let want = deb_get_u(S_DESIRED_COL);
+    deb_set_cursor(deb_offset_for_visual_col(tgt, want, tab_width));
+}
+
+// Snap an offset within `[ls, le]` backward to a valid UTF-8 codepoint boundary so
+// cursor positioning never splits a multi-byte UTF-8 sequence.
+local fn deb_snap_utf8_boundary(ls: USize, le: USize, pos: USize) -> USize {
+    requires ls <= le
+    returns(r => r >= ls)
+    returns(r => r <= le)
+    if pos <= ls { return ls; }
+    if pos >= le { return le; }
+    if !det_utf8_is_cont(deb_byte_at(pos)) { return pos; }
+    var p = pos;
+    var back = 0u32;
+    while p > ls && back < 3u32 {
+        invariant p >= ls && p <= le && back <= 3u32
+        decreases 3u32 - back
+        p = p - 1usize;
+        back = back + 1u32;
+        if !det_utf8_is_cont(deb_byte_at(p)) { break; }
+    }
+    // Verify `p` is the lead of a valid multi-byte UTF-8 sequence covering `pos`
+    let rem = le - p;
+    let win = if rem >= 4usize { 4usize } else { rem };
+    var tmp: [U8; 4] = zeroed;
+    let got = deb_copy_range(p, win, addr_of_mut(tmp));
+    let clen = det_utf8_decode(addr_of(tmp), got, 0usize, 0usize);
+    var res = pos;
+    if p + clen > pos && p >= ls && p <= le { res = p; }
+    res
+}
+
+// 1-based line and 1-based column (clamped to content bounds, snapped cleanly to UTF-8 char boundary).
+pub fn deb_goto_line_col(line1: USize, col1: USize, tab_width: USize) -> Unit {
+    let lcnt = deb_line_count();
+    let l0 = if line1 <= 1usize { 0usize } else if line1 - 1usize < lcnt { line1 - 1usize } else { lcnt - 1usize };
+    let ls = deb_line_start(l0);
+    let le_raw = deb_line_content_end(l0);
+    let le = if le_raw >= ls { le_raw } else { ls };
+    let c0 = if col1 <= 1usize { 0usize } else { col1 - 1usize };
+    let raw_pos = if c0 <= le - ls { ls + c0 } else { le };
+    if ls > le { return; }
+    prove ls <= le;
+    let pos = deb_snap_utf8_boundary(ls, le, raw_pos);
+    deb_set_cursor(pos);
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(tab_width));
+}
+
+// ============================================================================
+// Gap-Aware Fused AVX2 + SWAR Forward / Backward Search & Replace
+// ============================================================================
+local fn deb_match_at_slow(pos: USize, needle: USize, nlen: USize, ci: Bool) -> Bool {
+    returns(ok => !ok || (needle != 0usize && nlen > 0usize))
+    let dlen = deb_doc_len();
+    if needle == 0usize || nlen == 0usize || pos > dlen || dlen - pos < nlen { return false; }
+    var i = 0usize;
+    while i < nlen {
+        invariant i <= nlen && needle != 0usize
+        decreases nlen - i
+        let hb = deb_byte_at(pos + i);
+        prove i < nlen && needle != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < nlen inside live needle.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only comparison.
+        // Context: Verifying gap-straddling search candidate.
+        // Proof: i < nlen proved above.
+        let nb = unsafe { raw_read::<U8>(needle + i) };
+        if ci {
+            if det_ascii_lower_byte(hb) != det_ascii_lower_byte(nb) { return false; }
+        } else {
+            if hb != nb { return false; }
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+// Forward search starting at `start_pos` (no wrap). Returns logical offset, or `doc_len` if not found.
+pub fn deb_find_fwd_nowrap(
+    needle: USize,
+    nlen: USize,
+    start_pos: USize,
+    ci: Bool
+) -> USize {
+    let dlen = deb_doc_len();
+    if needle == 0usize || nlen == 0usize || nlen > dlen { return dlen; }
+    let max_start = dlen - nlen;
+    if start_pos > max_start { return dlen; }
+    prove nlen > 0usize && nlen <= dlen;
+
+    let bp = deb_get_u(S_BUF_PTR);
+    let cap = deb_get_u(S_BUF_CAP);
+    let gs = deb_get_u(S_GAP_START);
+    let ge = deb_get_u(S_GAP_END);
+    if bp == 0usize || ge > cap { return dlen; }
+
+    // 1. Contiguous pre-gap slice [start_pos .. gs)
+    if start_pos < gs && gs >= nlen {
+        let r1 = det_find_fwd(bp, gs, start_pos, needle, nlen, ci);
+        if r1 < gs { return r1; }
+    }
+
+    // 2. Tiny boundary window straddling the gap: [max(start_pos, gs - nlen + 1) .. min(gs, max_start + 1))
+    if nlen > 1usize && gs > 0usize {
+        let b_lo = if gs >= nlen - 1usize { gs - (nlen - 1usize) } else { 0usize };
+        let s_lo = if start_pos > b_lo { start_pos } else { b_lo };
+        let s_hi = if gs <= max_start { gs } else { max_start + 1usize };
+        if s_lo < s_hi {
+            var p = s_lo;
+            while p < s_hi {
+                invariant p <= s_hi
+                decreases s_hi - p
+                if deb_match_at_slow(p, needle, nlen, ci) { return p; }
+                p = p + 1usize;
+            }
+        }
+    }
+
+    // 3. Contiguous post-gap slice [max(start_pos, gs) .. dlen)
+    let after_len = cap - ge;
+    if after_len >= nlen {
+        let rel_start = if start_pos > gs { start_pos - gs } else { 0usize };
+        if rel_start <= after_len - nlen {
+            let r2 = det_find_fwd(bp + ge, after_len, rel_start, needle, nlen, ci);
+            if r2 < after_len { return gs + r2; }
+        }
+    }
+    dlen
+}
+
+// Backward search for highest offset `<= max_pos` (no wrap). Returns logical offset, or `doc_len` if not found.
+pub fn deb_find_bwd_nowrap(
+    needle: USize,
+    nlen: USize,
+    max_pos: USize,
+    ci: Bool
+) -> USize {
+    let dlen = deb_doc_len();
+    if needle == 0usize || nlen == 0usize || nlen > dlen { return dlen; }
+    let lim = dlen - nlen;
+    let hi = if max_pos < lim { max_pos } else { lim };
+    prove hi <= lim && nlen <= dlen;
+
+    let bp = deb_get_u(S_BUF_PTR);
+    let cap = deb_get_u(S_BUF_CAP);
+    let gs = deb_get_u(S_GAP_START);
+    let ge = deb_get_u(S_GAP_END);
+    if bp == 0usize || ge > cap { return dlen; }
+
+    // 1. Contiguous post-gap slice [gs .. hi]
+    let after_len = cap - ge;
+    if hi >= gs && after_len >= nlen {
+        let rel_hi = hi - gs;
+        let r2 = det_find_bwd(bp + ge, after_len, rel_hi, needle, nlen, ci);
+        if r2 < after_len { return gs + r2; }
+    }
+
+    // 2. Gap-straddling boundary [max(0, gs - nlen + 1) .. min(gs - 1, hi)]
+    if nlen > 1usize && gs > 0usize {
+        let b_lo = if gs >= nlen - 1usize { gs - (nlen - 1usize) } else { 0usize };
+        let b_hi = if gs - 1usize < hi { gs - 1usize } else { hi };
+        if b_hi >= b_lo {
+            let span = (b_hi - b_lo) + 1usize;
+            var rem = span;
+            while rem > 0usize {
+                invariant rem <= span
+                decreases rem
+                rem = rem - 1usize;
+                let p = b_lo + rem;
+                if deb_match_at_slow(p, needle, nlen, ci) { return p; }
+            }
+        }
+    }
+
+    // 3. Contiguous pre-gap slice [0 .. min(hi, gs - nlen)]
+    if gs >= nlen {
+        let pre_hi = if hi < gs - nlen { hi } else { gs - nlen };
+        let r1 = det_find_bwd(bp, gs, pre_hi, needle, nlen, ci);
+        if r1 < gs { return r1; }
+    }
+    dlen
+}
+
+pub fn deb_find_next(
+    needle: USize,
+    nlen: USize,
+    start_pos: USize,
+    ci: Bool,
+    wrap: Bool,
+    out_off: USize
+) -> Bool {
+    let dlen = deb_doc_len();
+    let r = deb_find_fwd_nowrap(needle, nlen, start_pos, ci);
+    if r < dlen {
+        prove r < dlen;
+        if out_off != 0usize {
+            prove out_off != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller-owned USize out slot.
+            // Alignment: 8-byte aligned.
+            // Aliasing: Exclusive out-parameter.
+            // Context: Reporting forward search match offset.
+            // Proof: out_off != 0 proved above.
+            unsafe { raw_write::<USize>(out_off, r); }
+        }
+        return true;
+    }
+    if wrap && start_pos > 0usize {
+        let rw = deb_find_fwd_nowrap(needle, nlen, 0usize, ci);
+        if rw < dlen {
+            if out_off != 0usize {
+                prove out_off != 0usize;
+                // SAFETY:
+                // Validity/Bounds: Caller-owned USize out slot.
+                // Alignment: 8-byte aligned.
+                // Aliasing: Exclusive out-parameter.
+                // Context: Reporting wrapped forward search match offset.
+                // Proof: out_off != 0 proved above.
+                unsafe { raw_write::<USize>(out_off, rw); }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub fn deb_find_prev(
+    needle: USize,
+    nlen: USize,
+    max_pos: USize,
+    ci: Bool,
+    wrap: Bool,
+    out_off: USize
+) -> Bool {
+    let dlen = deb_doc_len();
+    if dlen == 0usize { return false; }
+    let r = deb_find_bwd_nowrap(needle, nlen, max_pos, ci);
+    if r < dlen {
+        prove r < dlen;
+        if out_off != 0usize {
+            prove out_off != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller-owned USize out slot.
+            // Alignment: 8-byte aligned.
+            // Aliasing: Exclusive out-parameter.
+            // Context: Reporting backward search match offset.
+            // Proof: out_off != 0 proved above.
+            unsafe { raw_write::<USize>(out_off, r); }
+        }
+        return true;
+    }
+    if wrap {
+        let rw = deb_find_bwd_nowrap(needle, nlen, dlen, ci);
+        if rw < dlen {
+            if out_off != 0usize {
+                prove out_off != 0usize;
+                // SAFETY:
+                // Validity/Bounds: Caller-owned USize out slot.
+                // Alignment: 8-byte aligned.
+                // Aliasing: Exclusive out-parameter.
+                // Context: Reporting wrapped backward search match offset.
+                // Proof: out_off != 0 proved above.
+                unsafe { raw_write::<USize>(out_off, rw); }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+pub fn deb_count_matches(needle: USize, nlen: USize, ci: Bool) -> USize {
+    let dlen = deb_doc_len();
+    if needle == 0usize || nlen == 0usize || nlen > dlen { return 0usize; }
+    var pos = 0usize;
+    var count = 0usize;
+    var steps = dlen;
+    while pos <= dlen - nlen && steps > 0usize {
+        invariant steps <= dlen
+        decreases steps
+        steps = steps - 1usize;
+        let m = deb_find_fwd_nowrap(needle, nlen, pos, ci);
+        if m >= dlen { break; }
+        count = count + 1usize;
+        let next_pos = m + nlen;
+        if next_pos <= pos || next_pos > dlen { break; }
+        pos = next_pos;
+    }
+    count
+}
+
+// Non-overlapping forward match navigation (exact match set as `deb_count_matches` and highlight spans).
+// If `advance` is true, picks first non-overlapping match strictly > `cur` (wrapping to first match).
+// If `advance` is false, picks first non-overlapping match >= `cur` (wrapping to first match).
+pub fn deb_find_next_nonoverlap(
+    needle: USize,
+    nlen: USize,
+    cur: USize,
+    advance: Bool,
+    ci: Bool,
+    out_off: USize
+) -> Bool {
+    let dlen = deb_doc_len();
+    if needle == 0usize || nlen == 0usize || nlen > dlen { return false; }
+    var pos = 0usize;
+    var has_first = false;
+    var first_m = 0usize;
+    var steps = dlen;
+    while pos <= dlen - nlen && steps > 0usize {
+        invariant steps <= dlen
+        decreases steps
+        steps = steps - 1usize;
+        let m = deb_find_fwd_nowrap(needle, nlen, pos, ci);
+        if m >= dlen { break; }
+        if !has_first {
+            has_first = true;
+            first_m = m;
+        }
+        let hit = if advance { m > cur } else { m >= cur };
+        if hit {
+            if out_off != 0usize {
+                prove out_off != 0usize;
+                // SAFETY:
+                // Validity/Bounds: Caller-owned USize out slot.
+                // Alignment: 8-byte aligned.
+                // Aliasing: Exclusive out-parameter.
+                // Context: Reporting next non-overlapping match offset.
+                // Proof: out_off != 0 proved above.
+                unsafe { raw_write::<USize>(out_off, m); }
+            }
+            return true;
+        }
+        let next_pos = m + nlen;
+        if next_pos <= pos || next_pos > dlen { break; }
+        pos = next_pos;
+    }
+    if has_first {
+        if out_off != 0usize {
+            prove out_off != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller-owned USize out slot.
+            // Alignment: 8-byte aligned.
+            // Aliasing: Exclusive out-parameter.
+            // Context: Reporting wrapped first non-overlapping match offset.
+            // Proof: out_off != 0 proved above.
+            unsafe { raw_write::<USize>(out_off, first_m); }
+        }
+        return true;
+    }
+    false
+}
+
+// Non-overlapping backward match navigation (exact match set as `deb_count_matches` and highlight spans).
+// Picks last non-overlapping match strictly < `cur` (wrapping to last non-overlapping match in buffer).
+pub fn deb_find_prev_nonoverlap(
+    needle: USize,
+    nlen: USize,
+    cur: USize,
+    ci: Bool,
+    out_off: USize
+) -> Bool {
+    let dlen = deb_doc_len();
+    if needle == 0usize || nlen == 0usize || nlen > dlen { return false; }
+    var pos = 0usize;
+    var has_before = false;
+    var last_before = 0usize;
+    var has_any = false;
+    var last_any = 0usize;
+    var steps = dlen;
+    while pos <= dlen - nlen && steps > 0usize {
+        invariant steps <= dlen
+        decreases steps
+        steps = steps - 1usize;
+        let m = deb_find_fwd_nowrap(needle, nlen, pos, ci);
+        if m >= dlen { break; }
+        has_any = true;
+        last_any = m;
+        if m < cur {
+            has_before = true;
+            last_before = m;
+        }
+        let next_pos = m + nlen;
+        if next_pos <= pos || next_pos > dlen { break; }
+        pos = next_pos;
+    }
+    if has_before {
+        if out_off != 0usize {
+            prove out_off != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller-owned USize out slot.
+            // Alignment: 8-byte aligned.
+            // Aliasing: Exclusive out-parameter.
+            // Context: Reporting previous non-overlapping match offset.
+            // Proof: out_off != 0 proved above.
+            unsafe { raw_write::<USize>(out_off, last_before); }
+        }
+        return true;
+    }
+    if has_any {
+        if out_off != 0usize {
+            prove out_off != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller-owned USize out slot.
+            // Alignment: 8-byte aligned.
+            // Aliasing: Exclusive out-parameter.
+            // Context: Reporting wrapped last non-overlapping match offset.
+            // Proof: out_off != 0 proved above.
+            unsafe { raw_write::<USize>(out_off, last_any); }
+        }
+        return true;
+    }
+    false
+}
+
+// Replace first non-overlapping match starting at or after cursor (wrapping if needed).
+// Returns:
+//   1i64 : replaced 1 occurrence atomically
+//   0i64 : pattern not found
+//  -1i64 : error (read-only, invalid arg, or OOM — ZERO bytes mutated!)
+pub fn deb_replace_one(
+    needle: USize,
+    nlen: USize,
+    repl: USize,
+    rlen: USize,
+    ci: Bool
+) -> I64 {
+    returns(r => r >= -1i64 && r <= 1i64)
+    if deb_is_read_only() || needle == 0usize || nlen == 0usize { return -1i64; }
+    if rlen > 0usize && repl == 0usize { return -1i64; }
+    var m: USize = 0usize;
+    if !deb_find_next(needle, nlen, deb_cursor(), ci, true, addr_of_mut(m)) { return 0i64; }
+
+    // Pre-reserve ALL storage (gap buffer, line index, undo log, delete scratch) BEFORE mutating!
+    if rlen > nlen {
+        if !deb_ensure_gap(rlen - nlen) { return -1i64; }
+    }
+    let rnl = if rlen > 0usize { usize_from_u64(det_count_newlines(repl, rlen)) } else { 0usize };
+    if rnl > 0usize {
+        let lcnt = deb_line_count();
+        if rnl > (DEB_MAX_ALLOC >> 3usize) || lcnt > (DEB_MAX_ALLOC >> 3usize) - rnl { return -1i64; }
+        if !deb_lines_ensure_cap(lcnt + rnl) { return -1i64; }
+    }
+    let ops_need = if rlen > 0usize { 2usize } else { 1usize };
+    if nlen > DEB_MAX_ALLOC || rlen > DEB_MAX_ALLOC - nlen { return -1i64; }
+    if !deb_undo_reserve(ops_need, nlen + rlen) { return -1i64; }
+    if deb_ensure_scratch(nlen) == 0usize { return -1i64; }
+
+    deb_begin_group();
+    let ok_del = deb_delete_range(m, nlen);
+    if !ok_del {
+        deb_end_group();
+        return -1i64;
+    }
+    if rlen > 0usize {
+        if !deb_insert_bytes(m, repl, rlen) {
+            deb_end_group();
+            let _ = deb_undo();
+            return -1i64;
+        }
+    }
+    deb_end_group();
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(deb_tab_width()));
+    1i64
+}
+
+// Replace ALL non-overlapping occurrences across the entire buffer in ONE OOM-atomic undo group!
+// Returns:
+//   >0i64 : exact number of matches replaced (no arbitrary 16M cap!)
+//    0i64 : pattern not found
+//   -1i64 : error (read-only, invalid arg, or OOM — ZERO bytes mutated / rolled back!)
+pub fn deb_replace_all(
+    needle: USize,
+    nlen: USize,
+    repl: USize,
+    rlen: USize,
+    ci: Bool
+) -> I64 {
+    returns(r => r >= -1i64)
+    if deb_is_read_only() || needle == 0usize || nlen == 0usize { return -1i64; }
+    if rlen > 0usize && repl == 0usize { return -1i64; }
+
+    let total_matches = deb_count_matches(needle, nlen, ci);
+    if total_matches == 0usize { return 0i64; }
+    if total_matches > 0x0FFF_FFFF_FFFF_FFFFusize { return -1i64; }
+
+    // Pre-reserve ALL storage for all `total_matches` replacements BEFORE mutating anything!
+    if rlen > nlen {
+        let grow_per = rlen - nlen;
+        if total_matches > DEB_MAX_ALLOC / grow_per { return -1i64; }
+        let extra_buf = total_matches * grow_per;
+        if !deb_ensure_gap(extra_buf) { return -1i64; }
+    }
+    let rnl = if rlen > 0usize { usize_from_u64(det_count_newlines(repl, rlen)) } else { 0usize };
+    if rnl > 0usize {
+        let max_l = DEB_MAX_ALLOC >> 3usize;
+        if total_matches > max_l / rnl { return -1i64; }
+        let extra_lines = total_matches * rnl;
+        let lcnt = deb_line_count();
+        if lcnt > max_l - extra_lines { return -1i64; }
+        if !deb_lines_ensure_cap(lcnt + extra_lines) { return -1i64; }
+    }
+    let ops_per = if rlen > 0usize { 2usize } else { 1usize };
+    let max_ops = DEB_MAX_ALLOC >> 6usize;
+    if total_matches > max_ops / ops_per { return -1i64; }
+    let ops_need = total_matches * ops_per;
+    if nlen > DEB_MAX_ALLOC || rlen > DEB_MAX_ALLOC - nlen { return -1i64; }
+    let bytes_per = nlen + rlen;
+    if bytes_per > 0usize && total_matches > DEB_MAX_ALLOC / bytes_per { return -1i64; }
+    let bytes_need = total_matches * bytes_per;
+    if !deb_undo_reserve(ops_need, bytes_need) { return -1i64; }
+    if deb_ensure_scratch(nlen) == 0usize { return -1i64; }
+
+    var pos = 0usize;
+    var replaced = 0usize;
+    var failed = false;
+    deb_begin_group();
+    while replaced < total_matches {
+        invariant replaced <= total_matches
+        decreases total_matches - replaced
+        let dlen = deb_doc_len();
+        if pos > dlen || nlen > dlen { break; }
+        let m = deb_find_fwd_nowrap(needle, nlen, pos, ci);
+        if m >= dlen { break; }
+        if !deb_delete_range(m, nlen) {
+            failed = true;
+            break;
+        }
+        if rlen > 0usize {
+            if !deb_insert_bytes(m, repl, rlen) {
+                failed = true;
+                break;
+            }
+        }
+        replaced = replaced + 1usize;
+        pos = m + rlen;
+    }
+    deb_end_group();
+    if failed {
+        if replaced > 0usize || deb_undo_cur() > 0usize {
+            let _ = deb_undo();
+        }
+        return -1i64;
+    }
+    deb_set_u(S_DESIRED_COL, deb_cursor_visual_col(deb_tab_width()));
+    let rep_i = i64_from_u64_bits(u64_from_usize(replaced));
+    if rep_i >= 0i64 { rep_i } else { 0i64 }
+}
+
+// ============================================================================
+// Safe File Loading & Atomic File Saving
+// ============================================================================
+// Returns:
+//   0i64  : existing file loaded cleanly
+//   1i64  : file does not exist (ENOENT) — initialized empty buffer ready to create on save
+//  <0i64  : negative Linux -errno (e.g. -21 EISDIR, -13 EACCES, -36 ENAMETOOLONG)
+pub fn deb_load_file(path_cstr: USize, path_len: USize) -> I64 {
+    returns(r => r <= 1i64)
+    if path_cstr == 0usize || path_len == 0usize { return -22i64; }
+    if path_len >= DE_PATH_MAX { return -36i64; }
+    if det_memchr(path_cstr, path_len, 0u8) < path_len { return -22i64; }
+    if !deb_init() { return -12i64; }
+    if !deb_set_path(path_cstr, path_len) { return -36i64; }
+
+    var st_mode: U32 = 0u32;
+    var st_size: U64 = 0u64;
+    let src = de_stat_path(path_cstr, true, addr_of_mut(st_mode), addr_of_mut(st_size));
+    if src == -2i64 {
+        // Non-existent file: open as new empty file (created on Ctrl-S respecting umask!)
+        deb_st_set(S_HAS_MODE, 0u64);
+        deb_st_set(S_FILE_MODE, 0u64);
+        return 1i64;
+    }
+    if src < 0i64 { return src; }
+    if (st_mode & DE_S_IFMT) == DE_S_IFDIR { return -21i64; }
+
+    let fd = de_openat(DE_AT_FDCWD, path_cstr, DE_O_RDONLY | DE_O_CLOEXEC, 0u64);
+    if fd < 0i64 { return fd; }
+
+    var f_mode: U32 = 0u32;
+    var f_size: U64 = 0u64;
+    let frc = de_fstat_info(fd, addr_of_mut(f_mode), addr_of_mut(f_size));
+    if frc < 0i64 {
+        let _ = de_close(fd);
+        return frc;
+    }
+    if (f_mode & DE_S_IFMT) == DE_S_IFDIR {
+        let _ = de_close(fd);
+        return -21i64;
+    }
+
+    // Preserve exact existing permission bits (including explicit 000!)
+    let perm = u64_from_u32(f_mode & 0x0FFFu32);
+    deb_st_set(S_HAS_MODE, 1u64);
+    deb_st_set(S_FILE_MODE, perm);
+
+    let sz = usize_from_u64(f_size);
+    if sz > 0usize {
+        if !deb_ensure_gap(sz) {
+            let _ = de_close(fd);
+            return -12i64;
+        }
+        let bp = deb_get_u(S_BUF_PTR);
+        var got_tot = 0usize;
+        var guard_r = 0u64;
+        while got_tot < sz && guard_r < 0xFFFF_FFFFu64 {
+            invariant got_tot <= sz && guard_r <= 0xFFFF_FFFFu64
+            decreases 0xFFFF_FFFFu64 - guard_r
+            guard_r = guard_r + 1u64;
+            let want = sz - got_tot;
+            let chunk = if want > 1048576usize { 1048576usize } else { want };
+            let rrc = de_read(fd, bp + got_tot, u64_from_usize(chunk));
+            if rrc == -4i64 { continue; }
+            if rrc < 0i64 {
+                let _ = de_close(fd);
+                return rrc;
+            }
+            if rrc == 0i64 { break; }
+            let n = usize_from_u64(u64_from_i64_bits(rrc));
+            if n > want { break; }
+            got_tot = got_tot + n;
+        }
+        deb_set_u(S_GAP_START, got_tot);
+    }
+    let _ = de_close(fd);
+
+    if !deb_lines_rebuild_all() { return -12i64; }
+
+    // Detect CRLF vs LF from first line ending
+    if deb_line_count() >= 2usize {
+        let e0 = deb_line_end_excl_nl(0usize);
+        if e0 > 0usize && deb_byte_at(e0 - 1usize) == b'\r' {
+            deb_st_set(S_IS_CRLF, 1u64);
+        }
+    }
+    deb_st_set(S_CLEAN_CUR, 0u64);
+    0i64
+}
+
+// Resolve a full symlink chain iteratively (up to DEB_SYMLOOP_MAX = 40 hops) into DEB_REAL_PATH.
+// Returns 0i64 on success (writing resolved byte length to `*out_len`), or negative -errno
+// (e.g. -40 ELOOP, -36 ENAMETOOLONG). Dangling final symlink targets resolve cleanly to their
+// final target path so atomic save creates the intended destination file!
+local fn deb_resolve_symlink_chain(path_cstr: USize, path_len: USize, out_len: USize) -> I64 {
+    returns(r => r <= 0i64)
+    if path_cstr == 0usize || path_len == 0usize || out_len == 0usize { return -22i64; }
+    if path_len >= DE_PATH_MAX { return -36i64; }
+
+    let cur_buf = addr_of_mut(DEB_REAL_PATH);
+    let nxt_buf = addr_of_mut(DEB_NEXT_PATH);
+    let lb = addr_of_mut(DEB_LINK_BUF);
+    de_memcpy_fast(cur_buf, path_cstr, path_len);
+    prove path_len < DE_PATH_MAX;
+    // SAFETY:
+    // Validity/Bounds: path_len < 4096 == DEB_REAL_PATH.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive static symlink resolution buffer.
+    // Context: Copying initial path into iterative symlink resolver.
+    // Proof: path_len < DE_PATH_MAX proved above.
+    unsafe { raw_write::<U8>(cur_buf + path_len, 0u8); }
+
+    var cur_len = path_len;
+    var hops = 0u32;
+    while hops < DEB_SYMLOOP_MAX {
+        invariant hops <= DEB_SYMLOOP_MAX && cur_len < DE_PATH_MAX && out_len != 0usize
+        decreases DEB_SYMLOOP_MAX - hops
+        var l_mode: U32 = 0u32;
+        var l_size: U64 = 0u64;
+        let lrc = de_stat_path(cur_buf, false, addr_of_mut(l_mode), addr_of_mut(l_size));
+        if lrc == -2i64 {
+            // Final target does not exist yet (new file or dangling symlink target)
+            prove out_len != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Valid caller-owned USize out_len slot.
+            // Alignment: 8-byte aligned.
+            // Aliasing: Exclusive out-parameter.
+            // Context: Reporting resolved non-existent target path length.
+            // Proof: out_len != 0 proved above.
+            unsafe { raw_write::<USize>(out_len, cur_len); }
+            return 0i64;
+        }
+        if lrc < 0i64 { return lrc; }
+        if (l_mode & DE_S_IFMT) != DE_S_IFLNK {
+            prove out_len != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Valid caller-owned USize out_len slot.
+            // Alignment: 8-byte aligned.
+            // Aliasing: Exclusive out-parameter.
+            // Context: Reporting resolved non-symlink target path length.
+            // Proof: out_len != 0 proved above.
+            unsafe { raw_write::<USize>(out_len, cur_len); }
+            return 0i64;
+        }
+
+        // Current path is a symlink -> read one hop
+        let rlen_i = de_readlinkat(cur_buf, lb, 4096u64);
+        if rlen_i < 0i64 { return rlen_i; }
+        if rlen_i == 0i64 { return -22i64; }
+        let rlen = usize_from_u64(u64_from_i64_bits(rlen_i));
+        if rlen >= DE_PATH_MAX { return -36i64; }
+
+        prove rlen < DE_PATH_MAX;
+        // SAFETY:
+        // Validity/Bounds: 0 < rlen < 4096 inside DEB_LINK_BUF.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Exclusive static symlink buffer.
+        // Context: Checking if readlink target is absolute.
+        // Proof: rlen < DE_PATH_MAX proved above.
+        let is_abs = unsafe { raw_read::<U8>(lb) } == b'/';
+        var next_len = 0usize;
+        if is_abs {
+            de_memcpy_fast(nxt_buf, lb, rlen);
+            next_len = rlen;
+        } else {
+            let slash = det_memrchr(cur_buf, cur_len, b'/');
+            let dir_len = if slash < cur_len { slash + 1usize } else { 0usize };
+            if dir_len >= DE_PATH_MAX || rlen >= DE_PATH_MAX - dir_len { return -36i64; }
+            if dir_len > 0usize { de_memcpy_fast(nxt_buf, cur_buf, dir_len); }
+            de_memcpy_fast(nxt_buf + dir_len, lb, rlen);
+            next_len = dir_len + rlen;
+        }
+        if next_len == 0usize || next_len >= DE_PATH_MAX { return -36i64; }
+        de_memcpy_fast(cur_buf, nxt_buf, next_len);
+        prove next_len < DE_PATH_MAX;
+        // SAFETY:
+        // Validity/Bounds: next_len < 4096 == DEB_REAL_PATH.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive static path buffer.
+        // Context: NUL-terminating resolved hop path.
+        // Proof: next_len < DE_PATH_MAX proved above.
+        unsafe { raw_write::<U8>(cur_buf + next_len, 0u8); }
+        cur_len = next_len;
+        hops = hops + 1u32;
+    }
+
+    // Check if the path after 40 hops is still a symlink -> ELOOP!
+    var final_mode: U32 = 0u32;
+    var final_size: U64 = 0u64;
+    let frc = de_stat_path(cur_buf, false, addr_of_mut(final_mode), addr_of_mut(final_size));
+    if frc == 0i64 && (final_mode & DE_S_IFMT) == DE_S_IFLNK {
+        return -40i64;
+    }
+    if frc < 0i64 && frc != -2i64 { return frc; }
+    prove out_len != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Valid caller-owned USize out_len slot.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Exclusive out-parameter.
+    // Context: Reporting final resolved path length after 40 hops.
+    // Proof: out_len != 0 proved above.
+    unsafe { raw_write::<USize>(out_len, cur_len); }
+    0i64
+}
+
+local fn deb_build_tmp_path(target_cstr: USize, target_len: USize, pid: U64, seq: U64) -> USize {
+    returns(r => r < 4200usize)
+    let dst = addr_of_mut(DEB_TMP_PATH);
+    let slash = det_memrchr(target_cstr, target_len, b'/');
+    let dir_len = if slash < target_len { slash + 1usize } else { 0usize };
+    if dir_len >= 4096usize { return 0usize; }
+    if dir_len > 0usize { de_memcpy_fast(dst, target_cstr, dir_len); }
+    var pos = dir_len;
+    let pfx = bytes_ptr(b".dewedit.");
+    de_memcpy_fast(dst + pos, pfx, 9usize);
+    pos = pos + 9usize;
+
+    // Append decimal pid
+    var tmp: [U8; 24] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var v = pid;
+    var dpos = 24usize;
+    if v == 0u64 {
+        dpos = 23usize;
+        // SAFETY:
+        // Validity/Bounds: Offset 23 < 24 == tmp.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Writing '0' digit for PID formatting.
+        // Proof: 23 < 24.
+        unsafe { raw_write::<U8>(tp + 23usize, b'0'); }
+    } else {
+        while v > 0u64 && dpos > 0usize {
+            invariant dpos <= 24usize
+            decreases dpos
+            let q = v / 10u64;
+            let rem = v - q * 10u64;
+            dpos = dpos - 1usize;
+            prove dpos < 24usize;
+            // SAFETY:
+            // Validity/Bounds: dpos < 24 == tmp.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive stack buffer.
+            // Context: Formatting PID for atomic save temp filename.
+            // Proof: dpos < 24 proved above.
+            unsafe { raw_write::<U8>(tp + dpos, 48u8 + u8_from_u32_trunc(u32_from_u64_trunc(rem))); }
+            v = q;
+        }
+    }
+    let plen = 24usize - dpos;
+    if pos + plen + 30usize >= 4200usize { return 0usize; }
+    de_memcpy_fast(dst + pos, tp + dpos, plen);
+    pos = pos + plen;
+    if pos >= 4200usize { return 0usize; }
+    prove pos < 4200usize;
+    // SAFETY:
+    // Validity/Bounds: pos + plen + 30 < 4200 checked above, so pos < 4200 == DEB_TMP_PATH.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive static temp path buffer.
+    // Context: Writing '.' separator between PID and sequence number.
+    // Proof: pos < 4200 proved above.
+    unsafe { raw_write::<U8>(dst + pos, b'.'); }
+    pos = pos + 1usize;
+
+    // Append decimal seq
+    v = seq;
+    dpos = 24usize;
+    if v == 0u64 {
+        dpos = 23usize;
+        // SAFETY:
+        // Validity/Bounds: Offset 23 < 24 == tmp.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Writing '0' digit for sequence formatting.
+        // Proof: 23 < 24.
+        unsafe { raw_write::<U8>(tp + 23usize, b'0'); }
+    } else {
+        while v > 0u64 && dpos > 0usize {
+            invariant dpos <= 24usize
+            decreases dpos
+            let q = v / 10u64;
+            let rem = v - q * 10u64;
+            dpos = dpos - 1usize;
+            prove dpos < 24usize;
+            // SAFETY:
+            // Validity/Bounds: dpos < 24 == tmp.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive stack buffer.
+            // Context: Formatting sequence number for atomic save temp filename.
+            // Proof: dpos < 24 proved above.
+            unsafe { raw_write::<U8>(tp + dpos, 48u8 + u8_from_u32_trunc(u32_from_u64_trunc(rem))); }
+            v = q;
+        }
+    }
+    let slen = 24usize - dpos;
+    if pos + slen + 6usize >= 4200usize { return 0usize; }
+    de_memcpy_fast(dst + pos, tp + dpos, slen);
+    pos = pos + slen;
+    de_memcpy_fast(dst + pos, bytes_ptr(b".tmp\0"), 5usize);
+    if pos + 4usize < 4200usize { pos + 4usize } else { 0usize }
+}
+
+// Atomic, crash-safe save:
+// 1. Checks read-only flag, path length (< 4096), and rejects embedded NUL bytes.
+// 2. Resolves FULL symlink chains (up to 40 hops, returning -ELOOP on cycles) and detects directories.
+// 3. Respects process umask for new files (open 0666 without fchmod), and preserves exact mode
+//    (including explicit 000!) for existing files with checked fchmod().
+// 4. Writes all bytes, fsync(), checks close(), then renameat(); unlinks temp on ANY failure!
+pub fn deb_save_file(path_cstr_in: USize, path_len_in: USize) -> I64 {
+    returns(r => r <= 0i64)
+    if deb_is_read_only() { return -30i64; }
+    var path_cstr = path_cstr_in;
+    var path_len = path_len_in;
+    if path_cstr == 0usize || path_len == 0usize {
+        if deb_st_get(S_HAS_FILE) == 0u64 { return -22i64; }
+        path_cstr = deb_path_ptr();
+        path_len = deb_path_len();
+    }
+    if path_len == 0usize { return -22i64; }
+    if path_len >= DE_PATH_MAX { return -36i64; }
+    if det_memchr(path_cstr, path_len, 0u8) < path_len { return -22i64; }
+
+    var resolved_len: USize = 0usize;
+    let res_rc = deb_resolve_symlink_chain(path_cstr, path_len, addr_of_mut(resolved_len));
+    if res_rc < 0i64 { return res_rc; }
+    if resolved_len == 0usize || resolved_len >= DE_PATH_MAX { return -36i64; }
+
+    let target_cstr = addr_of(DEB_REAL_PATH);
+    let target_len = resolved_len;
+    var has_existing_mode = false;
+    var save_mode = 0u64;
+
+    var t_mode: U32 = 0u32;
+    var t_size: U64 = 0u64;
+    let trc = de_stat_path(target_cstr, false, addr_of_mut(t_mode), addr_of_mut(t_size));
+    if trc == 0i64 {
+        let ftype = t_mode & DE_S_IFMT;
+        if ftype == DE_S_IFDIR { return -21i64; }
+        if ftype == DE_S_IFREG {
+            has_existing_mode = true;
+            save_mode = u64_from_u32(t_mode & 0x0FFFu32);
+        } else {
+            // Special device (e.g., /dev/full or /dev/null): write directly without rename!
+            let dfd = de_openat(DE_AT_FDCWD, target_cstr, DE_O_WRONLY | DE_O_CLOEXEC, 0u64);
+            if dfd < 0i64 { return dfd; }
+            let bp = deb_get_u(S_BUF_PTR);
+            let cap = deb_get_u(S_BUF_CAP);
+            let gs = deb_get_u(S_GAP_START);
+            let ge = deb_get_u(S_GAP_END);
+            var wrc = 0i64;
+            if gs > 0usize { wrc = de_write_all_fd(dfd, bp, gs); }
+            if wrc == 0i64 && ge < cap { wrc = de_write_all_fd(dfd, bp + ge, cap - ge); }
+            let crc = de_close(dfd);
+            if wrc < 0i64 { return wrc; }
+            if crc < 0i64 { return crc; }
+            deb_st_set(S_CLEAN_CUR, deb_st_get(S_UOPS_CUR));
+            return 0i64;
+        }
+    } else if trc != -2i64 {
+        return trc;
+    }
+
+    let pid_i = de_getpid();
+    let pid = if pid_i > 0i64 { u64_from_i64_bits(pid_i) } else { 1u64 };
+    var tfd = -1i64;
+    var attempt = 0u32;
+    let tmp_ptr = addr_of(DEB_TMP_PATH);
+    // New files open with 0666 so kernel applies process umask; existing files open 0600 then fchmod!
+    let open_mode = if has_existing_mode { 0x180u64 } else { 0x1B6u64 };
+    while attempt < 32u32 {
+        invariant attempt <= 32u32
+        decreases 32u32 - attempt
+        let seq = deb_st_get(S_SAVE_SEQ) + 1u64;
+        deb_st_set(S_SAVE_SEQ, seq);
+        let tlen = deb_build_tmp_path(target_cstr, target_len, pid, seq);
+        if tlen == 0usize { return -36i64; }
+        let fd = de_openat(
+            DE_AT_FDCWD,
+            tmp_ptr,
+            DE_O_WRONLY | DE_O_CREAT | DE_O_EXCL | DE_O_CLOEXEC,
+            open_mode
+        );
+        if fd >= 0i64 {
+            tfd = fd;
+            break;
+        }
+        if fd != -17i64 {
+            // Not EEXIST (e.g. EACCES, EROFS, ENOENT parent dir, ENOSPC) -> fail cleanly!
+            return fd;
+        }
+        attempt = attempt + 1u32;
+    }
+    if tfd < 0i64 { return -17i64; }
+
+    let bp = deb_get_u(S_BUF_PTR);
+    let cap = deb_get_u(S_BUF_CAP);
+    let gs = deb_get_u(S_GAP_START);
+    let ge = deb_get_u(S_GAP_END);
+
+    var wrc = 0i64;
+    if gs > 0usize {
+        wrc = de_write_all_fd(tfd, bp, gs);
+    }
+    if wrc == 0i64 && ge < cap {
+        wrc = de_write_all_fd(tfd, bp + ge, cap - ge);
+    }
+    if wrc < 0i64 {
+        let _ = de_close(tfd);
+        let _ = de_unlinkat(tmp_ptr);
+        return wrc;
+    }
+
+    // Preserve exact existing file permissions (including 000!) and check fchmod error!
+    if has_existing_mode {
+        let ch_rc = de_fchmod(tfd, save_mode);
+        if ch_rc < 0i64 {
+            let _ = de_close(tfd);
+            let _ = de_unlinkat(tmp_ptr);
+            return ch_rc;
+        }
+    } else {
+        var new_mode: U32 = 0u32;
+        var new_size: U64 = 0u64;
+        if de_fstat_info(tfd, addr_of_mut(new_mode), addr_of_mut(new_size)) == 0i64 {
+            save_mode = u64_from_u32(new_mode & 0x0FFFu32);
+        }
+    }
+
+    // Durability barrier before atomic rename
+    let fs_rc = de_fsync(tfd);
+    if fs_rc < 0i64 && fs_rc != -22i64 {
+        let _ = de_close(tfd);
+        let _ = de_unlinkat(tmp_ptr);
+        return fs_rc;
+    }
+
+    let cl_rc = de_close(tfd);
+    if cl_rc < 0i64 {
+        let _ = de_unlinkat(tmp_ptr);
+        return cl_rc;
+    }
+
+    let ren_rc = de_renameat(tmp_ptr, target_cstr);
+    if ren_rc < 0i64 {
+        let _ = de_unlinkat(tmp_ptr);
+        return ren_rc;
+    }
+
+    deb_st_set(S_HAS_MODE, 1u64);
+    deb_st_set(S_FILE_MODE, save_mode);
+    deb_st_set(S_CLEAN_CUR, deb_st_get(S_UOPS_CUR));
+    if path_cstr_in != 0usize && path_len_in > 0usize {
+        let _ = deb_set_path(path_cstr_in, path_len_in);
+    }
+    0i64
+}

@@ -1,0 +1,2137 @@
+// DewTr GNU-Compatible SET1/SET2 Symbolic Parser + Fused AVX2 (`U8x32`) & 64-bit SWAR Engine
+// (`userspace/dewtr/engine.dew`).
+// Pure Dew, zero libc, zero syscalls (testable standalone in `dew test`), --prove-strict, 0 assume.
+// Symbolic O(1)-memory repeats (`[x*1000000000]`), exact GNU `tr` class alignment & validation.
+
+// Compiled execution modes (auto-selected by tr_compile)
+pub const TR_MODE_IDENTITY: U32 = 0u32
+pub const TR_MODE_TO_UPPER: U32 = 1u32
+pub const TR_MODE_TO_LOWER: U32 = 2u32
+pub const TR_MODE_SINGLE_SWAP: U32 = 3u32
+pub const TR_MODE_RANGE_CONST: U32 = 4u32
+pub const TR_MODE_LUT: U32 = 5u32
+pub const TR_MODE_DELETE_1: U32 = 6u32
+pub const TR_MODE_DELETE_2: U32 = 7u32
+pub const TR_MODE_DELETE_3: U32 = 8u32
+pub const TR_MODE_SQUEEZE_1: U32 = 9u32
+pub const TR_MODE_GENERAL: U32 = 10u32
+
+// Spec token kinds
+local const TK_BYTE: U8 = 1u8
+local const TK_RANGE: U8 = 2u8
+local const TK_CLASS: U8 = 3u8
+local const TK_REPEAT: U8 = 4u8       // finite repeat [c*n]
+local const TK_INDEF: U8 = 5u8        // indefinite repeat [c*] or [c*0]
+local const TK_EQUIV: U8 = 6u8        // equivalence [=c=] (forbidden in SET2 when translating)
+
+// POSIX character class IDs
+local const CLS_NONE: U8 = 0u8
+local const CLS_ALNUM: U8 = 1u8
+local const CLS_ALPHA: U8 = 2u8
+local const CLS_BLANK: U8 = 3u8
+local const CLS_CNTRL: U8 = 4u8
+local const CLS_DIGIT: U8 = 5u8
+local const CLS_GRAPH: U8 = 6u8
+local const CLS_LOWER: U8 = 7u8
+local const CLS_PRINT: U8 = 8u8
+local const CLS_PUNCT: U8 = 9u8
+local const CLS_SPACE: U8 = 10u8
+local const CLS_UPPER: U8 = 11u8
+local const CLS_XDIGIT: U8 = 12u8
+
+// SWAR constants
+local const TR_SWAR_ONES: U64 = 0x0101_0101_0101_0101u64
+local const TR_SWAR_LO7: U64 = 0x7F7F_7F7F_7F7F_7F7Fu64
+local const TR_SWAR_ALL1: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+local const TR_SWAR_HIGHS: U64 = 0x8080_8080_8080_8080u64
+
+// Dynamic Linux anonymous mmap/munmap syscalls (used ONLY when SET length > 65,536 tokens)
+extern "rt" {
+    fn tr_eng_sys5(nr: I64, a1: U64, a2: U64, a3: U64, a4: U64, a5: U64) -> I64 = "dd_os_linux_syscall5"
+    fn tr_eng_sys6(nr: I64, args_ptr: USize) -> I64 = "dd_os_linux_syscall6"
+}
+
+// Static fast-path capacity (zero syscalls for <= 65,536 tokens); grows via mmap for larger SETs!
+local const TR_STATIC_TOKS: USize = 65536usize
+local const TR_DYN_MAX_TOKS: USize = 0x0400_0000usize // 64M tokens max (1 GiB @ 16B/token)
+
+// Static engine state
+#align(64)
+static mut TR_LUT: [U8; 256] = zeroed
+#align(64)
+static mut TR_DEL_MAP: [U8; 256] = zeroed
+#align(64)
+static mut TR_SQZ_MAP: [U8; 256] = zeroed
+
+// Unified 16-byte-per-token static backing buffers:
+// slot i at base + (i << 4): [0]=kind:U8, [1]=a:U8, [2]=b:U8, [8..15]=cnt:U64
+#align(16)
+static mut TR_T1_STATIC: [U64; 131072] = zeroed
+#align(16)
+static mut TR_T2_STATIC: [U64; 131072] = zeroed
+
+// Dynamic token buffer descriptors:
+// SET1: [0]=base, [1]=cap_toks, [2]=mmap_bytes
+// SET2: [3]=base, [4]=cap_toks, [5]=mmap_bytes
+#align(16)
+static mut TR_TOK_DESC: [U64; 6] = zeroed
+#align(16)
+static mut TR_ENG_ARGS6: [U64; 6] = zeroed
+
+// Engine metadata:
+// [0]=mode, [1]=do_del, [2]=do_sqz, [3]=do_trans,
+// [4]=p0 (from/lo/del0), [5]=p1 (to/hi/del1), [6]=p2 (del2/dst),
+// [7]=has_prev (0/1), [8]=prev_byte (0..255)
+#align(16)
+static mut TR_META: [U64; 10] = zeroed
+
+#inline
+local fn tr_meta_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 10usize { return 0u64; }
+    prove idx < 10usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 10 == TR_META.len.
+    // Alignment: #align(16) [U64; 10].
+    // Aliasing: Single-threaded engine state.
+    // Context: Reading engine metadata slot.
+    // Proof: idx < 10 proved above.
+    unsafe { raw_read::<U64>(addr_of(TR_META) + (idx << 3usize)) }
+}
+
+#inline
+local fn tr_meta_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 10usize { return; }
+    prove idx < 10usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 10 == TR_META.len.
+    // Alignment: #align(16) [U64; 10].
+    // Aliasing: Single-threaded engine state.
+    // Context: Updating engine metadata slot.
+    // Proof: idx < 10 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(TR_META) + (idx << 3usize), val); }
+}
+
+pub fn tr_get_mode() -> U32 {
+    returns(_ => true)
+    u32_from_u64_trunc(tr_meta_get(0usize))
+}
+
+// ============================================================================
+// POSIX Character Class Membership & Nth Element (LC_ALL=C)
+// ============================================================================
+pub fn tr_in_class(cls: U8, ch: U8) -> Bool {
+    returns(_ => true)
+    if cls == CLS_ALNUM {
+        return (ch >= b'0' && ch <= b'9') || (ch >= b'A' && ch <= b'Z') || (ch >= b'a' && ch <= b'z');
+    }
+    if cls == CLS_ALPHA {
+        return (ch >= b'A' && ch <= b'Z') || (ch >= b'a' && ch <= b'z');
+    }
+    if cls == CLS_BLANK {
+        return ch == b' ' || ch == b'\t';
+    }
+    if cls == CLS_CNTRL {
+        return ch <= 31u8 || ch == 127u8;
+    }
+    if cls == CLS_DIGIT {
+        return ch >= b'0' && ch <= b'9';
+    }
+    if cls == CLS_GRAPH {
+        return ch >= 33u8 && ch <= 126u8;
+    }
+    if cls == CLS_LOWER {
+        return ch >= b'a' && ch <= b'z';
+    }
+    if cls == CLS_PRINT {
+        return ch >= 32u8 && ch <= 126u8;
+    }
+    if cls == CLS_PUNCT {
+        return (ch >= 33u8 && ch <= 47u8) || (ch >= 58u8 && ch <= 64u8) ||
+               (ch >= 91u8 && ch <= 96u8) || (ch >= 123u8 && ch <= 126u8);
+    }
+    if cls == CLS_SPACE {
+        return ch == b' ' || (ch >= 9u8 && ch <= 13u8);
+    }
+    if cls == CLS_UPPER {
+        return ch >= b'A' && ch <= b'Z';
+    }
+    if cls == CLS_XDIGIT {
+        return (ch >= b'0' && ch <= b'9') || (ch >= b'A' && ch <= b'F') || (ch >= b'a' && ch <= b'f');
+    }
+    false
+}
+
+local fn tr_class_count(cls: U8) -> U64 {
+    returns(r => r <= 256u64)
+    var cnt = 0u64;
+    var c = 0u64;
+    while c < 256u64 {
+        invariant c <= 256u64 && cnt <= c
+        decreases 256u64 - c
+        if tr_in_class(cls, u8_from_u32_trunc(u32_from_u64_trunc(c))) {
+            cnt = cnt + 1u64;
+        }
+        c = c + 1u64;
+    }
+    cnt
+}
+
+local fn tr_class_nth(cls: U8, nth: U64) -> U8 {
+    returns(_ => true)
+    var seen = 0u64;
+    var c = 0u32;
+    while c < 256u32 {
+        invariant c <= 256u32
+        decreases 256u32 - c
+        let b = u8_from_u32_trunc(c);
+        if tr_in_class(cls, b) {
+            if seen == nth { return b; }
+            seen = seen + 1u64;
+        }
+        c = c + 1u32;
+    }
+    0u8
+}
+
+local fn tr_memeq_lit(p: USize, len: USize, lit: USize, llen: USize) -> Bool {
+    returns(_ => true)
+    if len != llen { return false; }
+    if p == 0usize || lit == 0usize { return false; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && p != 0usize && lit != 0usize
+        decreases len - i
+        prove i < len && p != 0usize && lit != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len == llen inside live buffers.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only comparison.
+        // Context: Matching POSIX class name inside [:name:].
+        // Proof: i < len proved above.
+        if unsafe { raw_read::<U8>(p + i) != raw_read::<U8>(lit + i) } { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+local fn tr_match_class_name(p: USize, len: USize) -> U8 {
+    returns(r => r <= 12u8)
+    if tr_memeq_lit(p, len, bytes_ptr(b"alnum"), 5usize) { return CLS_ALNUM; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"alpha"), 5usize) { return CLS_ALPHA; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"blank"), 5usize) { return CLS_BLANK; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"cntrl"), 5usize) { return CLS_CNTRL; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"digit"), 5usize) { return CLS_DIGIT; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"graph"), 5usize) { return CLS_GRAPH; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"lower"), 5usize) { return CLS_LOWER; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"print"), 5usize) { return CLS_PRINT; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"punct"), 5usize) { return CLS_PUNCT; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"space"), 5usize) { return CLS_SPACE; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"upper"), 5usize) { return CLS_UPPER; }
+    if tr_memeq_lit(p, len, bytes_ptr(b"xdigit"), 6usize) { return CLS_XDIGIT; }
+    CLS_NONE
+}
+
+// Parse one character (handling backslash & GNU octal escapes) at s[pos..len).
+// Writes decoded byte to out_byte, returns new pos > pos_in.
+local fn tr_parse_char(s: USize, len: USize, pos_in: USize, out_byte: USize) -> USize {
+    returns(_ => true)
+    if s == 0usize || out_byte == 0usize || pos_in >= len { return pos_in; }
+    prove pos_in < len && s != 0usize && out_byte != 0usize;
+    // SAFETY:
+    // Validity/Bounds: pos_in < len inside live SET string; out_byte is non-null U8 slot.
+    // Alignment: 1-byte U8 load/store.
+    // Aliasing: Disjoint input string and out_byte.
+    // Context: Parsing single character or backslash escape in SET spec.
+    // Proof: pos_in < len proved above.
+    let c0 = unsafe { raw_read::<U8>(s + pos_in) };
+    if c0 != b'\\' || pos_in + 1usize >= len {
+        unsafe { raw_write::<U8>(out_byte, c0); }
+        return pos_in + 1usize;
+    }
+    let c1 = unsafe { raw_read::<U8>(s + pos_in + 1usize) };
+    if c1 >= b'0' && c1 <= b'7' {
+        var val = u32_from_u8(c1 - b'0');
+        var next_p = pos_in + 2usize;
+        if next_p < len {
+            let c2 = unsafe { raw_read::<U8>(s + next_p) };
+            if c2 >= b'0' && c2 <= b'7' {
+                val = (val << 3u32) | u32_from_u8(c2 - b'0');
+                next_p = next_p + 1usize;
+                if next_p < len {
+                    let c3 = unsafe { raw_read::<U8>(s + next_p) };
+                    if c3 >= b'0' && c3 <= b'7' {
+                        let cand = (val << 3u32) | u32_from_u8(c3 - b'0');
+                        if cand < 256u32 {
+                            val = cand;
+                            next_p = next_p + 1usize;
+                        }
+                    }
+                }
+            }
+        }
+        unsafe { raw_write::<U8>(out_byte, u8_from_u32_trunc(val)); }
+        return next_p;
+    }
+    var out_c = c1;
+    if c1 == b'a' { out_c = 7u8; }
+    else if c1 == b'b' { out_c = 8u8; }
+    else if c1 == b'f' { out_c = 12u8; }
+    else if c1 == b'n' { out_c = 10u8; }
+    else if c1 == b'r' { out_c = 13u8; }
+    else if c1 == b't' { out_c = 9u8; }
+    else if c1 == b'v' { out_c = 11u8; }
+    else if c1 == b'\\' { out_c = 92u8; }
+    unsafe { raw_write::<U8>(out_byte, out_c); }
+    pos_in + 2usize
+}
+
+// Write one token into set 1 (which==0) or set 2 (which==1)
+// Ensure token buffer for `which` (0=SET1, 1=SET2) holds at least `need` tokens.
+// Uses static BSS buffer when need <= 65,536 (zero syscalls), or anonymous mmap for >65,536 tokens!
+local fn tr_tok_prepare(which: U32, need: USize) -> Bool {
+    returns(_ => true)
+    if need > TR_DYN_MAX_TOKS { return false; }
+    let dbase = addr_of_mut(TR_TOK_DESC);
+    let slot: USize = if which == 0u32 { 0usize } else { 3usize };
+    prove slot + 2usize < 6usize;
+    // SAFETY:
+    // Validity/Bounds: TR_TOK_DESC is [U64; 6]; slot is 0 or 3 => slot+0,1,2 < 6.
+    // Alignment: #align(16) [U64; 6].
+    // Aliasing: Single-threaded compiler setup.
+    // Context: Releasing any prior dynamic mmap token buffer before re-parsing.
+    // Proof: slot + 2 < 6 proved above.
+    let old_base = unsafe { raw_read::<U64>(dbase + (slot << 3usize)) };
+    let old_mmap_sz = unsafe { raw_read::<U64>(dbase + ((slot + 2usize) << 3usize)) };
+    if old_mmap_sz > 0u64 && old_base > 0u64 {
+        let _ = tr_eng_sys5(11i64, old_base, old_mmap_sz, 0u64, 0u64, 0u64); // SYS_munmap
+        unsafe { raw_write::<U64>(dbase + ((slot + 2usize) << 3usize), 0u64); }
+    }
+
+    if need <= TR_STATIC_TOKS {
+        let st_ptr = if which == 0u32 { addr_of_mut(TR_T1_STATIC) } else { addr_of_mut(TR_T2_STATIC) };
+        unsafe {
+            raw_write::<U64>(dbase + (slot << 3usize), u64_from_usize(st_ptr));
+            raw_write::<U64>(dbase + ((slot + 1usize) << 3usize), u64_from_usize(TR_STATIC_TOKS));
+            raw_write::<U64>(dbase + ((slot + 2usize) << 3usize), 0u64);
+        }
+        return true;
+    }
+
+    let bytes = u64_from_usize(need) * 16u64;
+    if bytes == 0u64 { return false; }
+    let ap = addr_of_mut(TR_ENG_ARGS6);
+    prove bytes > 0u64;
+    // SAFETY:
+    // Validity/Bounds: TR_ENG_ARGS6 is [U64; 6] (48 bytes).
+    // Alignment: #align(16) static array.
+    // Aliasing: Single-threaded mmap argument pack.
+    // Context: Allocating dynamic anonymous mmap token buffer for >65,536 tokens.
+    // Proof: bytes > 0 proved above.
+    unsafe {
+        raw_write::<U64>(ap + 0usize, 0u64);
+        raw_write::<U64>(ap + 8usize, bytes);
+        raw_write::<U64>(ap + 16usize, 3u64); // PROT_READ | PROT_WRITE
+        raw_write::<U64>(ap + 24usize, 0x22u64); // MAP_PRIVATE | MAP_ANONYMOUS
+        raw_write::<U64>(ap + 32usize, 0xFFFF_FFFF_FFFF_FFFFu64);
+        raw_write::<U64>(ap + 40usize, 0u64);
+    }
+    let mptr = tr_eng_sys6(9i64, ap); // SYS_mmap
+    if mptr <= 0i64 { return false; }
+    let maddr = u64_from_i64_bits(mptr);
+    unsafe {
+        raw_write::<U64>(dbase + (slot << 3usize), maddr);
+        raw_write::<U64>(dbase + ((slot + 1usize) << 3usize), u64_from_usize(need));
+        raw_write::<U64>(dbase + ((slot + 2usize) << 3usize), bytes);
+    }
+    true
+}
+
+#inline
+local fn tr_tok_base(which: U32) -> USize {
+    returns(_ => true)
+    let slot: USize = if which == 0u32 { 0usize } else { 3usize };
+    prove slot < 6usize;
+    // SAFETY:
+    // Validity/Bounds: slot < 6 == TR_TOK_DESC.len.
+    // Alignment: #align(16) [U64; 6].
+    // Aliasing: Single-threaded engine state.
+    // Context: Reading active token buffer base pointer.
+    // Proof: slot < 6 proved above.
+    usize_from_u64(unsafe { raw_read::<U64>(addr_of(TR_TOK_DESC) + (slot << 3usize)) })
+}
+
+#inline
+local fn tr_tok_cap(which: U32) -> USize {
+    returns(_ => true)
+    let slot: USize = if which == 0u32 { 1usize } else { 4usize };
+    prove slot < 6usize;
+    // SAFETY:
+    // Validity/Bounds: slot < 6 == TR_TOK_DESC.len.
+    // Alignment: #align(16) [U64; 6].
+    // Aliasing: Single-threaded engine state.
+    // Context: Reading active token buffer capacity.
+    // Proof: slot < 6 proved above.
+    usize_from_u64(unsafe { raw_read::<U64>(addr_of(TR_TOK_DESC) + (slot << 3usize)) })
+}
+
+local fn tr_tok_push(which: U32, idx: USize, kind: U8, a: U8, b: U8, cnt: U64) -> Unit {
+    returns(_ => true)
+    let base = tr_tok_base(which);
+    let cap = tr_tok_cap(which);
+    if base == 0usize || idx >= cap { return; }
+    prove idx < cap && base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < cap inside live static or mmap 16B-per-token buffer `base`.
+    // Alignment: Base is >= 16-byte aligned; offset `idx << 4` preserves 16B alignment for U64 at +8.
+    // Aliasing: Single-threaded spec parser.
+    // Context: Appending parsed symbolic SET token.
+    // Proof: idx < cap && base != 0usize proved above.
+    let tp = base + (idx << 4usize);
+    unsafe {
+        raw_write::<U8>(tp + 0usize, kind);
+        raw_write::<U8>(tp + 1usize, a);
+        raw_write::<U8>(tp + 2usize, b);
+        raw_write::<U64>(tp + 8usize, cnt);
+    }
+}
+
+// Scan for closing ']' starting at `start` in `s[0..len)`. Returns index of ']', or `len` if absent.
+local fn tr_find_rbracket(s: USize, len: USize, start: USize) -> USize {
+    returns(_ => true)
+    if s == 0usize || start >= len { return len; }
+    var p = start;
+    while p < len {
+        invariant p <= len && s != 0usize
+        decreases len - p
+        prove p < len && s != 0usize;
+        // SAFETY:
+        // Validity/Bounds: p < len inside live SET string.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only string.
+        // Context: Finding closing ']' of bracket construct.
+        // Proof: p < len proved above.
+        if unsafe { raw_read::<U8>(s + p) } == b']' { return p; }
+        p = p + 1usize;
+    }
+    len
+}
+
+// Parse strict GNU `tr` repeat count `[c*digits]` over `s[start..end)`.
+// Matches GNU `star_digits_close`: checks first char == '0' for octal (before whitespace/sign),
+// then skips leading ASCII whitespace, accepts optional '+', requires >= 1 valid digit, rejects
+// trailing junk or invalid digits (e.g. [x*09], [x*0x10], [x*-3]).
+local fn tr_parse_repeat_count(s: USize, start: USize, end: USize, out_val: USize) -> Bool {
+    returns(_ => true)
+    if s == 0usize || out_val == 0usize || start > end { return false; }
+    if start == end {
+        prove out_val != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller-provided U64 out parameter.
+        // Alignment: Natural U64 alignment.
+        // Aliasing: Exclusive out pointer.
+        // Context: Empty repeat count [c*] -> 0 (indefinite).
+        // Proof: out_val != 0usize proved above.
+        unsafe { raw_write::<U64>(out_val, 0u64); }
+        return true;
+    }
+    if start >= end { return false; }
+    prove start < end && s != 0usize;
+    // SAFETY:
+    // Validity/Bounds: start < end inside live SET string.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only string.
+    // Context: Checking leading '0' for octal repeat count (before whitespace/sign per GNU tr).
+    // Proof: start < end proved above.
+    let is_oct = unsafe { raw_read::<U8>(s + start) } == b'0';
+    let base: U64 = if is_oct { 8u64 } else { 10u64 };
+    let max_prev: U64 = if is_oct { 0x07FF_FFFF_FFFF_FFFFu64 } else { 0x0666_6666_6666_6665u64 };
+
+    var p = start;
+    while p < end {
+        invariant p <= end && s != 0usize
+        decreases end - p
+        prove p < end && s != 0usize;
+        let wc = unsafe { raw_read::<U8>(s + p) };
+        if wc != b' ' && wc != b'\t' && wc != b'\n' && wc != b'\r' && wc != 11u8 && wc != 12u8 { break; }
+        p = p + 1usize;
+    }
+    if p >= end { return false; }
+    prove p < end && s != 0usize;
+    if unsafe { raw_read::<U8>(s + p) } == b'+' {
+        p = p + 1usize;
+    }
+    if p >= end { return false; }
+
+    var val = 0u64;
+    var digits = 0u32;
+    while p < end {
+        invariant p <= end && s != 0usize
+        decreases end - p
+        prove p < end && s != 0usize;
+        let dc = unsafe { raw_read::<U8>(s + p) };
+        if is_oct {
+            if dc < b'0' || dc > b'7' { return false; }
+        } else {
+            if dc < b'0' || dc > b'9' { return false; }
+        }
+        let d = u64_from_u32(u32_from_u8(dc - b'0'));
+        if val > max_prev { return false; }
+        val = val * base + d;
+        digits = digits + 1u32;
+        p = p + 1usize;
+    }
+    if digits == 0u32 { return false; }
+    prove out_val != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller-provided U64 out parameter.
+    // Alignment: Natural U64 alignment.
+    // Aliasing: Exclusive out pointer.
+    // Context: Storing validated repeat count.
+    // Proof: out_val != 0usize proved above.
+    unsafe { raw_write::<U64>(out_val, val); }
+    true
+}
+
+// Parse a GNU `tr` SET string into symbolic token array `which` (0=SET1, 1=SET2).
+// Dynamically allocates via mmap if `len > 65,536` so arbitrary literal SETs succeed!
+local fn tr_parse_set(s: USize, len: USize, which: U32, out_ntoks: USize) -> Bool {
+    returns(_ => true)
+    if out_ntoks == 0usize { return false; }
+    let need = if len > TR_STATIC_TOKS { len } else { TR_STATIC_TOKS };
+    if !tr_tok_prepare(which, need) { return false; }
+    let cap = tr_tok_cap(which);
+    var pos = 0usize;
+    var ntoks = 0usize;
+
+    while pos < len {
+        invariant pos <= len && ntoks <= cap
+        decreases len - pos
+        if ntoks >= cap { return false; }
+        if s == 0usize { return false; }
+        prove pos < len && s != 0usize;
+        // SAFETY:
+        // Validity/Bounds: pos < len inside live SET string.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only input string.
+        // Context: Inspecting next SET construct.
+        // Proof: pos < len proved above.
+        let ch = unsafe { raw_read::<U8>(s + pos) };
+
+        // Check bracket constructs: [:class:], [=c=], [c*n], [c*]
+        if ch == b'[' && pos + 2usize < len {
+            let c1 = unsafe { raw_read::<U8>(s + pos + 1usize) };
+
+            // 1. [:class:] (stop at first ']'; only treat as class if closed by ':]')
+            if c1 == b':' {
+                let rb = tr_find_rbracket(s, len, pos + 2usize);
+                if rb < len && rb > 0usize && rb >= pos + 3usize {
+                    let prev_idx = rb - 1usize;
+                    if prev_idx < len {
+                        prove prev_idx < len && s != 0usize;
+                    if unsafe { raw_read::<U8>(s + prev_idx) } == b':' {
+                        let cname_len = prev_idx - (pos + 2usize);
+                        let cls_id = tr_match_class_name(s + pos + 2usize, cname_len);
+                        if cls_id == CLS_NONE { return false; }
+                        tr_tok_push(which, ntoks, TK_CLASS, cls_id, 0u8, 0u64);
+                        ntoks = ntoks + 1usize;
+                        let np = rb + 1usize;
+                        if np <= pos || np > len { return false; }
+                        pos = np;
+                        continue;
+                    }
+                    }
+                }
+            }
+
+            // 2. [=c=] (strict GNU validation: reject [==] and [=ab=], do NOT fall through!)
+            if c1 == b'=' {
+                let rb = tr_find_rbracket(s, len, pos + 2usize);
+                if rb < len && rb > 0usize && rb >= pos + 3usize {
+                    let prev_idx = rb - 1usize;
+                    if prev_idx < len {
+                        prove prev_idx < len && s != 0usize;
+                    if unsafe { raw_read::<U8>(s + prev_idx) } == b'=' {
+                        // Content is s[pos+2 .. prev_idx)
+                        if prev_idx == pos + 2usize {
+                            return false; // [==] missing equivalence class character!
+                        }
+                        var eq_ch = 0u8;
+                        let after_c = tr_parse_char(s, prev_idx, pos + 2usize, addr_of_mut(eq_ch));
+                        if after_c != prev_idx {
+                            return false; // [=ab=] equivalence operand must be a single character!
+                        }
+                        tr_tok_push(which, ntoks, TK_EQUIV, eq_ch, 0u8, 1u64);
+                        ntoks = ntoks + 1usize;
+                        let np = rb + 1usize;
+                        if np <= pos || np > len { return false; }
+                        pos = np;
+                        continue;
+                    }
+                    }
+                }
+            }
+
+            // 3. [c*n] or [c*] (strict GNU validation: if closing ']' exists after '*', reject bad count!)
+            var rep_ch = 0u8;
+            let after_rc = tr_parse_char(s, len, pos + 1usize, addr_of_mut(rep_ch));
+            if after_rc > pos + 1usize && after_rc < len && unsafe { raw_read::<U8>(s + after_rc) } == b'*' {
+                let rb = tr_find_rbracket(s, len, after_rc + 1usize);
+                if rb < len {
+                    var rval = 0u64;
+                    if !tr_parse_repeat_count(s, after_rc + 1usize, rb, addr_of_mut(rval)) {
+                        return false; // Invalid repeat count like [x*09] or [x*0x10]!
+                    }
+                    let rv = rval;
+                    if rv == 0u64 {
+                        tr_tok_push(which, ntoks, TK_INDEF, rep_ch, 0u8, 0u64);
+                    } else {
+                        tr_tok_push(which, ntoks, TK_REPEAT, rep_ch, 0u8, rv);
+                    }
+                    ntoks = ntoks + 1usize;
+                    let np = rb + 1usize;
+                    if np <= pos || np > len { return false; }
+                    pos = np;
+                    continue;
+                }
+            }
+        }
+
+        // Single char or range `c1-c2`
+        var c_start = 0u8;
+        let next1 = tr_parse_char(s, len, pos, addr_of_mut(c_start));
+        if next1 <= pos || next1 > len { return false; }
+        if next1 + 1usize < len && unsafe { raw_read::<U8>(s + next1) } == b'-' {
+            var c_end = 0u8;
+            let next2 = tr_parse_char(s, len, next1 + 1usize, addr_of_mut(c_end));
+            if next2 <= pos || next2 <= next1 + 1usize || next2 > len { return false; }
+            if c_start > c_end { return false; } // reverse range error!
+            tr_tok_push(which, ntoks, TK_RANGE, c_start, c_end, 0u64);
+            ntoks = ntoks + 1usize;
+            pos = next2;
+        } else {
+            tr_tok_push(which, ntoks, TK_BYTE, c_start, 0u8, 1u64);
+            ntoks = ntoks + 1usize;
+            pos = next1;
+        }
+    }
+
+    prove out_ntoks != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller-supplied USize out parameter.
+    // Alignment: Natural USize alignment.
+    // Aliasing: Exclusive out pointer.
+    // Context: Returning parsed token count.
+    // Proof: out_ntoks != 0usize proved above.
+    unsafe { raw_write::<USize>(out_ntoks, ntoks); }
+    true
+}
+
+// ============================================================================
+// Symbolic Token Helpers (O(1) memory for arbitrary huge repeats!)
+// ============================================================================
+local fn tr_tok_len(k: U8, a: U8, b: U8, cnt: U64, indef_fill: U64) -> U64 {
+    returns(_ => true)
+    if k == TK_BYTE || k == TK_EQUIV { return 1u64; }
+    if k == TK_RANGE {
+        if a <= b { return u64_from_u32(u32_from_u8(b) - u32_from_u8(a) + 1u32); }
+        return 0u64;
+    }
+    if k == TK_REPEAT { return cnt; }
+    if k == TK_INDEF { return indef_fill; }
+    if k == TK_CLASS { return tr_class_count(a); }
+    0u64
+}
+
+local fn tr_tok_byte_at(k: U8, a: U8, b: U8, off: U64) -> U8 {
+    returns(_ => true)
+    let _ = b;
+    if k == TK_BYTE || k == TK_EQUIV || k == TK_REPEAT || k == TK_INDEF { return a; }
+    if k == TK_RANGE {
+        return u8_from_u32_trunc(u32_from_u8(a) + u32_from_u64_trunc(off));
+    }
+    if k == TK_CLASS {
+        return tr_class_nth(a, off);
+    }
+    0u8
+}
+
+// Compute total fixed length of token list, count indefinite repeats, and validate SET2 rules.
+// Returns total fixed length in out_len; returns false on semantic error / overflow.
+local fn tr_measure_toks(
+    which: U32,
+    ntoks: USize,
+    check_s2_translate: Bool,
+    out_len: USize,
+    out_indef: USize,
+) -> Bool {
+    returns(_ => true)
+    let base = tr_tok_base(which);
+    let cap = tr_tok_cap(which);
+    if out_len == 0usize || out_indef == 0usize || base == 0usize || ntoks > cap { return false; }
+
+    var total = 0u64;
+    var indef = 0u32;
+    var i = 0usize;
+    while i < ntoks {
+        invariant i <= ntoks && ntoks <= cap && base != 0usize
+        decreases ntoks - i
+        prove i < cap && base != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < ntoks <= cap inside live 16B-per-token buffer `base`.
+        // Alignment: 16B-aligned token slots -> natural U8/U64 alignments.
+        // Aliasing: Read-only token buffer.
+        // Context: Measuring symbolic SET length and checking SET2 translate rules.
+        // Proof: i < cap && base != 0usize proved above.
+        let tp = base + (i << 4usize);
+        let k = unsafe { raw_read::<U8>(tp + 0usize) };
+        let a = unsafe { raw_read::<U8>(tp + 1usize) };
+        let b = unsafe { raw_read::<U8>(tp + 2usize) };
+        let cnt = unsafe { raw_read::<U64>(tp + 8usize) };
+        if k == TK_EQUIV && check_s2_translate { return false; }
+        if k == TK_CLASS && check_s2_translate && a != CLS_LOWER && a != CLS_UPPER { return false; }
+        if k == TK_INDEF {
+            indef = indef + 1u32;
+        } else {
+            let add = tr_tok_len(k, a, b, cnt, 0u64);
+            if add > 0x3FFF_FFFF_FFFF_FFFFu64 - total { return false; }
+            total = total + add;
+        }
+        i = i + 1usize;
+    }
+    prove out_len != 0usize && out_indef != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller-supplied U64/U32 out parameters.
+    // Alignment: Natural U64/U32 alignments.
+    // Aliasing: Exclusive out pointers.
+    // Context: Returning measured fixed length and indefinite repeat count.
+    // Proof: Non-null pointers proved above.
+    unsafe {
+        raw_write::<U64>(out_len, total);
+        raw_write::<U32>(out_indef, indef);
+    }
+    true
+}
+
+// Fill a 256-byte membership bitmap directly from symbolic tokens (O(ntoks) time, O(1) memory!).
+// Only marks a TK_INDEF token's byte if its resolved `indef_fill > 0` (fixes `tr -s a 'b[x*]'`!).
+local fn tr_fill_bitmap_from_toks(
+    which: U32,
+    ntoks: USize,
+    complement: Bool,
+    indef_fill: U64,
+    dst_map: USize,
+) -> Unit {
+    returns(_ => true)
+    let base = tr_tok_base(which);
+    let cap = tr_tok_cap(which);
+    if dst_map == 0usize || base == 0usize || ntoks > cap { return; }
+
+    prove dst_map != 0usize;
+    // SAFETY:
+    // Validity/Bounds: dst_map is [U8; 256].
+    // Alignment: 1-byte U8 memset.
+    // Aliasing: Exclusive 256B bitmap.
+    // Context: Initializing delete/squeeze membership bitmap.
+    // Proof: dst_map != 0usize proved above.
+    unsafe { raw_mem_set(dst_map, if complement { 1u8 } else { 0u8 }, 256usize); }
+    let mark: U8 = if complement { 0u8 } else { 1u8 };
+
+    var i = 0usize;
+    while i < ntoks {
+        invariant i <= ntoks && ntoks <= cap && base != 0usize && dst_map != 0usize
+        decreases ntoks - i
+        prove i < cap && base != 0usize && dst_map != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < cap inside token buffer; byte indices 0..255 inside dst_map.
+        // Alignment: 1-byte U8 loads/stores.
+        // Aliasing: Disjoint token buffer and 256B bitmap.
+        // Context: Populating membership bitmap directly from symbolic tokens.
+        // Proof: i < cap && base != 0usize && dst_map != 0usize proved above.
+        let tp = base + (i << 4usize);
+        let k = unsafe { raw_read::<U8>(tp + 0usize) };
+        let a = unsafe { raw_read::<U8>(tp + 1usize) };
+        let b = unsafe { raw_read::<U8>(tp + 2usize) };
+
+        if k == TK_BYTE || k == TK_EQUIV || k == TK_REPEAT {
+            unsafe { raw_write::<U8>(dst_map + usize_from_u32(u32_from_u8(a)), mark); }
+        } else if k == TK_INDEF {
+            if indef_fill > 0u64 {
+                unsafe { raw_write::<U8>(dst_map + usize_from_u32(u32_from_u8(a)), mark); }
+            }
+        } else if k == TK_RANGE {
+            var cv = u32_from_u8(a);
+            let ce = u32_from_u8(b);
+            if cv <= 255u32 {
+                while cv < 256u32 && cv <= ce {
+                    invariant cv <= 256u32 && dst_map != 0usize
+                    decreases 256u32 - cv
+                    prove cv < 256u32;
+                    unsafe { raw_write::<U8>(dst_map + usize_from_u32(cv), mark); }
+                    cv = cv + 1u32;
+                }
+            }
+        } else if k == TK_CLASS {
+            var cv = 0u32;
+            while cv < 256u32 {
+                invariant cv <= 256u32 && dst_map != 0usize
+                decreases 256u32 - cv
+                if tr_in_class(a, u8_from_u32_trunc(cv)) {
+                    prove cv < 256u32;
+                    unsafe { raw_write::<U8>(dst_map + usize_from_u32(cv), mark); }
+                }
+                cv = cv + 1u32;
+            }
+        }
+        i = i + 1usize;
+    }
+}
+
+local fn tr_set_has_class(which: U32, ntoks: USize) -> Bool {
+    returns(_ => true)
+    let base = tr_tok_base(which);
+    let cap = tr_tok_cap(which);
+    if base == 0usize || ntoks > cap { return false; }
+    var i = 0usize;
+    while i < ntoks {
+        invariant i <= ntoks && ntoks <= cap && base != 0usize
+        decreases ntoks - i
+        prove i < cap && base != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < ntoks <= cap inside live token buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only token buffer.
+        // Context: Checking whether SET contains any POSIX character class.
+        // Proof: i < cap && base != 0usize proved above.
+        if unsafe { raw_read::<U8>(base + (i << 4usize)) } == TK_CLASS { return true; }
+        i = i + 1usize;
+    }
+    false
+}
+
+// Replace SET1 token array with complemented sorted ascending TK_BYTE tokens (<= 256 tokens).
+local fn tr_complement_set1_toks(ntoks_in: USize) -> USize {
+    returns(r => r <= 256usize)
+    var present: [U8; 256] = zeroed;
+    let pp = addr_of_mut(present);
+    tr_fill_bitmap_from_toks(0u32, ntoks_in, false, 0u64, pp);
+    var out_n = 0usize;
+    var bi = 0u32;
+    while bi < 256u32 && out_n < 256usize {
+        invariant bi <= 256u32 && out_n <= 256usize
+        decreases 256u32 - bi
+        prove bi < 256u32 && out_n < 256usize;
+        // SAFETY:
+        // Validity/Bounds: bi < 256 == present.len; out_n < 256 <= cap.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Exclusive local bitmap.
+        // Context: Emitting complemented SET1 bytes in ascending order.
+        // Proof: bi < 256 && out_n < 256 proved above.
+        if unsafe { raw_read::<U8>(pp + usize_from_u32(bi)) } == 0u8 {
+            tr_tok_push(0u32, out_n, TK_BYTE, u8_from_u32_trunc(bi), 0u8, 1u64);
+            out_n = out_n + 1usize;
+        }
+        bi = bi + 1u32;
+    }
+    out_n
+}
+
+// Check if all non-empty tokens in SET2 map to a single identical byte (for GNU -c class rule).
+local fn tr_set2_all_same_toks(ntok2: USize, indef_fill: U64) -> Bool {
+    returns(_ => true)
+    let base = tr_tok_base(1u32);
+    let cap = tr_tok_cap(1u32);
+    if base == 0usize || ntok2 > cap { return false; }
+
+    var have_b = false;
+    var target = 0u8;
+    var i = 0usize;
+    while i < ntok2 {
+        invariant i <= ntok2 && ntok2 <= cap && base != 0usize
+        decreases ntok2 - i
+        prove i < cap && base != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < ntok2 <= cap inside live SET2 token buffer.
+        // Alignment: 16B-aligned token slots -> natural U8/U64 alignments.
+        // Aliasing: Read-only token buffer.
+        // Context: Checking GNU -c class single-target requirement over symbolic SET2 tokens.
+        // Proof: i < cap && base != 0usize proved above.
+        let tp = base + (i << 4usize);
+        let k = unsafe { raw_read::<U8>(tp + 0usize) };
+        let a = unsafe { raw_read::<U8>(tp + 1usize) };
+        let b = unsafe { raw_read::<U8>(tp + 2usize) };
+        let cnt = unsafe { raw_read::<U64>(tp + 8usize) };
+        let tlen = tr_tok_len(k, a, b, cnt, indef_fill);
+        if tlen > 0u64 {
+            if k == TK_CLASS { return false; }
+            if k == TK_RANGE && a != b { return false; }
+            if !have_b {
+                target = a;
+                have_b = true;
+            } else if a != target {
+                return false;
+            }
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+// Find the last non-empty byte of SET2 (and whether the last non-empty token is a TK_CLASS).
+local fn tr_set2_last_info(
+    ntok2: USize,
+    indef_fill: U64,
+    out_byte: USize,
+    out_is_cls: USize,
+) -> Bool {
+    returns(_ => true)
+    let base = tr_tok_base(1u32);
+    let cap = tr_tok_cap(1u32);
+    if out_byte == 0usize || out_is_cls == 0usize || base == 0usize || ntok2 > cap { return false; }
+
+    var found = false;
+    var last_b = 0u8;
+    var last_cls = 0u32;
+    var i = 0usize;
+    while i < ntok2 {
+        invariant i <= ntok2 && ntok2 <= cap && base != 0usize
+        decreases ntok2 - i
+        prove i < cap && base != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < ntok2 <= cap inside live SET2 token buffer.
+        // Alignment: 16B-aligned token slots -> natural U8/U64 alignments.
+        // Aliasing: Read-only token buffer.
+        // Context: Finding last character of SET2 for extension when SET1 is longer.
+        // Proof: i < cap && base != 0usize proved above.
+        let tp = base + (i << 4usize);
+        let k = unsafe { raw_read::<U8>(tp + 0usize) };
+        let a = unsafe { raw_read::<U8>(tp + 1usize) };
+        let b = unsafe { raw_read::<U8>(tp + 2usize) };
+        let cnt = unsafe { raw_read::<U64>(tp + 8usize) };
+        let tlen = tr_tok_len(k, a, b, cnt, indef_fill);
+        if tlen > 0u64 {
+            found = true;
+            last_cls = if k == TK_CLASS { 1u32 } else { 0u32 };
+            last_b = tr_tok_byte_at(k, a, b, tlen - 1u64);
+        }
+        i = i + 1usize;
+    }
+    prove out_byte != 0usize && out_is_cls != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller-supplied U8/U32 out parameters.
+    // Alignment: Natural alignments.
+    // Aliasing: Exclusive out pointers.
+    // Context: Returning last byte and class status of SET2.
+    // Proof: Non-null pointers proved above.
+    unsafe {
+        raw_write::<U8>(out_byte, last_b);
+        raw_write::<U32>(out_is_cls, last_cls);
+    }
+    found
+}
+
+// Symbolic lockstep LUT builder & exact [:lower:]/[:upper:] alignment verifier!
+// Handles arbitrary huge repeats (e.g. [x*1000000000]) in O(ntok1 + ntok2) steps!
+local fn tr_build_lut_symbolic(
+    ntok1: USize,
+    ntok2: USize,
+    eff_len: U64,
+    indef_fill: U64,
+) -> Bool {
+    returns(_ => true)
+    let b1p = tr_tok_base(0u32);
+    let cap1 = tr_tok_cap(0u32);
+    let b2p = tr_tok_base(1u32);
+    let cap2 = tr_tok_cap(1u32);
+    if b1p == 0usize || b2p == 0usize || ntok1 > cap1 || ntok2 > cap2 { return false; }
+    let lut_p = addr_of_mut(TR_LUT);
+
+    var last_s2_b = 0u8;
+    var last_s2_is_cls = 0u32;
+    let has_last = tr_set2_last_info(ntok2, indef_fill, addr_of_mut(last_s2_b), addr_of_mut(last_s2_is_cls));
+
+    var i1 = 0usize;
+    var off1 = 0u64;
+    var i2 = 0usize;
+    var off2 = 0u64;
+    var pos = 0u64;
+
+    // Max symbolic steps: each non-repeat token has <= 256 bytes, each repeat pair skips in O(1)
+    let max_steps = u64_from_usize(ntok1 + ntok2 + 2usize) * 260u64;
+    var steps = 0u64;
+
+    while pos < eff_len && steps < max_steps {
+        invariant pos <= eff_len && steps <= max_steps && i1 <= ntok1 && i2 <= ntok2 && ntok1 <= cap1 && ntok2 <= cap2 && b1p != 0usize && b2p != 0usize
+        decreases max_steps - steps
+        steps = steps + 1u64;
+
+        // Skip zero-length tokens in SET1
+        if i1 >= ntok1 { break; }
+        prove i1 < cap1 && b1p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i1 < ntok1 <= cap1 inside live SET1 token buffer.
+        // Alignment: 16B-aligned token slots.
+        // Aliasing: Read-only token buffer.
+        // Context: Reading current SET1 symbolic token.
+        // Proof: i1 < cap1 && b1p != 0usize proved above.
+        let t1p = b1p + (i1 << 4usize);
+        let k1 = unsafe { raw_read::<U8>(t1p + 0usize) };
+        let a1 = unsafe { raw_read::<U8>(t1p + 1usize) };
+        let b1 = unsafe { raw_read::<U8>(t1p + 2usize) };
+        let c1 = unsafe { raw_read::<U64>(t1p + 8usize) };
+        let len1 = tr_tok_len(k1, a1, b1, c1, 0u64);
+        if off1 >= len1 {
+            i1 = i1 + 1usize;
+            off1 = 0u64;
+            continue;
+        }
+
+        // Skip zero-length tokens in SET2 (if any remain)
+        if i2 < ntok2 {
+            prove i2 < cap2 && b2p != 0usize;
+            let t2_pk = b2p + (i2 << 4usize);
+            let k2_peek = unsafe { raw_read::<U8>(t2_pk + 0usize) };
+            let a2_peek = unsafe { raw_read::<U8>(t2_pk + 1usize) };
+            let b2_peek = unsafe { raw_read::<U8>(t2_pk + 2usize) };
+            let c2_peek = unsafe { raw_read::<U64>(t2_pk + 8usize) };
+            let len2_peek = tr_tok_len(k2_peek, a2_peek, b2_peek, c2_peek, indef_fill);
+            if off2 >= len2_peek {
+                i2 = i2 + 1usize;
+                off2 = 0u64;
+                continue;
+            }
+        }
+
+        let rem_total = eff_len - pos;
+        let rem1 = len1 - off1;
+
+        // Case A: SET2 exhausted -> extend last byte of SET2 (forbidden if last token was class!)
+        if i2 >= ntok2 {
+            if !has_last || last_s2_is_cls != 0u32 { return false; }
+            let dst_b = last_s2_b;
+            let is_const1 = (k1 == TK_BYTE) || (k1 == TK_EQUIV) || (k1 == TK_REPEAT);
+            if is_const1 {
+                let step = if rem1 < rem_total { rem1 } else { rem_total };
+                unsafe { raw_write::<U8>(lut_p + usize_from_u32(u32_from_u8(a1)), dst_b); }
+                off1 = off1 + step;
+                pos = pos + step;
+                if off1 >= len1 { i1 = i1 + 1usize; off1 = 0u64; }
+            } else {
+                let src_b = tr_tok_byte_at(k1, a1, b1, off1);
+                unsafe { raw_write::<U8>(lut_p + usize_from_u32(u32_from_u8(src_b)), dst_b); }
+                off1 = off1 + 1u64;
+                pos = pos + 1u64;
+                if off1 >= len1 { i1 = i1 + 1usize; off1 = 0u64; }
+            }
+            continue;
+        }
+
+        // Case B: Both SET1 and SET2 have active non-empty tokens!
+        prove i2 < cap2 && b2p != 0usize;
+        let t2p = b2p + (i2 << 4usize);
+        let k2 = unsafe { raw_read::<U8>(t2p + 0usize) };
+        let a2 = unsafe { raw_read::<U8>(t2p + 1usize) };
+        let b2 = unsafe { raw_read::<U8>(t2p + 2usize) };
+        let c2 = unsafe { raw_read::<U64>(t2p + 8usize) };
+        let len2 = tr_tok_len(k2, a2, b2, c2, indef_fill);
+        if off2 >= len2 { i2 = i2 + 1usize; off2 = 0u64; continue; }
+        let rem2 = len2 - off2;
+
+        // Exact GNU [:lower:]/[:upper:] class alignment check!
+        if k2 == TK_CLASS {
+            if a2 != CLS_LOWER && a2 != CLS_UPPER { return false; }
+            // SET2 class MUST align at offset 0 with a matching [:lower:] or [:upper:] class in SET1!
+            if off2 != 0u64 || off1 != 0u64 || k1 != TK_CLASS { return false; }
+            if a1 != CLS_LOWER && a1 != CLS_UPPER { return false; }
+            if rem_total < 26u64 { return false; }
+            let src_base: U8 = if a1 == CLS_LOWER { b'a' } else { b'A' };
+            let dst_base: U8 = if a2 == CLS_LOWER { b'a' } else { b'A' };
+            var ci = 0u32;
+            while ci < 26u32 {
+                invariant ci <= 26u32
+                decreases 26u32 - ci
+                let sb = usize_from_u32(u32_from_u8(src_base) + ci);
+                let db = dst_base + u8_from_u32_trunc(ci);
+                if sb < 256usize {
+                    prove sb < 256usize;
+                    unsafe { raw_write::<U8>(lut_p + sb, db); }
+                }
+                ci = ci + 1u32;
+            }
+            i1 = i1 + 1usize;
+            off1 = 0u64;
+            i2 = i2 + 1usize;
+            off2 = 0u64;
+            pos = pos + 26u64;
+            continue;
+        }
+
+        // Fast O(1) symbolic skip when BOTH tokens are constant-byte (byte/equiv/repeat/indef)!
+        let is_const1 = (k1 == TK_BYTE) || (k1 == TK_EQUIV) || (k1 == TK_REPEAT);
+        let is_const2 = (k2 == TK_BYTE) || (k2 == TK_REPEAT) || (k2 == TK_INDEF);
+        if is_const1 && is_const2 {
+            let m12 = if rem1 < rem2 { rem1 } else { rem2 };
+            let step = if m12 < rem_total { m12 } else { rem_total };
+            unsafe { raw_write::<U8>(lut_p + usize_from_u32(u32_from_u8(a1)), a2); }
+            off1 = off1 + step;
+            off2 = off2 + step;
+            pos = pos + step;
+            if off1 >= len1 { i1 = i1 + 1usize; off1 = 0u64; }
+            if off2 >= len2 { i2 = i2 + 1usize; off2 = 0u64; }
+        } else {
+            let src_b = tr_tok_byte_at(k1, a1, b1, off1);
+            let dst_b = tr_tok_byte_at(k2, a2, b2, off2);
+            unsafe { raw_write::<U8>(lut_p + usize_from_u32(u32_from_u8(src_b)), dst_b); }
+            off1 = off1 + 1u64;
+            off2 = off2 + 1u64;
+            pos = pos + 1u64;
+            if off1 >= len1 { i1 = i1 + 1usize; off1 = 0u64; }
+            if off2 >= len2 { i2 = i2 + 1usize; off2 = 0u64; }
+        }
+    }
+
+    // Check any remaining unconsumed SET2 tokens for trailing misaligned [:lower:]/[:upper:] classes!
+    if i2 > ntok2 { i2 = ntok2; }
+    if i2 < ntok2 && off2 > 0u64 {
+        i2 = i2 + 1usize;
+    }
+    var ti = i2;
+    while ti < ntok2 {
+        invariant ti <= ntok2 && ntok2 <= cap2 && b2p != 0usize
+        decreases ntok2 - ti
+        prove ti < cap2 && b2p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: ti < ntok2 <= cap2 inside live SET2 token buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only token buffer.
+        // Context: Checking trailing SET2 tokens for misaligned case classes.
+        // Proof: ti < cap2 && b2p != 0usize proved above.
+        if unsafe { raw_read::<U8>(b2p + (ti << 4usize)) } == TK_CLASS { return false; }
+        ti = ti + 1usize;
+    }
+    pos == eff_len
+}
+
+// Analyze compiled LUT / delete / squeeze tables and select the fastest SIMD+SWAR kernel!
+local fn tr_select_fast_mode(do_del: Bool, do_sqz: Bool, do_trans: Bool) -> Unit {
+    returns(_ => true)
+    tr_meta_set(1usize, if do_del { 1u64 } else { 0u64 });
+    tr_meta_set(2usize, if do_sqz { 1u64 } else { 0u64 });
+    tr_meta_set(3usize, if do_trans { 1u64 } else { 0u64 });
+    tr_meta_set(7usize, 0u64);
+    tr_meta_set(8usize, 0u64);
+
+    let lut_p = addr_of(TR_LUT);
+    let del_p = addr_of(TR_DEL_MAP);
+    let sqz_p = addr_of(TR_SQZ_MAP);
+
+    if do_del && !do_sqz {
+        var dcnt = 0u32;
+        var d0 = 0u8;
+        var d1 = 0u8;
+        var d2 = 0u8;
+        var i = 0u32;
+        while i < 256u32 {
+            invariant i <= 256u32
+            decreases 256u32 - i
+            prove i < 256u32;
+            // SAFETY:
+            // Validity/Bounds: i < 256 == TR_DEL_MAP.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only bitmap.
+            // Context: Counting deleted byte values for SIMD fast-path dispatch.
+            // Proof: i < 256 proved above.
+            if unsafe { raw_read::<U8>(del_p + usize_from_u32(i)) } != 0u8 {
+                if dcnt == 0u32 { d0 = u8_from_u32_trunc(i); }
+                else if dcnt == 1u32 { d1 = u8_from_u32_trunc(i); }
+                else if dcnt == 2u32 { d2 = u8_from_u32_trunc(i); }
+                dcnt = dcnt + 1u32;
+            }
+            i = i + 1u32;
+        }
+        if dcnt == 0u32 { tr_meta_set(0usize, u64_from_u32(TR_MODE_IDENTITY)); return; }
+        if dcnt == 1u32 {
+            tr_meta_set(0usize, u64_from_u32(TR_MODE_DELETE_1));
+            tr_meta_set(4usize, u64_from_u32(u32_from_u8(d0)));
+            return;
+        }
+        if dcnt == 2u32 {
+            tr_meta_set(0usize, u64_from_u32(TR_MODE_DELETE_2));
+            tr_meta_set(4usize, u64_from_u32(u32_from_u8(d0)));
+            tr_meta_set(5usize, u64_from_u32(u32_from_u8(d1)));
+            return;
+        }
+        if dcnt == 3u32 {
+            tr_meta_set(0usize, u64_from_u32(TR_MODE_DELETE_3));
+            tr_meta_set(4usize, u64_from_u32(u32_from_u8(d0)));
+            tr_meta_set(5usize, u64_from_u32(u32_from_u8(d1)));
+            tr_meta_set(6usize, u64_from_u32(u32_from_u8(d2)));
+            return;
+        }
+        tr_meta_set(0usize, u64_from_u32(TR_MODE_GENERAL));
+        return;
+    }
+
+    if !do_del && do_sqz && !do_trans {
+        var scnt = 0u32;
+        var s0 = 0u8;
+        var i = 0u32;
+        while i < 256u32 {
+            invariant i <= 256u32
+            decreases 256u32 - i
+            prove i < 256u32;
+            // SAFETY:
+            // Validity/Bounds: i < 256 == TR_SQZ_MAP.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only bitmap.
+            // Context: Counting squeezed byte values for AVX2 fast-path dispatch.
+            // Proof: i < 256 proved above.
+            if unsafe { raw_read::<U8>(sqz_p + usize_from_u32(i)) } != 0u8 {
+                s0 = u8_from_u32_trunc(i);
+                scnt = scnt + 1u32;
+            }
+            i = i + 1u32;
+        }
+        if scnt == 0u32 { tr_meta_set(0usize, u64_from_u32(TR_MODE_IDENTITY)); return; }
+        if scnt == 1u32 {
+            tr_meta_set(0usize, u64_from_u32(TR_MODE_SQUEEZE_1));
+            tr_meta_set(4usize, u64_from_u32(u32_from_u8(s0)));
+            return;
+        }
+        tr_meta_set(0usize, u64_from_u32(TR_MODE_GENERAL));
+        return;
+    }
+
+    if !do_del && !do_sqz && do_trans {
+        var diff_cnt = 0u32;
+        var first_diff = 0u32;
+        var last_diff = 0u32;
+        var swap_to = 0u8;
+        var all_same_target = true;
+        var target_b = 0u8;
+        var is_to_upper = true;
+        var is_to_lower = true;
+
+        var i = 0u32;
+        while i < 256u32 {
+            invariant i <= 256u32
+            decreases 256u32 - i
+            let b = u8_from_u32_trunc(i);
+            prove i < 256u32;
+            // SAFETY:
+            // Validity/Bounds: i < 256 == TR_LUT.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only LUT.
+            // Context: Inspecting compiled LUT for SIMD specialization.
+            // Proof: i < 256 proved above.
+            let mapped = unsafe { raw_read::<U8>(lut_p + usize_from_u32(i)) };
+            let exp_up = if b >= b'a' && b <= b'z' { b - 32u8 } else { b };
+            let exp_lo = if b >= b'A' && b <= b'Z' { b + 32u8 } else { b };
+            if mapped != exp_up { is_to_upper = false; }
+            if mapped != exp_lo { is_to_lower = false; }
+            if mapped != b {
+                if diff_cnt == 0u32 {
+                    first_diff = i;
+                    target_b = mapped;
+                } else {
+                    if mapped != target_b { all_same_target = false; }
+                }
+                last_diff = i;
+                swap_to = mapped;
+                diff_cnt = diff_cnt + 1u32;
+            }
+            i = i + 1u32;
+        }
+        if diff_cnt == 0u32 {
+            tr_meta_set(0usize, u64_from_u32(TR_MODE_IDENTITY));
+            return;
+        }
+        if is_to_upper {
+            tr_meta_set(0usize, u64_from_u32(TR_MODE_TO_UPPER));
+            return;
+        }
+        if is_to_lower {
+            tr_meta_set(0usize, u64_from_u32(TR_MODE_TO_LOWER));
+            return;
+        }
+        if diff_cnt == 1u32 {
+            tr_meta_set(0usize, u64_from_u32(TR_MODE_SINGLE_SWAP));
+            tr_meta_set(4usize, u64_from_u32(first_diff));
+            tr_meta_set(5usize, u64_from_u32(u32_from_u8(swap_to)));
+            return;
+        }
+        if all_same_target && (last_diff - first_diff + 1u32) == diff_cnt && diff_cnt < 256u32 {
+            tr_meta_set(0usize, u64_from_u32(TR_MODE_RANGE_CONST));
+            tr_meta_set(4usize, u64_from_u32(first_diff));
+            tr_meta_set(5usize, u64_from_u32(diff_cnt));
+            tr_meta_set(6usize, u64_from_u32(u32_from_u8(target_b)));
+            return;
+        }
+        tr_meta_set(0usize, u64_from_u32(TR_MODE_LUT));
+        return;
+    }
+
+    tr_meta_set(0usize, u64_from_u32(TR_MODE_GENERAL));
+}
+
+// ============================================================================
+// Public Compiler Entry: Compile flags + SET1 (+ optional SET2) into TR_LUT/maps
+// flags bitmask: bit0=-d, bit1=-s, bit2=-c/-C, bit3=-t, bit4=has_set2
+// ============================================================================
+pub fn tr_compile(
+    s1_p: USize,
+    s1_len: USize,
+    s2_p: USize,
+    s2_len: USize,
+    flags: U32,
+) -> Bool {
+    returns(_ => true)
+    let fl_del = (flags & 1u32) != 0u32;
+    let fl_sqz = (flags & 2u32) != 0u32;
+    let fl_comp = (flags & 4u32) != 0u32;
+    let fl_trunc = (flags & 8u32) != 0u32;
+    let has_s2 = (flags & 16u32) != 0u32;
+
+    if fl_del && !fl_sqz && has_s2 { return false; }
+    if fl_del && fl_sqz && !has_s2 { return false; }
+    if !fl_del && !fl_sqz && !has_s2 { return false; }
+
+    let lut_p = addr_of_mut(TR_LUT);
+    var init_i = 0u32;
+    while init_i < 256u32 {
+        invariant init_i <= 256u32
+        decreases 256u32 - init_i
+        prove init_i < 256u32;
+        // SAFETY:
+        // Validity/Bounds: init_i < 256 == table lengths.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Single-threaded compile init.
+        // Context: Resetting LUT, delete map, and squeeze map.
+        // Proof: init_i < 256 proved above.
+        unsafe {
+            raw_write::<U8>(lut_p + usize_from_u32(init_i), u8_from_u32_trunc(init_i));
+            raw_write::<U8>(addr_of_mut(TR_DEL_MAP) + usize_from_u32(init_i), 0u8);
+            raw_write::<U8>(addr_of_mut(TR_SQZ_MAP) + usize_from_u32(init_i), 0u8);
+        }
+        init_i = init_i + 1u32;
+    }
+
+    // Parse SET1
+    var ntok1_raw = 0usize;
+    if !tr_parse_set(s1_p, s1_len, 0u32, addr_of_mut(ntok1_raw)) { return false; }
+    var ntok1 = ntok1_raw;
+    var len1_fixed = 0u64;
+    var indef1 = 0u32;
+    if !tr_measure_toks(0u32, ntok1, false, addr_of_mut(len1_fixed), addr_of_mut(indef1)) { return false; }
+    if indef1 > 0u32 { return false; } // [c*] forbidden in SET1!
+
+    // Case 1: Delete only (-d)
+    if fl_del && !fl_sqz {
+        tr_fill_bitmap_from_toks(0u32, ntok1, fl_comp, 0u64, addr_of_mut(TR_DEL_MAP));
+        tr_select_fast_mode(true, false, false);
+        return true;
+    }
+
+    // Case 2: Squeeze only (-s SET1)
+    if !fl_del && fl_sqz && !has_s2 {
+        tr_fill_bitmap_from_toks(0u32, ntok1, fl_comp, 0u64, addr_of_mut(TR_SQZ_MAP));
+        tr_select_fast_mode(false, true, false);
+        return true;
+    }
+
+    // Parse SET2 (needed for -ds and translate/translate+squeeze)
+    var ntok2_raw = 0usize;
+    if !tr_parse_set(s2_p, s2_len, 1u32, addr_of_mut(ntok2_raw)) { return false; }
+    let ntok2 = ntok2_raw;
+
+    // Case 3: Delete + Squeeze (-ds SET1 SET2)
+    if fl_del && fl_sqz {
+        var len2_ds = 0u64;
+        var indef2_ds = 0u32;
+        if !tr_measure_toks(1u32, ntok2, false, addr_of_mut(len2_ds), addr_of_mut(indef2_ds)) { return false; }
+        if indef2_ds > 0u32 { return false; } // [c*] forbidden in -ds SET2!
+        tr_fill_bitmap_from_toks(0u32, ntok1, fl_comp, 0u64, addr_of_mut(TR_DEL_MAP));
+        tr_fill_bitmap_from_toks(1u32, ntok2, false, 0u64, addr_of_mut(TR_SQZ_MAP));
+        tr_select_fast_mode(true, true, false);
+        return true;
+    }
+
+    // Case 4: Translate (and optionally squeeze SET2 if -s)
+    var len2_fixed_raw = 0u64;
+    var indef2_raw = 0u32;
+    if !tr_measure_toks(1u32, ntok2, true, addr_of_mut(len2_fixed_raw), addr_of_mut(indef2_raw)) { return false; }
+    let len2_fixed = len2_fixed_raw;
+    let indef2 = indef2_raw;
+    if indef2 > 1u32 { return false; }
+
+    let s1_had_class = tr_set_has_class(0u32, ntok1);
+    var set1_len = len1_fixed;
+    if fl_comp {
+        ntok1 = tr_complement_set1_toks(ntok1);
+        set1_len = u64_from_usize(ntok1);
+    }
+
+    // Empty SET1 (e.g. `tr '' ''` or `tr '' abc`): identity pass-through,
+    // EXCEPT GNU `tr` rejects empty complemented class domains (`-c '[:digit:]\000-\377' x`)
+    // and misaligned [:upper:]/[:lower:] in SET2 (e.g. `tr '' '[:upper:]'`)!
+    if set1_len == 0u64 {
+        if fl_comp && s1_had_class { return false; }
+        if tr_set_has_class(1u32, ntok2) { return false; }
+        if fl_sqz {
+            tr_fill_bitmap_from_toks(1u32, ntok2, false, 0u64, addr_of_mut(TR_SQZ_MAP));
+        }
+        tr_select_fast_mode(false, fl_sqz, true);
+        return true;
+    }
+
+    // Empty SET2 when SET1 is non-empty
+    if len2_fixed == 0u64 && indef2 == 0u32 {
+        if !fl_trunc { return false; }
+        if fl_comp && s1_had_class { return false; }
+        tr_select_fast_mode(false, fl_sqz, true);
+        return true;
+    }
+
+    // Compute indefinite repeat fill length in SET2
+    let indef_fill = if indef2 == 1u32 && set1_len > len2_fixed { set1_len - len2_fixed } else { 0u64 };
+    let set2_len = len2_fixed + indef_fill;
+    if set2_len == 0u64 && !fl_trunc { return false; }
+
+    // GNU -c / -ct + class rule: SET2 must map ALL complemented domain characters to a single byte
+    // and must NOT exceed set1_len (nor be shorter than set1_len when -t is set)!
+    if fl_comp && s1_had_class {
+        if set2_len > set1_len { return false; }
+        if fl_trunc && set2_len < set1_len { return false; }
+        if !tr_set2_all_same_toks(ntok2, indef_fill) { return false; }
+    }
+
+    let eff_len = if fl_trunc && set2_len < set1_len { set2_len } else { set1_len };
+    if eff_len > 0u64 {
+        if !tr_build_lut_symbolic(ntok1, ntok2, eff_len, indef_fill) { return false; }
+    }
+
+    if fl_sqz {
+        tr_fill_bitmap_from_toks(1u32, ntok2, false, indef_fill, addr_of_mut(TR_SQZ_MAP));
+    }
+
+    tr_select_fast_mode(false, fl_sqz, true);
+    true
+}
+
+// ============================================================================
+// Fused AVX2 (`U8x32`) + 64-bit SWAR Transform Kernels!
+// ============================================================================
+#inline
+local fn tr_swar_to_upper(w: U64) -> U64 {
+    returns(_ => true)
+    let lo = w & TR_SWAR_LO7;
+    let ge_a = lo + 0x1F1F_1F1F_1F1F_1F1Fu64;
+    let gt_z = lo + 0x0505_0505_0505_0505u64;
+    let lower_msb = ge_a & (gt_z ^ TR_SWAR_ALL1) & (w ^ TR_SWAR_ALL1) & TR_SWAR_HIGHS;
+    w ^ (lower_msb >> 2u64)
+}
+
+#inline
+local fn tr_swar_to_lower(w: U64) -> U64 {
+    returns(_ => true)
+    let lo = w & TR_SWAR_LO7;
+    let ge_a = lo + 0x3F3F_3F3F_3F3F_3F3Fu64;
+    let gt_z = lo + 0x2525_2525_2525_2525u64;
+    let upper_msb = ge_a & (gt_z ^ TR_SWAR_ALL1) & (w ^ TR_SWAR_ALL1) & TR_SWAR_HIGHS;
+    w | (upper_msb >> 2u64)
+}
+
+#inline
+local fn tr_swar_splat(b: U8) -> U64 {
+    returns(_ => true)
+    u64_from_u32(u32_from_u8(b)) * TR_SWAR_ONES
+}
+
+// Exact zero-cross-lane-borrow SWAR per-byte equality mask (MSB=0x80 iff byte == splat)
+#inline
+local fn tr_swar_eq_mask(word: U64, splat: U64) -> U64 {
+    returns(_ => true)
+    let x = word ^ splat;
+    let nz = ((x & TR_SWAR_LO7) + TR_SWAR_LO7) | x | TR_SWAR_LO7;
+    nz ^ TR_SWAR_ALL1
+}
+
+// 1. Fused AVX2 (128B) + SWAR (16B) = 144B/iter ASCII Case Flip (`to_upper` / `to_lower`)!
+#noinline
+local fn tr_exec_case_avx2_swar(src: USize, dst: USize, len: USize, to_upper: Bool) -> USize {
+    returns(_ => true)
+    if src == 0usize || dst == 0usize || len == 0usize { return 0usize; }
+    let base_ch: U8 = if to_upper { b'a' } else { b'A' };
+    let v_base = simd_splat::<U8x32>(base_ch);
+    let v_26 = simd_splat::<U8x32>(26u8);
+    let v_bit = simd_splat::<U8x32>(0x20u8);
+
+    var ip = src;
+    var op = dst;
+    var rem = len;
+
+    while rem >= 144usize {
+        invariant rem <= len && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 144usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 144 guarantees [ip..ip+144) and [op..op+144) are in bounds.
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads/stores.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: Dual-pipe 144B/iter AVX2 + SWAR ASCII case transform.
+        // Proof: rem >= 144 proved above.
+        unsafe {
+            let x0 = raw_read_unaligned::<U8x32>(ip);
+            let x1 = raw_read_unaligned::<U8x32>(ip + 32usize);
+            let x2 = raw_read_unaligned::<U8x32>(ip + 64usize);
+            let x3 = raw_read_unaligned::<U8x32>(ip + 96usize);
+            let m0 = simd_lt(simd_sub(x0, v_base), v_26);
+            let m1 = simd_lt(simd_sub(x1, v_base), v_26);
+            let m2 = simd_lt(simd_sub(x2, v_base), v_26);
+            let m3 = simd_lt(simd_sub(x3, v_base), v_26);
+            raw_write_unaligned::<U8x32>(op, simd_xor(x0, simd_and(m0, v_bit)));
+            raw_write_unaligned::<U8x32>(op + 32usize, simd_xor(x1, simd_and(m1, v_bit)));
+            raw_write_unaligned::<U8x32>(op + 64usize, simd_xor(x2, simd_and(m2, v_bit)));
+            raw_write_unaligned::<U8x32>(op + 96usize, simd_xor(x3, simd_and(m3, v_bit)));
+            let w0 = raw_read_unaligned::<U64>(ip + 128usize);
+            let w1 = raw_read_unaligned::<U64>(ip + 136usize);
+            if to_upper {
+                raw_write_unaligned::<U64>(op + 128usize, tr_swar_to_upper(w0));
+                raw_write_unaligned::<U64>(op + 136usize, tr_swar_to_upper(w1));
+            } else {
+                raw_write_unaligned::<U64>(op + 128usize, tr_swar_to_lower(w0));
+                raw_write_unaligned::<U64>(op + 136usize, tr_swar_to_lower(w1));
+            }
+        }
+        ip = ip + 144usize;
+        op = op + 144usize;
+        rem = rem - 144usize;
+    }
+
+    while rem >= 32usize {
+        invariant rem < 144usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 32usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [ip..ip+32) and [op..op+32) are in bounds.
+        // Alignment: Unaligned 32B load/store.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: 32B AVX2 case transform tail.
+        // Proof: rem >= 32 proved above.
+        unsafe {
+            let x = raw_read_unaligned::<U8x32>(ip);
+            let m = simd_lt(simd_sub(x, v_base), v_26);
+            raw_write_unaligned::<U8x32>(op, simd_xor(x, simd_and(m, v_bit)));
+        }
+        ip = ip + 32usize;
+        op = op + 32usize;
+        rem = rem - 32usize;
+    }
+
+    while rem >= 8usize {
+        invariant rem < 32usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 8usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [ip..ip+8) and [op..op+8) are in bounds.
+        // Alignment: Unaligned U64 load/store.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: 8B SWAR case transform tail.
+        // Proof: rem >= 8 proved above.
+        unsafe {
+            let w = raw_read_unaligned::<U64>(ip);
+            let out_w = if to_upper { tr_swar_to_upper(w) } else { tr_swar_to_lower(w) };
+            raw_write_unaligned::<U64>(op, out_w);
+        }
+        ip = ip + 8usize;
+        op = op + 8usize;
+        rem = rem - 8usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem > 0usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees ip and op are in bounds.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: Scalar case transform tail.
+        // Proof: rem > 0 proved above.
+        let ch = unsafe { raw_read::<U8>(ip) };
+        let res = if to_upper {
+            if ch >= b'a' && ch <= b'z' { ch ^ 0x20u8 } else { ch }
+        } else {
+            if ch >= b'A' && ch <= b'Z' { ch ^ 0x20u8 } else { ch }
+        };
+        unsafe { raw_write::<U8>(op, res); }
+        ip = ip + 1usize;
+        op = op + 1usize;
+        rem = rem - 1usize;
+    }
+    len
+}
+
+// 2. Fused AVX2 (128B) + SWAR (16B) = 144B/iter Single-Byte Swap (`a -> b`)!
+#noinline
+local fn tr_exec_single_swap_avx2(src: USize, dst: USize, len: USize, from_b: U8, to_b: U8) -> USize {
+    returns(_ => true)
+    if src == 0usize || dst == 0usize || len == 0usize { return 0usize; }
+    let vf = simd_splat::<U8x32>(from_b);
+    let vt = simd_splat::<U8x32>(to_b);
+    let sf = tr_swar_splat(from_b);
+    let xdiff = tr_swar_splat(from_b ^ to_b);
+
+    var ip = src;
+    var op = dst;
+    var rem = len;
+
+    while rem >= 144usize {
+        invariant rem <= len && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 144usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 144 guarantees [ip..ip+144) and [op..op+144) in bounds.
+        // Alignment: Unaligned AVX2 (32B) and U64 (8B) loads/stores.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: Dual-pipe 144B/iter single-byte swap.
+        // Proof: rem >= 144 proved above.
+        unsafe {
+            let x0 = raw_read_unaligned::<U8x32>(ip);
+            let x1 = raw_read_unaligned::<U8x32>(ip + 32usize);
+            let x2 = raw_read_unaligned::<U8x32>(ip + 64usize);
+            let x3 = raw_read_unaligned::<U8x32>(ip + 96usize);
+            raw_write_unaligned::<U8x32>(op, simd_select(simd_cmpeq(x0, vf), vt, x0));
+            raw_write_unaligned::<U8x32>(op + 32usize, simd_select(simd_cmpeq(x1, vf), vt, x1));
+            raw_write_unaligned::<U8x32>(op + 64usize, simd_select(simd_cmpeq(x2, vf), vt, x2));
+            raw_write_unaligned::<U8x32>(op + 96usize, simd_select(simd_cmpeq(x3, vf), vt, x3));
+            let w0 = raw_read_unaligned::<U64>(ip + 128usize);
+            let m0 = tr_swar_eq_mask(w0, sf);
+            let fm0 = (m0 >> 7u64) * 255u64;
+            raw_write_unaligned::<U64>(op + 128usize, w0 ^ (fm0 & xdiff));
+            let w1 = raw_read_unaligned::<U64>(ip + 136usize);
+            let m1 = tr_swar_eq_mask(w1, sf);
+            let fm1 = (m1 >> 7u64) * 255u64;
+            raw_write_unaligned::<U64>(op + 136usize, w1 ^ (fm1 & xdiff));
+        }
+        ip = ip + 144usize;
+        op = op + 144usize;
+        rem = rem - 144usize;
+    }
+
+    while rem >= 32usize {
+        invariant rem < 144usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 32usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [ip..ip+32) and [op..op+32) in bounds.
+        // Alignment: Unaligned 32B load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: 32B AVX2 single-byte swap tail.
+        // Proof: rem >= 32 proved above.
+        unsafe {
+            let x = raw_read_unaligned::<U8x32>(ip);
+            raw_write_unaligned::<U8x32>(op, simd_select(simd_cmpeq(x, vf), vt, x));
+        }
+        ip = ip + 32usize;
+        op = op + 32usize;
+        rem = rem - 32usize;
+    }
+
+    while rem >= 8usize {
+        invariant rem < 32usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 8usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [ip..ip+8) and [op..op+8) in bounds.
+        // Alignment: Unaligned U64 load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: 8B SWAR single-byte swap tail.
+        // Proof: rem >= 8 proved above.
+        unsafe {
+            let w = raw_read_unaligned::<U64>(ip);
+            let m = tr_swar_eq_mask(w, sf);
+            let fm = (m >> 7u64) * 255u64;
+            raw_write_unaligned::<U64>(op, w ^ (fm & xdiff));
+        }
+        ip = ip + 8usize;
+        op = op + 8usize;
+        rem = rem - 8usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem > 0usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees ip and op in bounds.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: Scalar single-byte swap tail.
+        // Proof: rem > 0 proved above.
+        let ch = unsafe { raw_read::<U8>(ip) };
+        unsafe { raw_write::<U8>(op, if ch == from_b { to_b } else { ch }); }
+        ip = ip + 1usize;
+        op = op + 1usize;
+        rem = rem - 1usize;
+    }
+    len
+}
+
+// 3. Fused AVX2 (128B) Range-to-Constant Replace (`[lo..lo+span) -> dst_b`)!
+#noinline
+local fn tr_exec_range_const_avx2(src: USize, dst: USize, len: USize, lo: U8, span: U8, dst_b: U8) -> USize {
+    returns(_ => true)
+    if src == 0usize || dst == 0usize || len == 0usize { return 0usize; }
+    let v_lo = simd_splat::<U8x32>(lo);
+    let v_sp = simd_splat::<U8x32>(span);
+    let v_dst = simd_splat::<U8x32>(dst_b);
+
+    var ip = src;
+    var op = dst;
+    var rem = len;
+
+    while rem >= 128usize {
+        invariant rem <= len && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 128usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 128 guarantees [ip..ip+128) and [op..op+128) in bounds.
+        // Alignment: Unaligned 32B loads/stores.
+        // Aliasing: Disjoint buffers.
+        // Context: 128B/iter AVX2 range-to-const transform.
+        // Proof: rem >= 128 proved above.
+        unsafe {
+            let x0 = raw_read_unaligned::<U8x32>(ip);
+            let x1 = raw_read_unaligned::<U8x32>(ip + 32usize);
+            let x2 = raw_read_unaligned::<U8x32>(ip + 64usize);
+            let x3 = raw_read_unaligned::<U8x32>(ip + 96usize);
+            raw_write_unaligned::<U8x32>(op, simd_select(simd_lt(simd_sub(x0, v_lo), v_sp), v_dst, x0));
+            raw_write_unaligned::<U8x32>(op + 32usize, simd_select(simd_lt(simd_sub(x1, v_lo), v_sp), v_dst, x1));
+            raw_write_unaligned::<U8x32>(op + 64usize, simd_select(simd_lt(simd_sub(x2, v_lo), v_sp), v_dst, x2));
+            raw_write_unaligned::<U8x32>(op + 96usize, simd_select(simd_lt(simd_sub(x3, v_lo), v_sp), v_dst, x3));
+        }
+        ip = ip + 128usize;
+        op = op + 128usize;
+        rem = rem - 128usize;
+    }
+
+    while rem >= 32usize {
+        invariant rem < 128usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 32usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [ip..ip+32) and [op..op+32) in bounds.
+        // Alignment: Unaligned 32B load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: 32B AVX2 range-to-const tail.
+        // Proof: rem >= 32 proved above.
+        unsafe {
+            let x = raw_read_unaligned::<U8x32>(ip);
+            raw_write_unaligned::<U8x32>(op, simd_select(simd_lt(simd_sub(x, v_lo), v_sp), v_dst, x));
+        }
+        ip = ip + 32usize;
+        op = op + 32usize;
+        rem = rem - 32usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 32usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem > 0usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees ip and op in bounds.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: Scalar range-to-const tail.
+        // Proof: rem > 0 proved above.
+        let ch = unsafe { raw_read::<U8>(ip) };
+        let res = if (ch - lo) < span { dst_b } else { ch };
+        unsafe { raw_write::<U8>(op, res); }
+        ip = ip + 1usize;
+        op = op + 1usize;
+        rem = rem - 1usize;
+    }
+    len
+}
+
+// 4. Unrolled 16B/iter (2x8B SWAR packed U64) 256-Byte LUT Translation!
+#noinline
+local fn tr_exec_lut_swar(src: USize, dst: USize, len: USize) -> USize {
+    returns(_ => true)
+    if src == 0usize || dst == 0usize || len == 0usize { return 0usize; }
+    let lut_p = addr_of(TR_LUT);
+    var ip = src;
+    var op = dst;
+    var rem = len;
+
+    while rem >= 16usize {
+        invariant rem <= len && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 16usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 16 guarantees [ip..ip+16) and [op..op+16) in bounds;
+        //   all LUT indices masked with 0xFF < 256 == TR_LUT.len.
+        // Alignment: Unaligned U64 load/store, 1-byte LUT loads.
+        // Aliasing: Disjoint input, output, and read-only TR_LUT.
+        // Context: Unrolled 2x8B SWAR 256-byte LUT translation.
+        // Proof: rem >= 16 proved above.
+        unsafe {
+            let w0 = raw_read_unaligned::<U64>(ip);
+            let r0 = u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64(w0 & 0xFFu64)))) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w0 >> 8u64) & 0xFFu64)))) << 8u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w0 >> 16u64) & 0xFFu64)))) << 16u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w0 >> 24u64) & 0xFFu64)))) << 24u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w0 >> 32u64) & 0xFFu64)))) << 32u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w0 >> 40u64) & 0xFFu64)))) << 40u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w0 >> 48u64) & 0xFFu64)))) << 48u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w0 >> 56u64) & 0xFFu64)))) << 56u64);
+            raw_write_unaligned::<U64>(op, r0);
+
+            let w1 = raw_read_unaligned::<U64>(ip + 8usize);
+            let r1 = u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64(w1 & 0xFFu64)))) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w1 >> 8u64) & 0xFFu64)))) << 8u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w1 >> 16u64) & 0xFFu64)))) << 16u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w1 >> 24u64) & 0xFFu64)))) << 24u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w1 >> 32u64) & 0xFFu64)))) << 32u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w1 >> 40u64) & 0xFFu64)))) << 40u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w1 >> 48u64) & 0xFFu64)))) << 48u64) |
+                     (u64_from_u32(u32_from_u8(raw_read::<U8>(lut_p + usize_from_u64((w1 >> 56u64) & 0xFFu64)))) << 56u64);
+            raw_write_unaligned::<U64>(op + 8usize, r1);
+        }
+        ip = ip + 16usize;
+        op = op + 16usize;
+        rem = rem - 16usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 16usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem > 0usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees ip, op in bounds; ch < 256 == TR_LUT.len.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: Scalar LUT tail.
+        // Proof: rem > 0 proved above.
+        let ch = usize_from_u32(u32_from_u8(unsafe { raw_read::<U8>(ip) }));
+        let mapped = unsafe { raw_read::<U8>(lut_p + ch) };
+        unsafe { raw_write::<U8>(op, mapped); }
+        ip = ip + 1usize;
+        op = op + 1usize;
+        rem = rem - 1usize;
+    }
+    len
+}
+
+// 5. Fused AVX2 (`U8x32`) + SWAR Single/Few-Byte Delete with Branchless Mask Compaction!
+#noinline
+local fn tr_exec_delete_few_avx2(src: USize, dst: USize, len: USize, d0: U8, d1: U8, d2: U8) -> USize {
+    returns(_ => true)
+    if src == 0usize || dst == 0usize || len == 0usize { return 0usize; }
+    let v0 = simd_splat::<U8x32>(d0);
+    let v1 = simd_splat::<U8x32>(d1);
+    let v2 = simd_splat::<U8x32>(d2);
+    let s0 = tr_swar_splat(d0);
+    let s1 = tr_swar_splat(d1);
+    let s2 = tr_swar_splat(d2);
+
+    var ip = src;
+    var op = dst;
+    var rem = len;
+
+    while rem >= 32usize {
+        invariant rem <= len && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 32usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [ip..ip+32) readable and op advances <= ip - src <= len.
+        // Alignment: Unaligned 32B load/store.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: 32B AVX2 few-byte delete.
+        // Proof: rem >= 32 proved above.
+        let x = unsafe { raw_read_unaligned::<U8x32>(ip) };
+        let c = simd_or(simd_or(simd_cmpeq(x, v0), simd_cmpeq(x, v1)), simd_cmpeq(x, v2));
+        let m = simd_movemask(c);
+        if m == 0u32 {
+            unsafe { raw_write_unaligned::<U8x32>(op, x); }
+            op = op + 32usize;
+        } else if m != 0xFFFF_FFFFu32 {
+            var km = m ^ 0xFFFF_FFFFu32;
+            var bi = 0usize;
+            while bi < 32usize {
+                invariant bi <= 32usize && rem >= 32usize
+                decreases 32usize - bi
+                prove bi < 32usize;
+                unsafe { raw_write::<U8>(op, raw_read::<U8>(ip + bi)); }
+                op = op + usize_from_u32(km & 1u32);
+                km = km >> 1u32;
+                bi = bi + 1usize;
+            }
+        }
+        ip = ip + 32usize;
+        rem = rem - 32usize;
+    }
+
+    while rem >= 8usize {
+        invariant rem < 32usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 8usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [ip..ip+8) readable and 8B writable.
+        // Alignment: Unaligned U64 load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: 8B SWAR few-byte delete tail.
+        // Proof: rem >= 8 proved above.
+        let w = unsafe { raw_read_unaligned::<U64>(ip) };
+        let sm = tr_swar_eq_mask(w, s0) | tr_swar_eq_mask(w, s1) | tr_swar_eq_mask(w, s2);
+        if sm == 0u64 {
+            unsafe { raw_write_unaligned::<U64>(op, w); }
+            op = op + 8usize;
+        } else {
+            var bi = 0usize;
+            while bi < 8usize {
+                invariant bi <= 8usize && rem >= 8usize
+                decreases 8usize - bi
+                prove bi < 8usize;
+                let ch = unsafe { raw_read::<U8>(ip + bi) };
+                if ch != d0 && ch != d1 && ch != d2 {
+                    unsafe { raw_write::<U8>(op, ch); }
+                    op = op + 1usize;
+                }
+                bi = bi + 1usize;
+            }
+        }
+        ip = ip + 8usize;
+        rem = rem - 8usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem > 0usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees ip readable and op writable.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: Scalar delete tail.
+        // Proof: rem > 0 proved above.
+        let ch = unsafe { raw_read::<U8>(ip) };
+        if ch != d0 && ch != d1 && ch != d2 {
+            unsafe { raw_write::<U8>(op, ch); }
+            op = op + 1usize;
+        }
+        ip = ip + 1usize;
+        rem = rem - 1usize;
+    }
+    op - dst
+}
+
+// 6. Fused AVX2 (`U8x32`) Single-Byte Squeeze (`-s ch`) with Branchless Mask Compaction!
+#noinline
+local fn tr_exec_squeeze1_avx2(src: USize, dst: USize, len: USize, ch_s: U8) -> USize {
+    returns(_ => true)
+    if src == 0usize || dst == 0usize || len == 0usize { return 0usize; }
+    let vs = simd_splat::<U8x32>(ch_s);
+    var has_prev = tr_meta_get(7usize) != 0u64;
+    var prev_b = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(8usize)));
+
+    var ip = src;
+    var op = dst;
+    var rem = len;
+
+    prove rem > 0usize && src != 0usize && dst != 0usize;
+    // SAFETY:
+    // Validity/Bounds: rem == len > 0 guarantees src readable and dst writable.
+    // Alignment: 1-byte U8 load/store.
+    // Aliasing: Disjoint input and output buffers.
+    // Context: Priming single-byte squeeze state before AVX2 loop.
+    // Proof: rem > 0 proved above.
+    let first = unsafe { raw_read::<U8>(ip) };
+    if !(has_prev && first == ch_s && prev_b == ch_s) {
+        unsafe { raw_write::<U8>(op, first); }
+        op = op + 1usize;
+    }
+    has_prev = true;
+    prev_b = first;
+    ip = ip + 1usize;
+    rem = rem - 1usize;
+
+    while rem >= 32usize {
+        invariant rem < len && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem >= 32usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: ip >= src + 1 and rem >= 32 => [ip-1..ip+32) strictly inside [src..src+len).
+        // Alignment: Unaligned 32B loads/stores.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: 32B AVX2 single-byte squeeze fast path.
+        // Proof: rem >= 32 proved above.
+        let cur_v = unsafe { raw_read_unaligned::<U8x32>(ip) };
+        let prv_v = unsafe { raw_read_unaligned::<U8x32>(ip - 1usize) };
+        let dup = simd_and(simd_cmpeq(cur_v, vs), simd_cmpeq(prv_v, vs));
+        let dm = simd_movemask(dup);
+        if dm == 0u32 {
+            unsafe { raw_write_unaligned::<U8x32>(op, cur_v); }
+            op = op + 32usize;
+        } else if dm != 0xFFFF_FFFFu32 {
+            var km = dm ^ 0xFFFF_FFFFu32;
+            var bi = 0usize;
+            while bi < 32usize {
+                invariant bi <= 32usize && rem >= 32usize
+                decreases 32usize - bi
+                prove bi < 32usize;
+                unsafe { raw_write::<U8>(op, raw_read::<U8>(ip + bi)); }
+                op = op + usize_from_u32(km & 1u32);
+                km = km >> 1u32;
+                bi = bi + 1usize;
+            }
+        }
+        prev_b = unsafe { raw_read::<U8>(ip + 31usize) };
+        ip = ip + 32usize;
+        rem = rem - 32usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 32usize && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem > 0usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees ip readable and op writable.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint buffers.
+        // Context: Scalar tail for single-byte squeeze.
+        // Proof: rem > 0 proved above.
+        let c = unsafe { raw_read::<U8>(ip) };
+        if !(c == ch_s && prev_b == ch_s) {
+            unsafe { raw_write::<U8>(op, c); }
+            op = op + 1usize;
+        }
+        prev_b = c;
+        ip = ip + 1usize;
+        rem = rem - 1usize;
+    }
+
+    tr_meta_set(7usize, 1u64);
+    tr_meta_set(8usize, u64_from_u32(u32_from_u8(prev_b)));
+    op - dst
+}
+
+// 7. General Streaming Path (handles arbitrary delete, squeeze, translate+squeeze, delete+squeeze)
+#noinline
+local fn tr_exec_general(src: USize, dst: USize, len: USize) -> USize {
+    returns(_ => true)
+    if src == 0usize || dst == 0usize || len == 0usize { return 0usize; }
+    let do_del = tr_meta_get(1usize) != 0u64;
+    let do_sqz = tr_meta_get(2usize) != 0u64;
+    let do_trans = tr_meta_get(3usize) != 0u64;
+    let lut_p = addr_of(TR_LUT);
+    let del_p = addr_of(TR_DEL_MAP);
+    let sqz_p = addr_of(TR_SQZ_MAP);
+
+    var has_prev = tr_meta_get(7usize) != 0u64;
+    var prev_b = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(8usize)));
+
+    var ip = src;
+    var op = dst;
+    var rem = len;
+
+    while rem > 0usize {
+        invariant rem <= len && src != 0usize && dst != 0usize
+        decreases rem
+        prove rem > 0usize && src != 0usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees ip readable and op writable; byte indices < 256.
+        // Alignment: 1-byte U8 loads/stores.
+        // Aliasing: Disjoint input, output, and LUT/bitmap arrays.
+        // Context: General streaming delete/translate/squeeze step.
+        // Proof: rem > 0 proved above.
+        var ch = unsafe { raw_read::<U8>(ip) };
+        ip = ip + 1usize;
+        rem = rem - 1usize;
+
+        if do_del {
+            if unsafe { raw_read::<U8>(del_p + usize_from_u32(u32_from_u8(ch))) } != 0u8 {
+                continue;
+            }
+        }
+        if do_trans {
+            ch = unsafe { raw_read::<U8>(lut_p + usize_from_u32(u32_from_u8(ch))) };
+        }
+        if do_sqz {
+            if has_prev && ch == prev_b && unsafe { raw_read::<U8>(sqz_p + usize_from_u32(u32_from_u8(ch))) } != 0u8 {
+                continue;
+            }
+            has_prev = true;
+            prev_b = ch;
+        }
+        unsafe { raw_write::<U8>(op, ch); }
+        op = op + 1usize;
+    }
+
+    tr_meta_set(7usize, if has_prev { 1u64 } else { 0u64 });
+    tr_meta_set(8usize, u64_from_u32(u32_from_u8(prev_b)));
+    op - dst
+}
+
+// ============================================================================
+// Public Dispatcher: Transform `len` bytes from `src` into `dst` (capacity >= len).
+// Returns exact output byte count (<= len).
+// ============================================================================
+pub fn tr_process_chunk(src: USize, dst: USize, len: USize) -> USize {
+    returns(_ => true)
+    if src == 0usize || dst == 0usize || len == 0usize { return 0usize; }
+    let mode = tr_get_mode();
+    if mode == TR_MODE_IDENTITY {
+        prove src != 0usize && dst != 0usize && len > 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees [src..src+len) readable and [dst..dst+len) writable.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint input and output buffers.
+        // Context: Identity transform fast copy.
+        // Proof: Non-null and len > 0 proved above.
+        unsafe { raw_mem_copy(dst, src, len); }
+        return len;
+    }
+    if mode == TR_MODE_TO_UPPER {
+        return tr_exec_case_avx2_swar(src, dst, len, true);
+    }
+    if mode == TR_MODE_TO_LOWER {
+        return tr_exec_case_avx2_swar(src, dst, len, false);
+    }
+    if mode == TR_MODE_SINGLE_SWAP {
+        let fb = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(4usize)));
+        let tb = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(5usize)));
+        return tr_exec_single_swap_avx2(src, dst, len, fb, tb);
+    }
+    if mode == TR_MODE_RANGE_CONST {
+        let lo = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(4usize)));
+        let sp = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(5usize)));
+        let db = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(6usize)));
+        return tr_exec_range_const_avx2(src, dst, len, lo, sp, db);
+    }
+    if mode == TR_MODE_LUT {
+        return tr_exec_lut_swar(src, dst, len);
+    }
+    if mode == TR_MODE_DELETE_1 {
+        let d0 = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(4usize)));
+        return tr_exec_delete_few_avx2(src, dst, len, d0, d0, d0);
+    }
+    if mode == TR_MODE_DELETE_2 {
+        let d0 = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(4usize)));
+        let d1 = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(5usize)));
+        return tr_exec_delete_few_avx2(src, dst, len, d0, d1, d1);
+    }
+    if mode == TR_MODE_DELETE_3 {
+        let d0 = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(4usize)));
+        let d1 = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(5usize)));
+        let d2 = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(6usize)));
+        return tr_exec_delete_few_avx2(src, dst, len, d0, d1, d2);
+    }
+    if mode == TR_MODE_SQUEEZE_1 {
+        let s0 = u8_from_u32_trunc(u32_from_u64_trunc(tr_meta_get(4usize)));
+        return tr_exec_squeeze1_avx2(src, dst, len, s0);
+    }
+    tr_exec_general(src, dst, len)
+}

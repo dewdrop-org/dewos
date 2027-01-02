@@ -1,0 +1,882 @@
+// Tier-0 Pure-Dew Unit Tests for DewBox AVX2+SWAR Kernels, Parsers, and Sed Regex Engine
+// (`tests/userspace/dewbox_test.dew`).
+// Run with:
+//   dew test --cpu=x86-64-v3 --prove-strict \
+//       userspace/dewbox/simd_util.dew userspace/dewbox/sed_re.dew tests/userspace/dewbox_test.dew
+
+#align(64)
+static mut DBT_BUF: [U8; 4096] = zeroed
+#align(64)
+static mut DBT_OUT: [U8; 1024] = zeroed
+#align(16)
+static mut DBT_PAT: [U8; 256] = zeroed
+#align(16)
+static mut DBT_REPL: [U8; 256] = zeroed
+#align(16)
+static mut DBT_CAPS: [U64; 20] = zeroed
+#align(16)
+static mut DBT_S1: [U64; 64] = zeroed
+#align(16)
+static mut DBT_E1: [U64; 64] = zeroed
+#align(16)
+static mut DBT_S2: [U64; 64] = zeroed
+#align(16)
+static mut DBT_E2: [U64; 64] = zeroed
+
+local fn dbt_fill(len: USize, ch: U8) -> Unit {
+    returns(_ => true)
+    if len > 4096usize { return; }
+    prove len <= 4096usize;
+    db_memset(addr_of_mut(DBT_BUF), ch, len);
+}
+
+local fn dbt_put(off: USize, ch: U8) -> Unit {
+    returns(_ => true)
+    if off >= 4096usize { return; }
+    prove off < 4096usize;
+    db_wr_u8(addr_of_mut(DBT_BUF) + off, ch);
+}
+
+local fn dbt_write_str(dst: USize, cap: USize, s: StrView) -> USize {
+    returns(_ => true)
+    let n = usize_from_u32(s.len);
+    if n > cap { return 0usize; }
+    var i = 0u32;
+    while i < s.len {
+        invariant i <= s.len
+        decreases s.len - i
+        let off = usize_from_u32(i);
+        if off < cap {
+            prove off < cap;
+            db_wr_u8(dst + off, s[i]);
+        }
+        i = i + 1u32;
+    }
+    n
+}
+
+test "dewbox bit-ops and carry-free SWAR lane primitives" {
+    prove db_popcnt32(0u32) <= 255u32;
+    assert(db_popcnt32(0u32) == 0u32);
+    assert(db_popcnt32(0xFFFF_FFFFu32) == 32u32);
+    assert(db_ctz32(1u32) == 0u32);
+    assert(db_ctz32(0x8000_0000u32) == 31u32);
+    assert(db_clz32(0x8000_0000u32) == 0u32);
+    assert(db_clz32(1u32) == 31u32);
+    assert(db_popcnt64(0x8080_8080_8080_8080u64) == 8u64);
+    assert(db_ctz64(0x0000_0000_0080_0000u64) == 23u64);
+    assert(db_clz64(0x8000_0000_0000_0000u64) == 0u64);
+
+    // Carry/borrow-free equality regression: '\n' (0x0A) immediately followed by '\v' (0x0B)
+    // must NEVER borrow into the adjacent byte!
+    let w: U64 = 0x4141_4141_4141_0B0Au64;
+    let m = db_swar_eq_mask(w, db_swar_splat(b'\n'));
+    assert(m == 0x0000_0000_0000_0080u64);
+    assert(db_swar_sum_highs(m) == 1u64);
+
+    // SWAR ASCII lower & upper (UTF-8 high-bit safe!)
+    let mixed: U64 = 0xFF80_7A61_5A41_3020u64; // [0x20,'0','A','Z','a','z',0x80,0xFF]
+    let lo = db_swar_ascii_lower(mixed);
+    let hi = db_swar_ascii_upper(mixed);
+    assert(lo == 0xFF80_7A61_7A61_3020u64);
+    assert(hi == 0xFF80_5A41_5A41_3020u64);
+}
+
+test "dewbox AVX2+SWAR memchr, memrchr, count_byte, cat_scan, case_convert, swab" {
+    let base = addr_of_mut(DBT_BUF);
+    let positions: Array<U32> = [0u32, 1u32, 7u32, 8u32, 31u32, 32u32, 63u32, 128u32, 136u32, 143u32, 144u32, 175u32, 176u32, 511u32];
+    var pi = 0u32;
+    while pi < 14u32 {
+        invariant pi <= 14u32
+        decreases 14u32 - pi
+        let pos = usize_from_u32(positions[pi]);
+        dbt_fill(600usize, b'a');
+        dbt_put(pos, b'\n');
+        assert(db_memchr_avx2(base, base + 600usize, b'\n') == base + pos);
+        assert(db_memrchr_avx2(base, base + 600usize, b'\n') == base + pos);
+        assert(db_count_byte_avx2(base, base + 600usize, b'\n') == 1u64);
+        pi = pi + 1u32;
+    }
+
+    // Multiple occurrences: memchr finds first, memrchr finds last, count finds total
+    dbt_fill(1024usize, b'x');
+    dbt_put(5usize, b':');
+    dbt_put(144usize, b':');
+    dbt_put(900usize, b':');
+    assert(db_memchr_avx2(base, base + 1024usize, b':') == base + 5usize);
+    assert(db_memrchr_avx2(base, base + 1024usize, b':') == base + 900usize);
+    assert(db_count_byte_avx2(base, base + 1024usize, b':') == 3u64);
+
+    // cat special scanner: stops on '\t' when flag_tab, ignores '\t' when !flag_tab && flag_nonprint
+    dbt_fill(128usize, b'A');
+    dbt_put(45usize, b'\t');
+    dbt_put(77usize, 1u8);
+    assert(db_cat_scan_plain_avx2(base, base + 128usize, true, false) == base + 45usize);
+    assert(db_cat_scan_plain_avx2(base, base + 128usize, false, true) == base + 77usize);
+    assert(db_cat_scan_plain_avx2(base, base + 128usize, true, true) == base + 45usize);
+
+    // SWAR case convert & swab across 32B/8B/1B tails
+    let slen = dbt_write_str(base, 4096usize, "Hello, World! 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz");
+    db_case_convert_swar(base, slen, false);
+    assert(db_rd_u8(base) == b'h');
+    assert(db_rd_u8(base + 7usize) == b'w');
+    db_case_convert_swar(base, slen, true);
+    assert(db_rd_u8(base) == b'H');
+    assert(db_rd_u8(base + 1usize) == b'E');
+
+    let wlen = dbt_write_str(base, 4096usize, "abcdefghij");
+    db_swab_swar(base, wlen);
+    assert(db_rd_u8(base + 0usize) == b'b');
+    assert(db_rd_u8(base + 1usize) == b'a');
+    assert(db_rd_u8(base + 8usize) == b'j');
+    assert(db_rd_u8(base + 9usize) == b'i');
+}
+
+test "dewbox cut range parser, sorter, merger, and complement" {
+    prove db_popcnt32(1u32) <= 255u32;
+    let sp = addr_of_mut(DBT_PAT);
+    let s1 = addr_of_mut(DBT_S1);
+    let e1 = addr_of_mut(DBT_E1);
+    let s2 = addr_of_mut(DBT_S2);
+    let e2 = addr_of_mut(DBT_E2);
+    var cnt = 0usize;
+
+    let l1 = dbt_write_str(sp, 256usize, "5-7,1-4,3-5,10-");
+    assert(db_cut_parse_and_merge(sp, l1, s1, e1, 64usize, addr_of_mut(cnt)));
+    // 1-4, 3-5, 5-7 overlap and merge into [1..7], plus [10..MAX] => 2 disjoint ranges!
+    assert(cnt == 2usize);
+    assert(db_rd_u64(s1 + 0usize) == 1u64);
+    assert(db_rd_u64(e1 + 0usize) == 7u64);
+    assert(db_rd_u64(s1 + 8usize) == 10u64);
+    assert(db_rd_u64(e1 + 8usize) == DB_U64_MAX);
+    assert(db_cut_pos_selected(4u64, s1, e1, cnt));
+    assert(!db_cut_pos_selected(8u64, s1, e1, cnt));
+    assert(!db_cut_pos_selected(9u64, s1, e1, cnt));
+    assert(db_cut_pos_selected(10u64, s1, e1, cnt));
+
+    // Complement of [1..7], [10..MAX] is [8..9]
+    let ccnt = db_cut_complement_ranges(s1, e1, cnt, s2, e2, 64usize);
+    assert(ccnt == 1usize);
+    assert(db_rd_u64(s2 + 0usize) == 8u64);
+    assert(db_rd_u64(e2 + 0usize) == 9u64);
+
+    // Invalid specs rejected cleanly
+    let bad1 = dbt_write_str(sp, 256usize, "0");
+    assert(!db_cut_parse_and_merge(sp, bad1, s1, e1, 64usize, addr_of_mut(cnt)));
+    let bad2 = dbt_write_str(sp, 256usize, "5-2");
+    assert(!db_cut_parse_and_merge(sp, bad2, s1, e1, 64usize, addr_of_mut(cnt)));
+    let bad3 = dbt_write_str(sp, 256usize, "-");
+    assert(!db_cut_parse_and_merge(sp, bad3, s1, e1, 64usize, addr_of_mut(cnt)));
+}
+
+test "dewbox size suffix parser and kill signal table" {
+    prove db_popcnt32(2u32) <= 255u32;
+    let sp = addr_of_mut(DBT_PAT);
+    var v = 0u64;
+    let l1 = dbt_write_str(sp, 256usize, "4K");
+    assert(db_parse_size_suffix(sp, l1, false, addr_of_mut(v)) && v == 4096u64);
+    let l2 = dbt_write_str(sp, 256usize, "2kB");
+    assert(db_parse_size_suffix(sp, l2, false, addr_of_mut(v)) && v == 2000u64);
+    let l3 = dbt_write_str(sp, 256usize, "2x3b");
+    assert(db_parse_size_suffix(sp, l3, true, addr_of_mut(v)) && v == 3072u64);
+    let l4 = dbt_write_str(sp, 256usize, "1M");
+    assert(db_parse_size_suffix(sp, l4, true, addr_of_mut(v)) && v == 1048576u64);
+
+    // kill signals
+    let s1 = dbt_write_str(sp, 256usize, "TERM");
+    assert(db_parse_signal(sp, s1) == 15i32);
+    let s2 = dbt_write_str(sp, 256usize, "sigkill");
+    assert(db_parse_signal(sp, s2) == 9i32);
+    let s3 = dbt_write_str(sp, 256usize, "0");
+    assert(db_parse_signal(sp, s3) == 0i32);
+    let s4 = dbt_write_str(sp, 256usize, "HUP");
+    assert(db_parse_signal(sp, s4) == 1i32);
+    let s5 = dbt_write_str(sp, 256usize, "NOPE");
+    assert(db_parse_signal(sp, s5) == -1i32);
+    // Real-time signals 34..64 (RT0..RT30, RTMIN, RTMAX)
+    let srt0 = dbt_write_str(sp, 256usize, "RT0");
+    assert(db_parse_signal(sp, srt0) == 34i32);
+    let srt30 = dbt_write_str(sp, 256usize, "RT30");
+    assert(db_parse_signal(sp, srt30) == 64i32);
+    let srtmin = dbt_write_str(sp, 256usize, "RTMIN");
+    assert(db_parse_signal(sp, srtmin) == 34i32);
+    let srtmax = dbt_write_str(sp, 256usize, "RTMAX");
+    assert(db_parse_signal(sp, srtmax) == 64i32);
+    let srtm2 = dbt_write_str(sp, 256usize, "RTMIN+5");
+    assert(db_parse_signal(sp, srtm2) == 39i32);
+    let srtx2 = dbt_write_str(sp, 256usize, "RTMAX-4");
+    assert(db_parse_signal(sp, srtx2) == 60i32);
+
+    var np = 0usize;
+    var nl = 0usize;
+    assert(db_sig_name(15i32, addr_of_mut(np), addr_of_mut(nl)));
+    assert(nl == 4usize && db_memeq_fast(np, bytes_ptr(b"TERM"), 4usize));
+    assert(db_sig_name(9i32, addr_of_mut(np), addr_of_mut(nl)));
+    assert(nl == 4usize && db_memeq_fast(np, bytes_ptr(b"KILL"), 4usize));
+    assert(db_sig_name(34i32, addr_of_mut(np), addr_of_mut(nl)));
+    assert(nl == 3usize && db_memeq_fast(np, bytes_ptr(b"RT0"), 3usize));
+    assert(db_sig_name(64i32, addr_of_mut(np), addr_of_mut(nl)));
+    assert(nl == 4usize && db_memeq_fast(np, bytes_ptr(b"RT30"), 4usize));
+    assert(!db_sig_name(32i32, addr_of_mut(np), addr_of_mut(nl)));
+    assert(!db_sig_name(33i32, addr_of_mut(np), addr_of_mut(nl)));
+}
+
+test "dewbox sed BRE/ERE regex engine, captures, backrefs, and substitution expansion" {
+    prove db_popcnt32(3u32) <= 255u32;
+    sed_re_reset_pool();
+    let pp = addr_of_mut(DBT_PAT);
+    let tp = addr_of_mut(DBT_BUF);
+    let rp = addr_of_mut(DBT_REPL);
+    let op = addr_of_mut(DBT_OUT);
+    let caps = addr_of_mut(DBT_CAPS);
+
+    // 1. Pure literal AVX2 fast path
+    let pl1 = dbt_write_str(pp, 256usize, "needle");
+    let id1 = sed_re_compile(pp, pl1, false, false);
+    assert(id1 >= 0i32);
+    let tl1 = dbt_write_str(tp, 4096usize, "0123456789 needle here");
+    assert(sed_re_find(id1, tp, tl1, 0usize, caps));
+    assert(db_rd_u64(caps + 0usize) == 11u64);
+    assert(db_rd_u64(caps + 8usize) == 17u64);
+
+    // 2. ERE capture groups + substitution expansion with \1, \2, &
+    let pl2 = dbt_write_str(pp, 256usize, "([a-z]+)=([0-9]+)");
+    let id2 = sed_re_compile(pp, pl2, true, false);
+    assert(id2 >= 0i32);
+    let tl2 = dbt_write_str(tp, 4096usize, "key: foo=42 end");
+    assert(sed_re_find(id2, tp, tl2, 0usize, caps));
+    let rl2 = dbt_write_str(rp, 256usize, "[& -> \\2:\\1]");
+    let olen = sed_expand_repl_raw(rp, rl2, tp, caps, op, 1024usize);
+    assert(olen == 18usize);
+    assert(db_memeq_fast(op, bytes_ptr(b"[foo=42 -> 42:foo]"), 18usize));
+    let rl2b = dbt_write_str(rp, 256usize, "\\2:\\1");
+    let olen2 = sed_expand_repl_raw(rp, rl2b, tp, caps, op, 1024usize);
+    assert(olen2 == 6usize);
+    assert(db_memeq_fast(op, bytes_ptr(b"42:foo"), 6usize));
+
+    // 3. BRE backreference matching repeated word
+    let pl3 = dbt_write_str(pp, 256usize, "\\([a-z]\\+\\)-\\1");
+    let id3 = sed_re_compile(pp, pl3, false, false);
+    assert(id3 >= 0i32);
+    let tl3 = dbt_write_str(tp, 4096usize, "ab-cd xy-xy ef");
+    assert(sed_re_find(id3, tp, tl3, 0usize, caps));
+    assert(db_rd_u64(caps + 0usize) == 6u64);
+    assert(db_rd_u64(caps + 8usize) == 11u64);
+
+    // 4. Case-insensitive alternation + anchors + bounded quantifier {2,3}
+    let pl4 = dbt_write_str(pp, 256usize, "^(cat|dog)[0-9]{2,3}$");
+    let id4 = sed_re_compile(pp, pl4, true, true);
+    assert(id4 >= 0i32);
+    let tl4a = dbt_write_str(tp, 4096usize, "DoG123");
+    assert(sed_re_find(id4, tp, tl4a, 0usize, caps));
+    let tl4b = dbt_write_str(tp, 4096usize, "DoG1234");
+    assert(!sed_re_find(id4, tp, tl4b, 0usize, caps));
+
+    // 5. POSIX leftmost-longest alternation: (a|aa) on "aa" and "aab" must match "aa" (len 2), not "a"!
+    let pl5 = dbt_write_str(pp, 256usize, "(a|aa)");
+    let id5 = sed_re_compile(pp, pl5, true, false);
+    assert(id5 >= 0i32 && sed_re_num_groups(id5) == 1u64);
+    let tl5a = dbt_write_str(tp, 4096usize, "aa");
+    assert(sed_re_find(id5, tp, tl5a, 0usize, caps));
+    assert(db_rd_u64(caps + 0usize) == 0u64 && db_rd_u64(caps + 8usize) == 2u64);
+    let tl5b = dbt_write_str(tp, 4096usize, "aab");
+    assert(sed_re_find(id5, tp, tl5b, 0usize, caps));
+    assert(db_rd_u64(caps + 0usize) == 0u64 && db_rd_u64(caps + 8usize) == 2u64);
+    assert(sed_re_num_groups(id2) == 2u64);
+
+    // 6. Pattern backreference compile-time validation (closed capturing groups only, never across sibling `|`!)
+    let bad_br1 = dbt_write_str(pp, 256usize, "\\1");
+    assert(sed_re_compile(pp, bad_br1, false, false) < 0i32);
+    let bad_br2 = dbt_write_str(pp, 256usize, "\\(a\\1\\)");
+    assert(sed_re_compile(pp, bad_br2, false, false) < 0i32);
+    let bad_br3 = dbt_write_str(pp, 256usize, "(a)|b\\1");
+    assert(sed_re_compile(pp, bad_br3, true, false) < 0i32);
+    let bad_br4 = dbt_write_str(pp, 256usize, "\\(a\\)\\|b\\1");
+    assert(sed_re_compile(pp, bad_br4, false, false) < 0i32);
+    let good_br = dbt_write_str(pp, 256usize, "\\(a\\)\\1");
+    let id_br = sed_re_compile(pp, good_br, false, false);
+    assert(id_br >= 0i32 && sed_re_find(id_br, tp, tl5a, 0usize, caps));
+    let good_br_alt = dbt_write_str(pp, 256usize, "((a)|b)\\2");
+    let id_br_alt = sed_re_compile(pp, good_br_alt, true, false);
+    assert(id_br_alt >= 0i32 && sed_re_find(id_br_alt, tp, tl5a, 0usize, caps));
+
+    // 7. Linear-time memoized longest-match search on `(a+)+` with 30 'a's + 'b'
+    let pl_nest = dbt_write_str(pp, 256usize, "(a+)+");
+    let id_nest = sed_re_compile(pp, pl_nest, true, false);
+    assert(id_nest >= 0i32);
+    let tl_nest = dbt_write_str(tp, 4096usize, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab");
+    sed_re_clear_err();
+    assert(sed_re_find(id_nest, tp, tl_nest, 0usize, caps));
+    assert(sed_re_last_err() == 0u64);
+    assert(db_rd_u64(caps + 0usize) == 0u64 && db_rd_u64(caps + 8usize) == 30u64);
+
+    // 8. Nullable repeated captures: `(a*){2,}` keeps non-empty outer group 1 ("aaa"),
+    //    while nested group `\2` inside `((a*)b){2,}` on "abb" updates to empty ""!
+    let pl_null = dbt_write_str(pp, 256usize, "(a*){2,}");
+    let id_null = sed_re_compile(pp, pl_null, true, false);
+    assert(id_null >= 0i32);
+    let tl_null = dbt_write_str(tp, 4096usize, "aaab");
+    assert(sed_re_find(id_null, tp, tl_null, 0usize, caps));
+    assert(db_rd_u64(caps + 0usize) == 0u64 && db_rd_u64(caps + 8usize) == 3u64);
+    assert(db_rd_u64(caps + 16usize) == 0u64 && db_rd_u64(caps + 24usize) == 3u64);
+
+    let pl_nested = dbt_write_str(pp, 256usize, "((a*)b){2,}");
+    let id_nested = sed_re_compile(pp, pl_nested, true, false);
+    assert(id_nested >= 0i32);
+    let tl_abb = dbt_write_str(tp, 4096usize, "abb");
+    assert(sed_re_find(id_nested, tp, tl_abb, 0usize, caps));
+    // Group 1 = "b" (2..3), Group 2 = "" (2..2)!
+    assert(db_rd_u64(caps + 16usize) == 2u64 && db_rd_u64(caps + 24usize) == 3u64);
+    assert(db_rd_u64(caps + 32usize) == 2u64 && db_rd_u64(caps + 40usize) == 2u64);
+
+    // 9. Nested zero-width repetition `((a*)){2,}` on "a" preserves BOTH `\1` and `\2` ("a"); `(a*){1,2}` on "a" keeps `\1` ("a")!
+    let pl_dbl = dbt_write_str(pp, 256usize, "((a*)){2,}");
+    let id_dbl = sed_re_compile(pp, pl_dbl, true, false);
+    assert(id_dbl >= 0i32);
+    let tl_a = dbt_write_str(tp, 4096usize, "a");
+    assert(sed_re_find(id_dbl, tp, tl_a, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 0u64 && db_rd_u64(caps + 24usize) == 1u64);
+    assert(db_rd_u64(caps + 32usize) == 0u64 && db_rd_u64(caps + 40usize) == 1u64);
+
+    let pl_12 = dbt_write_str(pp, 256usize, "(a*){1,2}");
+    let id_12 = sed_re_compile(pp, pl_12, true, false);
+    assert(id_12 >= 0i32);
+    assert(sed_re_find(id_12, tp, tl_a, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 0u64 && db_rd_u64(caps + 24usize) == 1u64);
+
+    // 10. Round-6 regressions:
+    //   - Backtracking restores overwritten NE markers: `(a?){2,}a` on "aa" -> group 1 = "a" (0..1)
+    //   - Bounded `{2,4}` resets nested captures: `((a*)){2,4}` on "aa" -> group 1 = "", group 2 = "" (2..2)
+    //   - Deep >64-undo nesting `((a*){16,17}){2,}` on "aa" -> group 1 = "aa" (0..2), group 2 = "aa" (0..2)
+    let tl_aa = dbt_write_str(tp, 4096usize, "aa");
+    let pl_r6_1 = dbt_write_str(pp, 256usize, "(a?){2,}a");
+    let id_r6_1 = sed_re_compile(pp, pl_r6_1, true, false);
+    assert(id_r6_1 >= 0i32);
+    assert(sed_re_find(id_r6_1, tp, tl_aa, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 0u64 && db_rd_u64(caps + 24usize) == 1u64);
+
+    let pl_r6_2 = dbt_write_str(pp, 256usize, "((a*)){2,4}");
+    let id_r6_2 = sed_re_compile(pp, pl_r6_2, true, false);
+    assert(id_r6_2 >= 0i32);
+    assert(sed_re_find(id_r6_2, tp, tl_aa, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 2u64 && db_rd_u64(caps + 24usize) == 2u64);
+    assert(db_rd_u64(caps + 32usize) == 2u64 && db_rd_u64(caps + 40usize) == 2u64);
+
+    let pl_r6_3 = dbt_write_str(pp, 256usize, "((a*){16,17}){2,}");
+    let id_r6_3 = sed_re_compile(pp, pl_r6_3, true, false);
+    assert(id_r6_3 >= 0i32);
+    assert(sed_re_find(id_r6_3, tp, tl_aa, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 0u64 && db_rd_u64(caps + 24usize) == 2u64);
+    assert(db_rd_u64(caps + 32usize) == 0u64 && db_rd_u64(caps + 40usize) == 2u64);
+
+    // 11. Round-7 regressions (clean POSIX.1-2024 backreference semantics; no glibc BZ #11053 false rejections):
+    //   - `^(a?){2,4}\1$` on "a" -> matches in POSIX.1-2024 ("a" + "" + "")!
+    //   - `((a?)|b){2,4}` on "ab" -> group 1 = "b" (1..2), group 2 = "a" (0..1)!
+    //   - `(a?){2,}\1` on "aaa" -> terminates cleanly without stack overflow, group 1 = "a" (1..2)!
+    let tl_r7_a = dbt_write_str(tp, 4096usize, "a");
+    let pl_r7_1 = dbt_write_str(pp, 256usize, "^(a?){2,4}\\1$");
+    let id_r7_1 = sed_re_compile(pp, pl_r7_1, true, false);
+    assert(id_r7_1 >= 0i32);
+    sed_re_clear_err();
+    assert(sed_re_find(id_r7_1, tp, tl_r7_a, 0usize, caps));
+    assert(sed_re_last_err() == 0u64);
+
+    let tl_r7_ab = dbt_write_str(tp, 4096usize, "ab");
+    let pl_r7_2 = dbt_write_str(pp, 256usize, "((a?)|b){2,4}");
+    let id_r7_2 = sed_re_compile(pp, pl_r7_2, true, false);
+    assert(id_r7_2 >= 0i32);
+    assert(sed_re_find(id_r7_2, tp, tl_r7_ab, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 1u64 && db_rd_u64(caps + 24usize) == 2u64);
+    assert(db_rd_u64(caps + 32usize) == 0u64 && db_rd_u64(caps + 40usize) == 1u64);
+
+    let tl_r7_aaa = dbt_write_str(tp, 4096usize, "aaa");
+    let pl_r7_3 = dbt_write_str(pp, 256usize, "(a?){2,}\\1");
+    let id_r7_3 = sed_re_compile(pp, pl_r7_3, true, false);
+    assert(id_r7_3 >= 0i32);
+    sed_re_clear_err();
+    assert(sed_re_find(id_r7_3, tp, tl_r7_aaa, 0usize, caps));
+    assert(sed_re_last_err() == 0u64);
+    assert(db_rd_u64(caps + 0usize) == 0u64 && db_rd_u64(caps + 8usize) == 3u64);
+    assert(db_rd_u64(caps + 16usize) == 3u64 && db_rd_u64(caps + 24usize) == 3u64);
+
+    // 12. Round-8 regressions:
+    //   - `^(a?){2,4}\1$` on empty "" -> matches in POSIX.1-2024 ("" + "" + "")!
+    //   - `(a?)\1*` on empty "" -> matches cleanly with zero stack overflow!
+    //   - `((a?)|b){3,5}` on "abbb" -> group 1 = "b" (3..4), group 2 = "" (1..1)!
+    //   - `^(a)(b?){2}\1$` on "aba" -> group 1 = "a" (0..1), group 2 = "" (2..2)!
+    //   - `^((a){201})+$` compiles cleanly under instruction budget and matches 201 'a's!
+    sed_re_clear_err();
+    assert(sed_re_find(id_r7_1, 0usize, 0usize, 0usize, caps));
+    assert(sed_re_last_err() == 0u64);
+
+    let pl_r8_2 = dbt_write_str(pp, 256usize, "(a?)\\1*");
+    let id_r8_2 = sed_re_compile(pp, pl_r8_2, true, false);
+    assert(id_r8_2 >= 0i32);
+    sed_re_clear_err();
+    assert(sed_re_find(id_r8_2, 0usize, 0usize, 0usize, caps));
+    assert(sed_re_last_err() == 0u64);
+
+    let tl_r8_abbb = dbt_write_str(tp, 4096usize, "abbb");
+    let pl_r8_3 = dbt_write_str(pp, 256usize, "((a?)|b){3,5}");
+    let id_r8_3 = sed_re_compile(pp, pl_r8_3, true, false);
+    assert(id_r8_3 >= 0i32);
+    assert(sed_re_find(id_r8_3, tp, tl_r8_abbb, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 3u64 && db_rd_u64(caps + 24usize) == 4u64);
+    assert(db_rd_u64(caps + 32usize) == 1u64 && db_rd_u64(caps + 40usize) == 1u64);
+
+    let tl_r8_aba = dbt_write_str(tp, 4096usize, "aba");
+    let pl_r8_4 = dbt_write_str(pp, 256usize, "^(a)(b?){2}\\1$");
+    let id_r8_4 = sed_re_compile(pp, pl_r8_4, true, false);
+    assert(id_r8_4 >= 0i32);
+    assert(sed_re_find(id_r8_4, tp, tl_r8_aba, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 0u64 && db_rd_u64(caps + 24usize) == 1u64);
+    assert(db_rd_u64(caps + 32usize) == 2u64 && db_rd_u64(caps + 40usize) == 2u64);
+
+    let pl_r8_5 = dbt_write_str(pp, 256usize, "^((a){201})+$");
+    let id_r8_5 = sed_re_compile(pp, pl_r8_5, true, false);
+    assert(id_r8_5 >= 0i32);
+    var ai = 0usize;
+    while ai < 201usize {
+        invariant ai <= 201usize
+        decreases 201usize - ai
+        prove ai < 4096usize;
+        db_wr_u8(tp + ai, b'a');
+        ai = ai + 1usize;
+    }
+    assert(sed_re_find(id_r8_5, tp, 201usize, 0usize, caps));
+    assert(db_rd_u64(caps + 0usize) == 0u64 && db_rd_u64(caps + 8usize) == 201u64);
+
+    // 13. Round-9 counted-repetition regressions:
+    //   - `^(a)\1{1,2}$` rejects "a", matches "aa" & "aaa"
+    //   - `(a|$){1,2}` on "b" matches at pos 1..1 (`$`), not pos 0..0!
+    //   - `(a?){2,4}` on "aa" sets group 1 = "" (2..2)
+    //   - `^((a)?){2}\2$` matches "aa" (`\2` stays "a" across empty iter 2!)
+    //   - `^((a?)){248,249}$` compiles cleanly in O(1) instructions and matches ""
+    //   - `^(a?){2,4}\1$` matches both "aaaa" (3*'a' + 'a') and "aaaaa" (4*'a' + 'a') in POSIX.1-2024
+    let pl_r9_1 = dbt_write_str(pp, 256usize, "^(a)\\1{1,2}$");
+    let id_r9_1 = sed_re_compile(pp, pl_r9_1, true, false);
+    assert(id_r9_1 >= 0i32);
+    let tl_r9_a = dbt_write_str(tp, 4096usize, "a");
+    assert(!sed_re_find(id_r9_1, tp, tl_r9_a, 0usize, caps));
+    let tl_r9_aa = dbt_write_str(tp, 4096usize, "aa");
+    assert(sed_re_find(id_r9_1, tp, tl_r9_aa, 0usize, caps));
+
+    let pl_r9_2 = dbt_write_str(pp, 256usize, "(a|$){1,2}");
+    let id_r9_2 = sed_re_compile(pp, pl_r9_2, true, false);
+    assert(id_r9_2 >= 0i32);
+    let tl_r9_b = dbt_write_str(tp, 4096usize, "b");
+    assert(sed_re_find(id_r9_2, tp, tl_r9_b, 0usize, caps));
+    assert(db_rd_u64(caps + 0usize) == 1u64 && db_rd_u64(caps + 8usize) == 1u64);
+
+    let pl_r9_3 = dbt_write_str(pp, 256usize, "(a?){2,4}");
+    let id_r9_3 = sed_re_compile(pp, pl_r9_3, true, false);
+    assert(id_r9_3 >= 0i32);
+    let tl_r9_aa2 = dbt_write_str(tp, 4096usize, "aa");
+    assert(sed_re_find(id_r9_3, tp, tl_r9_aa2, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 2u64 && db_rd_u64(caps + 24usize) == 2u64);
+
+    let pl_r9_4 = dbt_write_str(pp, 256usize, "^((a)?){2}\\2$");
+    let id_r9_4 = sed_re_compile(pp, pl_r9_4, true, false);
+    assert(id_r9_4 >= 0i32);
+    assert(sed_re_find(id_r9_4, tp, tl_r9_aa2, 0usize, caps));
+
+    let pl_r9_5 = dbt_write_str(pp, 256usize, "^((a?)){248,249}$");
+    let id_r9_5 = sed_re_compile(pp, pl_r9_5, true, false);
+    assert(id_r9_5 >= 0i32);
+    assert(sed_re_find(id_r9_5, 0usize, 0usize, 0usize, caps));
+
+    let tl_r9_4a = dbt_write_str(tp, 4096usize, "aaaa");
+    assert(sed_re_find(id_r7_1, tp, tl_r9_4a, 0usize, caps));
+    let tl_r9_5a = dbt_write_str(tp, 4096usize, "aaaaa");
+    assert(sed_re_find(id_r7_1, tp, tl_r9_5a, 0usize, caps));
+
+    // 14. Round-10 counted-repetition regressions:
+    //   - `^(a?){30}` on "a"*15 + "b" finishes in O(30*N) via (pc, sp, rep_state) memoization
+    //   - `^(a){0,2}\1?$` matches "a"
+    //   - `^(a?)+\1a$` matches "a"
+    //   - `^((a?)){2}\2$` matches "aa" in POSIX.1-2024 ("" + "a" + "a", consistent with `^((a)?){2}\2$`)
+    //   - `^((a?)|b){2,4}$` on "aab" keeps `\2` = "a" (1..2)
+    //   - `^((a){1,2}){2}\2{1,2}$` on "aaaa" sets `\1` = "a" (2..3) via greedy first iter "aa" + "a" + "a"
+    //   - `{256}` / `{32767}` accepted, `{32768}` rejected (`RE_DUP_MAX = 32767`)
+    let pl_r10_1 = dbt_write_str(pp, 256usize, "^(a?){30}");
+    let id_r10_1 = sed_re_compile(pp, pl_r10_1, true, false);
+    assert(id_r10_1 >= 0i32);
+    let tl_r10_1 = dbt_write_str(tp, 4096usize, "aaaaaaaaaaaaaaab");
+    sed_re_clear_err();
+    assert(sed_re_find(id_r10_1, tp, tl_r10_1, 0usize, caps));
+    assert(sed_re_last_err() == 0u64 && db_rd_u64(caps + 8usize) == 15u64);
+
+    let pl_r10_2 = dbt_write_str(pp, 256usize, "^(a){0,2}\\1?$");
+    let id_r10_2 = sed_re_compile(pp, pl_r10_2, true, false);
+    assert(id_r10_2 >= 0i32);
+    let tl_r10_a = dbt_write_str(tp, 4096usize, "a");
+    assert(sed_re_find(id_r10_2, tp, tl_r10_a, 0usize, caps));
+
+    let pl_r10_3 = dbt_write_str(pp, 256usize, "^(a?)+\\1a$");
+    let id_r10_3 = sed_re_compile(pp, pl_r10_3, true, false);
+    assert(id_r10_3 >= 0i32);
+    assert(sed_re_find(id_r10_3, tp, tl_r10_a, 0usize, caps));
+
+    let pl_r10_4 = dbt_write_str(pp, 256usize, "^((a?)){2}\\2$");
+    let id_r10_4 = sed_re_compile(pp, pl_r10_4, true, false);
+    assert(id_r10_4 >= 0i32);
+    let tl_r10_aa = dbt_write_str(tp, 4096usize, "aa");
+    assert(sed_re_find(id_r10_4, tp, tl_r10_aa, 0usize, caps));
+
+    let pl_r10_5 = dbt_write_str(pp, 256usize, "^((a?)|b){2,4}$");
+    let id_r10_5 = sed_re_compile(pp, pl_r10_5, true, false);
+    assert(id_r10_5 >= 0i32);
+    let tl_r10_aab = dbt_write_str(tp, 4096usize, "aab");
+    assert(sed_re_find(id_r10_5, tp, tl_r10_aab, 0usize, caps));
+    assert(db_rd_u64(caps + 32usize) == 1u64 && db_rd_u64(caps + 40usize) == 2u64);
+
+    let pl_r10_6 = dbt_write_str(pp, 256usize, "^((a){1,2}){2}\\2{1,2}$");
+    let id_r10_6 = sed_re_compile(pp, pl_r10_6, true, false);
+    assert(id_r10_6 >= 0i32);
+    let tl_r10_aaaa = dbt_write_str(tp, 4096usize, "aaaa");
+    assert(sed_re_find(id_r10_6, tp, tl_r10_aaaa, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 2u64 && db_rd_u64(caps + 24usize) == 3u64);
+
+    let pl_r10_max_ok = dbt_write_str(pp, 256usize, "^a{32767}$");
+    assert(sed_re_compile(pp, pl_r10_max_ok, true, false) >= 0i32);
+    let pl_r10_max_bad = dbt_write_str(pp, 256usize, "^a{32768}$");
+    assert(sed_re_compile(pp, pl_r10_max_bad, true, false) < 0i32);
+
+    // 15. Round-11 nested-quantifier memoization & POSIX.1-2024 backref tests:
+    //   - `^((a?){2}){15}` on "a"*15+"b" and `^((a{0,2}){2}){15}c$` finish in O(N) via full rep_stk hash
+    //   - `^(((a?){2})+){2}b$` matches "b" (no depth-3 hash collision!)
+    //   - `^((a){1,2}){1,2}\2$` matches "aa"
+    //   - `^((a){1,3}){2}\2$` matches "aaa", "aaaaa", and "aaaaaa" in POSIX.1-2024
+    //   - `^((a?)){2,3}\2?$` matches "", "a", and "aa" in POSIX.1-2024
+    //   - `^((a?)|b){2,5}$` on "aaab" leaves `\2` empty (while `{2,4}` on "aab" keeps `\2` = "a")
+    sed_re_reset_pool();
+    let pl_r11_1 = dbt_write_str(pp, 256usize, "^((a?){2}){15}");
+    let id_r11_1 = sed_re_compile(pp, pl_r11_1, true, false);
+    assert(id_r11_1 >= 0i32);
+    sed_re_clear_err();
+    assert(sed_re_find(id_r11_1, tp, tl_r10_1, 0usize, caps));
+    assert(sed_re_last_err() == 0u64 && db_rd_u64(caps + 8usize) == 15u64);
+
+    let pl_r11_1b = dbt_write_str(pp, 256usize, "^((a{0,2}){2}){15}c$");
+    let id_r11_1b = sed_re_compile(pp, pl_r11_1b, true, false);
+    assert(id_r11_1b >= 0i32);
+    sed_re_clear_err();
+    assert(!sed_re_find(id_r11_1b, tp, tl_r10_1, 0usize, caps));
+    assert(sed_re_last_err() == 0u64);
+
+    let pl_r11_2 = dbt_write_str(pp, 256usize, "^(((a?){2})+){2}b$");
+    let id_r11_2 = sed_re_compile(pp, pl_r11_2, true, false);
+    assert(id_r11_2 >= 0i32);
+    let tl_r11_b = dbt_write_str(tp, 4096usize, "b");
+    assert(sed_re_find(id_r11_2, tp, tl_r11_b, 0usize, caps));
+
+    let pl_r11_3 = dbt_write_str(pp, 256usize, "^((a){1,2}){1,2}\\2$");
+    let id_r11_3 = sed_re_compile(pp, pl_r11_3, true, false);
+    assert(id_r11_3 >= 0i32);
+    let tl_r11_aa = dbt_write_str(tp, 4096usize, "aa");
+    assert(sed_re_find(id_r11_3, tp, tl_r11_aa, 0usize, caps));
+
+    let pl_r11_4 = dbt_write_str(pp, 256usize, "^((a){1,3}){2}\\2$");
+    let id_r11_4 = sed_re_compile(pp, pl_r11_4, true, false);
+    assert(id_r11_4 >= 0i32);
+    let tl_r11_3a = dbt_write_str(tp, 4096usize, "aaa");
+    assert(sed_re_find(id_r11_4, tp, tl_r11_3a, 0usize, caps));
+    let tl_r11_5a = dbt_write_str(tp, 4096usize, "aaaaa");
+    assert(sed_re_find(id_r11_4, tp, tl_r11_5a, 0usize, caps));
+    let tl_r11_6a = dbt_write_str(tp, 4096usize, "aaaaaa");
+    assert(sed_re_find(id_r11_4, tp, tl_r11_6a, 0usize, caps));
+
+    let pl_r11_5 = dbt_write_str(pp, 256usize, "^((a?)){2,3}\\2?$");
+    let id_r11_5 = sed_re_compile(pp, pl_r11_5, true, false);
+    assert(id_r11_5 >= 0i32);
+    let tl_r11_a = dbt_write_str(tp, 4096usize, "a");
+    assert(sed_re_find(id_r11_5, tp, tl_r11_a, 0usize, caps));
+    assert(sed_re_find(id_r11_5, 0usize, 0usize, 0usize, caps));
+
+    let pl_r11_6 = dbt_write_str(pp, 256usize, "^((a?)|b){2,5}$");
+    let id_r11_6 = sed_re_compile(pp, pl_r11_6, true, false);
+    assert(id_r11_6 >= 0i32);
+    let tl_r11_aaab = dbt_write_str(tp, 4096usize, "aaab");
+    assert(sed_re_find(id_r11_6, tp, tl_r11_aaab, 0usize, caps));
+    assert(db_rd_u64(caps + 32usize) == 3u64 && db_rd_u64(caps + 40usize) == 3u64);
+
+    // 16. Round-12 regressions:
+    //   - `^((a?)){2,3}\2?$` on "aa" matches cleanly in POSIX.1-2024
+    //   - `^((a){0,2}b){2}\2$` matches "abaaba", "ababa", and "aababa" in POSIX.1-2024
+    //   - `^((a?)|b){3,4}$` on "abb" leaves `\2` empty (1..1), while on "aab" keeps `\2` = "a" (1..2)
+    assert(sed_re_find(id_r11_5, tp, tl_r11_aa, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 2u64 && db_rd_u64(caps + 24usize) == 2u64);
+    assert(db_rd_u64(caps + 32usize) == 2u64 && db_rd_u64(caps + 40usize) == 2u64);
+
+    let pl_r12_3 = dbt_write_str(pp, 256usize, "^((a){0,2}b){2}\\2$");
+    let id_r12_3 = sed_re_compile(pp, pl_r12_3, true, false);
+    assert(id_r12_3 >= 0i32);
+    let tl_r12_abaaba = dbt_write_str(tp, 4096usize, "abaaba");
+    assert(sed_re_find(id_r12_3, tp, tl_r12_abaaba, 0usize, caps));
+    let tl_r12_ababa = dbt_write_str(tp, 4096usize, "ababa");
+    assert(sed_re_find(id_r12_3, tp, tl_r12_ababa, 0usize, caps));
+    let tl_r12_aababa = dbt_write_str(tp, 4096usize, "aababa");
+    assert(sed_re_find(id_r12_3, tp, tl_r12_aababa, 0usize, caps));
+
+    let pl_r12_4 = dbt_write_str(pp, 256usize, "^((a?)|b){3,4}$");
+    let id_r12_4 = sed_re_compile(pp, pl_r12_4, true, false);
+    assert(id_r12_4 >= 0i32);
+    let tl_r12_abb = dbt_write_str(tp, 4096usize, "abb");
+    assert(sed_re_find(id_r12_4, tp, tl_r12_abb, 0usize, caps));
+    assert(db_rd_u64(caps + 32usize) == db_rd_u64(caps + 40usize));
+    let tl_r12_aab = dbt_write_str(tp, 4096usize, "aab");
+    assert(sed_re_find(id_r12_4, tp, tl_r12_aab, 0usize, caps));
+    assert(db_rd_u64(caps + 32usize) == 1u64 && db_rd_u64(caps + 40usize) == 2u64);
+
+    // 17. Round-13 regressions:
+    //   - `(b|(a?)){3,4}` on "abb" restores `\2` = "a" (0..1) while `((a?)|b){3,4}` on "abb" leaves `\2` empty
+    //   - `^((a){0,2}b?)+\2$` matches "abaaa" and "aaa" in POSIX.1-2024
+    //   - `^((a){1,2}b?){3}\2$` matches "aabaaa" and "ababaaa" in POSIX.1-2024
+    let pl_r13_1 = dbt_write_str(pp, 256usize, "^(b|(a?)){3,4}$");
+    let id_r13_1 = sed_re_compile(pp, pl_r13_1, true, false);
+    assert(id_r13_1 >= 0i32);
+    let tl_r13_abb = dbt_write_str(tp, 4096usize, "abb");
+    assert(sed_re_find(id_r13_1, tp, tl_r13_abb, 0usize, caps));
+    assert(db_rd_u64(caps + 32usize) == 0u64 && db_rd_u64(caps + 40usize) == 1u64);
+
+    let pl_r13_2 = dbt_write_str(pp, 256usize, "^((a){0,2}b?)+\\2$");
+    let id_r13_2 = sed_re_compile(pp, pl_r13_2, true, false);
+    assert(id_r13_2 >= 0i32);
+    let tl_r13_abaaa = dbt_write_str(tp, 4096usize, "abaaa");
+    assert(sed_re_find(id_r13_2, tp, tl_r13_abaaa, 0usize, caps));
+    let tl_r13_aaa = dbt_write_str(tp, 4096usize, "aaa");
+    assert(sed_re_find(id_r13_2, tp, tl_r13_aaa, 0usize, caps));
+
+    let pl_r13_3 = dbt_write_str(pp, 256usize, "^((a){1,2}b?){3}\\2$");
+    let id_r13_3 = sed_re_compile(pp, pl_r13_3, true, false);
+    assert(id_r13_3 >= 0i32);
+    let tl_r13_aabaaa = dbt_write_str(tp, 4096usize, "aabaaa");
+    assert(sed_re_find(id_r13_3, tp, tl_r13_aabaaa, 0usize, caps));
+
+    // 18. Round-14–18 clean POSIX.1-2024 backreference & O(n) post-backref memoization tests:
+    let tl_r14_ababaaa = dbt_write_str(tp, 4096usize, "ababaaa");
+    assert(sed_re_find(id_r13_3, tp, tl_r14_ababaaa, 0usize, caps));
+
+    let pl_r14_2 = dbt_write_str(pp, 256usize, "^((a){0,1})+\\2$");
+    let id_r14_2 = sed_re_compile(pp, pl_r14_2, true, false);
+    assert(id_r14_2 >= 0i32);
+    let tl_r14_aaa = dbt_write_str(tp, 4096usize, "aaa");
+    assert(sed_re_find(id_r14_2, tp, tl_r14_aaa, 0usize, caps));
+
+    let pl_r14_3 = dbt_write_str(pp, 256usize, "^((a?)){1,3}\\2$");
+    let id_r14_3 = sed_re_compile(pp, pl_r14_3, true, false);
+    assert(id_r14_3 >= 0i32);
+    assert(sed_re_find(id_r14_3, tp, tl_r14_aaa, 0usize, caps));
+    let tl_r14_aaaa = dbt_write_str(tp, 4096usize, "aaaa");
+    assert(sed_re_find(id_r14_3, tp, tl_r14_aaaa, 0usize, caps));
+
+    sed_re_reset_pool();
+    let pl_r15_1 = dbt_write_str(pp, 256usize, "^((a){0,1}b){2,4}\\2$");
+    let id_r15_1 = sed_re_compile(pp, pl_r15_1, true, false);
+    assert(id_r15_1 >= 0i32);
+    let tl_r15_bbaba = dbt_write_str(tp, 4096usize, "bbaba");
+    assert(sed_re_find(id_r15_1, tp, tl_r15_bbaba, 0usize, caps));
+    let tl_r15_baba = dbt_write_str(tp, 4096usize, "baba");
+    assert(sed_re_find(id_r15_1, tp, tl_r15_baba, 0usize, caps));
+
+    let pl_r15_2 = dbt_write_str(pp, 256usize, "^((a){1,2}b?){2}\\2$");
+    let id_r15_2 = sed_re_compile(pp, pl_r15_2, true, false);
+    assert(id_r15_2 >= 0i32);
+    let tl_r15_aaaba = dbt_write_str(tp, 4096usize, "aaaba");
+    assert(sed_re_find(id_r15_2, tp, tl_r15_aaaba, 0usize, caps));
+    // Clean POSIX.1-2024 greedy leftmost match: iter 1 = "aa", iter 2 = "ab" (2..4), \2 = "a" (2..3)
+    assert(db_rd_u64(caps + 16usize) == 2u64 && db_rd_u64(caps + 24usize) == 4u64);
+    let tl_r15_aaba = dbt_write_str(tp, 4096usize, "aaba");
+    assert(sed_re_find(id_r15_2, tp, tl_r15_aaba, 0usize, caps));
+
+    let pl_r16_1 = dbt_write_str(pp, 256usize, "^a+(a+)\\1$");
+    let id_r16_1 = sed_re_compile(pp, pl_r16_1, true, false);
+    assert(id_r16_1 >= 0i32);
+    let tl_r16_5a = dbt_write_str(tp, 4096usize, "aaaaa");
+    assert(sed_re_find(id_r16_1, tp, tl_r16_5a, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 3u64 && db_rd_u64(caps + 24usize) == 4u64);
+
+    let pl_r16_3 = dbt_write_str(pp, 256usize, "^(b)\\1(a|a)*$");
+    let id_r16_3 = sed_re_compile(pp, pl_r16_3, true, false);
+    assert(id_r16_3 >= 0i32);
+    let tl_r16_3 = dbt_write_str(tp, 4096usize, "bbaaaaaaaaaaaaaaaaaaaaaaaaa");
+    sed_re_clear_err();
+    assert(sed_re_find(id_r16_3, tp, tl_r16_3, 0usize, caps));
+    assert(sed_re_last_err() == 0u64);
+
+    let pl_r16_4 = dbt_write_str(pp, 256usize, "^((a){2,4}b?){4}\\2$");
+    let id_r16_4 = sed_re_compile(pp, pl_r16_4, true, false);
+    assert(id_r16_4 >= 0i32);
+    let tl_r16_4 = dbt_write_str(tp, 4096usize, "aabaaaabaaaaba");
+    assert(sed_re_find(id_r16_4, tp, tl_r16_4, 0usize, caps));
+
+    sed_re_reset_pool();
+    let pl_r17_2 = dbt_write_str(pp, 256usize, "^((a?)|b?){1,3}\\2$");
+    let id_r17_2 = sed_re_compile(pp, pl_r17_2, true, false);
+    assert(id_r17_2 >= 0i32);
+    let tl_r17_2 = dbt_write_str(tp, 4096usize, "baa");
+    assert(sed_re_find(id_r17_2, tp, tl_r17_2, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 1u64 && db_rd_u64(caps + 24usize) == 2u64);
+
+    let pl_r17_5 = dbt_write_str(pp, 256usize, "^(((a){1,2}){2}b?){2}\\3$");
+    let id_r17_5 = sed_re_compile(pp, pl_r17_5, true, false);
+    assert(id_r17_5 >= 0i32);
+    let tl_r17_5 = dbt_write_str(tp, 4096usize, "aabaaaa");
+    assert(sed_re_find(id_r17_5, tp, tl_r17_5, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 3u64 && db_rd_u64(caps + 24usize) == 6u64);
+    assert(db_rd_u64(caps + 32usize) == 5u64 && db_rd_u64(caps + 40usize) == 6u64);
+    assert(db_rd_u64(caps + 48usize) == 5u64 && db_rd_u64(caps + 56usize) == 6u64);
+
+    // 19. Round-18 post-backref O(n) memoization & clean POSIX.1-2024 cases:
+    //   - `^((a){1,2}b?){2}\2(z|z){25}$` finishes in O(n) via `memo_from_pc`
+    //   - `^z{2100}a+(a+)(b){2}\2$` preserves leftmost-longest `a+` (`\1` = "a", `\2` = "b")
+    //   - `^(a(a){1,2}b?){1,3}\2$` matches "aaaabaaaa"
+    //   - `^(((a){1,2}b?){2}){2}\3$` matches "aaaabaa"
+    //   - `^((a?)|b){1,4}\2$` matches "aaba"
+    let pl_r18_1 = dbt_write_str(pp, 256usize, "^((a){1,2}b?){2}\\2(z|z){25}$");
+    let id_r18_1 = sed_re_compile(pp, pl_r18_1, true, false);
+    assert(id_r18_1 >= 0i32);
+    let tl_r18_1 = dbt_write_str(tp, 4096usize, "aaabazzzzzzzzzzzzzzzzzzzzzzzzz");
+    sed_re_clear_err();
+    assert(sed_re_find(id_r18_1, tp, tl_r18_1, 0usize, caps));
+    assert(sed_re_last_err() == 0u64);
+    assert(db_rd_u64(caps + 16usize) == 2u64 && db_rd_u64(caps + 24usize) == 4u64);
+    assert(db_rd_u64(caps + 32usize) == 2u64 && db_rd_u64(caps + 40usize) == 3u64);
+
+    let pl_r18_2 = dbt_write_str(pp, 256usize, "^z{2100}a+(a+)(b){2}\\2$");
+    let id_r18_2 = sed_re_compile(pp, pl_r18_2, true, false);
+    assert(id_r18_2 >= 0i32);
+    var zi = 0usize;
+    while zi < 2100usize {
+        invariant zi <= 2100usize
+        decreases 2100usize - zi
+        prove zi < 4096usize;
+        db_wr_u8(tp + zi, b'z');
+        zi = zi + 1usize;
+    }
+    db_wr_u8(tp + 2100usize, b'a');
+    db_wr_u8(tp + 2101usize, b'a');
+    db_wr_u8(tp + 2102usize, b'a');
+    db_wr_u8(tp + 2103usize, b'b');
+    db_wr_u8(tp + 2104usize, b'b');
+    db_wr_u8(tp + 2105usize, b'b');
+    assert(sed_re_find(id_r18_2, tp, 2106usize, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 2102u64 && db_rd_u64(caps + 24usize) == 2103u64);
+    assert(db_rd_u64(caps + 32usize) == 2104u64 && db_rd_u64(caps + 40usize) == 2105u64);
+
+    let pl_r18_3 = dbt_write_str(pp, 256usize, "^(a(a){1,2}b?){1,3}\\2$");
+    let id_r18_3 = sed_re_compile(pp, pl_r18_3, true, false);
+    assert(id_r18_3 >= 0i32);
+    let tl_r18_3 = dbt_write_str(tp, 4096usize, "aaaabaaaa");
+    assert(sed_re_find(id_r18_3, tp, tl_r18_3, 0usize, caps));
+
+    let pl_r18_4 = dbt_write_str(pp, 256usize, "^(((a){1,2}b?){2}){2}\\3$");
+    let id_r18_4 = sed_re_compile(pp, pl_r18_4, true, false);
+    assert(id_r18_4 >= 0i32);
+    let tl_r18_4 = dbt_write_str(tp, 4096usize, "aaaabaa");
+    assert(sed_re_find(id_r18_4, tp, tl_r18_4, 0usize, caps));
+
+    let pl_r18_5 = dbt_write_str(pp, 256usize, "^((a?)|b){1,4}\\2$");
+    let id_r18_5 = sed_re_compile(pp, pl_r18_5, true, false);
+    assert(id_r18_5 >= 0i32);
+    let tl_r18_5 = dbt_write_str(tp, 4096usize, "aaba");
+    // POSIX.1-2024 §9.3.6: `\2` cannot reference a stale capture outside the latest enclosing `\1` ("b")
+    assert(!sed_re_find(id_r18_5, tp, tl_r18_5, 0usize, caps));
+
+    // 20. Round-19 regressions (per-loop `!slice_br`, POSIX.1-2024 §9.3.6 containment, undo-logged RE_LAST_SP, failing-tail memo):
+    sed_re_reset_pool();
+    let pl_r19_1 = dbt_write_str(pp, 256usize, "^(b)\\1(a?){1,2}$");
+    let id_r19_1 = sed_re_compile(pp, pl_r19_1, true, false);
+    assert(id_r19_1 >= 0i32);
+    let tl_r19_1 = dbt_write_str(tp, 4096usize, "bba");
+    assert(sed_re_find(id_r19_1, tp, tl_r19_1, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 0u64 && db_rd_u64(caps + 24usize) == 1u64);
+    assert(db_rd_u64(caps + 32usize) == 2u64 && db_rd_u64(caps + 40usize) == 3u64);
+
+    let pl_r19_2 = dbt_write_str(pp, 256usize, "^(a?)*\\1$");
+    let id_r19_2 = sed_re_compile(pp, pl_r19_2, true, false);
+    assert(id_r19_2 >= 0i32);
+    let tl_r19_a = dbt_write_str(tp, 4096usize, "a");
+    assert(sed_re_find(id_r19_2, tp, tl_r19_a, 0usize, caps));
+
+    let pl_r19_3 = dbt_write_str(pp, 256usize, "^((a){0,2}b){2}\\2$");
+    let id_r19_3 = sed_re_compile(pp, pl_r19_3, true, false);
+    assert(id_r19_3 >= 0i32);
+    let tl_r19_abba = dbt_write_str(tp, 4096usize, "abba");
+    assert(!sed_re_find(id_r19_3, tp, tl_r19_abba, 0usize, caps));
+
+    let pl_r19_4 = dbt_write_str(pp, 256usize, "^((a)?b){2}\\2$");
+    let id_r19_4 = sed_re_compile(pp, pl_r19_4, true, false);
+    assert(id_r19_4 >= 0i32);
+    assert(!sed_re_find(id_r19_4, tp, tl_r19_abba, 0usize, caps));
+
+    let pl_r19_5 = dbt_write_str(pp, 256usize, "^((a)?b\\2){2}$");
+    let id_r19_5 = sed_re_compile(pp, pl_r19_5, true, false);
+    assert(id_r19_5 >= 0i32);
+    let tl_r19_abab = dbt_write_str(tp, 4096usize, "abab");
+    assert(!sed_re_find(id_r19_5, tp, tl_r19_abab, 0usize, caps));
+
+    let pl_r19_6 = dbt_write_str(pp, 256usize, "^((a)b\\2){2}$");
+    let id_r19_6 = sed_re_compile(pp, pl_r19_6, true, false);
+    assert(id_r19_6 >= 0i32);
+    let tl_r19_abaaba = dbt_write_str(tp, 4096usize, "abaaba");
+    assert(sed_re_find(id_r19_6, tp, tl_r19_abaaba, 0usize, caps));
+
+    let pl_r19_7 = dbt_write_str(pp, 256usize, "^(a+)a?(b|\\1d)+c$");
+    let id_r19_7 = sed_re_compile(pp, pl_r19_7, true, false);
+    assert(id_r19_7 >= 0i32);
+    let tl_r19_7 = dbt_write_str(tp, 4096usize, "aabadc");
+    assert(sed_re_find(id_r19_7, tp, tl_r19_7, 0usize, caps));
+
+    let pl_r19_8 = dbt_write_str(pp, 256usize, "^(b)\\1(a|a)*$");
+    let id_r19_8 = sed_re_compile(pp, pl_r19_8, true, false);
+    assert(id_r19_8 >= 0i32);
+    let tl_r19_8 = dbt_write_str(tp, 4096usize, "bbaaaaaaaaaaaaaaaaaaaaaaaaax");
+    sed_re_clear_err();
+    assert(!sed_re_find(id_r19_8, tp, tl_r19_8, 0usize, caps));
+    assert(sed_re_last_err() == 0u64);
+
+    // 21. Round-20 regressions (`{0}` dead backref recomputation + monotonic `save_ord` boundary-empty §9.3.6):
+    let pl_r20_1 = dbt_write_str(pp, 256usize, "^(a?)*\\1{0}$");
+    let id_r20_1 = sed_re_compile(pp, pl_r20_1, true, false);
+    assert(id_r20_1 >= 0i32);
+    let tl_r20_a = dbt_write_str(tp, 4096usize, "a");
+    assert(sed_re_find(id_r20_1, tp, tl_r20_a, 0usize, caps));
+    assert(db_rd_u64(caps + 16usize) == 0u64 && db_rd_u64(caps + 24usize) == 1u64);
+
+    let pl_r20_2 = dbt_write_str(pp, 256usize, "^(x(a(z*)){0,1}){2}\\3$");
+    let id_r20_2 = sed_re_compile(pp, pl_r20_2, true, false);
+    assert(id_r20_2 >= 0i32);
+    let tl_r20_xax = dbt_write_str(tp, 4096usize, "xax");
+    assert(!sed_re_find(id_r20_2, tp, tl_r20_xax, 0usize, caps));
+    let tl_r20_xaxa = dbt_write_str(tp, 4096usize, "xaxa");
+    assert(sed_re_find(id_r20_2, tp, tl_r20_xaxa, 0usize, caps));
+
+    let pl_r20_3 = dbt_write_str(pp, 256usize, "^(x(z*)|y){2}\\2$");
+    let id_r20_3 = sed_re_compile(pp, pl_r20_3, true, false);
+    assert(id_r20_3 >= 0i32);
+    let tl_r20_xy = dbt_write_str(tp, 4096usize, "xy");
+    assert(!sed_re_find(id_r20_3, tp, tl_r20_xy, 0usize, caps));
+
+    let pl_r20_4 = dbt_write_str(pp, 256usize, "^(a(z*)|$){2}\\2$");
+    let id_r20_4 = sed_re_compile(pp, pl_r20_4, true, false);
+    assert(id_r20_4 >= 0i32);
+    let tl_r20_a2 = dbt_write_str(tp, 4096usize, "a");
+    // Iter 1 MUST match `a(z*)` (\2=[1,1)), Iter 2 MUST match `$` (\1=[1,1)): all 4 offsets == 1, yet save_ord rejects!
+    assert(!sed_re_find(id_r20_4, tp, tl_r20_a2, 0usize, caps));
+
+    // 22. Round-21 regressions (still-open intermediate ancestors in `save_ord` walk):
+    let pl_r21_1 = dbt_write_str(pp, 256usize, "^(((a)\\3))$");
+    let id_r21_1 = sed_re_compile(pp, pl_r21_1, true, false);
+    assert(id_r21_1 >= 0i32);
+    let tl_r21_aa = dbt_write_str(tp, 4096usize, "aa");
+    assert(sed_re_find(id_r21_1, tp, tl_r21_aa, 0usize, caps));
+
+    let pl_r21_2 = dbt_write_str(pp, 256usize, "^((x(a(z*)){0,1}){2}\\4)$");
+    let id_r21_2 = sed_re_compile(pp, pl_r21_2, true, false);
+    assert(id_r21_2 >= 0i32);
+    let tl_r21_xax = dbt_write_str(tp, 4096usize, "xax");
+    assert(!sed_re_find(id_r21_2, tp, tl_r21_xax, 0usize, caps));
+    let tl_r21_xaxa = dbt_write_str(tp, 4096usize, "xaxa");
+    assert(sed_re_find(id_r21_2, tp, tl_r21_xaxa, 0usize, caps));
+}

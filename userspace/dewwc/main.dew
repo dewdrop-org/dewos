@@ -1,0 +1,1590 @@
+// DewWC CLI Driver, Zero-Copy mmap Engine, Unlimited `--files0-from`, `--total`,
+// Exact GNU Column Widths, Shell-Escape Filename Quoting, and POSIX Option Parser
+// (`userspace/dewwc/main.dew`).
+// Pure Dew, zero libc, zero heap allocations in hot path, --prove-strict verified, 0 assume.
+
+// Config indices inside DWC_CFG: [U64; 32]
+local const CF_LINES: USize = 0usize
+local const CF_WORDS: USize = 1usize
+local const CF_CHARS: USize = 2usize
+local const CF_BYTES: USize = 3usize
+local const CF_MAXLINE: USize = 4usize
+local const CF_TOTAL_MODE: USize = 5usize    // 0=auto, 1=always, 2=only, 3=never
+local const CF_LOCALE: USize = 6usize        // bit0=utf8, bit1=posixly
+local const CF_HAD_ERR: USize = 7usize
+local const CF_NUM_WIDTH: USize = 8usize
+local const CF_NFILES_SEEN: USize = 9usize
+local const CF_FILE_CNT: USize = 10usize
+local const CF_HAS_FILES0: USize = 11usize
+local const CF_FILES0_IS_STDIN: USize = 12usize
+local const CF_FILES0_PTR: USize = 13usize
+local const CF_FILES0_LEN: USize = 14usize
+local const CF_FILES0_MMAP_CAP: USize = 15usize
+local const CF_TOT_LINES: USize = 16usize
+local const CF_TOT_WORDS: USize = 17usize
+local const CF_TOT_CHARS: USize = 18usize
+local const CF_TOT_BYTES: USize = 19usize
+local const CF_TOT_MAXLINE: USize = 20usize
+local const CF_OVERFLOW_LOGGED: USize = 21usize
+local const CF_ABORT_TOTAL: USize = 22usize
+// Dynamic CLI file-arg array metadata
+local const CF_FARGS_PTR: USize = 23usize
+local const CF_FARGS_CAP: USize = 24usize
+local const CF_FARGS_MMAP_SZ: USize = 25usize
+// Dynamic preloaded --files0-from table metadata (unlimited entry count!)
+local const CF_F0_DATA_PTR: USize = 26usize
+local const CF_F0_DATA_LEN: USize = 27usize
+local const CF_F0_ENT_PTR: USize = 28usize   // array of [off: U32, len: U32] (8 bytes each)
+local const CF_F0_LIST_CNT: USize = 29usize
+
+local const TOTAL_AUTO: U64 = 0u64
+local const TOTAL_ALWAYS: U64 = 1u64
+local const TOTAL_ONLY: U64 = 2u64
+local const TOTAL_NEVER: U64 = 3u64
+
+local const DWC_STATIC_FILES_CAP: USize = 16384usize
+local const DWC_ARG_TMP_CAP: USize = 65536usize
+local const DWC_F0_PRELOAD_MAX: U64 = 10485760u64  // 10 MiB (matches GNU wc preload threshold)
+local const DWC_F0_NAME_CAP: USize = 65536usize
+local const DWC_U64_MAX: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+#align(16)
+static mut DWC_CFG: [U64; 32] = zeroed
+#align(8)
+static mut DWC_STATE: [U64; 12] = zeroed
+#align(8)
+static mut DWC_STAT_INFO: [U64; 3] = zeroed
+#align(64)
+static mut DWC_STREAM_BUF: [U8; 262144] = zeroed
+#align(16)
+static mut DWC_ARG_TMP: [U8; 65536] = zeroed
+#align(16)
+static mut DWC_FILES0_PATH: [U8; 65536] = zeroed
+#align(16)
+static mut DWC_FILE_ARGS_STATIC: [U32; 16384] = zeroed
+// Streaming --files0-from buffers (used for pipes / > 10 MiB list files)
+#align(16)
+static mut DWC_F0_IO: [U8; 65536] = zeroed
+#align(16)
+static mut DWC_F0_NAME: [U8; 65536] = zeroed
+
+#inline
+local fn cfg_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 32usize { return 0u64; }
+    prove idx < 32usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 32 == DWC_CFG.len.
+    // Alignment: #align(16) [U64; 32]; idx << 3 preserves 8-byte alignment.
+    // Aliasing: Single-threaded CLI config state.
+    // Context: Reading CLI flag/counter.
+    // Proof: idx < 32 proved above.
+    unsafe { raw_read::<U64>(addr_of(DWC_CFG) + (idx << 3usize)) }
+}
+
+#inline
+local fn cfg_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 32usize { return; }
+    prove idx < 32usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 32 == DWC_CFG.len.
+    // Alignment: #align(16) [U64; 32].
+    // Aliasing: Single-threaded CLI config state.
+    // Context: Writing CLI flag/counter.
+    // Proof: idx < 32 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DWC_CFG) + (idx << 3usize), val); }
+}
+
+local fn dwc_memeq(a: USize, b: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if len == 0usize { return true; }
+    if a == 0usize { return false; }
+    if b == 0usize { return false; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && a != 0usize && b != 0usize
+        decreases len - i
+        prove i < len && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside live caller buffers.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only comparison.
+        // Context: CLI option string matching.
+        // Proof: i < len proved above.
+        if unsafe { raw_read::<U8>(a + i) } != unsafe { raw_read::<U8>(b + i) } { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+// True iff [ptr, ptr+len) is a non-empty prefix of [full, full+flen) (for GNU long-option abbreviations).
+local fn dwc_is_nonempty_prefix(ptr: USize, len: USize, full: USize, flen: USize) -> Bool {
+    returns(ok => !ok || (len >= 1usize && len <= flen))
+    if len == 0usize { return false; }
+    if len > flen { return false; }
+    dwc_memeq(ptr, full, len)
+}
+
+local fn dwc_find_byte(ptr: USize, len: USize, target: U8) -> USize {
+    returns(r => r <= len)
+    if ptr == 0usize { return len; }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside live buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only scan.
+        // Context: Locating delimiter byte (e.g. '=' or '\n').
+        // Proof: i < len proved above.
+        if unsafe { raw_read::<U8>(ptr + i) } == target { return i; }
+        i = i + 1usize;
+    }
+    len
+}
+
+local fn dwc_build_mode_flags() -> U64 {
+    returns(_ => true)
+    var fl = cfg_get(CF_LOCALE);
+    if cfg_get(CF_LINES) != 0u64 { fl = fl | DWC_FL_LINES; }
+    if cfg_get(CF_WORDS) != 0u64 { fl = fl | DWC_FL_WORDS; }
+    if cfg_get(CF_CHARS) != 0u64 { fl = fl | DWC_FL_CHARS; }
+    if cfg_get(CF_BYTES) != 0u64 { fl = fl | DWC_FL_BYTES; }
+    if cfg_get(CF_MAXLINE) != 0u64 { fl = fl | DWC_FL_MAXLINE; }
+    fl
+}
+
+local fn dwc_num_print_cols() -> U64 {
+    returns(r => r <= 5u64)
+    var c = 0u64;
+    if cfg_get(CF_LINES) != 0u64 { c = c + 1u64; }
+    if cfg_get(CF_WORDS) != 0u64 { c = c + 1u64; }
+    if cfg_get(CF_CHARS) != 0u64 { c = c + 1u64; }
+    if cfg_get(CF_BYTES) != 0u64 { c = c + 1u64; }
+    if cfg_get(CF_MAXLINE) != 0u64 { c = c + 1u64; }
+    c
+}
+
+// Decode a single valid RFC 3629 multi-byte UTF-8 sequence at [ptr+i .. ptr+len).
+// Returns packed (seq_len << 24) | cp on valid 2..4 byte sequence, or 0u64 if invalid/ASCII.
+local fn dwc_peek_utf8(ptr: USize, i: USize, len: USize) -> U64 {
+    returns(_ => true)
+    if ptr == 0usize { return 0u64; }
+    if i >= len { return 0u64; }
+    prove i < len && ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: i < len inside live filename buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only UTF-8 filename inspection.
+    // Context: Checking printable UTF-8 character in shell-escape quoting.
+    // Proof: i < len && ptr != 0usize proved above.
+    let b0 = unsafe { raw_read::<U8>(ptr + i) };
+    let rem = len - i;
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 && rem >= 2usize {
+        prove i + 1usize < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 2 => i + 1 < len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only.
+        // Context: 2-byte UTF-8 continuation byte.
+        // Proof: i + 1 < len proved above.
+        let b1 = unsafe { raw_read::<U8>(ptr + i + 1usize) };
+        if b1 >= 0x80u8 && b1 <= 0xBFu8 {
+            let cp = (u64_from_u32(u32_from_u8(b0 & 0x1Fu8)) << 6u64) | u64_from_u32(u32_from_u8(b1 & 0x3Fu8));
+            return (2u64 << 24u64) | cp;
+        }
+        return 0u64;
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 && rem >= 3usize {
+        prove i + 2usize < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 3 => i + 1, i + 2 < len.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only.
+        // Context: 3-byte UTF-8 continuation bytes.
+        // Proof: i + 2 < len proved above.
+        let b1 = unsafe { raw_read::<U8>(ptr + i + 1usize) };
+        let b2 = unsafe { raw_read::<U8>(ptr + i + 2usize) };
+        let lo1: U8 = if b0 == 0xE0u8 { 0xA0u8 } else { 0x80u8 };
+        let hi1: U8 = if b0 == 0xEDu8 { 0x9Fu8 } else { 0xBFu8 };
+        if b1 >= lo1 && b1 <= hi1 && b2 >= 0x80u8 && b2 <= 0xBFu8 {
+            let cp = (u64_from_u32(u32_from_u8(b0 & 0x0Fu8)) << 12u64) |
+                (u64_from_u32(u32_from_u8(b1 & 0x3Fu8)) << 6u64) |
+                u64_from_u32(u32_from_u8(b2 & 0x3Fu8));
+            return (3u64 << 24u64) | cp;
+        }
+        return 0u64;
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 && rem >= 4usize {
+        prove i + 3usize < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 4 => i + 1..3 < len.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only.
+        // Context: 4-byte UTF-8 continuation bytes.
+        // Proof: i + 3 < len proved above.
+        let b1 = unsafe { raw_read::<U8>(ptr + i + 1usize) };
+        let b2 = unsafe { raw_read::<U8>(ptr + i + 2usize) };
+        let b3 = unsafe { raw_read::<U8>(ptr + i + 3usize) };
+        let lo1: U8 = if b0 == 0xF0u8 { 0x90u8 } else { 0x80u8 };
+        let hi1: U8 = if b0 == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 };
+        if b1 >= lo1 && b1 <= hi1 && b2 >= 0x80u8 && b2 <= 0xBFu8 && b3 >= 0x80u8 && b3 <= 0xBFu8 {
+            let cp = (u64_from_u32(u32_from_u8(b0 & 0x07u8)) << 18u64) |
+                (u64_from_u32(u32_from_u8(b1 & 0x3Fu8)) << 12u64) |
+                (u64_from_u32(u32_from_u8(b2 & 0x3Fu8)) << 6u64) |
+                u64_from_u32(u32_from_u8(b3 & 0x3Fu8));
+            return (4u64 << 24u64) | cp;
+        }
+        return 0u64;
+    }
+    0u64
+}
+
+// Emit filename with GNU wc's exact shell-escape quoting when it contains '\n'.
+local fn dwc_out_filename(ptr: USize, len: USize, allow_quote: Bool) -> Unit {
+    returns(_ => true)
+    if ptr == 0usize { return; }
+    if len == 0usize { return; }
+    if !allow_quote || dwc_find_byte(ptr, len, b'\n') == len {
+        dwc_out_bytes(ptr, len);
+        return;
+    }
+
+    let is_utf8 = (cfg_get(CF_LOCALE) & 1u64) != 0u64;
+    // Exact GNU gnulib shell_escape_quoting_style (2-state machine):
+    // Always opens with '\'' (st = 1 = inside '...', st = 2 = inside $'...').
+    // Every '\'' emits '\''\''\' (staying in st = 1); ends with closing '\''.
+    dwc_out_byte(b'\'');
+    var st = 1u32;
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside live filename buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only filename formatting.
+        // Context: Shell-escape quoting filename containing newline.
+        // Proof: i < len proved above.
+        let b = unsafe { raw_read::<U8>(ptr + i) };
+        if b == b'\'' {
+            dwc_out_byte(b'\'');
+            dwc_out_byte(b'\\');
+            dwc_out_byte(b'\'');
+            dwc_out_byte(b'\'');
+            st = 1u32;
+            i = i + 1usize;
+        } else if b >= 0x20u8 && b <= 0x7Eu8 {
+            if st == 2u32 {
+                dwc_out_byte(b'\'');
+                dwc_out_byte(b'\'');
+                st = 1u32;
+            }
+            dwc_out_byte(b);
+            i = i + 1usize;
+        } else {
+            // In UTF-8 mode, keep ALL valid iswprint(cp) multibyte chars (including combining marks & ZWJ!)
+            // verbatim inside '...'!
+            if is_utf8 && b >= 0xC2u8 && b <= 0xF4u8 {
+                let dec = dwc_peek_utf8(ptr, i, len);
+                let slen = usize_from_u64(dec >> 24u64);
+                let cp = u32_from_u64_trunc(dec & 0x00FF_FFFFu64);
+                if slen >= 2usize && slen <= 4usize && slen <= len - i {
+                    if dwc_iswprint_utf8(cp) {
+                        if st == 2u32 {
+                            dwc_out_byte(b'\'');
+                            dwc_out_byte(b'\'');
+                            st = 1u32;
+                        }
+                        dwc_out_bytes(ptr + i, slen);
+                        i = i + slen;
+                        continue;
+                    }
+                }
+            }
+            if st == 1u32 {
+                dwc_out_byte(b'\'');
+                dwc_out_byte(b'$');
+                dwc_out_byte(b'\'');
+                st = 2u32;
+            }
+            if b == b'\n' { dwc_out_byte(b'\\'); dwc_out_byte(b'n'); }
+            else if b == b'\t' { dwc_out_byte(b'\\'); dwc_out_byte(b't'); }
+            else if b == b'\r' { dwc_out_byte(b'\\'); dwc_out_byte(b'r'); }
+            else if b == 0x07u8 { dwc_out_byte(b'\\'); dwc_out_byte(b'a'); }
+            else if b == 0x08u8 { dwc_out_byte(b'\\'); dwc_out_byte(b'b'); }
+            else if b == 0x0Cu8 { dwc_out_byte(b'\\'); dwc_out_byte(b'f'); }
+            else if b == 0x0Bu8 { dwc_out_byte(b'\\'); dwc_out_byte(b'v'); }
+            else {
+                let u = u32_from_u8(b);
+                dwc_out_byte(b'\\');
+                dwc_out_byte(48u8 + u8_from_u32_trunc((u >> 6u32) & 7u32));
+                dwc_out_byte(48u8 + u8_from_u32_trunc((u >> 3u32) & 7u32));
+                dwc_out_byte(48u8 + u8_from_u32_trunc(u & 7u32));
+            }
+            i = i + 1usize;
+        }
+    }
+    dwc_out_byte(b'\'');
+}
+
+// Print one formatted row (GNU wc column order: -l, -w, -m, -c, -L, then optional label).
+local fn dwc_print_row(
+    lines: U64,
+    words: U64,
+    chars: U64,
+    bytes: U64,
+    maxline: U64,
+    label_ptr: USize,
+) -> Unit {
+    returns(_ => true)
+    let w = usize_from_u64(cfg_get(CF_NUM_WIDTH));
+    var first = true;
+    if cfg_get(CF_LINES) != 0u64 {
+        if !first { dwc_out_byte(b' '); }
+        dwc_out_u64_width(lines, w);
+        first = false;
+    }
+    if cfg_get(CF_WORDS) != 0u64 {
+        if !first { dwc_out_byte(b' '); }
+        dwc_out_u64_width(words, w);
+        first = false;
+    }
+    if cfg_get(CF_CHARS) != 0u64 {
+        if !first { dwc_out_byte(b' '); }
+        dwc_out_u64_width(chars, w);
+        first = false;
+    }
+    if cfg_get(CF_BYTES) != 0u64 {
+        if !first { dwc_out_byte(b' '); }
+        dwc_out_u64_width(bytes, w);
+        first = false;
+    }
+    if cfg_get(CF_MAXLINE) != 0u64 {
+        if !first { dwc_out_byte(b' '); }
+        dwc_out_u64_width(maxline, w);
+        first = false;
+    }
+    if label_ptr != 0usize {
+        var llen = 0usize;
+        while llen < 1048576usize {
+            invariant llen <= 1048576usize && label_ptr != 0usize
+            decreases 1048576usize - llen
+            prove llen < 1048576usize && label_ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller passes NUL-terminated path/label buffer.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only label string.
+            // Context: Measuring label length for output row.
+            // Proof: llen < 1048576 && label_ptr != 0usize proved above.
+            if unsafe { raw_read::<U8>(label_ptr + llen) } == 0u8 { break; }
+            llen = llen + 1usize;
+        }
+        if llen > 0usize {
+            dwc_out_byte(b' ');
+            dwc_out_filename(label_ptr, llen, true);
+        }
+    }
+    dwc_out_byte(b'\n');
+}
+
+// Checked saturating U64 addition for aggregate totals (P2 #6).
+local fn dwc_add_sat_u64(a: U64, b: U64) -> U64 {
+    returns(r => r >= a && r >= b)
+    if a > DWC_U64_MAX - b {
+        if cfg_get(CF_OVERFLOW_LOGGED) == 0u64 {
+            cfg_set(CF_OVERFLOW_LOGGED, 1u64);
+            dwc_err_lit(bytes_ptr(b"dewwc: total count overflow\n"), 28usize);
+        }
+        cfg_set(CF_HAD_ERR, 1u64);
+        return DWC_U64_MAX;
+    }
+    a + b
+}
+
+local fn dwc_add_to_totals(lines: U64, words: U64, chars: U64, bytes: U64, maxline: U64) -> Unit {
+    returns(_ => true)
+    // P2 #4: Skip total accumulation (and any overflow diagnostic/error) when --total=never!
+    if cfg_get(CF_TOTAL_MODE) == TOTAL_NEVER { return; }
+    cfg_set(CF_TOT_LINES, dwc_add_sat_u64(cfg_get(CF_TOT_LINES), lines));
+    cfg_set(CF_TOT_WORDS, dwc_add_sat_u64(cfg_get(CF_TOT_WORDS), words));
+    cfg_set(CF_TOT_CHARS, dwc_add_sat_u64(cfg_get(CF_TOT_CHARS), chars));
+    cfg_set(CF_TOT_BYTES, dwc_add_sat_u64(cfg_get(CF_TOT_BYTES), bytes));
+    if maxline > cfg_get(CF_TOT_MAXLINE) {
+        cfg_set(CF_TOT_MAXLINE, maxline);
+    }
+}
+
+local fn dwc_report_file(label_ptr: USize) -> Unit {
+    returns(_ => true)
+    let st = addr_of(DWC_STATE);
+    if st == 0usize { return; }
+    prove st != 0usize;
+    // SAFETY:
+    // Validity/Bounds: DWC_STATE is [U64; 12] (96 bytes); offsets 0,8,16,24,32 < 96.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded CLI reporter.
+    // Context: Reading final per-file counts.
+    // Proof: st != 0usize proved above; constant offsets <= 32 < 96.
+    let lines = unsafe { raw_read::<U64>(st + 0usize) };
+    let words = unsafe { raw_read::<U64>(st + 8usize) };
+    let chars = unsafe { raw_read::<U64>(st + 16usize) };
+    let bytes = unsafe { raw_read::<U64>(st + 24usize) };
+    let maxline = unsafe { raw_read::<U64>(st + 32usize) };
+    dwc_add_to_totals(lines, words, chars, bytes, maxline);
+    if cfg_get(CF_TOTAL_MODE) != TOTAL_ONLY {
+        dwc_print_row(lines, words, chars, bytes, maxline, label_ptr);
+    }
+}
+
+local fn dwc_is_bytes_only_fast() -> Bool {
+    returns(_ => true)
+    let is_utf8 = (cfg_get(CF_LOCALE) & 1u64) != 0u64;
+    if cfg_get(CF_LINES) != 0u64 { return false; }
+    if cfg_get(CF_WORDS) != 0u64 { return false; }
+    if cfg_get(CF_MAXLINE) != 0u64 { return false; }
+    if cfg_get(CF_CHARS) != 0u64 && is_utf8 { return false; }
+    true
+}
+
+// Returns 0i64 on EOF, or negative Linux `-errno` on read error (no premature round limit!).
+local fn dwc_count_fd_stream(fd: I64, st: USize) -> I64 {
+    returns(_ => true)
+    let buf = addr_of_mut(DWC_STREAM_BUF);
+    var rounds = 0u64;
+    while rounds < 0xFFFF_FFFF_FFFF_FFFEu64 {
+        invariant rounds <= 0xFFFF_FFFF_FFFF_FFFEu64
+        decreases 0xFFFF_FFFF_FFFF_FFFEu64 - rounds
+        rounds = rounds + 1u64;
+        let rc = dwc_read(fd, buf, u64_from_usize(DWC_IO_BUF_CAP));
+        if rc == -4i64 { continue; }
+        if rc < 0i64 { return rc; }
+        if rc == 0i64 { return 0i64; }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got > DWC_IO_BUF_CAP { return -5i64; }
+        dwc_feed_buffer(buf, buf + got, st);
+    }
+    0i64
+}
+
+local fn dwc_err_path_errno(path_ptr: USize, path_len: USize, err_neg: I64) -> Unit {
+    returns(_ => true)
+    dwc_err_lit(bytes_ptr(b"dewwc: "), 7usize);
+    if path_ptr != 0usize && path_len > 0usize {
+        let _ = dwc_write_all_fd(2i64, path_ptr, path_len);
+    }
+    dwc_err_lit(bytes_ptr(b": "), 2usize);
+    dwc_err_errno(err_neg);
+    dwc_err_lit(bytes_ptr(b"\n"), 1usize);
+}
+
+local fn dwc_process_fd(fd: I64, label_ptr: USize, label_len: USize, is_stdin: Bool) -> Unit {
+    returns(_ => true)
+    let st = addr_of_mut(DWC_STATE);
+    let fl = dwc_build_mode_flags();
+    dwc_state_init(st, fl);
+
+    let info = addr_of_mut(DWC_STAT_INFO);
+    let st_rc = dwc_fstat_info(fd, info);
+    if st_rc >= 0i64 && info != 0usize {
+        prove info != 0usize;
+        // SAFETY:
+        // Validity/Bounds: DWC_STAT_INFO is [U64; 3] (24 bytes); offsets 0, 8, 16 < 24.
+        // Alignment: #align(8) static array.
+        // Aliasing: Single-threaded CLI file processor.
+        // Context: Inspecting fstat mode, size, and blocks.
+        // Proof: info != 0usize proved above; constant offsets < 24.
+        let mode = u32_from_u64_trunc(unsafe { raw_read::<U64>(info + 0usize) });
+        let fsize = unsafe { raw_read::<U64>(info + 8usize) };
+        let blocks = unsafe { raw_read::<U64>(info + 16usize) };
+        let ftype = mode & DWC_S_IFMT;
+
+        if ftype == DWC_S_IFDIR {
+            dwc_err_path_errno(label_ptr, label_len, -21i64);
+            cfg_set(CF_HAD_ERR, 1u64);
+            // GNU wc prints a 0-count row for directories!
+            dwc_state_finish(st);
+            dwc_report_file(label_ptr);
+            return;
+        }
+
+        if ftype == DWC_S_IFREG {
+            // O(1) fstat fast path for -c alone (or C-locale -m alone) on real regular files!
+            // Guard blocks > 0 so virtual procfs/sysfs files (blocks == 0) fall through to read().
+            if dwc_is_bytes_only_fast() && fsize > 0u64 && blocks > 0u64 {
+                var can_fast = true;
+                var eff_size = fsize;
+                if is_stdin {
+                    // P1 #1 + P2 #5: On seekable stdin, compute remaining bytes AND consume stdin
+                    // to EOF via lseek(0, 0, SEEK_END) ONLY if cur < fsize (preserving offset if already past EOF!).
+                    let cur_off = dwc_lseek_cur(fd);
+                    if cur_off >= 0i64 {
+                        let cur_u = u64_from_i64_bits(cur_off);
+                        if cur_u >= fsize {
+                            eff_size = 0u64;
+                        } else {
+                            let end_off = dwc_lseek_end(fd);
+                            if end_off >= 0i64 {
+                                let end_u = u64_from_i64_bits(end_off);
+                                eff_size = if end_u >= cur_u { end_u - cur_u } else { 0u64 };
+                            } else {
+                                can_fast = false;
+                            }
+                        }
+                    } else {
+                        can_fast = false;
+                    }
+                }
+                if can_fast {
+                    if st != 0usize {
+                        prove st != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: DWC_STATE is [U64; 12]; offsets 16 (chars) and 24 (bytes) < 96.
+                        // Alignment: #align(8) static array.
+                        // Aliasing: Exclusive per-file state.
+                        // Context: Recording O(1) fstat/lseek byte count.
+                        // Proof: st != 0usize proved above; offsets < 96.
+                        unsafe {
+                            raw_write::<U64>(st + 16usize, eff_size);
+                            raw_write::<U64>(st + 24usize, eff_size);
+                        }
+                    }
+                    dwc_state_finish(st);
+                    dwc_report_file(label_ptr);
+                    return;
+                }
+            }
+
+            // For non-stdin regular files > 256 KiB and <= 512 MiB with blocks > 0: zero-copy mmap + MAP_POPULATE!
+            if !is_stdin && fsize > u64_from_usize(DWC_IO_BUF_CAP) && fsize <= 536870912u64 && blocks > 0u64 {
+                let mptr = dwc_mmap_ro(fd, fsize, true);
+                if mptr > 0i64 {
+                    let base = usize_from_u64(u64_from_i64_bits(mptr));
+                    let fsz = usize_from_u64(fsize);
+                    dwc_feed_buffer(base, base + fsz, st);
+                    if cfg_get(CF_FILE_CNT) > 1u64 || cfg_get(CF_HAS_FILES0) != 0u64 {
+                        let _ = dwc_munmap(base, fsize);
+                    }
+                    dwc_state_finish(st);
+                    dwc_report_file(label_ptr);
+                    return;
+                }
+            }
+            // For huge regular files (> 512 MiB): mmap without MAP_POPULATE + MADV_SEQUENTIAL
+            if !is_stdin && fsize > 536870912u64 && blocks > 0u64 {
+                let mptr = dwc_mmap_ro(fd, fsize, false);
+                if mptr > 0i64 {
+                    let base = usize_from_u64(u64_from_i64_bits(mptr));
+                    let fsz = usize_from_u64(fsize);
+                    let _ = dwc_madvise(base, fsize, DWC_MADV_SEQUENTIAL);
+                    dwc_feed_buffer(base, base + fsz, st);
+                    let _ = dwc_munmap(base, fsize);
+                    dwc_state_finish(st);
+                    dwc_report_file(label_ptr);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Streaming 256 KiB read() path (stdin, pipes, procfs, small files <= 256 KiB, mmap fallback)
+    let rrc = dwc_count_fd_stream(fd, st);
+    if rrc < 0i64 {
+        let ep = if label_ptr != 0usize { label_ptr } else { bytes_ptr(b"standard input\0") };
+        let el = if label_ptr != 0usize { label_len } else { 14usize };
+        dwc_err_path_errno(ep, el, rrc);
+        cfg_set(CF_HAD_ERR, 1u64);
+    }
+    dwc_state_finish(st);
+    dwc_report_file(label_ptr);
+}
+
+local fn dwc_process_path(path_cstr: USize, path_len: USize) -> Unit {
+    returns(_ => true)
+    cfg_set(CF_NFILES_SEEN, cfg_get(CF_NFILES_SEEN) + 1u64);
+    if path_len == 1usize && path_cstr != 0usize {
+        prove path_cstr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: path_len == 1 guarantees index 0 is valid.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only path string.
+        // Context: Checking "-" for stdin.
+        // Proof: path_cstr != 0usize proved above.
+        if unsafe { raw_read::<U8>(path_cstr) } == b'-' {
+            dwc_process_fd(0i64, bytes_ptr(b"-\0"), 1usize, true);
+            return;
+        }
+    }
+    let fd = dwc_openat(path_cstr, DWC_O_RDONLY | DWC_O_CLOEXEC);
+    if fd < 0i64 {
+        dwc_err_path_errno(path_cstr, path_len, fd);
+        cfg_set(CF_HAD_ERR, 1u64);
+        return;
+    }
+    dwc_process_fd(fd, path_cstr, path_len, false);
+    let _ = dwc_close(fd);
+}
+
+// Compute GNU wc column width for a known list of CLI args or preloaded regular --files0-from file.
+local fn dwc_compute_width_for_list(use_f0_list: Bool) -> USize {
+    returns(_ => true)
+    if cfg_get(CF_TOTAL_MODE) == TOTAL_ONLY { return 1usize; }
+    let nprint = dwc_num_print_cols();
+    let fcnt = if use_f0_list { cfg_get(CF_F0_LIST_CNT) } else { cfg_get(CF_FILE_CNT) };
+
+    // Implicit stdin (no file operands)
+    if !use_f0_list && fcnt == 0u64 {
+        if nprint <= 1u64 { return 1usize; }
+        let info = addr_of_mut(DWC_STAT_INFO);
+        if info != 0usize && dwc_fstat_info(0i64, info) >= 0i64 {
+            prove info != 0usize;
+            // SAFETY:
+            // Validity/Bounds: DWC_STAT_INFO is [U64; 3] (24B).
+            // Alignment: #align(8).
+            // Aliasing: Single-threaded width computation.
+            // Context: Checking if stdin is redirected from a regular file.
+            // Proof: info != 0usize proved above.
+            let mode = u32_from_u64_trunc(unsafe { raw_read::<U64>(info + 0usize) });
+            let fsize = unsafe { raw_read::<U64>(info + 8usize) };
+            // P2 #8: GNU wc computes width from total st_size (not remaining after lseek)!
+            if (mode & DWC_S_IFMT) == DWC_S_IFREG {
+                return dwc_u64_digits(fsize);
+            }
+        }
+        return 7usize;
+    }
+
+    if fcnt <= 1u64 && nprint <= 1u64 { return 1usize; }
+
+    var min_width = 1usize;
+    var reg_total = 0u64;
+    let info = addr_of_mut(DWC_STAT_INFO);
+    let arg_p = addr_of_mut(DWC_ARG_TMP);
+    let fargs_ptr = usize_from_u64(cfg_get(CF_FARGS_PTR));
+    let fargs_cap = usize_from_u64(cfg_get(CF_FARGS_CAP));
+    let f0_data = usize_from_u64(cfg_get(CF_F0_DATA_PTR));
+    let f0_dlen = usize_from_u64(cfg_get(CF_F0_DATA_LEN));
+    let f0_ents = usize_from_u64(cfg_get(CF_F0_ENT_PTR));
+
+    var i = 0u64;
+    while i < fcnt {
+        invariant i <= fcnt
+        decreases fcnt - i
+        var p_ptr = 0usize;
+        var p_len = 0usize;
+        var p_mmap_cap = 0u64;
+        if use_f0_list {
+            if f0_ents != 0usize && f0_data != 0usize {
+                let iu = usize_from_u64(i);
+                prove f0_ents != 0usize;
+                // SAFETY:
+                // Validity/Bounds: i < fcnt == allocated entry count in f0_ents ([U32; 2*fcnt]).
+                // Alignment: Page-aligned anonymous mmap, 8-byte stride.
+                // Aliasing: Read-only preloaded files0 table.
+                // Context: Pre-statting files0-from entry for width calculation.
+                // Proof: f0_ents != 0usize proved above; i < fcnt enforced by loop guard.
+                let off = usize_from_u32(unsafe { raw_read::<U32>(f0_ents + (iu << 3usize)) });
+                let flen = usize_from_u32(unsafe { raw_read::<U32>(f0_ents + (iu << 3usize) + 4usize) });
+                if off < f0_dlen && flen > 0usize {
+                    p_ptr = f0_data + off;
+                    p_len = flen;
+                }
+            }
+        } else {
+            let iu = usize_from_u64(i);
+            if fargs_ptr != 0usize && iu < fargs_cap {
+                prove fargs_ptr != 0usize && iu < fargs_cap;
+                // SAFETY:
+                // Validity/Bounds: iu < fargs_cap inside CLI file arg array (static or anon mmap).
+                // Alignment: 4-byte aligned U32 array.
+                // Aliasing: Single-threaded CLI arg lookup.
+                // Context: Pre-statting CLI file arg for width calculation.
+                // Proof: fargs_ptr != 0usize && iu < fargs_cap proved above.
+                let aidx = unsafe { raw_read::<U32>(fargs_ptr + (iu << 2usize)) };
+                p_ptr = dwc_args_load_exact(aidx, arg_p, DWC_ARG_TMP_CAP, addr_of_mut(p_len), addr_of_mut(p_mmap_cap));
+            }
+        }
+
+        if p_ptr != 0usize && p_len > 0usize {
+            var is_dash = false;
+            if p_len == 1usize {
+                prove p_ptr != 0usize;
+                // SAFETY:
+                // Validity/Bounds: p_len == 1 => offset 0 is live.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only path string.
+                // Context: Detecting "-" stdin operand.
+                // Proof: p_ptr != 0usize proved above.
+                if unsafe { raw_read::<U8>(p_ptr) } == b'-' { is_dash = true; }
+            }
+            let rc = if is_dash { dwc_fstat_info(0i64, info) } else { dwc_stat_path(p_ptr, info) };
+            if rc >= 0i64 && info != 0usize {
+                prove info != 0usize;
+                // SAFETY:
+                // Validity/Bounds: DWC_STAT_INFO is [U64; 3].
+                // Alignment: #align(8).
+                // Aliasing: Single-threaded stat info read.
+                // Context: Accumulating regular file sizes for column width.
+                // Proof: info != 0usize proved above.
+                let mode = u32_from_u64_trunc(unsafe { raw_read::<U64>(info + 0usize) });
+                let fsize = unsafe { raw_read::<U64>(info + 8usize) };
+                if (mode & DWC_S_IFMT) == DWC_S_IFREG {
+                    if reg_total <= DWC_U64_MAX - fsize {
+                        reg_total = reg_total + fsize;
+                    } else {
+                        reg_total = DWC_U64_MAX;
+                    }
+                } else {
+                    min_width = 7usize;
+                }
+            }
+        }
+        if p_mmap_cap > 0u64 && p_ptr != 0usize {
+            let _ = dwc_munmap(p_ptr, p_mmap_cap);
+        }
+        i = i + 1u64;
+    }
+
+    let d = dwc_u64_digits(reg_total);
+    if d > min_width { d } else { min_width }
+}
+
+// Handle `--files0-from=F` (unlimited entries via dynamic mmap for regular files <= 10 MiB,
+// plus unbounded streaming mode for pipes/stdin/huge lists; strict read-error detection!).
+local fn dwc_run_files0_from() -> Unit {
+    returns(_ => true)
+    let is_stdin = cfg_get(CF_FILES0_IS_STDIN) != 0u64;
+    let f0_path_ptr = usize_from_u64(cfg_get(CF_FILES0_PTR));
+    let f0_path_len = usize_from_u64(cfg_get(CF_FILES0_LEN));
+    var fd = 0i64;
+    if !is_stdin {
+        fd = dwc_openat(f0_path_ptr, DWC_O_RDONLY | DWC_O_CLOEXEC);
+        if fd < 0i64 {
+            dwc_err_lit(bytes_ptr(b"dewwc: cannot open '"), 20usize);
+            if f0_path_ptr != 0usize && f0_path_len > 0usize {
+                let _ = dwc_write_all_fd(2i64, f0_path_ptr, f0_path_len);
+            }
+            dwc_err_lit(bytes_ptr(b"' for reading: "), 15usize);
+            dwc_err_errno(fd);
+            dwc_err_lit(bytes_ptr(b"\n"), 1usize);
+            cfg_set(CF_HAD_ERR, 1u64);
+            // P2 #7: Do NOT emit zero totals even under --total=only/--total=always when open fails!
+            cfg_set(CF_ABORT_TOTAL, 1u64);
+            return;
+        }
+    }
+
+    let info = addr_of_mut(DWC_STAT_INFO);
+    var preload_ok = false;
+    var preload_sz = 0u64;
+    if info != 0usize && dwc_fstat_info(fd, info) >= 0i64 {
+        prove info != 0usize;
+        // SAFETY:
+        // Validity/Bounds: DWC_STAT_INFO is [U64; 3].
+        // Alignment: #align(8).
+        // Aliasing: Single-threaded stat read.
+        // Context: Checking if --files0-from source is a directory or preloadable regular file.
+        // Proof: info != 0usize proved above.
+        let mode = u32_from_u64_trunc(unsafe { raw_read::<U64>(info + 0usize) });
+        let fsize = unsafe { raw_read::<U64>(info + 8usize) };
+        let blocks = unsafe { raw_read::<U64>(info + 16usize) };
+        if (mode & DWC_S_IFMT) == DWC_S_IFDIR {
+            dwc_err_lit(bytes_ptr(b"dewwc: "), 7usize);
+            if f0_path_ptr != 0usize && f0_path_len > 0usize {
+                let _ = dwc_write_all_fd(2i64, f0_path_ptr, f0_path_len);
+            }
+            dwc_err_lit(bytes_ptr(b": read error: Is a directory\n"), 29usize);
+            cfg_set(CF_HAD_ERR, 1u64);
+            if !is_stdin { let _ = dwc_close(fd); }
+            return;
+        }
+        // Only preload regular files with st_size <= 10 MiB and (size == 0 || blocks > 0)
+        if (mode & DWC_S_IFMT) == DWC_S_IFREG && fsize <= DWC_F0_PRELOAD_MAX && (fsize == 0u64 || blocks > 0u64) {
+            preload_ok = true;
+            preload_sz = fsize;
+        }
+    }
+
+    if preload_ok {
+        // P1 #1 (Round 2): Dynamically grow preload anon mmap buffer until true EOF (rc == 0) or error (rc < 0)!
+        // Handles zero-size virtual files (e.g. /proc/self/environ) AND growing regular files with ZERO truncation!
+        var alloc_bytes = preload_sz + 4096u64;
+        let mp0 = dwc_mmap_anon(alloc_bytes);
+        if mp0 > 0i64 {
+            var fbuf = usize_from_u64(u64_from_i64_bits(mp0));
+            var fbuf_cap = usize_from_u64(alloc_bytes) - 1usize;
+            var used = 0usize;
+            var read_err = 0i64;
+            var saw_eof = false;
+            var rd_g = 0u64;
+            while rd_g < 0xFFFF_FFFF_FFFF_FFFEu64 {
+                invariant rd_g <= 0xFFFF_FFFF_FFFF_FFFEu64
+                decreases 0xFFFF_FFFF_FFFF_FFFEu64 - rd_g
+                rd_g = rd_g + 1u64;
+                if used >= fbuf_cap {
+                    // Grow anonymous mmap buffer (double capacity, up to 256 MiB)
+                    if alloc_bytes >= 268435456u64 {
+                        read_err = -12i64; // ENOMEM
+                        break;
+                    }
+                    let new_alloc = alloc_bytes + alloc_bytes;
+                    let nmp = dwc_mmap_anon(new_alloc);
+                    if nmp <= 0i64 {
+                        read_err = -12i64;
+                        break;
+                    }
+                    let new_buf = usize_from_u64(u64_from_i64_bits(nmp));
+                    if used > 0usize && fbuf != 0usize && new_buf != 0usize {
+                        prove fbuf != 0usize && new_buf != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: used <= fbuf_cap < alloc_bytes < new_alloc.
+                        // Alignment: Page-aligned anonymous mmaps.
+                        // Aliasing: Disjoint old and newly mapped anonymous regions.
+                        // Context: Growing preloaded --files0-from buffer on demand.
+                        // Proof: fbuf != 0 && new_buf != 0 proved above; used < alloc_bytes < new_alloc.
+                        unsafe { raw_mem_copy(new_buf, fbuf, used); }
+                    }
+                    let _ = dwc_munmap(fbuf, alloc_bytes);
+                    fbuf = new_buf;
+                    alloc_bytes = new_alloc;
+                    fbuf_cap = usize_from_u64(alloc_bytes) - 1usize;
+                }
+                if used >= fbuf_cap {
+                    read_err = -12i64;
+                    break;
+                }
+                let avail = fbuf_cap - used;
+                let rc = dwc_read(fd, fbuf + used, u64_from_usize(avail));
+                if rc == -4i64 { continue; }
+                // P1 #5: Distinguish negative read error (e.g. EBADF on 0>write_only) from 0 EOF!
+                if rc < 0i64 {
+                    read_err = rc;
+                    break;
+                }
+                if rc == 0i64 {
+                    saw_eof = true;
+                    break;
+                }
+                let got = usize_from_u64(u64_from_i64_bits(rc));
+                if got > avail {
+                    read_err = -5i64;
+                    break;
+                }
+                used = used + got;
+            }
+            if !is_stdin { let _ = dwc_close(fd); }
+
+            // Round 3 P1: Confirm true EOF was reached; silent truncation is mathematically impossible!
+            if !saw_eof && read_err >= 0i64 {
+                read_err = -5i64;
+            }
+            if read_err < 0i64 {
+                let _ = dwc_munmap(fbuf, alloc_bytes);
+                if is_stdin {
+                    dwc_err_lit(bytes_ptr(b"dewwc: cannot read file names from '-'\n"), 39usize);
+                } else {
+                    dwc_err_path_errno(f0_path_ptr, f0_path_len, read_err);
+                }
+                cfg_set(CF_HAD_ERR, 1u64);
+                // P2 #3: Suppress zero totals even under --total=only/--total=always on files0-from read error!
+                cfg_set(CF_ABORT_TOTAL, 1u64);
+                return;
+            }
+
+            let fbuf_ro = fbuf;
+            if fbuf_ro == 0usize {
+                return;
+            }
+            let f0_len = used;
+            if f0_len <= fbuf_cap {
+                prove f0_len <= fbuf_cap && fbuf_ro != 0usize;
+                // SAFETY:
+                // Validity/Bounds: fbuf_cap == alloc_bytes - 1, so fbuf_ro + f0_len is strictly within mmap.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive anonymous mmap buffer.
+                // Context: Ensuring trailing NUL terminator for last entry.
+                // Proof: f0_len <= fbuf_cap && fbuf_ro != 0usize proved above.
+                unsafe { raw_write::<U8>(fbuf_ro + f0_len, 0u8); }
+            }
+
+            // Pass 1: Count exact number of NUL-separated entries (ZERO 16,384 cap!)
+            var total_ents = 0u64;
+            var start1 = 0usize;
+            var pos1 = 0usize;
+            while pos1 < f0_len {
+                invariant pos1 <= f0_len && start1 <= pos1 && fbuf_ro != 0usize
+                decreases f0_len - pos1
+                prove pos1 < f0_len && fbuf_ro != 0usize;
+                // SAFETY:
+                // Validity/Bounds: pos1 < f0_len < alloc_bytes inside anonymous mmap.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only scan of loaded files0 buffer.
+                // Context: Counting exact number of files0-from entries.
+                // Proof: pos1 < f0_len && fbuf_ro != 0usize proved above.
+                if unsafe { raw_read::<U8>(fbuf_ro + pos1) } == 0u8 {
+                    total_ents = total_ents + 1u64;
+                    start1 = pos1 + 1usize;
+                }
+                pos1 = pos1 + 1usize;
+            }
+            if start1 < f0_len {
+                total_ents = total_ents + 1u64;
+            }
+
+            if total_ents == 0u64 {
+                cfg_set(CF_NUM_WIDTH, 1u64);
+                let _ = dwc_munmap(fbuf_ro, alloc_bytes);
+                return;
+            }
+
+            // Pass 2: Allocate exact (off: U32, len: U32) entry table via anon mmap!
+            let ent_bytes = total_ents * 8u64;
+            let emp = dwc_mmap_anon(ent_bytes);
+            if emp <= 0i64 {
+                let _ = dwc_munmap(fbuf_ro, alloc_bytes);
+                dwc_err_lit(bytes_ptr(b"dewwc: memory exhausted\n"), 24usize);
+                cfg_set(CF_HAD_ERR, 1u64);
+                return;
+            }
+            let ents = usize_from_u64(u64_from_i64_bits(emp));
+            var start2 = 0usize;
+            var pos2 = 0usize;
+            var lcnt = 0u64;
+            while pos2 < f0_len && lcnt < total_ents {
+                invariant pos2 <= f0_len && start2 <= pos2 && lcnt <= total_ents && fbuf_ro != 0usize && ents != 0usize
+                decreases f0_len - pos2
+                prove pos2 < f0_len && fbuf_ro != 0usize;
+                // SAFETY:
+                // Validity/Bounds: pos2 < f0_len < alloc_bytes.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only scan.
+                // Context: Populating files0-from entry table.
+                // Proof: pos2 < f0_len && fbuf_ro != 0usize proved above.
+                if unsafe { raw_read::<U8>(fbuf_ro + pos2) } == 0u8 {
+                    let elen = pos2 - start2;
+                    let lu = usize_from_u64(lcnt);
+                    prove lcnt < total_ents && ents != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: lcnt < total_ents => (lu << 3) + 4 < total_ents * 8.
+                    // Alignment: Page-aligned anon mmap, 8-byte stride.
+                    // Aliasing: Exclusive table build.
+                    // Context: Storing entry (off, len).
+                    // Proof: lcnt < total_ents && ents != 0usize proved above.
+                    unsafe {
+                        raw_write::<U32>(ents + (lu << 3usize), u32_from_usize_trunc(start2));
+                        raw_write::<U32>(ents + (lu << 3usize) + 4usize, u32_from_usize_trunc(elen));
+                    }
+                    lcnt = lcnt + 1u64;
+                    start2 = pos2 + 1usize;
+                }
+                pos2 = pos2 + 1usize;
+            }
+            if start2 < f0_len && lcnt < total_ents {
+                let elen = f0_len - start2;
+                let lu = usize_from_u64(lcnt);
+                prove lcnt < total_ents && ents != 0usize;
+                // SAFETY:
+                // Validity/Bounds: lcnt < total_ents inside allocated ents table.
+                // Alignment: Page-aligned anon mmap.
+                // Aliasing: Exclusive table build.
+                // Context: Recording trailing non-NUL-terminated entry.
+                // Proof: lcnt < total_ents && ents != 0usize proved above.
+                unsafe {
+                    raw_write::<U32>(ents + (lu << 3usize), u32_from_usize_trunc(start2));
+                    raw_write::<U32>(ents + (lu << 3usize) + 4usize, u32_from_usize_trunc(elen));
+                }
+                lcnt = lcnt + 1u64;
+            }
+
+            cfg_set(CF_F0_DATA_PTR, u64_from_usize(fbuf_ro));
+            cfg_set(CF_F0_DATA_LEN, u64_from_usize(f0_len + 1usize));
+            cfg_set(CF_F0_ENT_PTR, u64_from_usize(ents));
+            cfg_set(CF_F0_LIST_CNT, lcnt);
+
+            let width = dwc_compute_width_for_list(true);
+            cfg_set(CF_NUM_WIDTH, u64_from_usize(width));
+
+            var i = 0u64;
+            while i < lcnt {
+                invariant i <= lcnt && ents != 0usize && fbuf_ro != 0usize
+                decreases lcnt - i
+                let iu = usize_from_u64(i);
+                prove i < lcnt && ents != 0usize;
+                // SAFETY:
+                // Validity/Bounds: i < lcnt <= total_ents inside allocated ents table.
+                // Alignment: Page-aligned anon mmap.
+                // Aliasing: Read-only table traversal.
+                // Context: Processing preloaded files0-from entry.
+                // Proof: i < lcnt && ents != 0usize proved above.
+                let off = usize_from_u32(unsafe { raw_read::<U32>(ents + (iu << 3usize)) });
+                let elen = usize_from_u32(unsafe { raw_read::<U32>(ents + (iu << 3usize) + 4usize) });
+                if elen == 0usize {
+                    dwc_err_lit(bytes_ptr(b"dewwc: invalid zero-length file name\n"), 37usize);
+                    cfg_set(CF_HAD_ERR, 1u64);
+                    // P2 #7: Count invalid empty entry toward automatic total!
+                    cfg_set(CF_NFILES_SEEN, cfg_get(CF_NFILES_SEEN) + 1u64);
+                } else if off <= f0_len {
+                    let ep = fbuf_ro + off;
+                    var bad_dash = false;
+                    if is_stdin && elen == 1usize {
+                        prove off <= f0_len && fbuf_ro != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: off <= f0_len < alloc_bytes.
+                        // Alignment: 1-byte U8 load.
+                        // Aliasing: Read-only check.
+                        // Context: Rejecting '-' file name when --files0-from=-.
+                        // Proof: off <= f0_len && fbuf_ro != 0usize proved above.
+                        if unsafe { raw_read::<U8>(ep) } == b'-' { bad_dash = true; }
+                    }
+                    if bad_dash {
+                        dwc_err_lit(bytes_ptr(b"dewwc: when reading file names from stdin, no file name of '-' allowed\n"), 71usize);
+                        cfg_set(CF_HAD_ERR, 1u64);
+                        cfg_set(CF_NFILES_SEEN, cfg_get(CF_NFILES_SEEN) + 1u64);
+                    } else {
+                        dwc_process_path(ep, elen);
+                    }
+                }
+                i = i + 1u64;
+            }
+
+            let _ = dwc_munmap(ents, ent_bytes);
+            let _ = dwc_munmap(fbuf_ro, alloc_bytes);
+            return;
+        }
+    }
+
+    // Streaming --files0-from (pipe/stdin or > 10 MiB regular file): GNU wc uses number_width = 1!
+    cfg_set(CF_NUM_WIDTH, 1u64);
+    let io_buf = addr_of_mut(DWC_F0_IO);
+    let name_buf = addr_of_mut(DWC_F0_NAME);
+    var nlen = 0usize;
+    var name_too_long = false;
+    var rounds = 0u64;
+    while rounds < 0xFFFF_FFFF_FFFF_FFFEu64 {
+        invariant rounds <= 0xFFFF_FFFF_FFFF_FFFEu64
+        decreases 0xFFFF_FFFF_FFFF_FFFEu64 - rounds
+        rounds = rounds + 1u64;
+        let rc = dwc_read(fd, io_buf, 65536u64);
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            if is_stdin {
+                dwc_err_lit(bytes_ptr(b"dewwc: cannot read file names from '-'\n"), 39usize);
+            } else {
+                dwc_err_path_errno(f0_path_ptr, f0_path_len, rc);
+            }
+            cfg_set(CF_HAD_ERR, 1u64);
+            break;
+        }
+        if rc == 0i64 {
+            if name_too_long {
+                dwc_err_lit(bytes_ptr(b"dewwc: File name too long\n"), 26usize);
+                cfg_set(CF_HAD_ERR, 1u64);
+                cfg_set(CF_NFILES_SEEN, cfg_get(CF_NFILES_SEEN) + 1u64);
+            } else if nlen > 0usize && nlen < DWC_F0_NAME_CAP {
+                prove nlen < DWC_F0_NAME_CAP;
+                // SAFETY:
+                // Validity/Bounds: nlen < 65536 == DWC_F0_NAME.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive name buffer.
+                // Context: NUL-terminating final non-NUL-terminated files0-from entry.
+                // Proof: nlen < DWC_F0_NAME_CAP proved above.
+                unsafe { raw_write::<U8>(name_buf + nlen, 0u8); }
+                var bad_eof_dash = false;
+                if is_stdin && nlen == 1usize {
+                    prove 0usize < DWC_F0_NAME_CAP;
+                    // SAFETY:
+                    // Validity/Bounds: 0 < 65536 == DWC_F0_NAME.len.
+                    // Alignment: 1-byte U8 load.
+                    // Aliasing: Exclusive name buffer.
+                    // Context: Rejecting '-' when reading filenames from stdin.
+                    // Proof: 0 < DWC_F0_NAME_CAP proved above.
+                    if unsafe { raw_read::<U8>(name_buf) } == b'-' { bad_eof_dash = true; }
+                }
+                if bad_eof_dash {
+                    dwc_err_lit(bytes_ptr(b"dewwc: when reading file names from stdin, no file name of '-' allowed\n"), 71usize);
+                    cfg_set(CF_HAD_ERR, 1u64);
+                    cfg_set(CF_NFILES_SEEN, cfg_get(CF_NFILES_SEEN) + 1u64);
+                } else {
+                    dwc_process_path(name_buf, nlen);
+                }
+            }
+            break;
+        }
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        if got > 65536usize { break; }
+        var j = 0usize;
+        while j < got {
+            invariant j <= got && got <= 65536usize
+            decreases got - j
+            prove j < got && j < 65536usize;
+            // SAFETY:
+            // Validity/Bounds: j < got <= 65536 == DWC_F0_IO.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Exclusive files0 stream buffer.
+            // Context: Reading byte from --files0-from stream.
+            // Proof: j < 65536 proved above.
+            let b = unsafe { raw_read::<U8>(io_buf + j) };
+            if b == 0u8 {
+                if name_too_long {
+                    dwc_err_lit(bytes_ptr(b"dewwc: File name too long\n"), 26usize);
+                    cfg_set(CF_HAD_ERR, 1u64);
+                    cfg_set(CF_NFILES_SEEN, cfg_get(CF_NFILES_SEEN) + 1u64);
+                    nlen = 0usize;
+                    name_too_long = false;
+                } else if nlen == 0usize {
+                    dwc_err_lit(bytes_ptr(b"dewwc: invalid zero-length file name\n"), 37usize);
+                    cfg_set(CF_HAD_ERR, 1u64);
+                    // P2 #7: Count invalid empty entry toward automatic total!
+                    cfg_set(CF_NFILES_SEEN, cfg_get(CF_NFILES_SEEN) + 1u64);
+                } else if nlen < DWC_F0_NAME_CAP {
+                    prove nlen < DWC_F0_NAME_CAP;
+                    // SAFETY:
+                    // Validity/Bounds: nlen < 65536 == DWC_F0_NAME.len.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Exclusive name buffer.
+                    // Context: NUL-terminating streamed filename.
+                    // Proof: nlen < DWC_F0_NAME_CAP proved above.
+                    unsafe { raw_write::<U8>(name_buf + nlen, 0u8); }
+                    var bad_dash = false;
+                    if is_stdin && nlen == 1usize {
+                        prove 0usize < DWC_F0_NAME_CAP;
+                        // SAFETY:
+                        // Validity/Bounds: 0 < 65536 == DWC_F0_NAME.len.
+                        // Alignment: 1-byte U8 load.
+                        // Aliasing: Exclusive name buffer.
+                        // Context: Rejecting '-' when reading filenames from stdin.
+                        // Proof: 0 < DWC_F0_NAME_CAP proved above.
+                        if unsafe { raw_read::<U8>(name_buf) } == b'-' { bad_dash = true; }
+                    }
+                    if bad_dash {
+                        dwc_err_lit(bytes_ptr(b"dewwc: when reading file names from stdin, no file name of '-' allowed\n"), 71usize);
+                        cfg_set(CF_HAD_ERR, 1u64);
+                        cfg_set(CF_NFILES_SEEN, cfg_get(CF_NFILES_SEEN) + 1u64);
+                    } else {
+                        dwc_process_path(name_buf, nlen);
+                    }
+                    nlen = 0usize;
+                } else {
+                    nlen = 0usize;
+                }
+            } else if !name_too_long {
+                if nlen < DWC_F0_NAME_CAP - 1usize {
+                    prove nlen < DWC_F0_NAME_CAP - 1usize;
+                    // SAFETY:
+                    // Validity/Bounds: nlen < 65535 < 65536 == DWC_F0_NAME.len.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Exclusive name buffer.
+                    // Context: Appending character to streamed filename.
+                    // Proof: nlen < DWC_F0_NAME_CAP - 1 proved above.
+                    unsafe { raw_write::<U8>(name_buf + nlen, b); }
+                    nlen = nlen + 1usize;
+                } else {
+                    // P1 #3: Never silently truncate long paths!
+                    name_too_long = true;
+                }
+            }
+            j = j + 1usize;
+        }
+    }
+    if !is_stdin { let _ = dwc_close(fd); }
+}
+
+// Parse --total=WHEN with GNU unambiguous prefix matching (auto, always, only, never).
+// Rejects ambiguous prefix "a" and empty string!
+local fn dwc_parse_total_mode(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if len == 0usize { return false; }
+    var hits = 0u32;
+    var mode = TOTAL_AUTO;
+    if dwc_is_nonempty_prefix(ptr, len, bytes_ptr(b"auto"), 4usize) {
+        hits = hits + 1u32;
+        mode = TOTAL_AUTO;
+    }
+    if dwc_is_nonempty_prefix(ptr, len, bytes_ptr(b"always"), 6usize) {
+        hits = hits + 1u32;
+        mode = TOTAL_ALWAYS;
+    }
+    if dwc_is_nonempty_prefix(ptr, len, bytes_ptr(b"only"), 4usize) {
+        hits = hits + 1u32;
+        mode = TOTAL_ONLY;
+    }
+    if dwc_is_nonempty_prefix(ptr, len, bytes_ptr(b"never"), 5usize) {
+        hits = hits + 1u32;
+        mode = TOTAL_NEVER;
+    }
+    if hits != 1u32 { return false; }
+    cfg_set(CF_TOTAL_MODE, mode);
+    true
+}
+
+// Store --files0-from=F without silent truncation (uses static 64 KiB buf, or anon mmap for >= 64 KiB).
+local fn dwc_set_files0(ptr: USize, len: USize) -> Unit {
+    returns(_ => true)
+    // Free any previous dynamic --files0-from allocation
+    let old_cap = cfg_get(CF_FILES0_MMAP_CAP);
+    let old_ptr = usize_from_u64(cfg_get(CF_FILES0_PTR));
+    if old_cap > 0u64 && old_ptr != 0usize {
+        let _ = dwc_munmap(old_ptr, old_cap);
+        cfg_set(CF_FILES0_MMAP_CAP, 0u64);
+    }
+
+    var dst = addr_of_mut(DWC_FILES0_PATH);
+    var dst_cap = 65536usize;
+    if len >= dst_cap {
+        let alloc_sz = u64_from_usize(len) + 1u64;
+        let mp = dwc_mmap_anon(alloc_sz);
+        if mp > 0i64 {
+            dst = usize_from_u64(u64_from_i64_bits(mp));
+            dst_cap = len + 1usize;
+            cfg_set(CF_FILES0_MMAP_CAP, alloc_sz);
+        }
+    }
+
+    let copy_len = if len < dst_cap { len } else { dst_cap - 1usize };
+    if ptr != 0usize && copy_len > 0usize && copy_len < dst_cap && dst != 0usize {
+        prove copy_len < dst_cap && dst != 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: copy_len < dst_cap inside static/mmap buffer.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint arg buffer and files0 path buffer.
+        // Context: Storing untruncated --files0-from path.
+        // Proof: copy_len < dst_cap proved above.
+        unsafe { raw_mem_copy(dst, ptr, copy_len); }
+    }
+    if copy_len < dst_cap && dst != 0usize {
+        prove copy_len < dst_cap && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: copy_len < dst_cap.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive files0 path buffer.
+        // Context: NUL-terminating --files0-from path.
+        // Proof: copy_len < dst_cap proved above.
+        unsafe { raw_write::<U8>(dst + copy_len, 0u8); }
+    }
+    cfg_set(CF_HAS_FILES0, 1u64);
+    cfg_set(CF_FILES0_PTR, u64_from_usize(dst));
+    cfg_set(CF_FILES0_LEN, u64_from_usize(copy_len));
+
+    var is_dash = false;
+    if copy_len == 1usize && dst != 0usize {
+        prove dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: copy_len == 1 => offset 0 is live.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Exclusive files0 path buffer.
+        // Context: Checking if --files0-from=-.
+        // Proof: dst != 0usize proved above.
+        if unsafe { raw_read::<U8>(dst) } == b'-' { is_dash = true; }
+    }
+    cfg_set(CF_FILES0_IS_STDIN, if is_dash { 1u64 } else { 0u64 });
+}
+
+local fn dwc_print_help() -> Unit {
+    returns(_ => true)
+    let msg = b"Usage: dewwc [OPTION]... [FILE]...\n  or:  dewwc [OPTION]... --files0-from=F\nPrint newline, word, and byte counts for each FILE, and a total line if\nmore than one FILE is specified.\n\n  -c, --bytes            print the byte counts\n  -m, --chars            print the character counts\n  -l, --lines            print the newline counts\n      --files0-from=F    read input from the files specified by\n                           NUL-terminated names in file F;\n                           If F is - then read names from standard input\n  -L, --max-line-length  print the maximum display width\n  -w, --words            print the word counts\n      --total=WHEN       when to print a line with total counts;\n                           WHEN can be: auto, always, only, never\n      --help             display this help and exit\n      --version          output version information and exit\n";
+    dwc_out_bytes(bytes_ptr(msg), 875usize);
+    dwc_out_flush();
+}
+
+local fn dwc_print_version() -> Unit {
+    returns(_ => true)
+    let msg = b"dewwc (DewOS) 1.0.0\nPure-Dew AVX2+SWAR wc (--prove-strict, 0 assume)\n";
+    dwc_out_bytes(bytes_ptr(msg), 69usize);
+    dwc_out_flush();
+}
+
+pub fn main() -> U32 {
+    returns(_ => true)
+    let loc = dwc_detect_locale();
+    cfg_set(CF_LOCALE, u64_from_u32(loc));
+    let posix_opt_order = (loc & 2u32) != 0u32;
+
+    let argc = dwc_args_count();
+    let arg_tmp = addr_of_mut(DWC_ARG_TMP);
+
+    // P1 #2: Support unlimited CLI file operands via dynamic anon mmap if argc > 16384!
+    if argc <= 16384u32 {
+        cfg_set(CF_FARGS_PTR, u64_from_usize(addr_of_mut(DWC_FILE_ARGS_STATIC)));
+        cfg_set(CF_FARGS_CAP, u64_from_usize(DWC_STATIC_FILES_CAP));
+        cfg_set(CF_FARGS_MMAP_SZ, 0u64);
+    } else {
+        let bytes = u64_from_u32(argc) * 4u64;
+        let mp = dwc_mmap_anon(bytes);
+        if mp <= 0i64 {
+            dwc_err_lit(bytes_ptr(b"dewwc: memory exhausted\n"), 24usize);
+            return 1u32;
+        }
+        cfg_set(CF_FARGS_PTR, u64_from_i64_bits(mp));
+        cfg_set(CF_FARGS_CAP, u64_from_u32(argc));
+        cfg_set(CF_FARGS_MMAP_SZ, bytes);
+    }
+
+    var end_opts = false;
+    var expect_arg = 0u32; // 1 = --files0-from, 2 = --total
+    var ai = 1u32;
+    if argc > 1u32 {
+        while ai < argc {
+            invariant ai <= argc
+            decreases argc - ai
+            var alen = 0usize;
+            var ammap = 0u64;
+            let arg_p = dwc_args_load_exact(ai, arg_tmp, DWC_ARG_TMP_CAP, addr_of_mut(alen), addr_of_mut(ammap));
+            if arg_p == 0usize {
+                dwc_err_lit(bytes_ptr(b"dewwc: memory exhausted\n"), 24usize);
+                return 1u32;
+            }
+
+            var is_opt = false;
+            var is_double_dash = false;
+            var is_long_opt = false;
+            if !end_opts && alen >= 2usize {
+                prove arg_p != 0usize;
+                // SAFETY:
+                // Validity/Bounds: alen >= 2 guarantees offsets 0 and 1 are inside loaded arg buffer.
+                // Alignment: 1-byte U8 loads.
+                // Aliasing: Exclusive arg buffer.
+                // Context: Inspecting '-' / '--' option prefix.
+                // Proof: arg_p != 0usize proved above; alen >= 2 checked above.
+                let c0 = unsafe { raw_read::<U8>(arg_p) };
+                let c1 = unsafe { raw_read::<U8>(arg_p + 1usize) };
+                if c0 == b'-' {
+                    is_opt = true;
+                    if c1 == b'-' {
+                        if alen == 2usize { is_double_dash = true; } else { is_long_opt = true; }
+                    }
+                }
+            }
+
+            var early_ret = 0u32;
+            var do_ret = false;
+
+            if expect_arg == 1u32 {
+                dwc_set_files0(arg_p, alen);
+                expect_arg = 0u32;
+            } else if expect_arg == 2u32 {
+                if !dwc_parse_total_mode(arg_p, alen) {
+                    dwc_err_lit(bytes_ptr(b"dewwc: invalid argument for '--total'\n"), 38usize);
+                    early_ret = 1u32;
+                    do_ret = true;
+                }
+                expect_arg = 0u32;
+            } else if is_opt {
+                if is_double_dash {
+                    end_opts = true;
+                } else if is_long_opt {
+                    // Long option name is [arg_p + 2 .. arg_p + eq_pos)
+                    let body_p = arg_p + 2usize;
+                    let body_len = alen - 2usize;
+                    let eq_off = dwc_find_byte(body_p, body_len, b'=');
+                    let has_eq = eq_off < body_len;
+                    let name_len = eq_off;
+                    let val_p = if has_eq { body_p + eq_off + 1usize } else { 0usize };
+                    let val_len = if has_eq { body_len - eq_off - 1usize } else { 0usize };
+
+                    // GNU wc long options all have unique first letters -> every non-empty prefix is unambiguous!
+                    if dwc_is_nonempty_prefix(body_p, name_len, bytes_ptr(b"lines"), 5usize) && !has_eq {
+                        cfg_set(CF_LINES, 1u64);
+                    } else if dwc_is_nonempty_prefix(body_p, name_len, bytes_ptr(b"words"), 5usize) && !has_eq {
+                        cfg_set(CF_WORDS, 1u64);
+                    } else if dwc_is_nonempty_prefix(body_p, name_len, bytes_ptr(b"bytes"), 5usize) && !has_eq {
+                        cfg_set(CF_BYTES, 1u64);
+                    } else if dwc_is_nonempty_prefix(body_p, name_len, bytes_ptr(b"chars"), 5usize) && !has_eq {
+                        cfg_set(CF_CHARS, 1u64);
+                    } else if dwc_is_nonempty_prefix(body_p, name_len, bytes_ptr(b"max-line-length"), 15usize) && !has_eq {
+                        cfg_set(CF_MAXLINE, 1u64);
+                    } else if dwc_is_nonempty_prefix(body_p, name_len, bytes_ptr(b"help"), 4usize) && !has_eq {
+                        dwc_print_help();
+                        early_ret = if dwc_out_get_err() != 0u32 { 1u32 } else { 0u32 };
+                        do_ret = true;
+                    } else if dwc_is_nonempty_prefix(body_p, name_len, bytes_ptr(b"version"), 7usize) && !has_eq {
+                        dwc_print_version();
+                        early_ret = if dwc_out_get_err() != 0u32 { 1u32 } else { 0u32 };
+                        do_ret = true;
+                    } else if dwc_is_nonempty_prefix(body_p, name_len, bytes_ptr(b"files0-from"), 11usize) {
+                        if has_eq {
+                            dwc_set_files0(val_p, val_len);
+                        } else {
+                            expect_arg = 1u32;
+                        }
+                    } else if dwc_is_nonempty_prefix(body_p, name_len, bytes_ptr(b"total"), 5usize) {
+                        if has_eq {
+                            if !dwc_parse_total_mode(val_p, val_len) {
+                                dwc_err_lit(bytes_ptr(b"dewwc: invalid argument for '--total'\n"), 38usize);
+                                early_ret = 1u32;
+                                do_ret = true;
+                            }
+                        } else {
+                            expect_arg = 2u32;
+                        }
+                    } else {
+                        dwc_err_lit(bytes_ptr(b"dewwc: unrecognized option\n"), 27usize);
+                        early_ret = 1u32;
+                        do_ret = true;
+                    }
+                } else if alen >= 2usize {
+                    let short_len = alen;
+                    if short_len >= 2usize {
+                        var fi = 1usize;
+                        while fi < short_len {
+                            invariant fi <= short_len && arg_p != 0usize
+                            decreases short_len - fi
+                            prove fi < short_len && arg_p != 0usize;
+                            // SAFETY:
+                            // Validity/Bounds: fi < short_len inside loaded arg buffer.
+                            // Alignment: 1-byte U8 load.
+                            // Aliasing: Read-only CLI arg buffer.
+                            // Context: Parsing combined short options.
+                            // Proof: fi < short_len && arg_p != 0usize proved above.
+                            let fl = unsafe { raw_read::<U8>(arg_p + fi) };
+                            if fl == b'l' { cfg_set(CF_LINES, 1u64); }
+                            else if fl == b'w' { cfg_set(CF_WORDS, 1u64); }
+                            else if fl == b'c' { cfg_set(CF_BYTES, 1u64); }
+                            else if fl == b'm' { cfg_set(CF_CHARS, 1u64); }
+                            else if fl == b'L' { cfg_set(CF_MAXLINE, 1u64); }
+                            else {
+                                dwc_err_lit(bytes_ptr(b"dewwc: invalid option\n"), 22usize);
+                                early_ret = 1u32;
+                                do_ret = true;
+                                break;
+                            }
+                            fi = fi + 1usize;
+                        }
+                    }
+                }
+            } else {
+                // P2 #9: Under POSIXLY_CORRECT=1, stop parsing options at the first non-option operand!
+                if posix_opt_order {
+                    end_opts = true;
+                }
+                let fc = usize_from_u64(cfg_get(CF_FILE_CNT));
+                let fargs_ptr = usize_from_u64(cfg_get(CF_FARGS_PTR));
+                let fargs_cap = usize_from_u64(cfg_get(CF_FARGS_CAP));
+                if fargs_ptr != 0usize && fc < fargs_cap {
+                    prove fargs_ptr != 0usize && fc < fargs_cap;
+                    // SAFETY:
+                    // Validity/Bounds: fc < fargs_cap inside CLI file arg array.
+                    // Alignment: 4-byte aligned U32 store.
+                    // Aliasing: Single-threaded CLI parse.
+                    // Context: Recording positional file argument index.
+                    // Proof: fargs_ptr != 0usize && fc < fargs_cap proved above.
+                    unsafe { raw_write::<U32>(fargs_ptr + (fc << 2usize), ai); }
+                    cfg_set(CF_FILE_CNT, u64_from_usize(fc + 1usize));
+                }
+            }
+
+            if ammap > 0u64 {
+                let _ = dwc_munmap(arg_p, ammap);
+            }
+            if do_ret {
+                return early_ret;
+            }
+            ai = ai + 1u32;
+        }
+    }
+
+    if expect_arg != 0u32 {
+        dwc_err_lit(bytes_ptr(b"dewwc: option requires an argument\n"), 35usize);
+        return 1u32;
+    }
+
+    if cfg_get(CF_HAS_FILES0) != 0u64 && cfg_get(CF_FILE_CNT) > 0u64 {
+        dwc_err_lit(bytes_ptr(b"dewwc: file operands cannot be combined with --files0-from\n"), 59usize);
+        return 1u32;
+    }
+
+    // Default flags when none specified: -l -w -c
+    if dwc_num_print_cols() == 0u64 {
+        cfg_set(CF_LINES, 1u64);
+        cfg_set(CF_WORDS, 1u64);
+        cfg_set(CF_BYTES, 1u64);
+    }
+
+    if cfg_get(CF_HAS_FILES0) != 0u64 {
+        dwc_run_files0_from();
+    } else {
+        let width = dwc_compute_width_for_list(false);
+        cfg_set(CF_NUM_WIDTH, u64_from_usize(width));
+        let fcnt = cfg_get(CF_FILE_CNT);
+        if fcnt == 0u64 {
+            cfg_set(CF_NFILES_SEEN, 1u64);
+            dwc_process_fd(0i64, 0usize, 0usize, true);
+        } else {
+            let fargs_ptr = usize_from_u64(cfg_get(CF_FARGS_PTR));
+            let fargs_cap = usize_from_u64(cfg_get(CF_FARGS_CAP));
+            var fi = 0u64;
+            while fi < fcnt {
+                invariant fi <= fcnt
+                decreases fcnt - fi
+                let fiu = usize_from_u64(fi);
+                if fargs_ptr != 0usize && fiu < fargs_cap {
+                    prove fargs_ptr != 0usize && fiu < fargs_cap;
+                    // SAFETY:
+                    // Validity/Bounds: fiu < fargs_cap inside CLI file arg array.
+                    // Alignment: 4-byte aligned U32 load.
+                    // Aliasing: Single-threaded CLI file loop.
+                    // Context: Fetching next file operand index.
+                    // Proof: fargs_ptr != 0usize && fiu < fargs_cap proved above.
+                    let idx = unsafe { raw_read::<U32>(fargs_ptr + (fiu << 2usize)) };
+                    var plen = 0usize;
+                    var pmmap = 0u64;
+                    let p_ptr = dwc_args_load_exact(idx, arg_tmp, DWC_ARG_TMP_CAP, addr_of_mut(plen), addr_of_mut(pmmap));
+                    if p_ptr != 0usize {
+                        dwc_process_path(p_ptr, plen);
+                        if pmmap > 0u64 {
+                            let _ = dwc_munmap(p_ptr, pmmap);
+                        }
+                    }
+                }
+                fi = fi + 1u64;
+            }
+        }
+    }
+
+    // Print total line according to --total=auto|always|only|never (skip if files0-from failed to open!)
+    if cfg_get(CF_ABORT_TOTAL) == 0u64 {
+        let tmode = cfg_get(CF_TOTAL_MODE);
+        let nseen = cfg_get(CF_NFILES_SEEN);
+        if tmode == TOTAL_ONLY {
+            dwc_print_row(
+                cfg_get(CF_TOT_LINES),
+                cfg_get(CF_TOT_WORDS),
+                cfg_get(CF_TOT_CHARS),
+                cfg_get(CF_TOT_BYTES),
+                cfg_get(CF_TOT_MAXLINE),
+                0usize,
+            );
+        } else if tmode == TOTAL_ALWAYS || (tmode == TOTAL_AUTO && nseen > 1u64) {
+            dwc_print_row(
+                cfg_get(CF_TOT_LINES),
+                cfg_get(CF_TOT_WORDS),
+                cfg_get(CF_TOT_CHARS),
+                cfg_get(CF_TOT_BYTES),
+                cfg_get(CF_TOT_MAXLINE),
+                bytes_ptr(b"total\0"),
+            );
+        }
+    }
+
+    dwc_out_flush();
+
+    // Clean up any dynamic allocations
+    let f0_mcap = cfg_get(CF_FILES0_MMAP_CAP);
+    let f0_ptr = usize_from_u64(cfg_get(CF_FILES0_PTR));
+    if f0_mcap > 0u64 && f0_ptr != 0usize {
+        let _ = dwc_munmap(f0_ptr, f0_mcap);
+    }
+    let fa_msz = cfg_get(CF_FARGS_MMAP_SZ);
+    let fa_ptr = usize_from_u64(cfg_get(CF_FARGS_PTR));
+    if fa_msz > 0u64 && fa_ptr != 0usize {
+        let _ = dwc_munmap(fa_ptr, fa_msz);
+    }
+
+    if cfg_get(CF_HAD_ERR) != 0u64 || dwc_out_get_err() != 0u32 {
+        return 1u32;
+    }
+    0u32
+}

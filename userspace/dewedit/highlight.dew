@@ -1,0 +1,852 @@
+// DewEdit Zero-Allocation Streaming Syntax Highlighter (`userspace/dewedit/highlight.dew`).
+// Supports Dew (.dew), C/C++ (.c/.h/.cpp), Python (.py), JSON (.json), Markdown (.md), Plain text.
+// Tracks multiline block state at line boundaries (nested Dew /* */, C /* */, Python '''/""", MD ```)
+// so scrolling to line 100,000+ highlights visible rows in O(visible rows).
+// Pure Dew, zero syscalls, zero allocations, --prove-strict verified, 0 assume.
+
+// Language IDs
+pub const DEH_LANG_PLAIN: U32 = 0u32
+pub const DEH_LANG_DEW: U32 = 1u32
+pub const DEH_LANG_C: U32 = 2u32
+pub const DEH_LANG_PYTHON: U32 = 3u32
+pub const DEH_LANG_JSON: U32 = 4u32
+pub const DEH_LANG_MARKDOWN: U32 = 5u32
+pub const DEH_LANG_AUTO: U32 = 255u32
+
+// Token Style Classes (written 1 byte per source byte into caller's scratch buffer)
+pub const DEH_TOK_NORMAL: U8 = 0u8
+pub const DEH_TOK_KEYWORD: U8 = 1u8
+pub const DEH_TOK_TYPE: U8 = 2u8
+pub const DEH_TOK_STRING: U8 = 3u8
+pub const DEH_TOK_NUMBER: U8 = 4u8
+pub const DEH_TOK_COMMENT: U8 = 5u8
+pub const DEH_TOK_OP: U8 = 6u8
+pub const DEH_TOK_PREPROC: U8 = 7u8
+pub const DEH_TOK_CONST: U8 = 8u8
+
+// Multiline line-start states (U8)
+pub const DEH_ST_NORMAL: U8 = 0u8
+// 1..15 = block comment nesting depth (Dew supports nested /* /* */ */; C uses depth 1)
+pub const DEH_ST_PY_TRIPLE_SQ: U8 = 16u8
+pub const DEH_ST_PY_TRIPLE_DQ: U8 = 17u8
+pub const DEH_ST_MD_FENCE: U8 = 18u8
+
+// ============================================================================
+// Helpers: Byte Classification & Literal Slice Matching
+// ============================================================================
+#inline
+local fn deh_is_ident_start(b: U8) -> Bool {
+    returns(ok => !ok || (b >= b'A' && b <= b'z'))
+    if b >= b'a' && b <= b'z' { return true; }
+    if b >= b'A' && b <= b'Z' { return true; }
+    if b == b'_' { return true; }
+    false
+}
+
+#inline
+local fn deh_is_ident_cont(b: U8) -> Bool {
+    returns(ok => !ok || (b >= b'0' && b <= b'z'))
+    if b >= b'a' && b <= b'z' { return true; }
+    if b >= b'A' && b <= b'Z' { return true; }
+    if b >= b'0' && b <= b'9' { return true; }
+    if b == b'_' { return true; }
+    false
+}
+
+#inline
+local fn deh_is_digit(b: U8) -> Bool {
+    returns(ok => !ok || (b >= b'0' && b <= b'9'))
+    returns(ok => ok <==> (b >= b'0' && b <= b'9'))
+    if b < b'0' { return false; }
+    if b > b'9' { return false; }
+    true
+}
+
+#inline
+local fn deh_is_hex(b: U8) -> Bool {
+    returns(ok => !ok || (b >= b'0' && b <= b'f'))
+    if b >= b'0' && b <= b'9' { return true; }
+    if b >= b'a' && b <= b'f' { return true; }
+    if b >= b'A' && b <= b'F' { return true; }
+    if b == b'_' { return true; }
+    false
+}
+
+#inline
+local fn deh_read(ptr: USize, idx: USize, len: USize) -> U8 {
+    if ptr == 0usize || idx >= len { return 0u8; }
+    prove idx < len && ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < len inside live caller line buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only syntax scan.
+    // Context: Reading source byte during lexical highlighting.
+    // Proof: idx < len && ptr != 0 proved above.
+    unsafe { raw_read::<U8>(ptr + idx) }
+}
+
+#inline
+local fn deh_put_tok(out_toks: USize, out_cap: USize, idx: USize, tok: U8) -> Unit {
+    if out_toks == 0usize || idx >= out_cap { return; }
+    prove idx < out_cap && out_toks != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < out_cap inside caller's token output array.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive token output buffer.
+    // Context: Writing token style for byte offset idx.
+    // Proof: idx < out_cap && out_toks != 0 proved above.
+    unsafe { raw_write::<U8>(out_toks + idx, tok); }
+}
+
+local fn deh_fill_tok(out_toks: USize, out_cap: USize, start: USize, end: USize, tok: U8) -> Unit {
+    if out_toks == 0usize || out_cap == 0usize || start >= end { return; }
+    let lim = if end <= out_cap { end } else { out_cap };
+    if start >= lim { return; }
+    var i = start;
+    while i < lim {
+        invariant i <= lim && lim <= out_cap && out_toks != 0usize
+        decreases lim - i
+        prove i < out_cap && out_toks != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < lim <= out_cap inside caller token buffer.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive token output buffer.
+        // Context: Filling token span [start, lim).
+        // Proof: i < out_cap proved above.
+        unsafe { raw_write::<U8>(out_toks + i, tok); }
+        i = i + 1usize;
+    }
+}
+
+local fn deh_eq_lit(ptr: USize, len: USize, lit: USize, llen: USize) -> Bool {
+    returns(ok => !ok || len == llen)
+    if len != llen { return false; }
+    det_memeq(ptr, lit, len)
+}
+
+local fn deh_eq_ci_lit(ptr: USize, len: USize, lit: USize, llen: USize) -> Bool {
+    returns(ok => !ok || len == llen)
+    if len != llen { return false; }
+    det_memeq_ci(ptr, lit, len)
+}
+
+// ============================================================================
+// Language Detection & Naming
+// ============================================================================
+pub fn deh_detect_lang(path_ptr: USize, path_len: USize) -> U32 {
+    returns(r => r <= DEH_LANG_MARKDOWN)
+    if path_ptr == 0usize || path_len == 0usize { return DEH_LANG_PLAIN; }
+    // Find last '.' after last '/'
+    var dot = path_len;
+    var rem = path_len;
+    while rem > 0usize {
+        invariant rem <= path_len && path_ptr != 0usize
+        decreases rem
+        rem = rem - 1usize;
+        let ch = deh_read(path_ptr, rem, path_len);
+        if ch == b'/' { break; }
+        if ch == b'.' {
+            dot = rem;
+            break;
+        }
+    }
+    if dot >= path_len { return DEH_LANG_PLAIN; }
+    let ext = path_ptr + dot + 1usize;
+    let elen = path_len - dot - 1usize;
+    if deh_eq_ci_lit(ext, elen, bytes_ptr(b"dew"), 3usize) { return DEH_LANG_DEW; }
+    if deh_eq_ci_lit(ext, elen, bytes_ptr(b"c"), 1usize) ||
+        deh_eq_ci_lit(ext, elen, bytes_ptr(b"h"), 1usize) ||
+        deh_eq_ci_lit(ext, elen, bytes_ptr(b"cc"), 2usize) ||
+        deh_eq_ci_lit(ext, elen, bytes_ptr(b"cpp"), 3usize) ||
+        deh_eq_ci_lit(ext, elen, bytes_ptr(b"cxx"), 3usize) ||
+        deh_eq_ci_lit(ext, elen, bytes_ptr(b"hpp"), 3usize)
+    {
+        return DEH_LANG_C;
+    }
+    if deh_eq_ci_lit(ext, elen, bytes_ptr(b"py"), 2usize) { return DEH_LANG_PYTHON; }
+    if deh_eq_ci_lit(ext, elen, bytes_ptr(b"json"), 4usize) { return DEH_LANG_JSON; }
+    if deh_eq_ci_lit(ext, elen, bytes_ptr(b"md"), 2usize) ||
+        deh_eq_ci_lit(ext, elen, bytes_ptr(b"markdown"), 8usize)
+    {
+        return DEH_LANG_MARKDOWN;
+    }
+    DEH_LANG_PLAIN
+}
+
+pub fn deh_parse_lang_name(name_ptr: USize, name_len: USize) -> U32 {
+    returns(r => r <= DEH_LANG_MARKDOWN || r == DEH_LANG_AUTO || r == 99u32)
+    if name_ptr == 0usize || name_len == 0usize { return 99u32; }
+    if deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"auto"), 4usize) { return DEH_LANG_AUTO; }
+    if deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"none"), 4usize) ||
+        deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"plain"), 5usize) ||
+        deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"text"), 4usize)
+    {
+        return DEH_LANG_PLAIN;
+    }
+    if deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"dew"), 3usize) { return DEH_LANG_DEW; }
+    if deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"c"), 1usize) ||
+        deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"cpp"), 3usize) ||
+        deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"c++"), 3usize)
+    {
+        return DEH_LANG_C;
+    }
+    if deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"py"), 2usize) ||
+        deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"python"), 6usize)
+    {
+        return DEH_LANG_PYTHON;
+    }
+    if deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"json"), 4usize) { return DEH_LANG_JSON; }
+    if deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"md"), 2usize) ||
+        deh_eq_ci_lit(name_ptr, name_len, bytes_ptr(b"markdown"), 8usize)
+    {
+        return DEH_LANG_MARKDOWN;
+    }
+    99u32
+}
+
+pub fn deh_lang_name_ptr(lang: U32) -> USize {
+    prove DEH_LANG_MARKDOWN == 5u32;
+    if lang == DEH_LANG_DEW { return bytes_ptr(b"Dew"); }
+    if lang == DEH_LANG_C { return bytes_ptr(b"C"); }
+    if lang == DEH_LANG_PYTHON { return bytes_ptr(b"Python"); }
+    if lang == DEH_LANG_JSON { return bytes_ptr(b"JSON"); }
+    if lang == DEH_LANG_MARKDOWN { return bytes_ptr(b"Markdown"); }
+    bytes_ptr(b"Text")
+}
+
+pub fn deh_lang_name_len(lang: U32) -> USize {
+    returns(r => r >= 1usize && r <= 8usize)
+    if lang == DEH_LANG_DEW { return 3usize; }
+    if lang == DEH_LANG_C { return 1usize; }
+    if lang == DEH_LANG_PYTHON { return 6usize; }
+    if lang == DEH_LANG_JSON { return 4usize; }
+    if lang == DEH_LANG_MARKDOWN { return 8usize; }
+    4usize
+}
+
+// ============================================================================
+// Keyword / Type Tables (Zero-Allocation Direct Comparisons)
+// ============================================================================
+local fn deh_classify_dew_ident(p: USize, n: USize) -> U8 {
+    returns(r => r <= DEH_TOK_CONST)
+    if n < 2usize || n > 12usize { return DEH_TOK_NORMAL; }
+    if deh_eq_lit(p, n, bytes_ptr(b"fn"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"if"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"in"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"by"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"pub"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"let"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"var"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"for"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"mut"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"else"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"enum"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"spec"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"test"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"const"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"while"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"match"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"break"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"guard"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"local"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"prove"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"lemma"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"proof"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"return"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"struct"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"unsafe"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"extern"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"export"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"static"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"opaque"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"returns"), 7usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"requires"), 8usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"continue"), 8usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"invariant"), 9usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"decreases"), 9usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"freestanding"), 12usize)
+    {
+        return DEH_TOK_KEYWORD;
+    }
+    if deh_eq_lit(p, n, bytes_ptr(b"U8"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"I8"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"U16"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"I16"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"U32"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"I32"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"U64"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"I64"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"F32"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"F64"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"Bool"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"Unit"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"USize"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"ISize"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"U8x32"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"U8x16"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"U64x4"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"Array"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"Option"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"StrView"), 7usize)
+    {
+        return DEH_TOK_TYPE;
+    }
+    if deh_eq_lit(p, n, bytes_ptr(b"true"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"false"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"zeroed"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"uninit"), 6usize)
+    {
+        return DEH_TOK_CONST;
+    }
+    DEH_TOK_NORMAL
+}
+
+local fn deh_classify_c_ident(p: USize, n: USize) -> U8 {
+    returns(r => r <= DEH_TOK_CONST)
+    if n < 2usize || n > 10usize { return DEH_TOK_NORMAL; }
+    if deh_eq_lit(p, n, bytes_ptr(b"if"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"do"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"for"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"else"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"case"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"enum"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"goto"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"while"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"break"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"const"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"union"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"return"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"struct"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"static"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"extern"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"switch"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"sizeof"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"inline"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"default"), 7usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"typedef"), 7usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"continue"), 8usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"volatile"), 8usize)
+    {
+        return DEH_TOK_KEYWORD;
+    }
+    if deh_eq_lit(p, n, bytes_ptr(b"int"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"void"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"char"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"long"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"bool"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"short"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"float"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"double"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"signed"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"size_t"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"uint8_t"), 7usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"int32_t"), 7usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"int64_t"), 7usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"unsigned"), 8usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"uint32_t"), 8usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"uint64_t"), 8usize)
+    {
+        return DEH_TOK_TYPE;
+    }
+    if deh_eq_lit(p, n, bytes_ptr(b"NULL"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"true"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"false"), 5usize)
+    {
+        return DEH_TOK_CONST;
+    }
+    DEH_TOK_NORMAL
+}
+
+local fn deh_classify_py_ident(p: USize, n: USize) -> U8 {
+    returns(r => r <= DEH_TOK_CONST)
+    if n < 2usize || n > 8usize { return DEH_TOK_NORMAL; }
+    if deh_eq_lit(p, n, bytes_ptr(b"if"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"in"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"is"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"or"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"as"), 2usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"def"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"for"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"and"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"not"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"try"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"del"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"elif"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"else"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"from"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"with"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"pass"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"class"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"while"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"break"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"yield"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"raise"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"async"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"await"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"return"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"import"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"except"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"lambda"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"assert"), 6usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"finally"), 7usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"continue"), 8usize)
+    {
+        return DEH_TOK_KEYWORD;
+    }
+    if deh_eq_lit(p, n, bytes_ptr(b"int"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"str"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"len"), 3usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"bool"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"list"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"dict"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"self"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"bytes"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"float"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"tuple"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"range"), 5usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"print"), 5usize)
+    {
+        return DEH_TOK_TYPE;
+    }
+    if deh_eq_lit(p, n, bytes_ptr(b"True"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"None"), 4usize) ||
+        deh_eq_lit(p, n, bytes_ptr(b"False"), 5usize)
+    {
+        return DEH_TOK_CONST;
+    }
+    DEH_TOK_NORMAL
+}
+
+// ============================================================================
+// Shared Verified Lexer Span Scanners (`returns(r => r > start && r <= len)`)
+// ============================================================================
+local fn deh_scan_quoted(ptr: USize, len: USize, start: USize, quote: U8) -> USize {
+    requires start < len
+    returns(r => r > start)
+    returns(r => r <= len)
+    var j = start + 1usize;
+    while j < len {
+        invariant j > start && j <= len
+        decreases len - j
+        let ch = deh_read(ptr, j, len);
+        if ch == b'\\' && j + 1usize < len {
+            j = j + 2usize;
+        } else if ch == quote {
+            j = j + 1usize;
+            break;
+        } else {
+            j = j + 1usize;
+        }
+    }
+    if j > start && j <= len { j } else { len }
+}
+
+local fn deh_scan_ident(ptr: USize, len: USize, start: USize) -> USize {
+    requires start < len
+    returns(r => r > start)
+    returns(r => r <= len)
+    var j = start + 1usize;
+    while j < len && deh_is_ident_cont(deh_read(ptr, j, len)) {
+        invariant j > start && j <= len
+        decreases len - j
+        j = j + 1usize;
+    }
+    if j > start && j <= len { j } else { len }
+}
+
+local fn deh_scan_ident_or_dot(ptr: USize, len: USize, start: USize) -> USize {
+    requires start < len
+    returns(r => r > start)
+    returns(r => r <= len)
+    var j = start + 1usize;
+    while j < len && (deh_is_ident_cont(deh_read(ptr, j, len)) || deh_read(ptr, j, len) == b'.') {
+        invariant j > start && j <= len
+        decreases len - j
+        j = j + 1usize;
+    }
+    if j > start && j <= len { j } else { len }
+}
+
+local fn deh_scan_json_num(ptr: USize, len: USize, start: USize) -> USize {
+    requires start < len
+    returns(r => r > start)
+    returns(r => r <= len)
+    var j = start + 1usize;
+    while j < len {
+        invariant j > start && j <= len
+        decreases len - j
+        let ch = deh_read(ptr, j, len);
+        if !deh_is_digit(ch) && ch != b'.' && ch != b'e' && ch != b'E' && ch != b'+' && ch != b'-' { break; }
+        j = j + 1usize;
+    }
+    if j > start && j <= len { j } else { len }
+}
+
+// ============================================================================
+// Per-Language Streaming Line Highlighters
+// ============================================================================
+local fn deh_hl_dew_or_c(
+    is_dew: Bool,
+    ptr: USize,
+    len: USize,
+    start_state: U8,
+    out_toks: USize,
+    out_cap: USize
+) -> U8 {
+    returns(r => r <= 15u8)
+    var st = if start_state <= 15u8 { start_state } else { 0u8 };
+    var i = 0usize;
+
+    // Leading preprocessor directive in C (`#include`, `#define`, etc.)
+    // Respect quoted strings/chars so `#define START "/*"` does NOT open a multiline comment!
+    if !is_dew && st == 0u8 {
+        var ws = 0usize;
+        while ws < len {
+            invariant ws <= len
+            decreases len - ws
+            let ch = deh_read(ptr, ws, len);
+            if ch != b' ' && ch != b'\t' { break; }
+            ws = ws + 1usize;
+        }
+        if ws < len && deh_read(ptr, ws, len) == b'#' {
+            deh_fill_tok(out_toks, out_cap, 0usize, ws, DEH_TOK_NORMAL);
+            var k = ws;
+            var psteps = len;
+            while k < len && psteps > 0usize {
+                invariant k <= len && psteps <= len
+                decreases psteps
+                psteps = psteps - 1usize;
+                let c0 = deh_read(ptr, k, len);
+                let c1 = deh_read(ptr, k + 1usize, len);
+                if c0 == b'"' || c0 == b'\'' {
+                    let qend = deh_scan_quoted(ptr, len, k, c0);
+                    deh_fill_tok(out_toks, out_cap, k, qend, DEH_TOK_STRING);
+                    k = if qend <= len { qend } else { len };
+                } else if k + 1usize < len && c0 == b'/' && c1 == b'/' {
+                    deh_fill_tok(out_toks, out_cap, k, len, DEH_TOK_COMMENT);
+                    return 0u8;
+                } else if k + 1usize < len && c0 == b'/' && c1 == b'*' {
+                    st = 1u8;
+                    deh_put_tok(out_toks, out_cap, k, DEH_TOK_COMMENT);
+                    deh_put_tok(out_toks, out_cap, k + 1usize, DEH_TOK_COMMENT);
+                    i = k + 2usize;
+                    break;
+                } else {
+                    deh_put_tok(out_toks, out_cap, k, DEH_TOK_PREPROC);
+                    k = k + 1usize;
+                }
+            }
+            if st == 0u8 { return 0u8; }
+        }
+    }
+
+    var steps = len;
+    while i < len && steps > 0usize {
+        invariant steps <= len
+        decreases steps
+        steps = steps - 1usize;
+        var next_i = i + 1usize;
+        if st > 0u8 {
+            let c0 = deh_read(ptr, i, len);
+            let c1 = deh_read(ptr, i + 1usize, len);
+            if is_dew && i + 1usize < len && c0 == b'/' && c1 == b'*' && st < 15u8 {
+                st = st + 1u8;
+                deh_put_tok(out_toks, out_cap, i, DEH_TOK_COMMENT);
+                deh_put_tok(out_toks, out_cap, i + 1usize, DEH_TOK_COMMENT);
+                next_i = i + 2usize;
+            } else if i + 1usize < len && c0 == b'*' && c1 == b'/' {
+                st = st - 1u8;
+                deh_put_tok(out_toks, out_cap, i, DEH_TOK_COMMENT);
+                deh_put_tok(out_toks, out_cap, i + 1usize, DEH_TOK_COMMENT);
+                next_i = i + 2usize;
+            } else {
+                deh_put_tok(out_toks, out_cap, i, DEH_TOK_COMMENT);
+            }
+        } else {
+            let c0 = deh_read(ptr, i, len);
+            let c1 = deh_read(ptr, i + 1usize, len);
+            if i + 1usize < len && c0 == b'/' && c1 == b'/' {
+                deh_fill_tok(out_toks, out_cap, i, len, DEH_TOK_COMMENT);
+                return 0u8;
+            } else if i + 1usize < len && c0 == b'/' && c1 == b'*' {
+                st = 1u8;
+                deh_put_tok(out_toks, out_cap, i, DEH_TOK_COMMENT);
+                deh_put_tok(out_toks, out_cap, i + 1usize, DEH_TOK_COMMENT);
+                next_i = i + 2usize;
+            } else if is_dew && c0 == b'#' {
+                next_i = deh_scan_ident(ptr, len, i);
+                deh_fill_tok(out_toks, out_cap, i, next_i, DEH_TOK_PREPROC);
+            } else if is_dew && i + 1usize < len && (c0 == b'b' || c0 == b'f') && (c1 == b'"' || c1 == b'\'') {
+                next_i = deh_scan_quoted(ptr, len, i + 1usize, c1);
+                deh_fill_tok(out_toks, out_cap, i, next_i, DEH_TOK_STRING);
+            } else if c0 == b'"' || c0 == b'\'' {
+                next_i = deh_scan_quoted(ptr, len, i, c0);
+                deh_fill_tok(out_toks, out_cap, i, next_i, DEH_TOK_STRING);
+            } else if deh_is_digit(c0) {
+                next_i = deh_scan_ident_or_dot(ptr, len, i);
+                deh_fill_tok(out_toks, out_cap, i, next_i, DEH_TOK_NUMBER);
+            } else if deh_is_ident_start(c0) {
+                next_i = deh_scan_ident(ptr, len, i);
+                let cls = if is_dew {
+                    deh_classify_dew_ident(ptr + i, next_i - i)
+                } else {
+                    deh_classify_c_ident(ptr + i, next_i - i)
+                };
+                deh_fill_tok(out_toks, out_cap, i, next_i, cls);
+            } else {
+                let tok = if c0 == b' ' || c0 == b'\t' || c0 == b'\r' { DEH_TOK_NORMAL } else { DEH_TOK_OP };
+                deh_put_tok(out_toks, out_cap, i, tok);
+            }
+        }
+        if next_i > i && next_i <= len { i = next_i; } else { i = i + 1usize; }
+    }
+    if st <= 15u8 { st } else { DEH_ST_NORMAL }
+}
+
+local fn deh_hl_python(
+    ptr: USize,
+    len: USize,
+    start_state: U8,
+    out_toks: USize,
+    out_cap: USize
+) -> U8 {
+    returns(r => r <= DEH_ST_PY_TRIPLE_DQ)
+    var st = DEH_ST_NORMAL;
+    if start_state == DEH_ST_PY_TRIPLE_SQ { st = DEH_ST_PY_TRIPLE_SQ; }
+    else if start_state == DEH_ST_PY_TRIPLE_DQ { st = DEH_ST_PY_TRIPLE_DQ; }
+    var i = 0usize;
+
+    var steps = len;
+    while i < len && steps > 0usize {
+        invariant steps <= len
+        decreases steps
+        steps = steps - 1usize;
+        var next_i = i + 1usize;
+        if st == DEH_ST_PY_TRIPLE_SQ || st == DEH_ST_PY_TRIPLE_DQ {
+            let q = if st == DEH_ST_PY_TRIPLE_SQ { b'\'' } else { b'"' };
+            let c0 = deh_read(ptr, i, len);
+            if c0 == b'\\' && i + 1usize < len {
+                deh_put_tok(out_toks, out_cap, i, DEH_TOK_STRING);
+                deh_put_tok(out_toks, out_cap, i + 1usize, DEH_TOK_STRING);
+                next_i = i + 2usize;
+            } else if c0 == q && i + 2usize < len && deh_read(ptr, i + 1usize, len) == q && deh_read(ptr, i + 2usize, len) == q {
+                deh_fill_tok(out_toks, out_cap, i, i + 3usize, DEH_TOK_STRING);
+                st = DEH_ST_NORMAL;
+                next_i = i + 3usize;
+            } else {
+                deh_put_tok(out_toks, out_cap, i, DEH_TOK_STRING);
+            }
+        } else {
+            let c0 = deh_read(ptr, i, len);
+            let c1 = deh_read(ptr, i + 1usize, len);
+            let c2 = deh_read(ptr, i + 2usize, len);
+            if c0 == b'#' {
+                deh_fill_tok(out_toks, out_cap, i, len, DEH_TOK_COMMENT);
+                return DEH_ST_NORMAL;
+            } else if c0 == b'@' {
+                next_i = deh_scan_ident_or_dot(ptr, len, i);
+                deh_fill_tok(out_toks, out_cap, i, next_i, DEH_TOK_PREPROC);
+            } else if i + 2usize < len && (c0 == b'"' || c0 == b'\'') && c1 == c0 && c2 == c0 {
+                if c0 == b'\'' { st = DEH_ST_PY_TRIPLE_SQ; } else { st = DEH_ST_PY_TRIPLE_DQ; }
+                deh_fill_tok(out_toks, out_cap, i, i + 3usize, DEH_TOK_STRING);
+                next_i = i + 3usize;
+            } else if c0 == b'"' || c0 == b'\'' {
+                next_i = deh_scan_quoted(ptr, len, i, c0);
+                deh_fill_tok(out_toks, out_cap, i, next_i, DEH_TOK_STRING);
+            } else if deh_is_digit(c0) {
+                next_i = deh_scan_ident_or_dot(ptr, len, i);
+                deh_fill_tok(out_toks, out_cap, i, next_i, DEH_TOK_NUMBER);
+            } else if deh_is_ident_start(c0) {
+                next_i = deh_scan_ident(ptr, len, i);
+                let cls = deh_classify_py_ident(ptr + i, next_i - i);
+                deh_fill_tok(out_toks, out_cap, i, next_i, cls);
+            } else {
+                let tok = if c0 == b' ' || c0 == b'\t' || c0 == b'\r' { DEH_TOK_NORMAL } else { DEH_TOK_OP };
+                deh_put_tok(out_toks, out_cap, i, tok);
+            }
+        }
+        if next_i > i && next_i <= len { i = next_i; } else { i = i + 1usize; }
+    }
+    if st <= DEH_ST_PY_TRIPLE_DQ { st } else { DEH_ST_NORMAL }
+}
+
+local fn deh_hl_json(ptr: USize, len: USize, out_toks: USize, out_cap: USize) -> U8 {
+    returns(r => r == 0u8)
+    var i = 0usize;
+    var steps = len;
+    while i < len && steps > 0usize {
+        invariant steps <= len
+        decreases steps
+        steps = steps - 1usize;
+        let c0 = deh_read(ptr, i, len);
+        var next_i = i + 1usize;
+        if c0 == b'"' {
+            next_i = deh_scan_quoted(ptr, len, i, b'"');
+            var k = if next_i <= len { next_i } else { len };
+            while k < len {
+                invariant k <= len
+                decreases len - k
+                let ws = deh_read(ptr, k, len);
+                if ws != b' ' && ws != b'\t' { break; }
+                k = k + 1usize;
+            }
+            let tok = if k < len && deh_read(ptr, k, len) == b':' { DEH_TOK_TYPE } else { DEH_TOK_STRING };
+            deh_fill_tok(out_toks, out_cap, i, next_i, tok);
+        } else if deh_is_digit(c0) || (c0 == b'-' && i + 1usize < len && deh_is_digit(deh_read(ptr, i + 1usize, len))) {
+            next_i = deh_scan_json_num(ptr, len, i);
+            deh_fill_tok(out_toks, out_cap, i, next_i, DEH_TOK_NUMBER);
+        } else if deh_is_ident_start(c0) {
+            next_i = deh_scan_ident(ptr, len, i);
+            let tok = if deh_eq_lit(ptr + i, next_i - i, bytes_ptr(b"true"), 4usize) ||
+                deh_eq_lit(ptr + i, next_i - i, bytes_ptr(b"false"), 5usize) ||
+                deh_eq_lit(ptr + i, next_i - i, bytes_ptr(b"null"), 4usize)
+            {
+                DEH_TOK_CONST
+            } else {
+                DEH_TOK_NORMAL
+            };
+            deh_fill_tok(out_toks, out_cap, i, next_i, tok);
+        } else {
+            let tok = if c0 == b' ' || c0 == b'\t' || c0 == b'\r' { DEH_TOK_NORMAL } else { DEH_TOK_OP };
+            deh_put_tok(out_toks, out_cap, i, tok);
+        }
+        if next_i > i && next_i <= len { i = next_i; } else { i = i + 1usize; }
+    }
+    0u8
+}
+
+local fn deh_scan_md_backtick(ptr: USize, len: USize, start: USize) -> USize {
+    requires start < len
+    returns(r => r > start)
+    returns(r => r <= len)
+    var j = start + 1usize;
+    while j < len {
+        invariant j > start && j <= len
+        decreases len - j
+        if deh_read(ptr, j, len) == b'`' {
+            j = j + 1usize;
+            break;
+        }
+        j = j + 1usize;
+    }
+    if j > start && j <= len { j } else { len }
+}
+
+local fn deh_scan_md_emph(ptr: USize, len: USize, start: USize, delim: U8) -> USize {
+    requires start < len
+    returns(r => r > start)
+    returns(r => r <= len)
+    var j = start + 1usize;
+    if j < len && deh_read(ptr, j, len) == delim { j = j + 1usize; }
+    while j < len {
+        invariant j > start && j <= len
+        decreases len - j
+        if deh_read(ptr, j, len) == delim {
+            j = j + 1usize;
+            if j < len && deh_read(ptr, j, len) == delim { j = j + 1usize; }
+            break;
+        }
+        j = j + 1usize;
+    }
+    if j > start && j <= len { j } else { len }
+}
+
+local fn deh_hl_md_inline(ptr: USize, len: USize, out_toks: USize, out_cap: USize) -> Unit {
+    var i = 0usize;
+    var steps = len;
+    while i < len && steps > 0usize {
+        invariant steps <= len
+        decreases steps
+        steps = steps - 1usize;
+        let c0 = deh_read(ptr, i, len);
+        var next_i = i + 1usize;
+        if c0 == b'`' {
+            next_i = deh_scan_md_backtick(ptr, len, i);
+            deh_fill_tok(out_toks, out_cap, i, next_i, DEH_TOK_STRING);
+        } else if c0 == b'*' || c0 == b'_' {
+            next_i = deh_scan_md_emph(ptr, len, i, c0);
+            let tok = if next_i > i + 1usize && deh_read(ptr, next_i - 1usize, len) == c0 { DEH_TOK_TYPE } else { DEH_TOK_NORMAL };
+            deh_fill_tok(out_toks, out_cap, i, next_i, tok);
+        } else {
+            deh_put_tok(out_toks, out_cap, i, DEH_TOK_NORMAL);
+        }
+        if next_i > i && next_i <= len { i = next_i; } else { i = i + 1usize; }
+    }
+}
+
+local fn deh_hl_markdown(
+    ptr: USize,
+    len: USize,
+    start_state: U8,
+    out_toks: USize,
+    out_cap: USize
+) -> U8 {
+    returns(r => r == DEH_ST_NORMAL || r == DEH_ST_MD_FENCE)
+    // Check for fenced code block delimiter ``` at start of line (ignoring up to 3 leading spaces)
+    var ws = 0usize;
+    while ws < len && ws < 3usize && deh_read(ptr, ws, len) == b' ' {
+        invariant ws <= len && ws <= 3usize
+        decreases 3usize - ws
+        ws = ws + 1usize;
+    }
+    if ws + 2usize < len &&
+        deh_read(ptr, ws, len) == b'`' &&
+        deh_read(ptr, ws + 1usize, len) == b'`' &&
+        deh_read(ptr, ws + 2usize, len) == b'`'
+    {
+        deh_fill_tok(out_toks, out_cap, 0usize, len, DEH_TOK_PREPROC);
+        return if start_state == DEH_ST_MD_FENCE { DEH_ST_NORMAL } else { DEH_ST_MD_FENCE };
+    }
+    if start_state == DEH_ST_MD_FENCE {
+        deh_fill_tok(out_toks, out_cap, 0usize, len, DEH_TOK_STRING);
+        return DEH_ST_MD_FENCE;
+    }
+    if ws < len && deh_read(ptr, ws, len) == b'#' {
+        deh_fill_tok(out_toks, out_cap, 0usize, len, DEH_TOK_KEYWORD);
+        return DEH_ST_NORMAL;
+    }
+    if ws < len && deh_read(ptr, ws, len) == b'>' {
+        deh_fill_tok(out_toks, out_cap, 0usize, len, DEH_TOK_COMMENT);
+        return DEH_ST_NORMAL;
+    }
+    deh_hl_md_inline(ptr, len, out_toks, out_cap);
+    DEH_ST_NORMAL
+}
+
+// Public entry point: highlights a single line into `out_toks[0..min(line_len, out_cap))`
+// and returns the multiline end-state to feed into the next line.
+// Pass `out_toks = 0usize` to compute only the end-state with zero writes!
+pub fn deh_highlight_line(
+    lang: U32,
+    line_ptr: USize,
+    line_len: USize,
+    start_state: U8,
+    out_toks: USize,
+    out_cap: USize
+) -> U8 {
+    returns(r => r <= DEH_ST_MD_FENCE)
+    let st_safe = if start_state <= DEH_ST_MD_FENCE { start_state } else { DEH_ST_NORMAL };
+    if line_ptr == 0usize || line_len == 0usize {
+        if lang == DEH_LANG_DEW || lang == DEH_LANG_C || lang == DEH_LANG_PYTHON || lang == DEH_LANG_MARKDOWN {
+            return st_safe;
+        }
+        return DEH_ST_NORMAL;
+    }
+    if lang == DEH_LANG_DEW {
+        return deh_hl_dew_or_c(true, line_ptr, line_len, st_safe, out_toks, out_cap);
+    }
+    if lang == DEH_LANG_C {
+        return deh_hl_dew_or_c(false, line_ptr, line_len, st_safe, out_toks, out_cap);
+    }
+    if lang == DEH_LANG_PYTHON {
+        return deh_hl_python(line_ptr, line_len, st_safe, out_toks, out_cap);
+    }
+    if lang == DEH_LANG_JSON {
+        return deh_hl_json(line_ptr, line_len, out_toks, out_cap);
+    }
+    if lang == DEH_LANG_MARKDOWN {
+        return deh_hl_markdown(line_ptr, line_len, st_safe, out_toks, out_cap);
+    }
+    deh_fill_tok(out_toks, out_cap, 0usize, line_len, DEH_TOK_NORMAL);
+    DEH_ST_NORMAL
+}

@@ -1,0 +1,582 @@
+// DewSum Zero-Libc Linux x86-64 Syscalls, Buffered I/O, Growable mmap, and CLI Arg Helpers
+// (`userspace/dewsum/sys.dew`).
+// 100% pure Dew, zero libc, zero hidden allocations in hot paths, --prove-strict verified, 0 assume.
+
+extern "rt" {
+    fn ds_sys5(nr: I64, a1: U64, a2: U64, a3: U64, a4: U64, a5: U64) -> I64 = "dd_os_linux_syscall5"
+    fn ds_sys6(nr: I64, args_ptr: USize) -> I64 = "dd_os_linux_syscall6"
+    fn ds_rt_args_count() -> U32 = "ds_args_count"
+    fn ds_rt_args_get(index: U32, out: &Array<U8>) -> Bool = "ds_args_get"
+}
+
+// Linux x86-64 syscall numbers
+pub const DS_NR_READ: I64 = 0i64
+pub const DS_NR_WRITE: I64 = 1i64
+pub const DS_NR_CLOSE: I64 = 3i64
+pub const DS_NR_FSTAT: I64 = 5i64
+pub const DS_NR_MMAP: I64 = 9i64
+pub const DS_NR_MPROTECT: I64 = 10i64
+pub const DS_NR_MUNMAP: I64 = 11i64
+pub const DS_NR_MADVISE: I64 = 28i64
+pub const DS_NR_OPENAT: I64 = 257i64
+
+// Linux UABI flags
+pub const DS_AT_FDCWD: U64 = 0xFFFF_FFFF_FFFF_FF9Cu64
+pub const DS_O_RDONLY: U64 = 0u64
+pub const DS_O_CLOEXEC: U64 = 0x80000u64
+pub const DS_PROT_READ: U64 = 1u64
+pub const DS_PROT_WRITE: U64 = 2u64
+pub const DS_PROT_EXEC: U64 = 4u64
+pub const DS_MAP_PRIVATE: U64 = 2u64
+pub const DS_MAP_ANONYMOUS: U64 = 0x20u64
+pub const DS_MAP_POPULATE: U64 = 0x8000u64
+pub const DS_MADV_SEQUENTIAL: U64 = 2u64
+pub const DS_MADV_WILLNEED: U64 = 3u64
+
+pub const DS_S_IFMT: U32 = 0xF000u32
+pub const DS_S_IFREG: U32 = 0x8000u32
+pub const DS_S_IFDIR: U32 = 0x4000u32
+
+// Buffered stdout (64 KiB)
+pub const DS_OUT_CAP: USize = 65536usize
+
+#align(16)
+static mut DS_ARGS6: [U64; 6] = zeroed
+#align(16)
+static mut DS_STAT_BUF: [U8; 144] = zeroed
+#align(64)
+static mut DS_OUT_BUF: [U8; 65536] = zeroed
+// [0] = out_len, [1] = out_err_flag (0/1), [2] = out_last_errno (positive errno)
+#align(8)
+static mut DS_OUT_META: [U64; 3] = zeroed
+
+#inline
+local fn ds_out_get_len() -> USize {
+    returns(r => r <= DS_OUT_CAP)
+    // SAFETY:
+    // Validity/Bounds: Offset 0 inside [U64; 3] DS_OUT_META (24 bytes).
+    // Alignment: #align(8) static array satisfies 8-byte U64 alignment.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Reading buffered stdout length.
+    // Proof: 0 + 8 <= 24.
+    let v = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_OUT_META)) });
+    if v <= DS_OUT_CAP { v } else { DS_OUT_CAP }
+}
+
+#inline
+local fn ds_out_set_len(n: USize) -> Unit {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Offset 0 inside [U64; 3] DS_OUT_META (24 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Updating buffered stdout length.
+    // Proof: 0 + 8 <= 24.
+    unsafe { raw_write::<U64>(addr_of_mut(DS_OUT_META), u64_from_usize(n)); }
+}
+
+pub fn ds_out_get_err() -> U32 {
+    returns(r => r <= 1u32)
+    // SAFETY:
+    // Validity/Bounds: Offset 8 inside [U64; 3] DS_OUT_META (24 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Checking sticky write error flag.
+    // Proof: 8 + 8 <= 24.
+    let v = u32_from_u64_trunc(unsafe { raw_read::<U64>(addr_of(DS_OUT_META) + 8usize) });
+    if v == 0u32 { 0u32 } else { 1u32 }
+}
+
+pub fn ds_out_get_errno() -> I64 {
+    returns(r => r <= 0i64)
+    // SAFETY:
+    // Validity/Bounds: Offset 16 inside [U64; 3] DS_OUT_META (24 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Reading saved write errno.
+    // Proof: 16 + 8 <= 24.
+    let e = unsafe { raw_read::<U64>(addr_of(DS_OUT_META) + 16usize) };
+    let ei = i64_from_u64_bits(e);
+    var res = -5i64;
+    if ei > 0i64 && ei <= 4095i64 {
+        let neg = 0i64 - ei;
+        if neg <= 0i64 { res = neg; }
+    }
+    res
+}
+
+local fn ds_out_set_err(neg_errno: I64) -> Unit {
+    returns(_ => true)
+    let pos_e = if neg_errno < 0i64 { u64_from_i64_bits(0i64 - neg_errno) } else { 5u64 };
+    // SAFETY:
+    // Validity/Bounds: Offsets 8 and 16 inside [U64; 3] DS_OUT_META (24 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded stdout writer.
+    // Context: Recording sticky write error flag and errno.
+    // Proof: 8 + 8 <= 24 and 16 + 8 <= 24.
+    unsafe {
+        let p = addr_of_mut(DS_OUT_META);
+        raw_write::<U64>(p + 8usize, 1u64);
+        if raw_read::<U64>(p + 16usize) == 0u64 {
+            raw_write::<U64>(p + 16usize, pos_e);
+        }
+    }
+}
+
+pub fn ds_openat(path_cstr: USize, flags: U64) -> I64 {
+    returns(_ => true)
+    if path_cstr == 0usize { return -14i64; }
+    ds_sys5(DS_NR_OPENAT, DS_AT_FDCWD, u64_from_usize(path_cstr), flags, 0u64, 0u64)
+}
+
+pub fn ds_close(fd: I64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 { return -9i64; }
+    ds_sys5(DS_NR_CLOSE, u64_from_i64_bits(fd), 0u64, 0u64, 0u64, 0u64)
+}
+
+pub fn ds_read(fd: I64, buf: USize, len: U64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 || buf == 0usize { return -9i64; }
+    ds_sys5(DS_NR_READ, u64_from_i64_bits(fd), u64_from_usize(buf), len, 0u64, 0u64)
+}
+
+pub fn ds_write(fd: I64, buf: USize, len: U64) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 || buf == 0usize { return -9i64; }
+    ds_sys5(DS_NR_WRITE, u64_from_i64_bits(fd), u64_from_usize(buf), len, 0u64, 0u64)
+}
+
+pub fn ds_fstat_info(fd: I64, out_mode: USize, out_size: USize) -> I64 {
+    returns(r => r <= 0i64)
+    if fd < 0i64 || out_mode == 0usize || out_size == 0usize { return -9i64; }
+    let sbuf = addr_of_mut(DS_STAT_BUF);
+    let rc = ds_sys5(DS_NR_FSTAT, u64_from_i64_bits(fd), u64_from_usize(sbuf), 0u64, 0u64, 0u64);
+    if rc < 0i64 { return rc; }
+    prove out_mode != 0usize && out_size != 0usize;
+    // SAFETY:
+    // Validity/Bounds: DS_STAT_BUF is 144 bytes (Linux x86-64 struct stat: st_mode@24, st_size@48).
+    // Alignment: #align(16) static buffer; offsets 24 and 48 are naturally aligned.
+    // Aliasing: Single-threaded stat buffer.
+    // Context: File metadata check prior to mmap/read.
+    // Proof: out_mode != 0usize && out_size != 0usize proved above.
+    unsafe {
+        let mode = raw_read::<U32>(sbuf + 24usize);
+        let sz = raw_read::<I64>(sbuf + 48usize);
+        raw_write::<U32>(out_mode, mode);
+        raw_write::<U64>(out_size, if sz > 0i64 { u64_from_i64_bits(sz) } else { 0u64 });
+    }
+    0i64
+}
+
+pub fn ds_mmap_ro(fd: I64, len: U64, populate: Bool) -> I64 {
+    returns(_ => true)
+    if fd < 0i64 || len == 0u64 { return -22i64; }
+    let base = addr_of_mut(DS_ARGS6);
+    let mflags = if populate { DS_MAP_PRIVATE | DS_MAP_POPULATE } else { DS_MAP_PRIVATE };
+    prove fd >= 0i64 && len > 0u64;
+    // SAFETY:
+    // Validity/Bounds: DS_ARGS6 is [U64; 6] (48 bytes); offsets 0..40 are within bounds.
+    // Alignment: #align(16) static array satisfies 8-byte U64 alignment.
+    // Aliasing: Single-threaded mmap argument pack.
+    // Context: Zero-copy read-only file mapping.
+    // Proof: Constant offsets 0..40 < 48.
+    unsafe {
+        raw_write::<U64>(base + 0usize, 0u64);
+        raw_write::<U64>(base + 8usize, len);
+        raw_write::<U64>(base + 16usize, DS_PROT_READ);
+        raw_write::<U64>(base + 24usize, mflags);
+        raw_write::<U64>(base + 32usize, u64_from_i64_bits(fd));
+        raw_write::<U64>(base + 40usize, 0u64);
+    }
+    ds_sys6(DS_NR_MMAP, base)
+}
+
+pub fn ds_mmap_anon(len: U64) -> I64 {
+    returns(_ => true)
+    if len == 0u64 { return -22i64; }
+    let base = addr_of_mut(DS_ARGS6);
+    prove len > 0u64;
+    // SAFETY:
+    // Validity/Bounds: DS_ARGS6 is [U64; 6] (48 bytes); offsets 0..40 are within bounds.
+    // Alignment: #align(16) static array satisfies 8-byte U64 alignment.
+    // Aliasing: Single-threaded mmap argument pack.
+    // Context: Private anonymous RW mapping for growable buffers.
+    // Proof: Constant offsets 0..40 < 48.
+    unsafe {
+        raw_write::<U64>(base + 0usize, 0u64);
+        raw_write::<U64>(base + 8usize, len);
+        raw_write::<U64>(base + 16usize, DS_PROT_READ | DS_PROT_WRITE);
+        raw_write::<U64>(base + 24usize, DS_MAP_PRIVATE | DS_MAP_ANONYMOUS);
+        raw_write::<U64>(base + 32usize, 0xFFFF_FFFF_FFFF_FFFFu64);
+        raw_write::<U64>(base + 40usize, 0u64);
+    }
+    ds_sys6(DS_NR_MMAP, base)
+}
+
+pub fn ds_mprotect(addr: USize, len: U64, prot: U64) -> I64 {
+    returns(_ => true)
+    if addr == 0usize || len == 0u64 { return -22i64; }
+    ds_sys5(DS_NR_MPROTECT, u64_from_usize(addr), len, prot, 0u64, 0u64)
+}
+
+pub fn ds_munmap(addr: USize, len: U64) -> I64 {
+    returns(_ => true)
+    if addr == 0usize || len == 0u64 { return 0i64; }
+    ds_sys5(DS_NR_MUNMAP, u64_from_usize(addr), len, 0u64, 0u64, 0u64)
+}
+
+// Runtime x86-64 CPUID leaf 7 subleaf 0 EBX bit 29 (SHA-NI) probe using strict W^X memory
+// (mmap RW -> write 28-byte leaf/subleaf CPUID stub -> mprotect RX -> probe -> munmap).
+// Never creates an RWX mapping; cleanly returns 0u32 (software fallback) if mprotect is denied.
+pub fn ds_detect_shani_cpuid() -> U32 {
+    returns(r => r <= 1u32)
+    let addr_i = ds_mmap_anon(4096u64);
+    if addr_i < 0i64 { return 0u32; }
+    let p = usize_from_u64(u64_from_i64_bits(addr_i));
+    if p == 0usize { return 0u32; }
+
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: p points to a freshly mapped 4096-byte private anonymous RW page; writing 28 bytes at +0..+27.
+    // Alignment: Unaligned U64/U32 stores into 4096-byte page.
+    // Aliasing: Newly mapped private page owned exclusively by this probe.
+    // Context: Writing minimal System V ABI CPUID(leaf=edi, subleaf=esi, out_u32x4=rdx) helper:
+    //   push rbx; mov r8,rdx; mov eax,edi; mov ecx,esi; cpuid;
+    //   mov [r8],eax; mov [r8+4],ebx; mov [r8+8],ecx; mov [r8+12],edx; pop rbx; ret; nop
+    // Proof: p != 0usize proved above; 28 <= 4096.
+    unsafe {
+        raw_write_unaligned::<U64>(p + 0usize, 0xf189_f889_d089_4953u64);
+        raw_write_unaligned::<U64>(p + 8usize, 0x5889_4100_8941_a20fu64);
+        raw_write_unaligned::<U64>(p + 16usize, 0x5089_4108_4889_4104u64);
+        raw_write_unaligned::<U32>(p + 24usize, 0x90c3_5b0cu32);
+    }
+
+    var has_shani = 0u32;
+    let mp = ds_mprotect(p, 4096u64, DS_PROT_READ | DS_PROT_EXEC);
+    if mp == 0i64 {
+        var regs: [U32; 4] = zeroed;
+        let rp = addr_of_mut(regs);
+        var fp_slot = p;
+        prove p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Page p transitioned strictly RW -> RX (W^X); regs is 16 bytes (4 x U32).
+        // Alignment: 4-byte aligned stack array regs; natural USize load of fp_slot.
+        // Aliasing: Exclusive local stack buffers.
+        // Context: Executing read-only CPUID probe for leaf 0 (max leaf) and leaf 7 subleaf 0 (SHA-NI = EBX bit 29).
+        // Proof: p != 0usize and mp == 0 proved above.
+        let probe_fn = unsafe { raw_read::<unsafe fn(U32, U32, USize) -> Unit>(addr_of(fp_slot)) };
+        unsafe { probe_fn(0u32, 0u32, rp); }
+        let max_leaf = unsafe { raw_read::<U32>(rp) };
+        if max_leaf >= 7u32 {
+            unsafe { probe_fn(7u32, 0u32, rp); }
+            let ebx = unsafe { raw_read::<U32>(rp + 4usize) };
+            has_shani = (ebx >> 29u32) & 1u32;
+        }
+    }
+
+    let _ = ds_munmap(p, 4096u64);
+    has_shani
+}
+
+pub fn ds_madvise(addr: USize, len: U64, advice: U64) -> I64 {
+    returns(_ => true)
+    if addr == 0usize || len == 0u64 { return 0i64; }
+    ds_sys5(DS_NR_MADVISE, u64_from_usize(addr), len, advice, 0u64, 0u64)
+}
+
+// Returns 0i64 on full write success, or negative errno on failure.
+pub fn ds_write_all_fd(fd: I64, ptr: USize, len: USize) -> I64 {
+    returns(r => r <= 0i64)
+    if ptr == 0usize || len == 0usize { return 0i64; }
+    var off = 0usize;
+    var guard_n = 0u32;
+    while off < len && guard_n < 1048576u32 {
+        invariant off <= len && guard_n <= 1048576u32
+        decreases 1048576u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let rem = len - off;
+        let rc = ds_write(fd, ptr + off, u64_from_usize(rem));
+        if rc > 0i64 {
+            let n = usize_from_u64(u64_from_i64_bits(rc));
+            if n == 0usize || n > rem { return -5i64; }
+            off = off + n;
+        } else if rc == -4i64 {
+            // EINTR: retry
+        } else if rc < 0i64 {
+            return rc;
+        } else {
+            return -28i64; // ENOSPC on zero-byte write
+        }
+    }
+    if off == len { 0i64 } else { -5i64 }
+}
+
+pub fn ds_out_flush() -> Unit {
+    returns(_ => true)
+    let len = ds_out_get_len();
+    if len == 0usize { return; }
+    let eff = if len <= DS_OUT_CAP { len } else { DS_OUT_CAP };
+    let rc = ds_write_all_fd(1i64, addr_of(DS_OUT_BUF), eff);
+    ds_out_set_len(0usize);
+    if rc < 0i64 { ds_out_set_err(rc); }
+}
+
+pub fn ds_out_bytes(src: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if src == 0usize || len == 0usize { return; }
+    let cur = ds_out_get_len();
+    if cur <= DS_OUT_CAP {
+        let avail = DS_OUT_CAP - cur;
+        if len <= avail {
+            let dst = addr_of_mut(DS_OUT_BUF) + cur;
+            prove len <= avail && cur <= DS_OUT_CAP;
+            // SAFETY:
+            // Validity/Bounds: cur + len <= DS_OUT_CAP == DS_OUT_BUF.len.
+            // Alignment: Byte copy via raw_mem_copy.
+            // Aliasing: Disjoint input buffer and static stdout buffer.
+            // Context: Appending bytes to buffered stdout.
+            // Proof: len <= DS_OUT_CAP - cur proved above.
+            unsafe { raw_mem_copy(dst, src, len); }
+            ds_out_set_len(cur + len);
+            return;
+        }
+    }
+    ds_out_flush();
+    if len >= DS_OUT_CAP {
+        let rc = ds_write_all_fd(1i64, src, len);
+        if rc < 0i64 { ds_out_set_err(rc); }
+        return;
+    }
+    prove len < DS_OUT_CAP;
+    // SAFETY:
+    // Validity/Bounds: Buffer flushed (cur = 0), len < DS_OUT_CAP.
+    // Alignment: Byte copy via raw_mem_copy.
+    // Aliasing: Disjoint input and static stdout buffer.
+    // Context: Appending chunk after flush.
+    // Proof: len < DS_OUT_CAP proved above.
+    unsafe { raw_mem_copy(addr_of_mut(DS_OUT_BUF), src, len); }
+    ds_out_set_len(len);
+}
+
+pub fn ds_out_str(s: StrView) -> Unit {
+    returns(_ => true)
+    if s.len == 0u32 { return; }
+    var i = 0u32;
+    while i < s.len {
+        invariant i <= s.len
+        decreases s.len - i
+        ds_out_byte(s[i]);
+        i = i + 1u32;
+    }
+}
+
+pub fn ds_out_byte(ch: U8) -> Unit {
+    returns(_ => true)
+    let cur = ds_out_get_len();
+    if cur < DS_OUT_CAP {
+        prove cur < DS_OUT_CAP;
+        // SAFETY:
+        // Validity/Bounds: cur < DS_OUT_CAP == DS_OUT_BUF.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded stdout buffer.
+        // Context: Writing single byte to buffered stdout.
+        // Proof: cur < DS_OUT_CAP proved above.
+        unsafe { raw_write::<U8>(addr_of_mut(DS_OUT_BUF) + cur, ch); }
+        ds_out_set_len(cur + 1usize);
+        return;
+    }
+    ds_out_flush();
+    prove 0usize < DS_OUT_CAP;
+    // SAFETY:
+    // Validity/Bounds: Buffer flushed, writing at index 0 < DS_OUT_CAP.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded stdout buffer.
+    // Context: Writing single byte after flush.
+    // Proof: 0 < DS_OUT_CAP proved above.
+    unsafe { raw_write::<U8>(addr_of_mut(DS_OUT_BUF), ch); }
+    ds_out_set_len(1usize);
+}
+
+pub fn ds_err_bytes(ptr: USize, len: USize) -> Unit {
+    returns(_ => true)
+    let _ = ds_write_all_fd(2i64, ptr, len);
+}
+
+pub fn ds_err_str(s: StrView) -> Unit {
+    returns(_ => true)
+    if s.len == 0u32 { return; }
+    var tmp: [U8; 256] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var pos = 0u32;
+    while pos < s.len {
+        invariant pos <= s.len
+        decreases s.len - pos
+        let rem = s.len - pos;
+        let chunk = if rem < 256u32 { rem } else { 256u32 };
+        var i = 0u32;
+        while i < chunk {
+            invariant i <= chunk && chunk <= 256u32
+            decreases chunk - i
+            let si = pos + i;
+            if si < s.len {
+                prove i < 256u32;
+                // SAFETY:
+                // Validity/Bounds: i < chunk <= 256 == tmp.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive local stack buffer.
+                // Context: Staging diagnostic string for stderr write.
+                // Proof: i < 256 proved above.
+                unsafe { raw_write::<U8>(tp + usize_from_u32(i), s[si]); }
+            }
+            i = i + 1u32;
+        }
+        let _ = ds_write_all_fd(2i64, tp, usize_from_u32(chunk));
+        pos = pos + chunk;
+    }
+}
+
+pub fn ds_err_u64(val_in: U64) -> Unit {
+    returns(_ => true)
+    var tmp: [U8; 24] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var v = val_in;
+    var pos = 24usize;
+    if v == 0u64 {
+        ds_err_str("0");
+        return;
+    }
+    while v > 0u64 && pos > 0usize {
+        invariant pos <= 24usize
+        decreases pos
+        let q = v / 10u64;
+        let rem = v - q * 10u64;
+        pos = pos - 1usize;
+        prove pos < 24usize;
+        // SAFETY:
+        // Validity/Bounds: pos < 24 == tmp.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Formatting unsigned decimal counter on stderr.
+        // Proof: pos < 24 proved above.
+        unsafe { raw_write::<U8>(tp + pos, 48u8 + u8_from_u32_trunc(u32_from_u64_trunc(rem))); }
+        v = q;
+    }
+    ds_err_bytes(tp + pos, 24usize - pos);
+}
+
+pub fn ds_errno_str(neg_rc: I64) -> StrView {
+    returns(_ => true)
+    if neg_rc == -1i64 { return "Operation not permitted"; }
+    if neg_rc == -2i64 { return "No such file or directory"; }
+    if neg_rc == -5i64 { return "Input/output error"; }
+    if neg_rc == -9i64 { return "Bad file descriptor"; }
+    if neg_rc == -12i64 { return "Cannot allocate memory"; }
+    if neg_rc == -13i64 { return "Permission denied"; }
+    if neg_rc == -14i64 { return "Bad address"; }
+    if neg_rc == -20i64 { return "Not a directory"; }
+    if neg_rc == -21i64 { return "Is a directory"; }
+    if neg_rc == -22i64 { return "Invalid argument"; }
+    if neg_rc == -24i64 { return "Too many open files"; }
+    if neg_rc == -28i64 { return "No space left on device"; }
+    if neg_rc == -32i64 { return "Broken pipe"; }
+    if neg_rc == -36i64 { return "File name too long"; }
+    if neg_rc == -40i64 { return "Too many levels of symbolic links"; }
+    if neg_rc == -75i64 { return "Value too large for defined data type"; }
+    "Input/output error"
+}
+
+pub fn ds_args_count() -> U32 {
+    returns(_ => true)
+    ds_rt_args_count()
+}
+
+// Copy CLI arg `index` into NUL-terminated buffer `dst[0..cap)`.
+// Returns the TRUE untruncated byte length `n` (so caller detects overflow iff `n >= cap`).
+pub fn ds_args_copy_to_buf(index: U32, dst: USize, cap: USize) -> USize {
+    returns(_ => true)
+    if dst == 0usize || cap == 0usize { return 0usize; }
+    let arr: Array<U8> = [];
+    if !ds_rt_args_get(index, &arr) { return 0usize; }
+    let n32 = arr.len;
+    let n = usize_from_u32(n32);
+    let max_copy = cap - 1usize;
+    let copy_len = if n < max_copy { n } else { max_copy };
+    var i = 0u32;
+    let copy32 = u32_from_usize_trunc(copy_len);
+    while i < copy32 && i < n32 {
+        invariant i <= copy32 && i <= n32
+        decreases copy32 - i
+        let b = arr[i];
+        let off = usize_from_u32(i);
+        if off < max_copy {
+            prove off < cap;
+            // SAFETY:
+            // Validity/Bounds: off < max_copy < cap inside caller dst.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Caller-owned scratch buffer.
+            // Context: Copying CLI arg into NUL-terminated raw buffer.
+            // Proof: off < cap proved above.
+            unsafe { raw_write::<U8>(dst + off, b); }
+        }
+        i = i + 1u32;
+    }
+    prove copy_len < cap;
+    // SAFETY:
+    // Validity/Bounds: copy_len <= cap - 1 < cap.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Caller-owned scratch buffer.
+    // Context: NUL-terminating CLI arg string.
+    // Proof: copy_len < cap proved above.
+    unsafe { raw_write::<U8>(dst + copy_len, 0u8); }
+    n
+}
+
+// Allocate anonymous mmap copy of an arbitrarily long CLI arg (> fixed buffer size) with NUL terminator.
+// Writes mapped address to `*out_ptr`, mapped capacity to `*out_cap`, returns true byte length.
+pub fn ds_args_copy_mmap(index: U32, out_ptr: USize, out_cap: USize) -> USize {
+    returns(_ => true)
+    if out_ptr == 0usize || out_cap == 0usize { return 0usize; }
+    let arr: Array<U8> = [];
+    if !ds_rt_args_get(index, &arr) { return 0usize; }
+    let n32 = arr.len;
+    let n = usize_from_u32(n32);
+    let need = n + 1usize;
+    let cap = ((need + 4095usize) / 4096usize) * 4096usize;
+    if cap <= n { return 0usize; }
+    let addr_i = ds_mmap_anon(u64_from_usize(cap));
+    if addr_i < 0i64 { return 0usize; }
+    let ptr = usize_from_u64(u64_from_i64_bits(addr_i));
+    if ptr == 0usize { return 0usize; }
+    var i = 0u32;
+    while i < n32 {
+        invariant i <= n32 && ptr != 0usize
+        decreases n32 - i
+        let b = arr[i];
+        let off = usize_from_u32(i);
+        if off < n {
+            prove off < cap && ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: off < n < need <= cap mapped by ds_mmap_anon.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Newly mapped private anonymous buffer.
+            // Context: Copying arbitrarily long CLI arg without truncation.
+            // Proof: off < cap && ptr != 0usize proved above.
+            unsafe { raw_write::<U8>(ptr + off, b); }
+        }
+        i = i + 1u32;
+    }
+    prove n < cap && ptr != 0usize && out_ptr != 0usize && out_cap != 0usize;
+    // SAFETY:
+    // Validity/Bounds: n < need <= cap; caller provides valid out_ptr and out_cap slots.
+    // Alignment: 1-byte U8 store and naturally aligned USize stores.
+    // Aliasing: Newly mapped private buffer and caller slots.
+    // Context: NUL-terminating and returning mmap'd CLI arg.
+    // Proof: Bounds and non-null proved above.
+    unsafe {
+        raw_write::<U8>(ptr + n, 0u8);
+        raw_write::<USize>(out_ptr, ptr);
+        raw_write::<USize>(out_cap, cap);
+    }
+    n
+}
