@@ -1,0 +1,3101 @@
+// DewFind Iterative Dynamic Stack-Arena DFS Walker, Lazy-Stat Bytecode Evaluator, and Actions
+// (`userspace/dewfind/walk.dew`).
+// Features:
+//   - Zero-libc openat(parent_fd, name) + 64 KiB getdents64 stack-arena DFS (zero recursion!)
+//   - Dynamic anonymous mmap growth for DFS frame stack (>512 levels), path buffer (>64 KiB),
+//     and dirent chunks (zero silent traversal truncation!)
+//   - Zero newfstatat syscalls whenever d_type != DT_UNKNOWN and no stat-dependent predicate fires
+//   - Lazy on-demand stat/lstat caching across short-circuiting boolean expressions
+//   - -H / -L / -P symlink modes with ancestor (st_dev, st_ino) loop detection & strict -ELOOP handling
+//   - -maxdepth, -mindepth, -depth (post-order), -xdev, -prune, -quit, -ignore_readdir_race
+//   - Full actions: -print, -print0, -printf (%p,%f,%h,%P,%H,%M,%s,%y,%d,%i,%n,%m,%b,%k,%l), -delete, -ls
+// Verified under `--prove-strict` with 0 `assume`.
+
+pub const DF_STATIC_FRAMES: USize = 512usize
+pub const DF_STATIC_PATH_CAP: USize = 65536usize
+pub const DF_DENT_ARENA_CAP: USize = 8388608usize  // 8 MiB BSS (demand-paged by Linux)
+pub const DF_DENT_READ_CHUNK: USize = 65536usize   // 64 KiB getdents64 buffer!
+
+// Per-frame slot layout inside dynamic [U64; 16 * cap] (128 bytes/frame, offset = (f << 7usize))
+local const DF_FR_DIRFD: USize = 0usize
+local const DF_FR_PARENT_FD: USize = 1usize
+local const DF_FR_PATH_LEN: USize = 2usize
+local const DF_FR_REL_OFF: USize = 3usize
+local const DF_FR_ARENA_BASE: USize = 4usize
+local const DF_FR_CHUNK_PTR: USize = 5usize
+local const DF_FR_CHUNK_CAP: USize = 6usize
+local const DF_FR_CHUNK_END: USize = 7usize
+local const DF_FR_CHUNK_POS: USize = 8usize
+local const DF_FR_DEV: USize = 9usize
+local const DF_FR_INO: USize = 10usize
+local const DF_FR_DEPTH: USize = 11usize
+// flags: bit0=eof, bit1=is_root, bit2=is_dyn_chunk, bits8..15=dtype
+local const DF_FR_FLAGS: USize = 12usize
+
+// Dynamic buffer metadata slots in DF_DYN: [U64; 8]
+local const DF_DYN_PATH_PTR: USize = 0usize
+local const DF_DYN_PATH_CAP: USize = 1usize
+local const DF_DYN_PATH_MMAP: USize = 2usize
+local const DF_DYN_FR_PTR: USize = 3usize
+local const DF_DYN_FR_CAP: USize = 4usize
+local const DF_DYN_FR_MMAP: USize = 5usize
+
+// Current entry context slots in DF_CTX: [U64; 12]
+pub const DF_CX_PATH_PTR: USize = 0usize
+pub const DF_CX_PATH_LEN: USize = 1usize
+pub const DF_CX_PARENT_FD: USize = 2usize   // I64 bits
+pub const DF_CX_REL_CSTR: USize = 3usize
+pub const DF_CX_DEPTH: USize = 4usize
+pub const DF_CX_DTYPE: USize = 5usize
+pub const DF_CX_FOLLOW: USize = 6usize
+pub const DF_CX_STAT_STATE: USize = 7usize  // 0=unfetched, 1=ok, 2=failed
+pub const DF_CX_PRUNED: USize = 8usize
+pub const DF_CX_IS_ROOT: USize = 9usize
+pub const DF_CX_BASE_PTR: USize = 10usize
+pub const DF_CX_BASE_LEN: USize = 11usize
+
+#align(64)
+static mut DF_DENT_ARENA: [U8; 8388608] = zeroed
+#align(64)
+static mut DF_CUR_PATH_STATIC: [U8; 65536] = zeroed
+#align(16)
+static mut DF_FRAMES_STATIC: [U64; 8192] = zeroed  // 512 * 16 U64s = 64 KiB
+#align(16)
+static mut DF_READLINK_BUF: [U8; 4096] = zeroed
+#align(16)
+static mut DF_CTX: [U64; 12] = zeroed
+#align(16)
+static mut DF_CUR_STAT: [U64; 14] = zeroed
+#align(16)
+static mut DF_DYN: [U64; 8] = zeroed
+
+// ============================================================================
+// Dynamic Buffer & Frame Stack Management (mmap growth, zero silent drops!)
+// ============================================================================
+#inline
+local fn df_dyn_get(idx: USize) -> USize {
+    returns(_ => true)
+    if idx >= 8usize { return 0usize; }
+    prove idx < 8usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 8 == DF_DYN.len.
+    // Alignment: #align(16) [U64; 8].
+    // Aliasing: Single-threaded walker state.
+    // Context: Reading dynamic buffer descriptor.
+    // Proof: idx < 8 proved above.
+    usize_from_u64(unsafe { raw_read::<U64>(addr_of(DF_DYN) + (idx << 3usize)) })
+}
+
+#inline
+local fn df_dyn_set(idx: USize, val: USize) -> Unit {
+    returns(_ => true)
+    if idx >= 8usize { return; }
+    prove idx < 8usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 8 == DF_DYN.len.
+    // Alignment: #align(16) [U64; 8].
+    // Aliasing: Single-threaded walker state.
+    // Context: Updating dynamic buffer descriptor.
+    // Proof: idx < 8 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DF_DYN) + (idx << 3usize), u64_from_usize(val)); }
+}
+
+local fn df_dyn_init_if_needed() -> Unit {
+    returns(_ => true)
+    if df_dyn_get(DF_DYN_PATH_PTR) == 0usize {
+        df_dyn_set(DF_DYN_PATH_PTR, addr_of_mut(DF_CUR_PATH_STATIC));
+        df_dyn_set(DF_DYN_PATH_CAP, DF_STATIC_PATH_CAP);
+        df_dyn_set(DF_DYN_PATH_MMAP, 0usize);
+    }
+    if df_dyn_get(DF_DYN_FR_PTR) == 0usize {
+        df_dyn_set(DF_DYN_FR_PTR, addr_of_mut(DF_FRAMES_STATIC));
+        df_dyn_set(DF_DYN_FR_CAP, DF_STATIC_FRAMES);
+        df_dyn_set(DF_DYN_FR_MMAP, 0usize);
+    }
+}
+
+// Ensures path buffer has at least `need` bytes capacity, growing via anonymous mmap if needed.
+local fn df_path_ensure_cap(need: USize, keep_len: USize) -> Bool {
+    returns(_ => true)
+    df_dyn_init_if_needed();
+    let cur_cap = df_dyn_get(DF_DYN_PATH_CAP);
+    if need <= cur_cap { return true; }
+    var new_cap = if cur_cap >= 65536usize { cur_cap } else { 65536usize };
+    var g = 0u32;
+    while new_cap < need && g < 32u32 {
+        invariant g <= 32u32
+        decreases 32u32 - g
+        g = g + 1u32;
+        if new_cap > 0x4000_0000usize { return false; }
+        new_cap = new_cap << 1usize;
+    }
+    if new_cap < need { return false; }
+    let new_ptr = df_mmap_anon(new_cap);
+    if new_ptr == 0usize { return false; }
+    let old_ptr = df_dyn_get(DF_DYN_PATH_PTR);
+    let copy_n = if keep_len <= cur_cap { keep_len } else { cur_cap };
+    if old_ptr != 0usize && copy_n > 0usize {
+        df_memcpy_fast(new_ptr, old_ptr, copy_n);
+    }
+    if df_dyn_get(DF_DYN_PATH_MMAP) != 0usize {
+        df_munmap(old_ptr, cur_cap);
+    }
+    df_dyn_set(DF_DYN_PATH_PTR, new_ptr);
+    df_dyn_set(DF_DYN_PATH_CAP, new_cap);
+    df_dyn_set(DF_DYN_PATH_MMAP, 1usize);
+    true
+}
+
+// Ensures DFS frame stack has at least `need_frames` capacity, growing via anonymous mmap if needed.
+local fn df_frames_ensure_cap(need_frames: USize, cur_sp: USize) -> Bool {
+    returns(_ => true)
+    df_dyn_init_if_needed();
+    let cur_cap = df_dyn_get(DF_DYN_FR_CAP);
+    if need_frames <= cur_cap { return true; }
+    var new_cap = if cur_cap >= DF_STATIC_FRAMES { cur_cap } else { DF_STATIC_FRAMES };
+    var g = 0u32;
+    while new_cap < need_frames && g < 24u32 {
+        invariant g <= 24u32
+        decreases 24u32 - g
+        g = g + 1u32;
+        if new_cap > 1048576usize { return false; }
+        new_cap = new_cap << 1usize;
+    }
+    if new_cap < need_frames { return false; }
+    let new_bytes = new_cap << 7usize; // 128 bytes per frame
+    let new_ptr = df_mmap_anon(new_bytes);
+    if new_ptr == 0usize { return false; }
+    let old_ptr = df_dyn_get(DF_DYN_FR_PTR);
+    let copy_f = if cur_sp <= cur_cap { cur_sp } else { cur_cap };
+    if old_ptr != 0usize && copy_f > 0usize {
+        df_memcpy_fast(new_ptr, old_ptr, copy_f << 7usize);
+    }
+    if df_dyn_get(DF_DYN_FR_MMAP) != 0usize {
+        df_munmap(old_ptr, cur_cap << 7usize);
+    }
+    df_dyn_set(DF_DYN_FR_PTR, new_ptr);
+    df_dyn_set(DF_DYN_FR_CAP, new_cap);
+    df_dyn_set(DF_DYN_FR_MMAP, 1usize);
+    true
+}
+
+#inline
+local fn df_fr_get(f: USize, field: USize) -> U64 {
+    returns(_ => true)
+    let base = df_dyn_get(DF_DYN_FR_PTR);
+    let cap = df_dyn_get(DF_DYN_FR_CAP);
+    if base == 0usize || f >= cap || field >= 16usize { return 0u64; }
+    prove base != 0usize && f < cap && field < 16usize;
+    // SAFETY:
+    // Validity/Bounds: f < cap and field < 16 => (f << 7) + (field << 3) + 8 <= cap * 128.
+    // Alignment: Both static #align(16) and page-aligned mmap frame buffers satisfy 8-byte U64 alignment.
+    // Aliasing: Single-threaded DFS stack.
+    // Context: Reading DFS frame slot field.
+    // Proof: base != 0 && f < cap && field < 16 proved above.
+    unsafe { raw_read::<U64>(base + (f << 7usize) + (field << 3usize)) }
+}
+
+#inline
+local fn df_fr_set(f: USize, field: USize, val: U64) -> Unit {
+    returns(_ => true)
+    let base = df_dyn_get(DF_DYN_FR_PTR);
+    let cap = df_dyn_get(DF_DYN_FR_CAP);
+    if base == 0usize || f >= cap || field >= 16usize { return; }
+    prove base != 0usize && f < cap && field < 16usize;
+    // SAFETY:
+    // Validity/Bounds: f < cap and field < 16 => offset + 8 <= cap * 128.
+    // Alignment: 8-byte aligned frame array.
+    // Aliasing: Single-threaded DFS stack.
+    // Context: Writing DFS frame slot field.
+    // Proof: base != 0 && f < cap && field < 16 proved above.
+    unsafe { raw_write::<U64>(base + (f << 7usize) + (field << 3usize), val); }
+}
+
+// ============================================================================
+// Current Entry Context & Stat Accessors
+// ============================================================================
+#inline
+pub fn df_cx_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 12usize { return 0u64; }
+    prove idx < 12usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 12 == DF_CTX.len.
+    // Alignment: #align(16) [U64; 12].
+    // Aliasing: Single-threaded current entry context.
+    // Context: Reading current entry context field.
+    // Proof: idx < 12 proved above.
+    unsafe { raw_read::<U64>(addr_of(DF_CTX) + (idx << 3usize)) }
+}
+
+#inline
+pub fn df_cx_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 12usize { return; }
+    prove idx < 12usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 12 == DF_CTX.len.
+    // Alignment: #align(16) [U64; 12].
+    // Aliasing: Single-threaded current entry context.
+    // Context: Writing current entry context field.
+    // Proof: idx < 12 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DF_CTX) + (idx << 3usize), val); }
+}
+
+#inline
+pub fn df_cstat_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 14usize { return 0u64; }
+    prove idx < 14usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 14 == DF_CUR_STAT.len.
+    // Alignment: #align(16) [U64; 14].
+    // Aliasing: Single-threaded current entry stat cache.
+    // Context: Reading cached stat field.
+    // Proof: idx < 14 proved above.
+    unsafe { raw_read::<U64>(addr_of(DF_CUR_STAT) + (idx << 3usize)) }
+}
+
+#inline
+pub fn df_cstat_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 14usize { return; }
+    prove idx < 14usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 14 == DF_CUR_STAT.len.
+    // Alignment: #align(16) [U64; 14].
+    // Aliasing: Single-threaded current entry stat cache.
+    // Context: Writing cached stat field (used by tests).
+    // Proof: idx < 14 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DF_CUR_STAT) + (idx << 3usize), val); }
+}
+
+local fn df_cx_init(
+    path_ptr: USize,
+    path_len: USize,
+    parent_fd: I64,
+    rel_cstr: USize,
+    depth: U32,
+    dtype: U8,
+) -> Unit {
+    returns(_ => true)
+    df_cx_set(DF_CX_PATH_PTR, u64_from_usize(path_ptr));
+    df_cx_set(DF_CX_PATH_LEN, u64_from_usize(path_len));
+    df_cx_set(DF_CX_PARENT_FD, u64_from_i64_bits(parent_fd));
+    df_cx_set(DF_CX_REL_CSTR, u64_from_usize(rel_cstr));
+    df_cx_set(DF_CX_DEPTH, u64_from_u32(depth));
+    df_cx_set(DF_CX_DTYPE, u64_from_u32(u32_from_u8(dtype)));
+    df_cx_set(DF_CX_STAT_STATE, 0u64);
+    df_cx_set(DF_CX_PRUNED, 0u64);
+    df_cx_set(DF_CX_BASE_PTR, 0u64);
+    df_cx_set(DF_CX_BASE_LEN, 0u64);
+}
+
+// ============================================================================
+// Error Reporting Helpers
+// ============================================================================
+local fn df_report_path_err(prefix: StrView, path: USize, plen: USize) -> Unit {
+    returns(_ => true)
+    df_opt_set(DF_OPT_HAD_ERR, 1u64);
+    df_err_lit(bytes_ptr(b"dewfind: "), 9usize);
+    var tmp: [U8; 96] = zeroed;
+    let tp = addr_of_mut(tmp);
+    let n = if prefix.len < 96u32 { prefix.len } else { 96u32 };
+    var i = 0u32;
+    while i < n {
+        invariant i <= n && n <= 96u32
+        decreases n - i
+        prove i < 96u32;
+        // SAFETY:
+        // Validity/Bounds: i < 96 == tmp.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Copying error prefix.
+        // Proof: i < 96 proved above.
+        unsafe { raw_write::<U8>(tp + usize_from_u32(i), prefix[i]); }
+        i = i + 1u32;
+    }
+    df_err_bytes(tp, usize_from_u32(n));
+    if path != 0usize && plen > 0usize {
+        df_err_bytes(path, plen);
+    }
+    df_err_lit(bytes_ptr(b"\n"), 1usize);
+}
+
+local fn df_report_errno(rc: I64, fallback_prefix: StrView, path: USize, plen: USize) -> Unit {
+    returns(_ => true)
+    if rc == DF_ELOOP {
+        df_report_path_err("Too many levels of symbolic links: ", path, plen);
+    } else if rc == DF_ENAMETOOLONG {
+        df_report_path_err("File name too long: ", path, plen);
+    } else if rc == DF_EACCES {
+        df_report_path_err("Permission denied: ", path, plen);
+    } else if rc == DF_ENOTDIR {
+        df_report_path_err("Not a directory: ", path, plen);
+    } else if rc == DF_ENOENT {
+        df_report_path_err("No such file or directory: ", path, plen);
+    } else {
+        df_report_path_err(fallback_prefix, path, plen);
+    }
+}
+
+// ============================================================================
+// Path Basename / Dirname Helpers (Exact GNU find Semantics)
+// ============================================================================
+pub fn df_basename_for_name(path: USize, plen: USize, out_off: USize, out_len: USize) -> Unit {
+    returns(_ => true)
+    if out_off == 0usize || out_len == 0usize { return; }
+    if path == 0usize || plen == 0usize {
+        prove out_off != 0usize && out_len != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Non-null caller USize output slots.
+        // Alignment: Natural USize alignment.
+        // Aliasing: Exclusive output slots.
+        // Context: Empty path basename fallback.
+        // Proof: Non-null proved above.
+        unsafe {
+            raw_write::<USize>(out_off, 0usize);
+            raw_write::<USize>(out_len, 0usize);
+        }
+        return;
+    }
+    var end = plen;
+    while end > 0usize {
+        invariant end <= plen && path != 0usize
+        decreases end
+        prove end - 1usize < plen && path != 0usize;
+        // SAFETY:
+        // Validity/Bounds: end - 1 < plen inside live path buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only path.
+        // Context: Trimming trailing slashes for -name basename.
+        // Proof: end - 1 < plen proved above.
+        if unsafe { raw_read::<U8>(path + (end - 1usize)) } != b'/' { break; }
+        end = end - 1usize;
+    }
+    if end == 0usize {
+        prove out_off != 0usize && out_len != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Non-null caller output slots.
+        // Alignment: Natural USize alignment.
+        // Aliasing: Exclusive output slots.
+        // Context: Root slash basename.
+        // Proof: Non-null proved above.
+        unsafe {
+            raw_write::<USize>(out_off, 0usize);
+            raw_write::<USize>(out_len, 1usize);
+        }
+        return;
+    }
+    let end_fixed = if end <= plen { end } else { plen };
+    var pos = end_fixed;
+    while pos > 0usize {
+        invariant pos <= end_fixed && end_fixed <= plen && path != 0usize
+        decreases pos
+        prove pos - 1usize < plen && path != 0usize;
+        // SAFETY:
+        // Validity/Bounds: pos - 1 < plen inside live path buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only path.
+        // Context: Finding last '/' before basename.
+        // Proof: pos - 1 < plen proved above.
+        if unsafe { raw_read::<U8>(path + (pos - 1usize)) } == b'/' { break; }
+        pos = pos - 1usize;
+    }
+    prove out_off != 0usize && out_len != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Non-null caller output slots.
+    // Alignment: Natural USize alignment.
+    // Aliasing: Exclusive output slots.
+    // Context: Writing computed basename slice.
+    // Proof: Non-null proved above.
+    unsafe {
+        raw_write::<USize>(out_off, pos);
+        raw_write::<USize>(out_len, end_fixed - pos);
+    }
+}
+
+// ============================================================================
+// Lazy Stat & Predicate Helpers
+// ============================================================================
+local fn df_cx_ensure_stat() -> Bool {
+    returns(_ => true)
+    let st_state = df_cx_get(DF_CX_STAT_STATE);
+    if st_state == 1u64 { return true; }
+    if st_state == 2u64 { return false; }
+
+    let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+    let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+    let follow_this = df_cx_get(DF_CX_FOLLOW) != 0u64;
+    let stp = addr_of_mut(DF_CUR_STAT);
+
+    let is_root = df_cx_get(DF_CX_IS_ROOT) != 0u64;
+    var rc = -1i64;
+    if follow_this {
+        rc = df_newfstatat(pfd, rel, 0u64, stp);
+        // On ENOENT (dangling link), silently fall back to lstat.
+        // On nested ENOTDIR (e.g. bad -> f/sub under -L .), report error + sticky exit 1,
+        // fall back to lstat metadata, and STILL evaluate expression (GNU find 4.11 parity)!
+        // NEVER fall back on ELOOP (symlink loop) or root ENOTDIR!
+        if rc == DF_ENOENT {
+            rc = df_newfstatat(pfd, rel, DF_AT_SYMLINK_NOFOLLOW, stp);
+        } else if rc == DF_ENOTDIR && !is_root {
+            df_report_errno(rc, "cannot stat: ", usize_from_u64(df_cx_get(DF_CX_PATH_PTR)), usize_from_u64(df_cx_get(DF_CX_PATH_LEN)));
+            rc = df_newfstatat(pfd, rel, DF_AT_SYMLINK_NOFOLLOW, stp);
+        }
+    } else {
+        rc = df_newfstatat(pfd, rel, DF_AT_SYMLINK_NOFOLLOW, stp);
+    }
+    if rc == 0i64 {
+        df_cx_set(DF_CX_STAT_STATE, 1u64);
+        return true;
+    }
+    df_cx_set(DF_CX_STAT_STATE, 2u64);
+    let ignore_race = df_opt_get(DF_OPT_IGNORE_RACE) != 0u64;
+    if !(ignore_race && rc == DF_ENOENT && !is_root) {
+        df_report_errno(rc, "cannot stat: ", usize_from_u64(df_cx_get(DF_CX_PATH_PTR)), usize_from_u64(df_cx_get(DF_CX_PATH_LEN)));
+    }
+    false
+}
+
+local fn df_cx_get_ft_bit() -> U32 {
+    returns(r => r <= 64u32)
+    if df_cx_get(DF_CX_STAT_STATE) == 1u64 {
+        return df_mode_to_ft_bit(u32_from_u64_trunc(df_cstat_get(DF_ST_F_MODE)));
+    }
+    let dtype = u8_from_u32_trunc(u32_from_u64_trunc(df_cx_get(DF_CX_DTYPE)));
+    let follow_this = df_cx_get(DF_CX_FOLLOW) != 0u64;
+    if dtype != DF_DT_UNKNOWN {
+        if !follow_this || dtype != DF_DT_LNK {
+            return df_dtype_to_ft_bit(dtype);
+        }
+    }
+    if !df_cx_ensure_stat() { return 0u32; }
+    df_mode_to_ft_bit(u32_from_u64_trunc(df_cstat_get(DF_ST_F_MODE)))
+}
+
+local fn df_cx_get_xtype_bit() -> U32 {
+    returns(r => r <= 64u32)
+    let dtype = u8_from_u32_trunc(u32_from_u64_trunc(df_cx_get(DF_CX_DTYPE)));
+    if dtype != DF_DT_UNKNOWN && dtype != DF_DT_LNK {
+        return df_dtype_to_ft_bit(dtype);
+    }
+    let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+    let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+    let follow_this = df_cx_get(DF_CX_FOLLOW) != 0u64;
+    var xst: [U64; 14] = zeroed;
+    let xstp = addr_of_mut(xst);
+    var rc = -1i64;
+    if follow_this {
+        // Under -L (or -H depth 0), -xtype inspects the symlink itself via lstat
+        rc = df_newfstatat(pfd, rel, DF_AT_SYMLINK_NOFOLLOW, xstp);
+    } else {
+        // Under -P (or -H depth > 0), -xtype follows symlink; on dangling, loop, OR ENOTDIR, GNU reports 'l' (rc=0)!
+        rc = df_newfstatat(pfd, rel, 0u64, xstp);
+        if rc == DF_ENOENT || rc == DF_ELOOP || rc == DF_ENOTDIR {
+            rc = df_newfstatat(pfd, rel, DF_AT_SYMLINK_NOFOLLOW, xstp);
+        }
+    }
+    if rc < 0i64 {
+        let ignore_race = df_opt_get(DF_OPT_IGNORE_RACE) != 0u64;
+        let is_root = df_cx_get(DF_CX_IS_ROOT) != 0u64;
+        if !(ignore_race && rc == DF_ENOENT && !is_root) {
+            df_report_errno(rc, "cannot stat: ", usize_from_u64(df_cx_get(DF_CX_PATH_PTR)), usize_from_u64(df_cx_get(DF_CX_PATH_LEN)));
+        }
+        return 0u32;
+    }
+    prove xstp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset 24 (DF_ST_F_MODE << 3) < 112 inside local [U64; 14] xst.
+    // Alignment: Natural U64 stack array alignment.
+    // Aliasing: Exclusive local stat buffer.
+    // Context: Reading st_mode for -xtype.
+    // Proof: xstp != 0usize proved above; 24 + 8 <= 112.
+    let mode = u32_from_u64_trunc(unsafe { raw_read::<U64>(xstp + (DF_ST_F_MODE << 3usize)) });
+    df_mode_to_ft_bit(mode)
+}
+
+local fn df_pred_is_empty() -> Bool {
+    returns(_ => true)
+    let ft = df_cx_get_ft_bit();
+    if ft == DF_FT_BIT_REG {
+        if !df_cx_ensure_stat() { return false; }
+        return i64_from_u64_bits(df_cstat_get(DF_ST_F_SIZE)) == 0i64;
+    }
+    if ft == DF_FT_BIT_DIR {
+        let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+        let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+        let follow_this = df_cx_get(DF_CX_FOLLOW) != 0u64;
+        let oflags = DF_O_RDONLY | DF_O_DIRECTORY | DF_O_CLOEXEC |
+                     (if follow_this { 0u64 } else { DF_O_NOFOLLOW });
+        let dfd = df_openat(pfd, rel, oflags);
+        if dfd < 0i64 {
+            let ignore_race = df_opt_get(DF_OPT_IGNORE_RACE) != 0u64;
+            let is_root = df_cx_get(DF_CX_IS_ROOT) != 0u64;
+            if !(ignore_race && dfd == DF_ENOENT && !is_root) {
+                df_report_errno(dfd, "cannot open directory: ", usize_from_u64(df_cx_get(DF_CX_PATH_PTR)), usize_from_u64(df_cx_get(DF_CX_PATH_LEN)));
+            }
+            return false;
+        }
+        var dbuf: [U8; 4096] = zeroed;
+        let dp = addr_of_mut(dbuf);
+        var is_empty = true;
+        var had_read_err = false;
+        var rounds = 0u64;
+        while rounds < 1000000000u64 && is_empty {
+            invariant rounds <= 1000000000u64
+            decreases 1000000000u64 - rounds
+            rounds = rounds + 1u64;
+            let nread = df_getdents64(dfd, dp, 4096u64);
+            if nread == DF_EINTR { continue; }
+            if nread < 0i64 {
+                // P1-8: Negative getdents64 error MUST report error, set exit 1, and return false!
+                df_report_errno(nread, "cannot read directory: ", usize_from_u64(df_cx_get(DF_CX_PATH_PTR)), usize_from_u64(df_cx_get(DF_CX_PATH_LEN)));
+                had_read_err = true;
+                break;
+            }
+            if nread == 0i64 { break; }
+            let total = usize_from_u64(u64_from_i64_bits(nread));
+            if total > 4096usize {
+                df_report_path_err("corrupt getdents64 length: ", usize_from_u64(df_cx_get(DF_CX_PATH_PTR)), usize_from_u64(df_cx_get(DF_CX_PATH_LEN)));
+                had_read_err = true;
+                break;
+            }
+            var pos = 0usize;
+            while pos < total {
+                invariant pos <= total && total <= 4096usize
+                decreases total - pos
+                let rem = total - pos;
+                if rem <= 19usize { break; }
+                prove rem > 19usize && total <= 4096usize;
+                // SAFETY:
+                // Validity/Bounds: linux_dirent64 header is 19 bytes inside 4096B stack buffer.
+                // Alignment: Unaligned U16 load for d_reclen.
+                // Aliasing: Exclusive local stack buffer.
+                // Context: Scanning directory entries to check -empty.
+                // Proof: rem > 19 && total <= 4096 proved above.
+                let reclen = usize_from_u32(u32_from_u16(unsafe { raw_read_unaligned::<U16>(dp + pos + 16usize) }));
+                if reclen < 20usize || reclen > rem { break; }
+                let np = dp + pos + 19usize;
+                let max_n = reclen - 19usize;
+                let nlen = df_strnlen_swar(np, max_n);
+                pos = pos + reclen;
+                if nlen == 0usize { continue; }
+                prove nlen >= 1usize;
+                // SAFETY:
+                // Validity/Bounds: nlen >= 1 inside dbuf (and nlen == 2 => offset 1 < nlen).
+                // Alignment: 1-byte U8 loads.
+                // Aliasing: Exclusive local stack buffer.
+                // Context: Skipping '.' and '..' entries for -empty.
+                // Proof: nlen >= 1 proved above.
+                let is_dot = unsafe {
+                    let c0 = raw_read::<U8>(np);
+                    (c0 == b'.' && nlen == 1usize) || (c0 == b'.' && nlen == 2usize && raw_read::<U8>(np + 1usize) == b'.')
+                };
+                if is_dot { continue; }
+                is_empty = false;
+                break;
+            }
+        }
+        let _ = df_close(dfd);
+        if had_read_err { return false; }
+        return is_empty;
+    }
+    false
+}
+
+// ============================================================================
+// Actions: Unified -printf (%p,%f,%h,%P,%H,%M,%s,%y,%Y,%d,%i,%n,%m,%b,%k,%l,
+//          %a,%c,%t,%A<k>,%C<k>,%T<k>), -ls, -delete
+// ============================================================================
+local fn df_compute_printf_dirname(path: USize, plen: USize, out_ptr: USize, out_len: USize) -> Unit {
+    returns(_ => true)
+    var rptr = bytes_ptr(b".");
+    var rlen = 1usize;
+    if path != 0usize && plen > 0usize {
+        var end = plen;
+        while end > 0usize {
+            invariant end <= plen && path != 0usize
+            decreases end
+            prove end - 1usize < plen && path != 0usize;
+            // SAFETY:
+            // Validity/Bounds: end - 1 < plen inside live path buffer.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only path.
+            // Context: Trimming trailing slashes for -printf %h.
+            // Proof: end - 1 < plen proved above.
+            if unsafe { raw_read::<U8>(path + (end - 1usize)) } != b'/' { break; }
+            end = end - 1usize;
+        }
+        if end == 0usize {
+            // P2-2: Exact GNU find 4.11 %h parity on all-slash paths (`/` -> ``, `//` -> `/`, `///` -> `//`)!
+            rptr = path;
+            rlen = if plen > 1usize { plen - 1usize } else { 0usize };
+        } else if end == 1usize && end < plen {
+            // Exact GNU find 4.11 %h parity: single-char dir with trailing slash(es) (`d/` -> `d`, `d///` -> `d//`, `.///` -> `.//`)
+            rptr = path;
+            rlen = plen - 1usize;
+        } else {
+            let end_fixed = if end <= plen { end } else { plen };
+            var slash_pos = end_fixed;
+            var found = false;
+            while slash_pos > 0usize {
+                invariant slash_pos <= end_fixed && end_fixed <= plen && path != 0usize
+                decreases slash_pos
+                slash_pos = slash_pos - 1usize;
+                prove slash_pos < plen && path != 0usize;
+                // SAFETY:
+                // Validity/Bounds: slash_pos < plen inside live path buffer.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only path.
+                // Context: Locating last '/' for -printf %h.
+                // Proof: slash_pos < plen proved above.
+                if unsafe { raw_read::<U8>(path + slash_pos) } == b'/' {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                rptr = path;
+                rlen = slash_pos;
+            }
+        }
+    } else {
+        rlen = 0usize;
+    }
+    if out_ptr != 0usize && out_len != 0usize {
+        prove out_ptr != 0usize && out_len != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller-owned USize output slots.
+        // Alignment: Natural USize alignment.
+        // Aliasing: Exclusive output slots.
+        // Context: Returning -printf %h slice.
+        // Proof: Non-null proved above.
+        unsafe {
+            raw_write::<USize>(out_ptr, rptr);
+            raw_write::<USize>(out_len, rlen);
+        }
+    }
+}
+
+local fn df_compute_printf_basename(path: USize, plen: USize, out_ptr: USize, out_len: USize) -> Unit {
+    returns(_ => true)
+    var rptr = path;
+    var rlen = 0usize;
+    if path != 0usize && plen > 0usize {
+        var end = plen;
+        while end > 0usize {
+            invariant end <= plen && path != 0usize
+            decreases end
+            prove end - 1usize < plen && path != 0usize;
+            // SAFETY:
+            // Validity/Bounds: end - 1 < plen inside live path buffer.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only path.
+            // Context: Scanning trailing slashes for -printf %f.
+            // Proof: end - 1 < plen proved above.
+            if unsafe { raw_read::<U8>(path + (end - 1usize)) } != b'/' { break; }
+            end = end - 1usize;
+        }
+        if end == 0usize {
+            rptr = bytes_ptr(b"/");
+            rlen = 1usize;
+        } else {
+            let end_fixed = if end <= plen { end } else { plen };
+            var pos = end_fixed;
+            while pos > 0usize {
+                invariant pos <= end_fixed && end_fixed <= plen && path != 0usize
+                decreases pos
+                prove pos - 1usize < plen && path != 0usize;
+                // SAFETY:
+                // Validity/Bounds: pos - 1 < plen inside live path buffer.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only path.
+                // Context: Finding last '/' for -printf %f.
+                // Proof: pos - 1 < plen proved above.
+                if unsafe { raw_read::<U8>(path + (pos - 1usize)) } == b'/' { break; }
+                pos = pos - 1usize;
+            }
+            // GNU find 4.11: for `/tmp/sub///`, `%f` collapses repeated trailing slashes to a single `/` (`sub/`)!
+            let out_end = if end_fixed < plen { end_fixed + 1usize } else { plen };
+            if out_end > pos {
+                rptr = path + pos;
+                rlen = out_end - pos;
+            }
+        }
+    }
+    if out_ptr != 0usize && out_len != 0usize {
+        prove out_ptr != 0usize && out_len != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller-owned USize output slots.
+        // Alignment: Natural USize alignment.
+        // Aliasing: Exclusive output slots.
+        // Context: Returning -printf %f slice.
+        // Proof: Non-null proved above.
+        unsafe {
+            raw_write::<USize>(out_ptr, rptr);
+            raw_write::<USize>(out_len, rlen);
+        }
+    }
+}
+
+local fn df_compute_printf_rel(path: USize, plen: USize, out_ptr: USize, out_len: USize) -> Unit {
+    returns(_ => true)
+    let rlen0 = usize_from_u64(df_opt_get(DF_OPT_ROOT_LEN));
+    var rptr = path;
+    var rlen = 0usize;
+    if path != 0usize && plen > rlen0 {
+        var off = rlen0;
+        prove off < plen && path != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off == rlen0 < plen inside live path buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only path.
+        // Context: Skipping single separator '/' after starting-point prefix for -printf %P.
+        // Proof: off < plen && path != 0usize proved above.
+        if unsafe { raw_read::<U8>(path + off) } == b'/' {
+            off = off + 1usize;
+        }
+        if off < plen {
+            rptr = path + off;
+            rlen = plen - off;
+        }
+    }
+    if out_ptr != 0usize && out_len != 0usize {
+        prove out_ptr != 0usize && out_len != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller-owned USize output slots.
+        // Alignment: Natural USize alignment.
+        // Aliasing: Exclusive output slots.
+        // Context: Returning -printf %P slice.
+        // Proof: Non-null proved above.
+        unsafe {
+            raw_write::<USize>(out_ptr, rptr);
+            raw_write::<USize>(out_len, rlen);
+        }
+    }
+}
+
+local fn df_fmt_mode_buf(mode: U32, buf10: USize) -> Unit {
+    returns(_ => true)
+    if buf10 == 0usize { return; }
+    let fmt = mode & DF_S_IFMT;
+    var tc = b'-';
+    if fmt == DF_S_IFDIR { tc = b'd'; }
+    else if fmt == DF_S_IFLNK { tc = b'l'; }
+    else if fmt == DF_S_IFBLK { tc = b'b'; }
+    else if fmt == DF_S_IFCHR { tc = b'c'; }
+    else if fmt == DF_S_IFIFO { tc = b'p'; }
+    else if fmt == DF_S_IFSOCK { tc = b's'; }
+    let uexec = (mode & 0x0040u32) != 0u32;
+    let suid = (mode & 0x0800u32) != 0u32;
+    let gexec = (mode & 0x0008u32) != 0u32;
+    let sgid = (mode & 0x0400u32) != 0u32;
+    let oexec = (mode & 0x0001u32) != 0u32;
+    let sticky = (mode & 0x0200u32) != 0u32;
+    prove buf10 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides >= 10-byte buffer; offsets 0..9 < 10.
+    // Alignment: 1-byte U8 stores.
+    // Aliasing: Exclusive local scratch buffer.
+    // Context: Formatting 10-character symbolic permission string for %M and -ls.
+    // Proof: buf10 != 0usize proved above.
+    unsafe {
+        raw_write::<U8>(buf10 + 0usize, tc);
+        raw_write::<U8>(buf10 + 1usize, if (mode & 0x0100u32) != 0u32 { b'r' } else { b'-' });
+        raw_write::<U8>(buf10 + 2usize, if (mode & 0x0080u32) != 0u32 { b'w' } else { b'-' });
+        raw_write::<U8>(buf10 + 3usize, if suid { if uexec { b's' } else { b'S' } } else { if uexec { b'x' } else { b'-' } });
+        raw_write::<U8>(buf10 + 4usize, if (mode & 0x0020u32) != 0u32 { b'r' } else { b'-' });
+        raw_write::<U8>(buf10 + 5usize, if (mode & 0x0010u32) != 0u32 { b'w' } else { b'-' });
+        raw_write::<U8>(buf10 + 6usize, if sgid { if gexec { b's' } else { b'S' } } else { if gexec { b'x' } else { b'-' } });
+        raw_write::<U8>(buf10 + 7usize, if (mode & 0x0004u32) != 0u32 { b'r' } else { b'-' });
+        raw_write::<U8>(buf10 + 8usize, if (mode & 0x0002u32) != 0u32 { b'w' } else { b'-' });
+        raw_write::<U8>(buf10 + 9usize, if sticky { if oexec { b't' } else { b'T' } } else { if oexec { b'x' } else { b'-' } });
+    }
+}
+
+local fn df_emit_mode_str(mode: U32) -> Unit {
+    returns(_ => true)
+    var mbuf: [U8; 10] = zeroed;
+    let mp = addr_of_mut(mbuf);
+    df_fmt_mode_buf(mode, mp);
+    df_out_bytes(mp, 10usize);
+}
+
+local fn df_cx_get_Y_char() -> U8 {
+    returns(_ => true)
+    let dtype = u8_from_u32_trunc(u32_from_u64_trunc(df_cx_get(DF_CX_DTYPE)));
+    if dtype != DF_DT_UNKNOWN && dtype != DF_DT_LNK {
+        return df_ft_bit_to_char(df_dtype_to_ft_bit(dtype));
+    }
+    let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+    let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+    var yst: [U64; 14] = zeroed;
+    let ystp = addr_of_mut(yst);
+    let rc = df_newfstatat(pfd, rel, 0u64, ystp);
+    if rc == 0i64 {
+        prove ystp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offset 24 (DF_ST_F_MODE << 3) < 112 inside local [U64; 14] yst.
+        // Alignment: Natural U64 stack array alignment.
+        // Aliasing: Exclusive local stat buffer.
+        // Context: Reading followed st_mode for -printf %Y.
+        // Proof: ystp != 0usize proved above.
+        let mode = u32_from_u64_trunc(unsafe { raw_read::<U64>(ystp + (DF_ST_F_MODE << 3usize)) });
+        return df_ft_bit_to_char(df_mode_to_ft_bit(mode));
+    }
+    if rc == DF_ELOOP { return b'L'; }
+    if rc == DF_ENOENT || rc == DF_ENOTDIR { return b'N'; }
+    b'?'
+}
+
+// Unified string formatter for ALL string-formatted -printf directives (`%p,%f,%h,%P,%H,%M,%y,%Y,%l,%s,%i,%b,%k,%n,%a,%c,%t,%A,%C,%T`).
+// Supports `-` (left-align), unbounded min width (streamed via `df_out_repeat_byte`), and `.precision` max chars.
+local fn df_out_fmt_str(ptr: USize, len: USize, width: U64, prec: U64, flags: U32) -> Unit {
+    returns(_ => true)
+    let left = (flags & 1u32) != 0u32;
+    let has_prec = (flags & 4u32) != 0u32;
+    let len64 = u64_from_usize(len);
+    let eff64 = if has_prec && prec < len64 { prec } else { len64 };
+    let eff = usize_from_u64(eff64);
+    if !left && width > eff64 {
+        df_out_repeat_byte(b' ', width - eff64);
+    }
+    if ptr != 0usize && eff > 0usize {
+        df_out_bytes(ptr, eff);
+    }
+    if left && width > eff64 {
+        df_out_repeat_byte(b' ', width - eff64);
+    }
+}
+
+local fn df_fmt_u64_base_buf(v: U64, base: U64, buf: USize) -> USize {
+    returns(r => r <= 32usize)
+    if buf == 0usize || base < 2u64 || base > 16u64 { return 0usize; }
+    if v == 0u64 {
+        prove buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides >= 32-byte stack buffer; offset 0 < 32.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local scratch buffer.
+        // Context: Formatting zero digit for -printf.
+        // Proof: buf != 0usize proved above.
+        unsafe { raw_write::<U8>(buf, b'0'); }
+        return 1usize;
+    }
+    var tmp: [U8; 32] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var n = 0usize;
+    var cur = v;
+    while cur > 0u64 && n < 32usize {
+        invariant n <= 32usize && base >= 2u64
+        decreases 32usize - n
+        let rem = u8_from_u32_trunc(u32_from_u64_trunc(cur % base));
+        let d = if rem < 10u8 { rem + b'0' } else { (rem - 10u8) + b'a' };
+        prove n < 32usize;
+        // SAFETY:
+        // Validity/Bounds: n < 32 == tmp.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local scratch buffer.
+        // Context: Writing formatted digit in reverse order.
+        // Proof: n < 32 proved above.
+        unsafe { raw_write::<U8>(tp + n, d); }
+        cur = cur / base;
+        n = n + 1usize;
+    }
+    let cnt = if n <= 32usize { n } else { 32usize };
+    var k = 0usize;
+    while k < cnt {
+        invariant k <= cnt && cnt <= 32usize && buf != 0usize
+        decreases cnt - k
+        let src_idx = cnt - 1usize - k;
+        prove src_idx < 32usize && k < 32usize && buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: src_idx < 32 == tmp.len; k < 32 inside caller's 32-byte buf.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint local buffers.
+        // Context: Reversing formatted digits.
+        // Proof: src_idx < 32 && k < 32 && buf != 0usize proved above.
+        unsafe { raw_write::<U8>(buf + k, raw_read::<U8>(tp + src_idx)); }
+        k = k + 1usize;
+    }
+    cnt
+}
+
+local fn df_fmt_i64_buf(v: I64, buf: USize) -> USize {
+    returns(r => r <= 32usize)
+    if buf == 0usize { return 0usize; }
+    if v < 0i64 {
+        prove buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides >= 32-byte buffer; offset 0 < 32.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local scratch buffer.
+        // Context: Writing leading '-' for negative signed integer.
+        // Proof: buf != 0usize proved above.
+        unsafe { raw_write::<U8>(buf, b'-'); }
+        let mag = 0u64 - u64_from_i64_bits(v);
+        let dlen = df_fmt_u64_base_buf(mag, 10u64, buf + 1usize);
+        let tot = 1usize + dlen;
+        return if tot <= 32usize { tot } else { 32usize };
+    }
+    df_fmt_u64_base_buf(u64_from_i64_bits(v), 10u64, buf)
+}
+
+// Unified numeric/octal formatter for `%d` (base=10) and `%m` (base=8):
+// flags: bit0='-', bit1='0', bit2=has_prec, bit3='+', bit4=' ', bit5='#'
+// Matches C printf / GNU find 4.11 exactly (`0` ignored when `-` or `.prec` given!).
+local fn df_out_fmt_int(val: U64, width: U64, prec: U64, flags: U32, base: U32) -> Unit {
+    returns(_ => true)
+    let left = (flags & 1u32) != 0u32;
+    let has_prec = (flags & 4u32) != 0u32;
+    let zero_pad = (flags & 2u32) != 0u32 && !left && !has_prec;
+    let is_oct = base == 8u32;
+    let alt_oct = is_oct && (flags & 32u32) != 0u32;
+
+    var sign_ch = 0u8;
+    if !is_oct {
+        if (flags & 8u32) != 0u32 { sign_ch = b'+'; }
+        else if (flags & 16u32) != 0u32 { sign_ch = b' '; }
+    }
+
+    var nbuf: [U8; 32] = zeroed;
+    let np = addr_of_mut(nbuf);
+    var nlen = df_fmt_u64_base_buf(val, if is_oct { 8u64 } else { 10u64 }, np);
+    if val == 0u64 && has_prec && prec == 0u64 && !alt_oct {
+        nlen = 0usize;
+    }
+
+    let nlen64 = u64_from_usize(nlen);
+    var zero_cnt = if has_prec && prec > nlen64 { prec - nlen64 } else { 0u64 };
+    if alt_oct && val != 0u64 && zero_cnt == 0u64 {
+        zero_cnt = 1u64;
+    }
+    let prefix_len = if sign_ch != 0u8 { 1u64 } else { 0u64 };
+    let content_len = prefix_len + zero_cnt + nlen64;
+    let pad_len = if width > content_len { width - content_len } else { 0u64 };
+
+    if !left && !zero_pad && pad_len > 0u64 {
+        df_out_repeat_byte(b' ', pad_len);
+    }
+    if sign_ch != 0u8 { df_out_byte(sign_ch); }
+    if !left && zero_pad && pad_len > 0u64 {
+        df_out_repeat_byte(b'0', pad_len);
+    }
+    if zero_cnt > 0u64 {
+        df_out_repeat_byte(b'0', zero_cnt);
+    }
+    if nlen > 0usize {
+        df_out_bytes(np, nlen);
+    }
+    if left && pad_len > 0u64 {
+        df_out_repeat_byte(b' ', pad_len);
+    }
+}
+
+// ============================================================================
+// Pure-Dew Civil Calendar & GNU find Timestamp Formatter (%A/%C/%T, %a/%c/%t)
+// ============================================================================
+local fn df_buf_push_byte(buf: USize, pos: USize, cap: USize, b: U8) -> USize {
+    returns(r => r <= cap)
+    if buf == 0usize || pos >= cap { return if pos <= cap { pos } else { cap }; }
+    prove pos < cap && buf != 0usize;
+    // SAFETY:
+    // Validity/Bounds: pos < cap inside caller's timestamp scratch buffer.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive local scratch buffer.
+    // Context: Appending character to formatted timestamp string.
+    // Proof: pos < cap && buf != 0usize proved above.
+    unsafe { raw_write::<U8>(buf + pos, b); }
+    pos + 1usize
+}
+
+local fn df_buf_push_bytes(buf: USize, pos: USize, cap: USize, src: USize, slen: USize) -> USize {
+    returns(r => r <= cap)
+    if buf == 0usize || src == 0usize || pos >= cap { return if pos <= cap { pos } else { cap }; }
+    let avail = cap - pos;
+    let take = if slen < avail { slen } else { avail };
+    if take > 0usize && take <= avail {
+        prove pos + take <= cap && buf != 0usize && src != 0usize;
+        // SAFETY:
+        // Validity/Bounds: pos + take <= cap inside caller buffer; take <= slen inside src.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint scratch and literal buffers.
+        // Context: Appending string slice to formatted timestamp.
+        // Proof: pos + take <= cap proved above.
+        unsafe { raw_mem_copy(buf + pos, src, take); }
+        return pos + take;
+    }
+    pos
+}
+
+local fn df_buf_push_2d(buf: USize, pos: USize, cap: USize, val: U64, pad_ch: U8) -> USize {
+    returns(r => r <= cap)
+    let v = val % 100u64;
+    let hi = u8_from_u32_trunc(u32_from_u64_trunc(v / 10u64));
+    let lo = u8_from_u32_trunc(u32_from_u64_trunc(v % 10u64));
+    var p = pos;
+    p = df_buf_push_byte(buf, p, cap, if hi == 0u8 && pad_ch != b'0' { pad_ch } else { hi + b'0' });
+    df_buf_push_byte(buf, p, cap, lo + b'0')
+}
+
+local fn df_buf_push_4d(buf: USize, pos: USize, cap: USize, val: U64) -> USize {
+    returns(r => r <= cap)
+    var p = pos;
+    p = df_buf_push_byte(buf, p, cap, u8_from_u32_trunc(u32_from_u64_trunc((val / 1000u64) % 10u64)) + b'0');
+    p = df_buf_push_byte(buf, p, cap, u8_from_u32_trunc(u32_from_u64_trunc((val / 100u64) % 10u64)) + b'0');
+    p = df_buf_push_byte(buf, p, cap, u8_from_u32_trunc(u32_from_u64_trunc((val / 10u64) % 10u64)) + b'0');
+    df_buf_push_byte(buf, p, cap, u8_from_u32_trunc(u32_from_u64_trunc(val % 10u64)) + b'0')
+}
+
+local fn df_buf_push_nsec10(buf: USize, pos: USize, cap: USize, nsec: I64) -> USize {
+    returns(r => r <= cap)
+    var ns = if nsec >= 0i64 && nsec < 1000000000i64 { u64_from_i64_bits(nsec) } else { 0u64 };
+    var p = df_buf_push_byte(buf, pos, cap, b'.');
+    var div = 100000000u64;
+    var k = 0u32;
+    while k < 9u32 {
+        invariant k <= 9u32 && div >= 1u64
+        decreases 9u32 - k
+        let dig = u8_from_u32_trunc(u32_from_u64_trunc((ns / div) % 10u64));
+        p = df_buf_push_byte(buf, p, cap, dig + b'0');
+        let nd = div / 10u64;
+        div = if nd >= 1u64 { nd } else { 1u64 };
+        k = k + 1u32;
+    }
+    // GNU find emits 10 fractional digits (9 nanosecond digits + trailing '0')!
+    df_buf_push_byte(buf, p, cap, b'0')
+}
+
+local fn df_wday_abbr_ptr(wday: U64) -> USize {
+    returns(_ => true)
+    if wday == 0u64 { return bytes_ptr(b"Sun"); }
+    if wday == 1u64 { return bytes_ptr(b"Mon"); }
+    if wday == 2u64 { return bytes_ptr(b"Tue"); }
+    if wday == 3u64 { return bytes_ptr(b"Wed"); }
+    if wday == 4u64 { return bytes_ptr(b"Thu"); }
+    if wday == 5u64 { return bytes_ptr(b"Fri"); }
+    bytes_ptr(b"Sat")
+}
+
+local fn df_wday_full(buf: USize, pos: USize, cap: USize, wday: U64) -> USize {
+    returns(r => r <= cap)
+    if wday == 0u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"Sunday"), 6usize); }
+    if wday == 1u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"Monday"), 6usize); }
+    if wday == 2u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"Tuesday"), 7usize); }
+    if wday == 3u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"Wednesday"), 9usize); }
+    if wday == 4u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"Thursday"), 8usize); }
+    if wday == 5u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"Friday"), 6usize); }
+    df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"Saturday"), 8usize)
+}
+
+local fn df_mon_abbr_ptr(mon: U64) -> USize {
+    returns(_ => true)
+    if mon == 1u64 { return bytes_ptr(b"Jan"); }
+    if mon == 2u64 { return bytes_ptr(b"Feb"); }
+    if mon == 3u64 { return bytes_ptr(b"Mar"); }
+    if mon == 4u64 { return bytes_ptr(b"Apr"); }
+    if mon == 5u64 { return bytes_ptr(b"May"); }
+    if mon == 6u64 { return bytes_ptr(b"Jun"); }
+    if mon == 7u64 { return bytes_ptr(b"Jul"); }
+    if mon == 8u64 { return bytes_ptr(b"Aug"); }
+    if mon == 9u64 { return bytes_ptr(b"Sep"); }
+    if mon == 10u64 { return bytes_ptr(b"Oct"); }
+    if mon == 11u64 { return bytes_ptr(b"Nov"); }
+    bytes_ptr(b"Dec")
+}
+
+local fn df_mon_full(buf: USize, pos: USize, cap: USize, mon: U64) -> USize {
+    returns(r => r <= cap)
+    if mon == 1u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"January"), 7usize); }
+    if mon == 2u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"February"), 8usize); }
+    if mon == 3u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"March"), 5usize); }
+    if mon == 4u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"April"), 5usize); }
+    if mon == 5u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"May"), 3usize); }
+    if mon == 6u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"June"), 4usize); }
+    if mon == 7u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"July"), 4usize); }
+    if mon == 8u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"August"), 6usize); }
+    if mon == 9u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"September"), 9usize); }
+    if mon == 10u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"October"), 7usize); }
+    if mon == 11u64 { return df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"November"), 8usize); }
+    df_buf_push_bytes(buf, pos, cap, bytes_ptr(b"December"), 8usize)
+}
+
+// Exact IEEE-754 round-to-nearest-even conversion of positive U64 `x` to 53-bit significand `m`
+// (2^52 <= m < 2^53) and unbiased binary exponent `*out_e` such that `value = m * 2^(*out_e - 52)`.
+local fn df_u64_to_f64_mant_exp(x: U64, out_e: USize) -> U64 {
+    returns(_ => true)
+    if x == 0u64 {
+        if out_e != 0usize {
+            prove out_e != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller-owned I64 slot.
+            // Alignment: Natural I64 alignment.
+            // Aliasing: Exclusive output slot.
+            // Context: Storing zero exponent.
+            // Proof: out_e != 0usize proved above.
+            unsafe { raw_write::<I64>(out_e, 0i64); }
+        }
+        return 0u64;
+    }
+    var bl = 0u32;
+    var tmp = x;
+    while tmp > 0u64 && bl < 64u32 {
+        invariant bl <= 64u32
+        decreases 64u32 - bl
+        tmp = tmp >> 1u64;
+        bl = bl + 1u32;
+    }
+    var e = i64_from_u64_bits(u64_from_u32(bl)) - 1i64;
+    var m = 0u64;
+    if bl <= 53u32 {
+        let sh = u64_from_u32(53u32 - bl);
+        m = x << sh;
+    } else {
+        let sh = u64_from_u32(bl - 53u32);
+        m = x >> sh;
+        let half = 1u64 << (sh - 1u64);
+        let mask = (1u64 << sh) - 1u64;
+        let rem = x & mask;
+        if rem > half || (rem == half && (m & 1u64) != 0u64) {
+            m = m + 1u64;
+            if m == (1u64 << 53u64) {
+                m = m >> 1u64;
+                e = e + 1i64;
+            }
+        }
+    }
+    if out_e != 0usize {
+        prove out_e != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller-owned I64 slot.
+        // Alignment: Natural I64 alignment.
+        // Aliasing: Exclusive output slot.
+        // Context: Returning IEEE-754 binary64 unbiased exponent.
+        // Proof: out_e != 0usize proved above.
+        unsafe { raw_write::<I64>(out_e, e); }
+    }
+    m
+}
+
+// Multiplies base-10^9 big-int `bp[0..nwords]` (cap 16 words) by small factor `mul` (`2` or `5`), returning new word count <= 16.
+local fn df_bigint_mul_small(bp: USize, nwords_in: USize, mul: U64) -> USize {
+    returns(r => r <= 16usize)
+    if bp == 0usize { return 0usize; }
+    let nw = if nwords_in <= 16usize { nwords_in } else { 16usize };
+    var carry = 0u64;
+    var w = 0usize;
+    while w < nw {
+        invariant w <= nw && nw <= 16usize
+        decreases nw - w
+        prove w < 16usize && bp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: w < nw <= 16 == big.len.
+        // Alignment: Natural U64 stride.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Multiplying base-10^9 big-int word by small factor for exact binary64 decimal expansion.
+        // Proof: w < 16 && bp != 0 proved above.
+        carry = unsafe {
+            let cur = raw_read::<U64>(bp + (w << 3usize)) * mul + carry;
+            raw_write::<U64>(bp + (w << 3usize), cur % 1000000000u64);
+            cur / 1000000000u64
+        };
+        w = w + 1usize;
+    }
+    if carry > 0u64 && nw < 16usize {
+        prove nw < 16usize && bp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: nw < 16 == big.len.
+        // Alignment: Natural U64 stride.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Extending base-10^9 big-int with carry word.
+        // Proof: nw < 16 && bp != 0 proved above.
+        unsafe { raw_write::<U64>(bp + (nw << 3usize), carry); }
+        return nw + 1usize;
+    }
+    nw
+}
+
+// Unpacks base-10^9 big-int `bp[0..nwords]` (cap 16) into decimal digits `dp[0..ndigs]` (cap 160, no leading zeros).
+local fn df_bigint_unpack_digs(bp: USize, nwords_in: USize, dp: USize) -> USize {
+    returns(r => r <= 160usize)
+    if bp == 0usize || dp == 0usize { return 0usize; }
+    let nw = if nwords_in <= 16usize { nwords_in } else { 16usize };
+    var ndigs = 0usize;
+    var started = false;
+    var si = 0usize;
+    while si < nw {
+        invariant si <= nw && nw <= 16usize
+        decreases nw - si
+        let wi = (nw - 1usize) - si;
+        prove wi < 16usize && bp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: wi == (nw - 1) - si < nw <= 16 == big.len.
+        // Alignment: Natural U64 stride.
+        // Aliasing: Read-only local big-int buffer.
+        // Context: Reading base-10^9 word from MSD to LSD.
+        // Proof: wi < 16 && bp != 0 proved above.
+        var wval = unsafe { raw_read::<U64>(bp + (wi << 3usize)) };
+        var div = 100000000u64;
+        var di = 0u32;
+        while di < 9u32 {
+            invariant di <= 9u32
+            decreases 9u32 - di
+            let dig = if div > 0u64 { u8_from_u32_trunc(u32_from_u64_trunc((wval / div) % 10u64)) } else { 0u8 };
+            if div > 0u64 { wval = wval % div; }
+            div = div / 10u64;
+            if started || dig != 0u8 {
+                started = true;
+                if ndigs < 160usize {
+                    prove ndigs < 160usize && dp != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: ndigs < 160 == digs.len.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Exclusive local stack buffer.
+                    // Context: Emitting exact IEEE-754 decimal digit.
+                    // Proof: ndigs < 160 && dp != 0 proved above.
+                    unsafe { raw_write::<U8>(dp + ndigs, dig); }
+                    ndigs = ndigs + 1usize;
+                }
+            }
+            di = di + 1u32;
+        }
+        si = si + 1usize;
+    }
+    if ndigs <= 160usize { ndigs } else { 160usize }
+}
+
+// Pure-integer exact IEEE-754 binary64 `%g` sparseness formatter for `-printf %S` (zero FP instructions!):
+// Computes bit-exact `(double)(512 * blocks) / (double)size` as `(M, exp2)` (`2^52 <= M < 2^53`),
+// expands `M * 2^(exp2 - 52)` into its EXACT terminating decimal via base-10^9 big-int (`M * 5^k / 10^k`),
+// applies IEEE round-half-to-even to arbitrary precision (streaming extra `#` zeros), and supports all `%g` flags!
+local fn df_out_fmt_sparseness(sz: I64, blks: I64, width: U64, prec: U64, flags: U32) -> Unit {
+    returns(_ => true)
+    let left_align = (flags & 1u32) != 0u32;
+    let zero_pad = (flags & 2u32) != 0u32 && !left_align;
+    let has_prec = (flags & 4u32) != 0u32;
+    let flag_plus = (flags & 8u32) != 0u32;
+    let flag_space = (flags & 16u32) != 0u32 && !flag_plus;
+    let alt = (flags & 32u32) != 0u32;
+
+    let req_sig = if has_prec { if prec == 0u64 { 1u64 } else { prec } } else { 6u64 };
+
+    // Up to 160 exact decimal digits (16 base-10^9 words = 144 digits covers ALL 64-bit `(blocks, size)` pairs!)
+    var digs: [U8; 160] = zeroed;
+    let dp = addr_of_mut(digs);
+    var ndigs = 0usize;
+    var exp10 = 0i64;
+    var is_zero = false;
+
+    if sz > 0i64 && blks <= 0i64 {
+        is_zero = true;
+    } else if sz <= 0i64 {
+        // Exact 1.0
+        // SAFETY:
+        // Validity/Bounds: Offset 0 < 160 == digs.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Setting exact sparseness 1 for 0-byte file.
+        // Proof: 0 < 160 trivial.
+        unsafe { raw_write::<U8>(dp, 1u8); }
+        ndigs = 1usize;
+        exp10 = 0i64;
+    } else {
+        // Step 1: Bit-exact IEEE-754 binary64 quotient `(double)(512 * blks) / (double)sz` -> `(q, exp2)`
+        var en = 0i64;
+        var ed = 0i64;
+        var mn = df_u64_to_f64_mant_exp(u64_from_i64_bits(blks), addr_of_mut(en));
+        en = en + 9i64; // Exact * 512 = 2^9 with zero overflow!
+        let md = df_u64_to_f64_mant_exp(u64_from_i64_bits(sz), addr_of_mut(ed));
+        var exp2 = en - ed;
+        if mn < md {
+            mn = mn << 1u64;
+            exp2 = exp2 - 1i64;
+        }
+        var rem = mn;
+        var q = 0u64;
+        var bit = 0u32;
+        while bit < 53u32 {
+            invariant bit <= 53u32
+            decreases 53u32 - bit
+            q = q << 1u64;
+            if rem >= md {
+                rem = rem - md;
+                q = q | 1u64;
+            }
+            rem = rem << 1u64;
+            bit = bit + 1u32;
+        }
+        if rem > md || (rem == md && (q & 1u64) != 0u64) {
+            q = q + 1u64;
+            if q == (1u64 << 53u64) {
+                q = q >> 1u64;
+                exp2 = exp2 + 1i64;
+            }
+        }
+
+        // Step 2: Strip trailing zero bits from `q` so `V = q * 2^p` has minimal `|p|`!
+        var p2 = exp2 - 52i64;
+        var tz = 0u32;
+        while q > 0u64 && (q & 1u64) == 0u64 && tz < 53u32 {
+            invariant tz <= 53u32
+            decreases 53u32 - tz
+            q = q >> 1u64;
+            p2 = p2 + 1i64;
+            tz = tz + 1u32;
+        }
+
+        // Step 3: Exact base-10^9 big-int expansion:
+        //   - if p2 < 0: k = -p2 <= 106, big = q * 5^k, value = big / 10^k
+        //   - if p2 >= 0: big = q * 2^p2, value = big
+        var big: [U64; 16] = zeroed;
+        let bp0 = addr_of_mut(big);
+        let q_lo = q % 1000000000u64;
+        let q_hi = q / 1000000000u64;
+        // SAFETY:
+        // Validity/Bounds: Offsets 0 and 8 < 128 == 16 * 8 bytes of `big`.
+        // Alignment: Natural U64 stack array.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Initializing base-10^9 big-int from 53-bit IEEE-754 mantissa.
+        // Proof: 8 + 8 <= 128.
+        unsafe {
+            raw_write::<U64>(bp0, q_lo);
+            raw_write::<U64>(bp0 + 8usize, q_hi);
+        }
+        var nwords = if q_hi > 0u64 { 2usize } else { 1usize };
+        var k_dec = 0i64;
+
+        if p2 < 0i64 {
+            k_dec = 0i64 - p2;
+            let steps = if k_dec <= 120i64 { u32_from_u64_trunc(u64_from_i64_bits(k_dec)) } else { 120u32 };
+            var s = 0u32;
+            while s < steps {
+                invariant s <= steps
+                decreases steps - s
+                nwords = df_bigint_mul_small(bp0, nwords, 5u64);
+                s = s + 1u32;
+            }
+        } else if p2 > 0i64 {
+            let steps = if p2 <= 80i64 { u32_from_u64_trunc(u64_from_i64_bits(p2)) } else { 80u32 };
+            var s = 0u32;
+            while s < steps {
+                invariant s <= steps
+                decreases steps - s
+                nwords = df_bigint_mul_small(bp0, nwords, 2u64);
+                s = s + 1u32;
+            }
+        }
+
+        // Step 4: Unpack base-10^9 `big[nwords-1 .. 0]` into decimal digits `digs[0..ndigs]` (no leading zeros)
+        ndigs = df_bigint_unpack_digs(bp0, nwords, dp);
+        if ndigs == 0usize {
+            is_zero = true;
+        } else {
+            exp10 = i64_from_u64_bits(u64_from_usize(ndigs - 1usize)) - k_dec;
+        }
+    }
+
+    // Step 5: Round half-to-even if `req_sig < ndigs`
+    var carry_crossed_sci = false;
+    if !is_zero && req_sig < u64_from_usize(ndigs) {
+        let sig = usize_from_u64(req_sig);
+        if sig > 0usize && sig < ndigs && ndigs <= 160usize {
+            var sticky = false;
+            var st_i = sig + 1usize;
+            while st_i < ndigs && st_i < 160usize {
+                invariant st_i <= 160usize
+                decreases 160usize - st_i
+                prove st_i < 160usize;
+                // SAFETY:
+                // Validity/Bounds: st_i < 160 == digs.len.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Exclusive local stack buffer.
+                // Context: Computing exact sticky bit for half-to-even rounding.
+                // Proof: st_i < 160 proved above.
+                if unsafe { raw_read::<U8>(dp + st_i) } != 0u8 {
+                    sticky = true;
+                    break;
+                }
+                st_i = st_i + 1usize;
+            }
+            prove sig < 160usize && sig - 1usize < 160usize;
+            // SAFETY:
+            // Validity/Bounds: sig < ndigs <= 160 == digs.len.
+            // Alignment: 1-byte U8 loads.
+            // Aliasing: Exclusive local stack buffer.
+            // Context: Reading guard digit and LSB for half-to-even rounding.
+            // Proof: sig < 160 && sig - 1 < 160 proved above.
+            let round_up = unsafe {
+                let gd = raw_read::<U8>(dp + sig);
+                let ld = raw_read::<U8>(dp + (sig - 1usize));
+                gd > 5u8 || (gd == 5u8 && (sticky || (ld & 1u8) != 0u8))
+            };
+            ndigs = sig;
+            if round_up {
+                var carry = 1u8;
+                var r = sig;
+                while r > 0usize && carry > 0u8 {
+                    invariant r <= 160usize
+                    decreases r
+                    r = r - 1usize;
+                    prove r < 160usize;
+                    // SAFETY:
+                    // Validity/Bounds: r < sig < 160 == digs.len.
+                    // Alignment: 1-byte U8 load/store.
+                    // Aliasing: Exclusive local stack buffer.
+                    // Context: Propagating rounding carry in %S.
+                    // Proof: r < 160 proved above.
+                    carry = unsafe {
+                        let v = raw_read::<U8>(dp + r) + carry;
+                        if v >= 10u8 {
+                            raw_write::<U8>(dp + r, 0u8);
+                            1u8
+                        } else {
+                            raw_write::<U8>(dp + r, v);
+                            0u8
+                        }
+                    };
+                }
+                if carry > 0u8 {
+                    // SAFETY:
+                    // Validity/Bounds: Offsets 0..160 == digs.len.
+                    // Alignment: Byte stores.
+                    // Aliasing: Exclusive local stack buffer.
+                    // Context: Normalizing carry-out into 1.000... with exp10+1.
+                    // Proof: 160 == digs.len.
+                    unsafe {
+                        raw_mem_set(dp, 0u8, 160usize);
+                        raw_write::<U8>(dp, 1u8);
+                    }
+                    let prev_exp = exp10;
+                    exp10 = exp10 + 1i64;
+                    let req_sig_i0 = if req_sig <= 0x7FFF_FFFFu64 { i64_from_u64_bits(req_sig) } else { 0x7FFF_FFFFi64 };
+                    if prev_exp >= -4i64 && prev_exp < req_sig_i0 && exp10 >= req_sig_i0 {
+                        carry_crossed_sci = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 6: Format body (fixed or scientific) + stream extra trailing zeros for arbitrary `#.N` precision!
+    var body: [U8; 256] = zeroed;
+    let bp = addr_of_mut(body);
+    let bcap = 256usize;
+    var blen = 0usize;
+    var extra_alt_zeros = 0u64;
+    var suf: [U8; 8] = zeroed;
+    let sp = addr_of_mut(suf);
+    var slen = 0usize;
+
+    if is_zero {
+        blen = df_buf_push_byte(bp, blen, bcap, b'0');
+        if alt {
+            blen = df_buf_push_byte(bp, blen, bcap, b'.');
+            if req_sig > 1u64 {
+                extra_alt_zeros = req_sig - 1u64;
+            }
+        }
+    } else {
+        // Trim trailing zeros from `digs[0..ndigs]` unless `#` (alt) is set
+        var eff_sig = if ndigs <= 160usize { ndigs } else { 160usize };
+        if !alt {
+            while eff_sig > 1usize {
+                invariant eff_sig <= 160usize
+                decreases eff_sig
+                let idx = eff_sig - 1usize;
+                prove idx < 160usize;
+                // SAFETY:
+                // Validity/Bounds: idx < 160 == digs.len.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Exclusive local stack buffer.
+                // Context: Trimming trailing zeros for C `%g` formatting.
+                // Proof: idx < 160 proved above.
+                if unsafe { raw_read::<U8>(dp + idx) } != 0u8 { break; }
+                eff_sig = idx;
+            }
+        }
+
+        let req_sig_i = if req_sig <= 0x7FFF_FFFFu64 { i64_from_u64_bits(req_sig) } else { 0x7FFF_FFFFi64 };
+        if exp10 >= -4i64 && exp10 < req_sig_i {
+            // Fixed-point representation
+            if exp10 < 0i64 {
+                blen = df_buf_push_byte(bp, blen, bcap, b'0');
+                blen = df_buf_push_byte(bp, blen, bcap, b'.');
+                let lz = usize_from_u64(u64_from_i64_bits((0i64 - exp10) - 1i64));
+                var z = 0usize;
+                while z < lz && z < 8usize {
+                    invariant z <= 8usize
+                    decreases 8usize - z
+                    blen = df_buf_push_byte(bp, blen, bcap, b'0');
+                    z = z + 1usize;
+                }
+                var k = 0usize;
+                while k < eff_sig && k < 160usize {
+                    invariant k <= 160usize
+                    decreases 160usize - k
+                    prove k < 160usize;
+                    // SAFETY:
+                    // Validity/Bounds: k < 160 == digs.len.
+                    // Alignment: 1-byte U8 load.
+                    // Aliasing: Local buffer.
+                    // Context: Emitting fractional digits of %S.
+                    // Proof: k < 160 proved above.
+                    blen = df_buf_push_byte(bp, blen, bcap, unsafe { raw_read::<U8>(dp + k) } + b'0');
+                    k = k + 1usize;
+                }
+                if alt && req_sig > u64_from_usize(eff_sig) {
+                    extra_alt_zeros = req_sig - u64_from_usize(eff_sig);
+                }
+            } else {
+                let int_digs = usize_from_u64(u64_from_i64_bits(exp10)) + 1usize;
+                var k = 0usize;
+                while k < int_digs && k < 160usize {
+                    invariant k <= 160usize
+                    decreases 160usize - k
+                    prove k < 160usize;
+                    // SAFETY:
+                    // Validity/Bounds: k < 160 == digs.len.
+                    // Alignment: 1-byte U8 load.
+                    // Aliasing: Local buffer.
+                    // Context: Emitting integer digits of %S.
+                    // Proof: k < 160 proved above.
+                    let ch = if k < eff_sig { unsafe { raw_read::<U8>(dp + k) } + b'0' } else { b'0' };
+                    blen = df_buf_push_byte(bp, blen, bcap, ch);
+                    k = k + 1usize;
+                }
+                if eff_sig > int_digs || alt {
+                    blen = df_buf_push_byte(bp, blen, bcap, b'.');
+                    var kf = if k <= 160usize { k } else { 160usize };
+                    while kf < eff_sig && kf < 160usize {
+                        invariant kf <= 160usize
+                        decreases 160usize - kf
+                        prove kf < 160usize;
+                        // SAFETY:
+                        // Validity/Bounds: kf < 160 == digs.len.
+                        // Alignment: 1-byte U8 load.
+                        // Aliasing: Local buffer.
+                        // Context: Emitting fractional digits of %S.
+                        // Proof: kf < 160 proved above.
+                        blen = df_buf_push_byte(bp, blen, bcap, unsafe { raw_read::<U8>(dp + kf) } + b'0');
+                        kf = kf + 1usize;
+                    }
+                    let emitted_sig = if eff_sig > int_digs { u64_from_usize(eff_sig) } else { u64_from_usize(int_digs) };
+                    if alt && req_sig > emitted_sig {
+                        extra_alt_zeros = req_sig - emitted_sig;
+                    }
+                }
+            }
+        } else {
+            // Scientific format: d0[.d1...]e+XX
+            // SAFETY:
+            // Validity/Bounds: Offset 0 < 160 == digs.len.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Local buffer.
+            // Context: Emitting leading scientific digit of %S.
+            // Proof: 0 < 160 trivial.
+            blen = df_buf_push_byte(bp, blen, bcap, unsafe { raw_read::<U8>(dp) } + b'0');
+            if carry_crossed_sci {
+                // R7 P2: Exact glibc 2.44 `printf_fp.c` `%#g` rounding-carry across fixed->scientific threshold:
+                // emits `1.e+XX` (0 fractional digits) when `#` is set, and `1e+XX` otherwise!
+                if alt {
+                    blen = df_buf_push_byte(bp, blen, bcap, b'.');
+                }
+            } else if eff_sig > 1usize || alt {
+                blen = df_buf_push_byte(bp, blen, bcap, b'.');
+                var k = 1usize;
+                while k < eff_sig && k < 160usize {
+                    invariant k <= 160usize
+                    decreases 160usize - k
+                    prove k < 160usize;
+                    // SAFETY:
+                    // Validity/Bounds: k < 160 == digs.len.
+                    // Alignment: 1-byte U8 load.
+                    // Aliasing: Local buffer.
+                    // Context: Emitting mantissa digits of %S.
+                    // Proof: k < 160 proved above.
+                    blen = df_buf_push_byte(bp, blen, bcap, unsafe { raw_read::<U8>(dp + k) } + b'0');
+                    k = k + 1usize;
+                }
+                if alt && req_sig > u64_from_usize(eff_sig) {
+                    extra_alt_zeros = req_sig - u64_from_usize(eff_sig);
+                }
+            }
+            slen = df_buf_push_byte(sp, slen, 8usize, b'e');
+            let e_neg = exp10 < 0i64;
+            let e_abs = if e_neg { u64_from_i64_bits(0i64 - exp10) } else { u64_from_i64_bits(exp10) };
+            slen = df_buf_push_byte(sp, slen, 8usize, if e_neg { b'-' } else { b'+' });
+            slen = df_buf_push_2d(sp, slen, 8usize, e_abs, b'0');
+        }
+    }
+
+    let sign_len = if flag_plus || flag_space { 1u64 } else { 0u64 };
+    let total_len = sign_len + u64_from_usize(blen) + extra_alt_zeros + u64_from_usize(slen);
+    let pad = if width > total_len { width - total_len } else { 0u64 };
+
+    if !left_align && !zero_pad && pad > 0u64 {
+        df_out_repeat_byte(b' ', pad);
+    }
+    if flag_plus {
+        df_out_byte(b'+');
+    } else if flag_space {
+        df_out_byte(b' ');
+    }
+    if zero_pad && pad > 0u64 {
+        df_out_repeat_byte(b'0', pad);
+    }
+    df_out_bytes(bp, blen);
+    if extra_alt_zeros > 0u64 {
+        df_out_repeat_byte(b'0', extra_alt_zeros);
+    }
+    if slen > 0usize {
+        df_out_bytes(sp, slen);
+    }
+    if left_align && pad > 0u64 {
+        df_out_repeat_byte(b' ', pad);
+    }
+}
+
+// Formats atime (which=0), ctime (which=1), mtime (which=2), or birth time (which=3 via statx)
+// for specifier `spec` (0 = %a/%c/%t) into caller's 128-byte buffer `out_buf`.
+local fn df_fmt_timestamp(which: U32, spec: U8, out_buf: USize) -> USize {
+    returns(_ => true)
+    let cap = 128usize;
+    if out_buf == 0usize { return 0usize; }
+    var sec = 0i64;
+    var nsec = 0i64;
+    if which == 3u32 {
+        // P1-6 & R5 P1-1: Real Linux birth time via statx(..., STATX_BTIME)! NEVER substitute mtime,
+        // and NEVER fall back to symlink lstat when the followed target statx succeeded without STATX_BTIME!
+        let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+        let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+        let follow_this = df_cx_get(DF_CX_FOLLOW) != 0u64;
+        let sflags = if follow_this { 0u64 } else { DF_AT_SYMLINK_NOFOLLOW };
+        var bt_rc = df_statx_btime(pfd, rel, sflags, addr_of_mut(sec), addr_of_mut(nsec));
+        if bt_rc < 0i32 && follow_this {
+            bt_rc = df_statx_btime(pfd, rel, DF_AT_SYMLINK_NOFOLLOW, addr_of_mut(sec), addr_of_mut(nsec));
+        }
+        if bt_rc <= 0i32 {
+            // Exact GNU find 4.11 parity when filesystem does not support birth time:
+            // `%B@` emits `-1.-000000010`, all other `%B<k>` emit empty string!
+            if spec == b'@' {
+                return df_buf_push_bytes(out_buf, 0usize, cap, bytes_ptr(b"-1.-000000010"), 13usize);
+            }
+            return 0usize;
+        }
+    } else if spec == b'%' {
+        return df_buf_push_byte(out_buf, 0usize, cap, b'%');
+    } else if df_cx_ensure_stat() {
+        if which == 0u32 {
+            sec = i64_from_u64_bits(df_cstat_get(DF_ST_F_ASEC));
+            nsec = i64_from_u64_bits(df_cstat_get(DF_ST_F_ANSEC));
+        } else if which == 1u32 {
+            sec = i64_from_u64_bits(df_cstat_get(DF_ST_F_CSEC));
+            nsec = i64_from_u64_bits(df_cstat_get(DF_ST_F_CNSEC));
+        } else {
+            sec = i64_from_u64_bits(df_cstat_get(DF_ST_F_MSEC));
+            nsec = i64_from_u64_bits(df_cstat_get(DF_ST_F_MNSEC));
+        }
+    }
+    if spec == b'%' {
+        return df_buf_push_byte(out_buf, 0usize, cap, b'%');
+    }
+    if spec == b'n' { return df_buf_push_byte(out_buf, 0usize, cap, b'\n'); }
+    if spec == b't' { return df_buf_push_byte(out_buf, 0usize, cap, b'\t'); }
+    if spec == b'@' {
+        var nbuf: [U8; 32] = zeroed;
+        let np = addr_of_mut(nbuf);
+        let nl = df_fmt_i64_buf(sec, np);
+        let p1 = df_buf_push_bytes(out_buf, 0usize, cap, np, nl);
+        return df_buf_push_nsec10(out_buf, p1, cap, nsec);
+    }
+    if spec == b's' {
+        var nbuf: [U8; 32] = zeroed;
+        let np = addr_of_mut(nbuf);
+        let nl = df_fmt_i64_buf(sec, np);
+        return df_buf_push_bytes(out_buf, 0usize, cap, np, nl);
+    }
+
+    var gmtoff = 0i64;
+    var tz_abbr: [U8; 16] = zeroed;
+    var tz_alen = 3usize;
+    df_tz_lookup(sec, addr_of_mut(gmtoff), addr_of_mut(tz_abbr), addr_of_mut(tz_alen));
+
+    // Convert (sec + gmtoff) into exact civil calendar fields (Howard Hinnant algorithm)
+    let local_sec = sec + gmtoff;
+    var days = local_sec / 86400i64;
+    var sod = local_sec - days * 86400i64;
+    if sod < 0i64 {
+        sod = sod + 86400i64;
+        days = days - 1i64;
+    }
+    let sod_u = if sod >= 0i64 { u64_from_i64_bits(sod) } else { 0u64 };
+    let hour = sod_u / 3600u64;
+    let minute = (sod_u % 3600u64) / 60u64;
+    let second = sod_u % 60u64;
+
+    // 1970-01-01 was Thursday (wday = 4, Sunday = 0)
+    var wd_raw = (days + 4i64) % 7i64;
+    if wd_raw < 0i64 { wd_raw = wd_raw + 7i64; }
+    let wday = if wd_raw >= 0i64 { u64_from_i64_bits(wd_raw) } else { 0u64 };
+
+    let z = days + 719468i64;
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64;
+    let doe = u64_from_i64_bits(z - era * 146097i64);
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64;
+    let y0 = i64_from_u64_bits(yoe) + era * 400i64;
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64);
+    let mp = (5u64 * doy + 2u64) / 153u64;
+    let day = doy - (153u64 * mp + 2u64) / 5u64 + 1u64;
+    let mon = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 };
+    let year_i = y0 + (if mon <= 2u64 { 1i64 } else { 0i64 });
+    let year = if year_i >= 0i64 { u64_from_i64_bits(year_i) } else { 0u64 };
+    let is_leap = (year % 4u64 == 0u64 && year % 100u64 != 0u64) || (year % 400u64 == 0u64);
+    let yday = if mon >= 3u64 { doy + (if is_leap { 60u64 } else { 59u64 }) + 1u64 } else { doy - 306u64 + 1u64 };
+
+    var p = 0usize;
+    if spec == 0u8 {
+        // GNU find `%a`/`%c`/`%t`: `Day Mon DD HH:MM:SS.nnnnnnnnn0 YYYY`
+        p = df_buf_push_bytes(out_buf, p, cap, df_wday_abbr_ptr(wday), 3usize);
+        p = df_buf_push_byte(out_buf, p, cap, b' ');
+        p = df_buf_push_bytes(out_buf, p, cap, df_mon_abbr_ptr(mon), 3usize);
+        p = df_buf_push_byte(out_buf, p, cap, b' ');
+        p = df_buf_push_2d(out_buf, p, cap, day, b' ');
+        p = df_buf_push_byte(out_buf, p, cap, b' ');
+        p = df_buf_push_2d(out_buf, p, cap, hour, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        p = df_buf_push_2d(out_buf, p, cap, minute, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        p = df_buf_push_2d(out_buf, p, cap, second, b'0');
+        p = df_buf_push_nsec10(out_buf, p, cap, nsec);
+        p = df_buf_push_byte(out_buf, p, cap, b' ');
+        return df_buf_push_4d(out_buf, p, cap, year);
+    }
+    if spec == b'+' {
+        p = df_buf_push_4d(out_buf, p, cap, year);
+        p = df_buf_push_byte(out_buf, p, cap, b'-');
+        p = df_buf_push_2d(out_buf, p, cap, mon, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b'-');
+        p = df_buf_push_2d(out_buf, p, cap, day, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b'+');
+        p = df_buf_push_2d(out_buf, p, cap, hour, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        p = df_buf_push_2d(out_buf, p, cap, minute, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        p = df_buf_push_2d(out_buf, p, cap, second, b'0');
+        return df_buf_push_nsec10(out_buf, p, cap, nsec);
+    }
+    if spec == b'Y' { return df_buf_push_4d(out_buf, p, cap, year); }
+    if spec == b'y' { return df_buf_push_2d(out_buf, p, cap, year % 100u64, b'0'); }
+    if spec == b'C' { return df_buf_push_2d(out_buf, p, cap, year / 100u64, b'0'); }
+    if spec == b'm' { return df_buf_push_2d(out_buf, p, cap, mon, b'0'); }
+    if spec == b'd' { return df_buf_push_2d(out_buf, p, cap, day, b'0'); }
+    if spec == b'e' { return df_buf_push_2d(out_buf, p, cap, day, b' '); }
+    if spec == b'H' { return df_buf_push_2d(out_buf, p, cap, hour, b'0'); }
+    if spec == b'k' { return df_buf_push_2d(out_buf, p, cap, hour, b' '); }
+    if spec == b'I' {
+        let h12 = if hour % 12u64 == 0u64 { 12u64 } else { hour % 12u64 };
+        return df_buf_push_2d(out_buf, p, cap, h12, b'0');
+    }
+    if spec == b'l' {
+        let h12 = if hour % 12u64 == 0u64 { 12u64 } else { hour % 12u64 };
+        return df_buf_push_2d(out_buf, p, cap, h12, b' ');
+    }
+    if spec == b'M' { return df_buf_push_2d(out_buf, p, cap, minute, b'0'); }
+    if spec == b'S' {
+        p = df_buf_push_2d(out_buf, p, cap, second, b'0');
+        return df_buf_push_nsec10(out_buf, p, cap, nsec);
+    }
+    if spec == b'F' {
+        p = df_buf_push_4d(out_buf, p, cap, year);
+        p = df_buf_push_byte(out_buf, p, cap, b'-');
+        p = df_buf_push_2d(out_buf, p, cap, mon, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b'-');
+        return df_buf_push_2d(out_buf, p, cap, day, b'0');
+    }
+    if spec == b'T' || spec == b'X' {
+        // GNU find / C locale: BOTH %TT and %TX emit 24-hour HH:MM:SS.nnnnnnnnn0!
+        p = df_buf_push_2d(out_buf, p, cap, hour, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        p = df_buf_push_2d(out_buf, p, cap, minute, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        p = df_buf_push_2d(out_buf, p, cap, second, b'0');
+        return df_buf_push_nsec10(out_buf, p, cap, nsec);
+    }
+    if spec == b'R' {
+        p = df_buf_push_2d(out_buf, p, cap, hour, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        return df_buf_push_2d(out_buf, p, cap, minute, b'0');
+    }
+    if spec == b'D' || spec == b'x' {
+        // GNU find / C locale: BOTH %TD and %Tx emit MM/DD/YY!
+        p = df_buf_push_2d(out_buf, p, cap, mon, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b'/');
+        p = df_buf_push_2d(out_buf, p, cap, day, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b'/');
+        return df_buf_push_2d(out_buf, p, cap, year % 100u64, b'0');
+    }
+    if spec == b'r' {
+        let h12 = if hour % 12u64 == 0u64 { 12u64 } else { hour % 12u64 };
+        p = df_buf_push_2d(out_buf, p, cap, h12, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        p = df_buf_push_2d(out_buf, p, cap, minute, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        p = df_buf_push_2d(out_buf, p, cap, second, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b' ');
+        return df_buf_push_bytes(out_buf, p, cap, if hour < 12u64 { bytes_ptr(b"AM") } else { bytes_ptr(b"PM") }, 2usize);
+    }
+    if spec == b'p' { return df_buf_push_bytes(out_buf, p, cap, if hour < 12u64 { bytes_ptr(b"AM") } else { bytes_ptr(b"PM") }, 2usize); }
+    if spec == b'P' { return df_buf_push_bytes(out_buf, p, cap, if hour < 12u64 { bytes_ptr(b"am") } else { bytes_ptr(b"pm") }, 2usize); }
+    if spec == b'a' { return df_buf_push_bytes(out_buf, p, cap, df_wday_abbr_ptr(wday), 3usize); }
+    if spec == b'A' { return df_wday_full(out_buf, p, cap, wday); }
+    if spec == b'b' || spec == b'h' { return df_buf_push_bytes(out_buf, p, cap, df_mon_abbr_ptr(mon), 3usize); }
+    if spec == b'B' { return df_mon_full(out_buf, p, cap, mon); }
+    if spec == b'j' {
+        p = df_buf_push_byte(out_buf, p, cap, u8_from_u32_trunc(u32_from_u64_trunc((yday / 100u64) % 10u64)) + b'0');
+        return df_buf_push_2d(out_buf, p, cap, yday % 100u64, b'0');
+    }
+    if spec == b'U' {
+        let yday0 = if yday > 0u64 { yday - 1u64 } else { 0u64 };
+        return df_buf_push_2d(out_buf, p, cap, (yday0 + 7u64 - wday) / 7u64, b'0');
+    }
+    if spec == b'W' {
+        let yday0 = if yday > 0u64 { yday - 1u64 } else { 0u64 };
+        let mw = (wday + 6u64) % 7u64;
+        return df_buf_push_2d(out_buf, p, cap, (yday0 + 7u64 - mw) / 7u64, b'0');
+    }
+    if spec == b'V' || spec == b'G' || spec == b'g' {
+        // ISO 8601 week-based year and week number (based on the Thursday of the ISO week!)
+        let iso_dow = if wday == 0u64 { 7i64 } else { i64_from_u64_bits(wday) };
+        let thu_days = days + (4i64 - iso_dow);
+        let tz = thu_days + 719468i64;
+        let tera = (if tz >= 0i64 { tz } else { tz - 146096i64 }) / 146097i64;
+        let tdoe = u64_from_i64_bits(tz - tera * 146097i64);
+        let tyoe = (tdoe - tdoe / 1460u64 + tdoe / 36524u64 - tdoe / 146096u64) / 365u64;
+        let ty0 = i64_from_u64_bits(tyoe) + tera * 400i64;
+        let tdoy = tdoe - (365u64 * tyoe + tyoe / 4u64 - tyoe / 100u64);
+        let tmp = (5u64 * tdoy + 2u64) / 153u64;
+        let tmon = if tmp < 10u64 { tmp + 3u64 } else { tmp - 9u64 };
+        let tyear_i = ty0 + (if tmon <= 2u64 { 1i64 } else { 0i64 });
+        let tyear = if tyear_i >= 0i64 { u64_from_i64_bits(tyear_i) } else { 0u64 };
+        if spec == b'G' { return df_buf_push_4d(out_buf, p, cap, tyear); }
+        if spec == b'g' { return df_buf_push_2d(out_buf, p, cap, tyear % 100u64, b'0'); }
+        let t_leap = (tyear % 4u64 == 0u64 && tyear % 100u64 != 0u64) || (tyear % 400u64 == 0u64);
+        let tyday = if tmon >= 3u64 { tdoy + (if t_leap { 60u64 } else { 59u64 }) + 1u64 } else { tdoy - 306u64 + 1u64 };
+        let iso_wk = (if tyday > 0u64 { tyday - 1u64 } else { 0u64 }) / 7u64 + 1u64;
+        return df_buf_push_2d(out_buf, p, cap, iso_wk, b'0');
+    }
+    if spec == b'w' { return df_buf_push_byte(out_buf, p, cap, u8_from_u32_trunc(u32_from_u64_trunc(wday % 7u64)) + b'0'); }
+    if spec == b'u' {
+        let u = if wday == 0u64 { 7u64 } else { wday };
+        return df_buf_push_byte(out_buf, p, cap, u8_from_u32_trunc(u32_from_u64_trunc(u)) + b'0');
+    }
+    if spec == b'z' {
+        let neg_tz = gmtoff < 0i64;
+        let mag = if neg_tz { u64_from_i64_bits(0i64 - gmtoff) } else { u64_from_i64_bits(gmtoff) };
+        let tzh = mag / 3600u64;
+        let tzm = (mag % 3600u64) / 60u64;
+        p = df_buf_push_byte(out_buf, p, cap, if neg_tz { b'-' } else { b'+' });
+        p = df_buf_push_2d(out_buf, p, cap, tzh, b'0');
+        return df_buf_push_2d(out_buf, p, cap, tzm, b'0');
+    }
+    if spec == b'Z' {
+        let al = if tz_alen <= 15usize { tz_alen } else { 15usize };
+        return df_buf_push_bytes(out_buf, p, cap, addr_of(tz_abbr), al);
+    }
+    if spec == b'c' {
+        // C / C.UTF-8 locale `%Tc`: `Day Mon DD HH:MM:SS YYYY` (standard asctime format!)
+        p = df_buf_push_bytes(out_buf, p, cap, df_wday_abbr_ptr(wday), 3usize);
+        p = df_buf_push_byte(out_buf, p, cap, b' ');
+        p = df_buf_push_bytes(out_buf, p, cap, df_mon_abbr_ptr(mon), 3usize);
+        p = df_buf_push_byte(out_buf, p, cap, b' ');
+        p = df_buf_push_2d(out_buf, p, cap, day, b' ');
+        p = df_buf_push_byte(out_buf, p, cap, b' ');
+        p = df_buf_push_2d(out_buf, p, cap, hour, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        p = df_buf_push_2d(out_buf, p, cap, minute, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b':');
+        p = df_buf_push_2d(out_buf, p, cap, second, b'0');
+        p = df_buf_push_byte(out_buf, p, cap, b' ');
+        return df_buf_push_4d(out_buf, p, cap, year);
+    }
+    // Fallback for any other strftime letter: emit `%<spec>`
+    p = df_buf_push_byte(out_buf, p, cap, b'%');
+    df_buf_push_byte(out_buf, p, cap, spec)
+}
+
+local fn df_exec_printf(fp: USize, fmt_len: USize) -> Unit {
+    returns(_ => true)
+    if fp == 0usize || fmt_len == 0usize { return; }
+    let path_ptr = usize_from_u64(df_cx_get(DF_CX_PATH_PTR));
+    let path_len = usize_from_u64(df_cx_get(DF_CX_PATH_LEN));
+    // state:
+    //   0 = normal
+    //   1 = after '\\'
+    //   2 = immediately after '%'
+    //   3 = octal escape
+    //   4 = '%' flags (`-`, `+`, ` `, `#` ONLY — `0` enters width state 5!)
+    //   5 = '%' width digits (`0`..`9`)
+    //   6 = '%' precision digits after '.' (`0`..`9`)
+    //   7 = after `%A`/`%B`/`%C`/`%T` (waiting for sub-specifier char)
+    var state = 0u32;
+    var oct_val = 0u32;
+    var oct_digs = 0u32;
+    // p_flags: bit0='-', bit1='0', bit2=has_prec, bit3='+', bit4=' ', bit5='#'
+    var p_flags = 0u32;
+    var p_width = 0u64;
+    var p_prec = 0u64;
+    var p_overflow = false;
+    var pct_start = 0usize;
+    var time_which = 0u32;
+    var time_ch = b'T';
+    var i = 0usize;
+    while i < fmt_len {
+        invariant i <= fmt_len && fp != 0usize
+        decreases fmt_len - i
+        prove i < fmt_len && fp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < fmt_len inside live format string fp.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only format string.
+        // Context: Scanning -printf format directive/escape.
+        // Proof: i < fmt_len && fp != 0usize proved above.
+        let ch = unsafe { raw_read::<U8>(fp + i) };
+        if state == 3u32 {
+            if oct_digs < 3u32 && ch >= b'0' && ch <= b'7' {
+                oct_val = (oct_val << 3u32) | u32_from_u8(ch - b'0');
+                oct_digs = oct_digs + 1u32;
+                i = i + 1usize;
+                continue;
+            }
+            df_out_byte(u8_from_u32_trunc(oct_val));
+            state = 0u32;
+        }
+        if state == 1u32 {
+            state = 0u32;
+            if ch == b'n' { df_out_byte(b'\n'); }
+            else if ch == b't' { df_out_byte(b'\t'); }
+            else if ch == b'r' { df_out_byte(b'\r'); }
+            else if ch == b'\\' { df_out_byte(b'\\'); }
+            else if ch == b'a' { df_out_byte(7u8); }
+            else if ch == b'b' { df_out_byte(8u8); }
+            else if ch == b'f' { df_out_byte(12u8); }
+            else if ch == b'v' { df_out_byte(11u8); }
+            else if ch == b'c' { return; }
+            else if ch >= b'0' && ch <= b'7' {
+                oct_val = u32_from_u8(ch - b'0');
+                oct_digs = 1u32;
+                state = 3u32;
+            } else {
+                df_out_byte(b'\\');
+                df_out_byte(ch);
+            }
+            i = i + 1usize;
+            continue;
+        }
+        if state == 7u32 {
+            state = 0u32;
+            if p_overflow {
+                df_err_lit(bytes_ptr(b"dewfind: standard output: Value too large for defined data type\n"), 64usize);
+                df_opt_set(DF_OPT_HAD_ERR, 1u64);
+                i = i + 1usize;
+                continue;
+            }
+            var tbuf: [U8; 128] = zeroed;
+            let tp = addr_of_mut(tbuf);
+            let tlen_raw = df_fmt_timestamp(time_which, ch, tp);
+            let tlen = if tlen_raw <= 128usize { tlen_raw } else { 128usize };
+            df_out_fmt_str(tp, tlen, p_width, p_prec, p_flags);
+            i = i + 1usize;
+            continue;
+        }
+        if state == 2u32 || state == 4u32 || state == 5u32 || state == 6u32 {
+            if state == 2u32 && ch == b'%' {
+                df_out_byte(b'%');
+                state = 0u32;
+                i = i + 1usize;
+                continue;
+            }
+            // Exact GNU find 4.11 parity: flags `-`, `+`, ` `, `#` ONLY before digits (`0` enters width state 5!)
+            if (state == 2u32 || state == 4u32) &&
+               (ch == b'-' || ch == b'+' || ch == b' ' || ch == b'#') {
+                if ch == b'-' { p_flags = p_flags | 1u32; }
+                if ch == b'+' { p_flags = p_flags | 8u32; }
+                if ch == b' ' { p_flags = p_flags | 16u32; }
+                if ch == b'#' { p_flags = p_flags | 32u32; }
+                state = 4u32;
+                i = i + 1usize;
+                continue;
+            }
+            if (state == 2u32 || state == 4u32) && ch >= b'0' && ch <= b'9' {
+                if ch == b'0' { p_flags = p_flags | 2u32; }
+                p_width = u64_from_u32(u32_from_u8(ch - b'0'));
+                state = 5u32;
+                i = i + 1usize;
+                continue;
+            }
+            if state == 5u32 && ch >= b'0' && ch <= b'9' {
+                let d = u64_from_u32(u32_from_u8(ch - b'0'));
+                if p_width > 214748364u64 || (p_width == 214748364u64 && d > 7u64) {
+                    p_overflow = true;
+                } else {
+                    p_width = p_width * 10u64 + d;
+                }
+                i = i + 1usize;
+                continue;
+            }
+            if (state == 2u32 || state == 4u32 || state == 5u32) && ch == b'.' {
+                p_flags = p_flags | 4u32;
+                p_prec = 0u64;
+                state = 6u32;
+                i = i + 1usize;
+                continue;
+            }
+            if state == 6u32 && ch >= b'0' && ch <= b'9' {
+                let d = u64_from_u32(u32_from_u8(ch - b'0'));
+                if p_prec > 214748364u64 || (p_prec == 214748364u64 && d > 7u64) {
+                    p_overflow = true;
+                } else {
+                    p_prec = p_prec * 10u64 + d;
+                }
+                i = i + 1usize;
+                continue;
+            }
+
+            // Specifier reached!
+            let was_bare = state == 2u32;
+            state = 0u32;
+            if ch == b'A' || ch == b'C' || ch == b'T' || ch == b'B' {
+                time_ch = ch;
+                time_which = if ch == b'A' { 0u32 } else if ch == b'C' { 1u32 } else if ch == b'B' { 3u32 } else { 2u32 };
+                state = 7u32;
+                i = i + 1usize;
+                continue;
+            }
+            if ch == b'%' {
+                if !was_bare && pct_start < i {
+                    df_out_bytes(fp + pct_start, i - pct_start);
+                } else {
+                    df_out_byte(b'%');
+                }
+                i = i + 1usize;
+                continue;
+            }
+            // P2-3: Unknown directive (even with oversized width like `%10000000000Q`) is printed verbatim with exit 0!
+            let is_known =
+                ch == b'a' || ch == b'b' || ch == b'c' || ch == b'd' || ch == b'D' ||
+                ch == b'f' || ch == b'F' || ch == b'g' || ch == b'G' || ch == b'h' || ch == b'H' ||
+                ch == b'i' || ch == b'k' || ch == b'l' || ch == b'm' || ch == b'M' || ch == b'n' ||
+                ch == b'p' || ch == b'P' || ch == b's' || ch == b'S' || ch == b't' || ch == b'u' ||
+                ch == b'U' || ch == b'y' || ch == b'Y' || ch == b'Z';
+            if !is_known {
+                if pct_start <= i {
+                    df_out_bytes(fp + pct_start, (i - pct_start) + 1usize);
+                } else {
+                    df_out_byte(ch);
+                }
+                i = i + 1usize;
+                continue;
+            }
+            if p_overflow {
+                // P2-9: Emit Value too large + set exit 1, then CONTINUE subsequent directives!
+                df_err_lit(bytes_ptr(b"dewfind: standard output: Value too large for defined data type\n"), 64usize);
+                df_opt_set(DF_OPT_HAD_ERR, 1u64);
+                i = i + 1usize;
+                continue;
+            }
+            if ch == b'p' {
+                df_out_fmt_str(path_ptr, path_len, p_width, p_prec, p_flags);
+            } else if ch == b'f' {
+                var sp = 0usize;
+                var sl = 0usize;
+                df_compute_printf_basename(path_ptr, path_len, addr_of_mut(sp), addr_of_mut(sl));
+                df_out_fmt_str(sp, sl, p_width, p_prec, p_flags);
+            } else if ch == b'h' {
+                var sp = 0usize;
+                var sl = 0usize;
+                df_compute_printf_dirname(path_ptr, path_len, addr_of_mut(sp), addr_of_mut(sl));
+                df_out_fmt_str(sp, sl, p_width, p_prec, p_flags);
+            } else if ch == b'P' {
+                var sp = 0usize;
+                var sl = 0usize;
+                df_compute_printf_rel(path_ptr, path_len, addr_of_mut(sp), addr_of_mut(sl));
+                df_out_fmt_str(sp, sl, p_width, p_prec, p_flags);
+            } else if ch == b'H' {
+                let rp = usize_from_u64(df_opt_get(DF_OPT_ROOT_PTR));
+                let rl = usize_from_u64(df_opt_get(DF_OPT_ROOT_LEN));
+                df_out_fmt_str(rp, rl, p_width, p_prec, p_flags);
+            } else if ch == b'M' {
+                if df_cx_ensure_stat() {
+                    var mbuf: [U8; 10] = zeroed;
+                    let mp = addr_of_mut(mbuf);
+                    df_fmt_mode_buf(u32_from_u64_trunc(df_cstat_get(DF_ST_F_MODE)), mp);
+                    df_out_fmt_str(mp, 10usize, p_width, p_prec, p_flags);
+                }
+            } else if ch == b'd' {
+                df_out_fmt_int(df_cx_get(DF_CX_DEPTH), p_width, p_prec, p_flags, 10u32);
+            } else if ch == b'm' {
+                let mode = if df_cx_ensure_stat() { df_cstat_get(DF_ST_F_MODE) & 0x0FFFu64 } else { 0u64 };
+                df_out_fmt_int(mode, p_width, p_prec, p_flags, 8u32);
+            } else if ch == b'y' {
+                var yb: [U8; 1] = zeroed;
+                let yp = addr_of_mut(yb);
+                // SAFETY:
+                // Validity/Bounds: Offset 0 < 1 == yb.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive local 1-byte buffer.
+                // Context: Formatting -printf %y through unified string formatter.
+                // Proof: 0 < 1 trivial.
+                unsafe { raw_write::<U8>(yp, df_ft_bit_to_char(df_cx_get_ft_bit())); }
+                df_out_fmt_str(yp, 1usize, p_width, p_prec, p_flags);
+            } else if ch == b'Y' {
+                var yb: [U8; 1] = zeroed;
+                let yp = addr_of_mut(yb);
+                // SAFETY:
+                // Validity/Bounds: Offset 0 < 1 == yb.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive local 1-byte buffer.
+                // Context: Formatting -printf %Y through unified string formatter.
+                // Proof: 0 < 1 trivial.
+                unsafe { raw_write::<U8>(yp, df_cx_get_Y_char()); }
+                df_out_fmt_str(yp, 1usize, p_width, p_prec, p_flags);
+            } else if ch == b's' {
+                var nbuf: [U8; 32] = zeroed;
+                let np = addr_of_mut(nbuf);
+                let sz = if df_cx_ensure_stat() { i64_from_u64_bits(df_cstat_get(DF_ST_F_SIZE)) } else { 0i64 };
+                let nl = df_fmt_i64_buf(sz, np);
+                df_out_fmt_str(np, nl, p_width, p_prec, p_flags);
+            } else if ch == b'i' {
+                var nbuf: [U8; 32] = zeroed;
+                let np = addr_of_mut(nbuf);
+                let ino = if df_cx_ensure_stat() { df_cstat_get(DF_ST_F_INO) } else { 0u64 };
+                let nl = df_fmt_u64_base_buf(ino, 10u64, np);
+                df_out_fmt_str(np, nl, p_width, p_prec, p_flags);
+            } else if ch == b'n' {
+                var nbuf: [U8; 32] = zeroed;
+                let np = addr_of_mut(nbuf);
+                let nlk = if df_cx_ensure_stat() { df_cstat_get(DF_ST_F_NLINK) } else { 0u64 };
+                let nl = df_fmt_u64_base_buf(nlk, 10u64, np);
+                df_out_fmt_str(np, nl, p_width, p_prec, p_flags);
+            } else if ch == b'b' {
+                var nbuf: [U8; 32] = zeroed;
+                let np = addr_of_mut(nbuf);
+                let blks = if df_cx_ensure_stat() { i64_from_u64_bits(df_cstat_get(DF_ST_F_BLOCKS)) } else { 0i64 };
+                let nl = df_fmt_i64_buf(blks, np);
+                df_out_fmt_str(np, nl, p_width, p_prec, p_flags);
+            } else if ch == b'k' {
+                var nbuf: [U8; 32] = zeroed;
+                let np = addr_of_mut(nbuf);
+                var kb = 0u64;
+                if df_cx_ensure_stat() {
+                    let blks = i64_from_u64_bits(df_cstat_get(DF_ST_F_BLOCKS));
+                    if blks > 0i64 { kb = (u64_from_i64_bits(blks) + 1u64) >> 1u64; }
+                }
+                let nl = df_fmt_u64_base_buf(kb, 10u64, np);
+                df_out_fmt_str(np, nl, p_width, p_prec, p_flags);
+            } else if ch == b'u' {
+                var nbuf: [U8; 64] = zeroed;
+                let np = addr_of_mut(nbuf);
+                let uid = if df_cx_ensure_stat() { df_cstat_get(DF_ST_F_UID) } else { 0u64 };
+                var nl = df_lookup_id_name(false, uid, np, 64usize);
+                if nl == 0usize { nl = df_fmt_u64_base_buf(uid, 10u64, np); }
+                df_out_fmt_str(np, nl, p_width, p_prec, p_flags);
+            } else if ch == b'U' {
+                var nbuf: [U8; 32] = zeroed;
+                let np = addr_of_mut(nbuf);
+                let uid = if df_cx_ensure_stat() { df_cstat_get(DF_ST_F_UID) } else { 0u64 };
+                let nl = df_fmt_u64_base_buf(uid, 10u64, np);
+                df_out_fmt_str(np, nl, p_width, p_prec, p_flags);
+            } else if ch == b'g' {
+                var nbuf: [U8; 64] = zeroed;
+                let np = addr_of_mut(nbuf);
+                let gid = if df_cx_ensure_stat() { df_cstat_get(DF_ST_F_GID) } else { 0u64 };
+                var nl = df_lookup_id_name(true, gid, np, 64usize);
+                if nl == 0usize { nl = df_fmt_u64_base_buf(gid, 10u64, np); }
+                df_out_fmt_str(np, nl, p_width, p_prec, p_flags);
+            } else if ch == b'G' {
+                var nbuf: [U8; 32] = zeroed;
+                let np = addr_of_mut(nbuf);
+                let gid = if df_cx_ensure_stat() { df_cstat_get(DF_ST_F_GID) } else { 0u64 };
+                let nl = df_fmt_u64_base_buf(gid, 10u64, np);
+                df_out_fmt_str(np, nl, p_width, p_prec, p_flags);
+            } else if ch == b'F' {
+                var fbuf: [U8; 64] = zeroed;
+                let fp2 = addr_of_mut(fbuf);
+                let dev = if df_cx_ensure_stat() { df_cstat_get(DF_ST_F_DEV) } else { 0u64 };
+                var fl = df_lookup_fstype(dev, fp2, 64usize);
+                if fl == 0usize {
+                    // SAFETY:
+                    // Validity/Bounds: 7 < 64 == fbuf.len.
+                    // Alignment: Byte copy.
+                    // Aliasing: Exclusive local buffer.
+                    // Context: Fallback filesystem type "unknown".
+                    // Proof: 7 < 64 trivial.
+                    unsafe { raw_mem_copy(fp2, bytes_ptr(b"unknown"), 7usize); }
+                    fl = 7usize;
+                }
+                df_out_fmt_str(fp2, fl, p_width, p_prec, p_flags);
+            } else if ch == b'S' {
+                var sz = 0i64;
+                var blks = 0i64;
+                if df_cx_ensure_stat() {
+                    sz = i64_from_u64_bits(df_cstat_get(DF_ST_F_SIZE));
+                    blks = i64_from_u64_bits(df_cstat_get(DF_ST_F_BLOCKS));
+                }
+                df_out_fmt_sparseness(sz, blks, p_width, p_prec, p_flags);
+            } else if ch == b'D' {
+                var nbuf: [U8; 32] = zeroed;
+                let np = addr_of_mut(nbuf);
+                let dev = if df_cx_ensure_stat() { df_cstat_get(DF_ST_F_DEV) } else { 0u64 };
+                let nl = df_fmt_u64_base_buf(dev, 10u64, np);
+                df_out_fmt_str(np, nl, p_width, p_prec, p_flags);
+            } else if ch == b'l' {
+                var lp = bytes_ptr(b"");
+                var ll = 0usize;
+                if df_cx_get_ft_bit() == DF_FT_BIT_LNK {
+                    let rbuf = addr_of_mut(DF_READLINK_BUF);
+                    let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+                    let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+                    let rlen = df_readlinkat(pfd, rel, rbuf, 4095u64);
+                    if rlen > 0i64 {
+                        let rl = usize_from_u64(u64_from_i64_bits(rlen));
+                        if rl <= 4095usize {
+                            lp = rbuf;
+                            ll = rl;
+                        }
+                    }
+                }
+                df_out_fmt_str(lp, ll, p_width, p_prec, p_flags);
+            } else if ch == b'a' || ch == b'c' || ch == b't' {
+                var tbuf: [U8; 128] = zeroed;
+                let tp = addr_of_mut(tbuf);
+                let tw = if ch == b'a' { 0u32 } else if ch == b'c' { 1u32 } else { 2u32 };
+                let tlen_raw = df_fmt_timestamp(tw, 0u8, tp);
+                let tlen = if tlen_raw <= 128usize { tlen_raw } else { 128usize };
+                df_out_fmt_str(tp, tlen, p_width, p_prec, p_flags);
+            } else {
+                if pct_start <= i {
+                    df_out_bytes(fp + pct_start, i - pct_start + 1usize);
+                }
+            }
+            i = i + 1usize;
+            continue;
+        }
+        if ch == b'\\' {
+            state = 1u32;
+        } else if ch == b'%' {
+            pct_start = i;
+            p_flags = 0u32;
+            p_width = 0u64;
+            p_prec = 0u64;
+            p_overflow = false;
+            state = 2u32;
+        } else {
+            df_out_byte(ch);
+        }
+        i = i + 1usize;
+    }
+    if state == 3u32 {
+        df_out_byte(u8_from_u32_trunc(oct_val));
+    } else if state == 1u32 {
+        df_out_byte(b'\\');
+    } else if state == 7u32 {
+        // P2-10: Parse-time warning was already emitted once; emit full directive slice (preserving width, e.g. `%10T`)!
+        if pct_start < fmt_len {
+            df_out_bytes(fp + pct_start, fmt_len - pct_start);
+        }
+    }
+}
+
+local fn df_exec_ls() -> Unit {
+    returns(_ => true)
+    if !df_cx_ensure_stat() { return; }
+    let mode = u32_from_u64_trunc(df_cstat_get(DF_ST_F_MODE));
+    let blks = i64_from_u64_bits(df_cstat_get(DF_ST_F_BLOCKS));
+    let kb = if blks > 0i64 { (u64_from_i64_bits(blks) + 1u64) >> 1u64 } else { 0u64 };
+    df_out_u64(df_cstat_get(DF_ST_F_INO));
+    df_out_byte(b' ');
+    df_out_u64(kb);
+    df_out_byte(b' ');
+    df_emit_mode_str(mode);
+    df_out_byte(b' ');
+    df_out_u64(df_cstat_get(DF_ST_F_NLINK));
+    df_out_byte(b' ');
+    df_out_u64(df_cstat_get(DF_ST_F_UID));
+    df_out_byte(b' ');
+    df_out_u64(df_cstat_get(DF_ST_F_GID));
+    df_out_byte(b' ');
+    df_out_i64(i64_from_u64_bits(df_cstat_get(DF_ST_F_SIZE)));
+    df_out_byte(b' ');
+    df_out_bytes(usize_from_u64(df_cx_get(DF_CX_PATH_PTR)), usize_from_u64(df_cx_get(DF_CX_PATH_LEN)));
+    if (mode & DF_S_IFMT) == DF_S_IFLNK {
+        let rbuf = addr_of_mut(DF_READLINK_BUF);
+        let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+        let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+        let rlen = df_readlinkat(pfd, rel, rbuf, 4095u64);
+        if rlen > 0i64 {
+            let rl = usize_from_u64(u64_from_i64_bits(rlen));
+            if rl <= 4095usize {
+                df_out_bytes(bytes_ptr(b" -> "), 4usize);
+                df_out_bytes(rbuf, rl);
+            }
+        }
+    }
+    df_out_byte(b'\n');
+}
+
+local fn df_exec_delete() -> Bool {
+    returns(_ => true)
+    let path_ptr = usize_from_u64(df_cx_get(DF_CX_PATH_PTR));
+    let path_len = usize_from_u64(df_cx_get(DF_CX_PATH_LEN));
+    if path_len == 1usize && path_ptr != 0usize {
+        prove path_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: path_len == 1 so offset 0 is in-bounds.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only path.
+        // Context: Skipping '.' during -delete.
+        // Proof: Non-null proved above.
+        if unsafe { raw_read::<U8>(path_ptr) } == b'.' { return true; }
+    }
+    let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+    let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+    // P1-5: Use active file type (matching GNU find's stat_buf.st_mode)!
+    // Under -L/-H, a followed directory symlink has ft == DF_FT_BIT_DIR -> passes AT_REMOVEDIR ->
+    // Linux returns -ENOTDIR and preserves the symlink & target directory with exit status 1!
+    let is_dir = df_cx_get_ft_bit() == DF_FT_BIT_DIR;
+    let flags = if is_dir { DF_AT_REMOVEDIR } else { 0u64 };
+    let rc = df_unlinkat(pfd, rel, flags);
+    if rc < 0i64 {
+        let ignore_race = df_opt_get(DF_OPT_IGNORE_RACE) != 0u64;
+        let is_root = df_cx_get(DF_CX_IS_ROOT) != 0u64;
+        if !(ignore_race && rc == DF_ENOENT && !is_root) {
+            df_report_errno(rc, "cannot delete: ", path_ptr, path_len);
+            return false;
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Single Predicate Evaluator & Short-Circuit Bytecode VM
+// ============================================================================
+local fn df_eval_pred(pid: U32) -> Bool {
+    returns(_ => true)
+    let kind = df_pred_get_kind(pid);
+    if kind == DF_PK_TRUE { return true; }
+    if kind == DF_PK_FALSE { return false; }
+
+    let path_ptr = usize_from_u64(df_cx_get(DF_CX_PATH_PTR));
+    let path_len = usize_from_u64(df_cx_get(DF_CX_PATH_LEN));
+
+    if kind == DF_PK_PRINT {
+        df_out_bytes_delim(path_ptr, path_len, b'\n');
+        return true;
+    }
+    if kind == DF_PK_PRINT0 {
+        df_out_bytes_delim(path_ptr, path_len, 0u8);
+        return true;
+    }
+    if kind == DF_PK_NAME {
+        let gid = df_pred_get_aux(pid);
+        let bp = usize_from_u64(df_cx_get(DF_CX_BASE_PTR));
+        if bp != 0usize {
+            return df_glob_match_id(gid, bp, usize_from_u64(df_cx_get(DF_CX_BASE_LEN)));
+        }
+        var boff = 0usize;
+        var blen = 0usize;
+        df_basename_for_name(path_ptr, path_len, addr_of_mut(boff), addr_of_mut(blen));
+        return df_glob_match_id(gid, path_ptr + boff, blen);
+    }
+    if kind == DF_PK_PATH {
+        let gid = df_pred_get_aux(pid);
+        return df_glob_match_id(gid, path_ptr, path_len);
+    }
+    if kind == DF_PK_TYPE {
+        let mask = df_pred_get_aux(pid);
+        return (df_cx_get_ft_bit() & mask) != 0u32;
+    }
+    if kind == DF_PK_XTYPE {
+        let mask = df_pred_get_aux(pid);
+        return (df_cx_get_xtype_bit() & mask) != 0u32;
+    }
+    if kind == DF_PK_SIZE {
+        if !df_cx_ensure_stat() { return false; }
+        let fsz = i64_from_u64_bits(df_cstat_get(DF_ST_F_SIZE));
+        return df_match_size(fsz, df_pred_get_aux(pid), df_pred_get_a(pid), df_pred_get_b(pid));
+    }
+    if kind == DF_PK_EMPTY {
+        return df_pred_is_empty();
+    }
+    if kind == DF_PK_PERM {
+        if !df_cx_ensure_stat() { return false; }
+        let mode = u32_from_u64_trunc(df_cstat_get(DF_ST_F_MODE));
+        return df_match_perm(mode, df_pred_get_aux(pid), u32_from_u64_trunc(df_pred_get_a(pid)));
+    }
+    if kind == DF_PK_READABLE {
+        let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+        let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+        return df_faccessat(pfd, rel, DF_R_OK, DF_AT_EACCESS) == 0i64;
+    }
+    if kind == DF_PK_WRITABLE {
+        let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+        let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+        return df_faccessat(pfd, rel, DF_W_OK, DF_AT_EACCESS) == 0i64;
+    }
+    if kind == DF_PK_EXECUTABLE {
+        let pfd = i64_from_u64_bits(df_cx_get(DF_CX_PARENT_FD));
+        let rel = usize_from_u64(df_cx_get(DF_CX_REL_CSTR));
+        return df_faccessat(pfd, rel, DF_X_OK, DF_AT_EACCESS) == 0i64;
+    }
+    if kind == DF_PK_NEWER {
+        if !df_cx_ensure_stat() { return false; }
+        let fsec = i64_from_u64_bits(df_cstat_get(DF_ST_F_MSEC));
+        let fnsec = i64_from_u64_bits(df_cstat_get(DF_ST_F_MNSEC));
+        let rsec = i64_from_u64_bits(df_pred_get_a(pid));
+        let rnsec = i64_from_u64_bits(df_pred_get_b(pid));
+        return df_cmp_ts(fsec, fnsec, rsec, rnsec) > 0i32;
+    }
+    if kind == DF_PK_MTIME {
+        if !df_cx_ensure_stat() { return false; }
+        let fsec = i64_from_u64_bits(df_cstat_get(DF_ST_F_MSEC));
+        let fnsec = i64_from_u64_bits(df_cstat_get(DF_ST_F_MNSEC));
+        let now_s = i64_from_u64_bits(df_opt_get(DF_OPT_NOW_SEC));
+        let now_ns = i64_from_u64_bits(df_opt_get(DF_OPT_NOW_NSEC));
+        return df_match_mtime(fsec, fnsec, now_s, now_ns, df_pred_get_aux(pid), df_pred_get_a(pid));
+    }
+    if kind == DF_PK_MMIN {
+        if !df_cx_ensure_stat() { return false; }
+        let fsec = i64_from_u64_bits(df_cstat_get(DF_ST_F_MSEC));
+        let fnsec = i64_from_u64_bits(df_cstat_get(DF_ST_F_MNSEC));
+        let now_s = i64_from_u64_bits(df_opt_get(DF_OPT_NOW_SEC));
+        let now_ns = i64_from_u64_bits(df_opt_get(DF_OPT_NOW_NSEC));
+        return df_match_mmin(fsec, fnsec, now_s, now_ns, df_pred_get_aux(pid), df_pred_get_a(pid));
+    }
+    if kind == DF_PK_INUM {
+        if !df_cx_ensure_stat() { return false; }
+        return df_match_u64_cmp(df_cstat_get(DF_ST_F_INO), df_pred_get_aux(pid), df_pred_get_a(pid));
+    }
+    if kind == DF_PK_LINKS {
+        if !df_cx_ensure_stat() { return false; }
+        return df_match_u64_cmp(df_cstat_get(DF_ST_F_NLINK), df_pred_get_aux(pid), df_pred_get_a(pid));
+    }
+    if kind == DF_PK_SAMEFILE {
+        if !df_cx_ensure_stat() { return false; }
+        return df_cstat_get(DF_ST_F_DEV) == df_pred_get_a(pid) &&
+               df_cstat_get(DF_ST_F_INO) == df_pred_get_b(pid);
+    }
+    if kind == DF_PK_PRUNE {
+        if df_opt_get(DF_OPT_DEPTH) == 0u64 {
+            df_cx_set(DF_CX_PRUNED, 1u64);
+        }
+        return true;
+    }
+    if kind == DF_PK_QUIT {
+        df_opt_set(DF_OPT_QUIT_NOW, 1u64);
+        return true;
+    }
+    if kind == DF_PK_PRINTF {
+        let fptr = usize_from_u64(df_pred_get_a(pid));
+        let flen = usize_from_u64(df_pred_get_b(pid));
+        df_exec_printf(fptr, flen);
+        return true;
+    }
+    if kind == DF_PK_DELETE {
+        return df_exec_delete();
+    }
+    if kind == DF_PK_LS {
+        df_exec_ls();
+        return true;
+    }
+    false
+}
+
+// Evaluates the compiled short-circuit bytecode VM on the current DF_CTX.
+pub fn df_eval_entry() -> Bool {
+    returns(_ => true)
+    let code_len = usize_from_u64(df_opt_get(DF_OPT_CODE_LEN));
+    if code_len == 0usize || code_len > DF_CODE_MAX { return false; }
+
+    var vstk: [U8; 256] = zeroed;
+    let vp = addr_of_mut(vstk);
+    var vsp = 0usize;
+    var pc = 0usize;
+    var steps = 0u32;
+
+    while pc < code_len && steps < 1024u32 {
+        invariant pc <= code_len && code_len <= DF_CODE_MAX && vsp <= 256usize && steps <= 1024u32
+        decreases 1024u32 - steps
+        steps = steps + 1u32;
+        if df_opt_get(DF_OPT_QUIT_NOW) != 0u64 { return true; }
+        let op = df_bc_get_op(pc);
+        let arg = df_bc_get_arg(pc);
+
+        if op == DF_BC_PRED {
+            let r = df_eval_pred(arg);
+            if df_opt_get(DF_OPT_QUIT_NOW) != 0u64 { return true; }
+            if vsp < 256usize {
+                prove vsp < 256usize;
+                // SAFETY:
+                // Validity/Bounds: vsp < 256 == vstk.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive local VM stack.
+                // Context: Pushing predicate boolean result.
+                // Proof: vsp < 256 proved above.
+                unsafe { raw_write::<U8>(vp + vsp, if r { 1u8 } else { 0u8 }); }
+                vsp = vsp + 1usize;
+            }
+            pc = pc + 1usize;
+        } else if op == DF_BC_NOT {
+            if vsp > 0usize {
+                let top_i = vsp - 1usize;
+                prove top_i < 256usize;
+                // SAFETY:
+                // Validity/Bounds: top_i < 256 == vstk.len.
+                // Alignment: 1-byte U8 load/store.
+                // Aliasing: Exclusive local VM stack.
+                // Context: Negating top boolean value.
+                // Proof: top_i < 256 proved above.
+                unsafe {
+                    let cur = raw_read::<U8>(vp + top_i);
+                    raw_write::<U8>(vp + top_i, if cur == 0u8 { 1u8 } else { 0u8 });
+                }
+            }
+            pc = pc + 1usize;
+        } else if op == DF_BC_POP {
+            if vsp > 0usize { vsp = vsp - 1usize; }
+            pc = pc + 1usize;
+        } else if op == DF_BC_JMP_FALSE || op == DF_BC_JMP_TRUE {
+            var top = 0u8;
+            if vsp > 0usize {
+                let top_i = vsp - 1usize;
+                prove top_i < 256usize;
+                // SAFETY:
+                // Validity/Bounds: top_i == vsp - 1 < 256 == vstk.len.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Exclusive local VM stack.
+                // Context: Testing top boolean for AND/OR short-circuit jump.
+                // Proof: top_i < 256 proved above.
+                top = unsafe { raw_read::<U8>(vp + top_i) };
+            }
+            let take = if op == DF_BC_JMP_FALSE { top == 0u8 } else { top != 0u8 };
+            let target = usize_from_u32(arg);
+            if take {
+                if target > pc && target <= code_len {
+                    pc = target;
+                } else {
+                    if vsp > 0usize { vsp = vsp - 1usize; }
+                    pc = pc + 1usize;
+                }
+            } else {
+                if vsp > 0usize { vsp = vsp - 1usize; }
+                pc = pc + 1usize;
+            }
+        } else {
+            pc = pc + 1usize;
+        }
+        if vsp > 256usize { return false; }
+    }
+
+    if vsp == 0usize || vsp > 256usize { return false; }
+    let last_i = vsp - 1usize;
+    prove last_i < 256usize;
+    // SAFETY:
+    // Validity/Bounds: 1 <= vsp <= 256 => last_i < 256 == vstk.len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Exclusive local VM stack.
+    // Context: Reading final expression result.
+    // Proof: last_i < 256 proved above.
+    unsafe { raw_read::<U8>(vp + last_i) } != 0u8
+}
+
+// ============================================================================
+// Iterative DFS Frame Push & Ancestor Loop Check (Dynamic Stack & Arena)
+// ============================================================================
+local fn df_push_child_frame(
+    sp: USize,
+    cfd: I64,
+    parent_fd: I64,
+    child_len: USize,
+    name_off: USize,
+    next_arena_base: USize,
+) -> Bool {
+    returns(_ => true)
+    if !df_frames_ensure_cap(sp + 1usize, sp) {
+        return false;
+    }
+    var chunk_ptr = 0usize;
+    var chunk_cap = 0usize;
+    var is_dyn = 0u64;
+    if next_arena_base + 512usize <= DF_DENT_ARENA_CAP {
+        let avail = DF_DENT_ARENA_CAP - next_arena_base;
+        chunk_ptr = addr_of_mut(DF_DENT_ARENA) + next_arena_base;
+        chunk_cap = if avail < DF_DENT_READ_CHUNK { avail } else { DF_DENT_READ_CHUNK };
+    } else {
+        // Static 8 MiB arena exhausted (extreme nesting): dynamically mmap a 64 KiB dirent chunk!
+        chunk_ptr = df_mmap_anon(DF_DENT_READ_CHUNK);
+        if chunk_ptr == 0usize { return false; }
+        chunk_cap = DF_DENT_READ_CHUNK;
+        is_dyn = 4u64;
+    }
+    df_fr_set(sp, DF_FR_DIRFD, u64_from_i64_bits(cfd));
+    df_fr_set(sp, DF_FR_PARENT_FD, u64_from_i64_bits(parent_fd));
+    df_fr_set(sp, DF_FR_PATH_LEN, u64_from_usize(child_len));
+    df_fr_set(sp, DF_FR_REL_OFF, u64_from_usize(name_off));
+    df_fr_set(sp, DF_FR_ARENA_BASE, u64_from_usize(next_arena_base));
+    df_fr_set(sp, DF_FR_CHUNK_PTR, u64_from_usize(chunk_ptr));
+    df_fr_set(sp, DF_FR_CHUNK_CAP, u64_from_usize(chunk_cap));
+    df_fr_set(sp, DF_FR_CHUNK_END, 0u64);
+    df_fr_set(sp, DF_FR_CHUNK_POS, 0u64);
+    df_fr_set(sp, DF_FR_FLAGS, is_dyn);
+    true
+}
+
+local fn df_set_frame_meta(sp: USize, dev: U64, ino: U64, depth: U32, dtype: U8, is_root: U8) -> Unit {
+    returns(_ => true)
+    df_fr_set(sp, DF_FR_DEV, dev);
+    df_fr_set(sp, DF_FR_INO, ino);
+    df_fr_set(sp, DF_FR_DEPTH, u64_from_u32(depth));
+    let cur_fl = df_fr_get(sp, DF_FR_FLAGS) & 4u64; // preserve is_dyn_chunk bit
+    let new_fl = cur_fl | (if is_root != 0u8 { 2u64 } else { 0u64 }) | (u64_from_u32(u32_from_u8(dtype)) << 8u64);
+    df_fr_set(sp, DF_FR_FLAGS, new_fl);
+}
+
+local fn df_has_ancestor_loop(sp: USize, dev: U64, ino: U64) -> Bool {
+    returns(_ => true)
+    let cap = df_dyn_get(DF_DYN_FR_CAP);
+    let lim = if sp <= cap { sp } else { cap };
+    var i = 0usize;
+    while i < lim {
+        invariant i <= lim
+        decreases lim - i
+        if df_fr_get(i, DF_FR_DEV) == dev && df_fr_get(i, DF_FR_INO) == ino { return true; }
+        i = i + 1usize;
+    }
+    false
+}
+
+// Release frame resources (close open dirfd & unmap dynamic dirent chunk if any).
+local fn df_release_frame(f: USize) -> Unit {
+    returns(_ => true)
+    let fd = i64_from_u64_bits(df_fr_get(f, DF_FR_DIRFD));
+    if fd >= 0i64 {
+        let _ = df_close(fd);
+        df_fr_set(f, DF_FR_DIRFD, u64_from_i64_bits(-1i64));
+    }
+    let fl = df_fr_get(f, DF_FR_FLAGS);
+    if (fl & 4u64) != 0u64 {
+        let cp = usize_from_u64(df_fr_get(f, DF_FR_CHUNK_PTR));
+        let cc = usize_from_u64(df_fr_get(f, DF_FR_CHUNK_CAP));
+        df_munmap(cp, cc);
+    }
+}
+
+// ============================================================================
+// Iterative DFS Starting-Point Walker (Dynamic Growth, Zero Silent Drops!)
+// ============================================================================
+pub fn df_walk_root(root_ptr: USize, root_len: USize) -> Unit {
+    returns(_ => true)
+    if df_opt_get(DF_OPT_QUIT_NOW) != 0u64 { return; }
+    if root_ptr == 0usize || root_len == 0usize {
+        df_report_path_err("invalid starting path: ", root_ptr, root_len);
+        return;
+    }
+    df_dyn_init_if_needed();
+    if !df_path_ensure_cap(root_len + 2usize, 0usize) {
+        df_report_path_err("out of memory for starting path: ", root_ptr, root_len);
+        return;
+    }
+
+    // Store starting-point path verbatim for -printf %H / %P!
+    df_opt_set(DF_OPT_ROOT_PTR, u64_from_usize(root_ptr));
+    df_opt_set(DF_OPT_ROOT_LEN, u64_from_usize(root_len));
+
+    let init_pbuf = df_dyn_get(DF_DYN_PATH_PTR);
+    let init_pcap = df_dyn_get(DF_DYN_PATH_CAP);
+    if init_pbuf == 0usize || root_len >= init_pcap {
+        df_report_path_err("out of memory for starting path: ", root_ptr, root_len);
+        return;
+    }
+    df_memcpy_fast(init_pbuf, root_ptr, root_len);
+    prove init_pbuf != 0usize && root_len < init_pcap;
+    // SAFETY:
+    // Validity/Bounds: root_len < init_pcap verified above.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded DFS path buffer.
+    // Context: NUL-terminating starting path.
+    // Proof: init_pbuf != 0 && root_len < init_pcap proved above.
+    unsafe { raw_write::<U8>(init_pbuf + root_len, 0u8); }
+
+    let follow_mode = u32_from_u64_trunc(df_opt_get(DF_OPT_FOLLOW));
+    let root_follow = follow_mode == DF_FOLLOW_L || follow_mode == DF_FOLLOW_H;
+    let maxdepth = df_opt_get(DF_OPT_MAXDEPTH);
+    let mindepth = df_opt_get(DF_OPT_MINDEPTH);
+    let depth_mode = df_opt_get(DF_OPT_DEPTH) != 0u64;
+    let xdev = df_opt_get(DF_OPT_XDEV) != 0u64;
+    let ignore_race = df_opt_get(DF_OPT_IGNORE_RACE) != 0u64;
+    let trivial_print = df_opt_get(DF_OPT_IS_TRIVIAL_PRINT) != 0u64 && !depth_mode &&
+                        follow_mode != DF_FOLLOW_L && !xdev;
+
+    df_cx_init(init_pbuf, root_len, DF_AT_FDCWD, init_pbuf, 0u32, DF_DT_UNKNOWN);
+    df_cx_set(DF_CX_FOLLOW, if root_follow { 1u64 } else { 0u64 });
+    df_cx_set(DF_CX_IS_ROOT, 1u64);
+
+    if !df_cx_ensure_stat() {
+        return;
+    }
+
+    let root_dev = df_cstat_get(DF_ST_F_DEV);
+    let root_ino = df_cstat_get(DF_ST_F_INO);
+    let root_mode = u32_from_u64_trunc(df_cstat_get(DF_ST_F_MODE));
+    let root_is_dir = (root_mode & DF_S_IFMT) == DF_S_IFDIR;
+
+    if !root_is_dir {
+        if mindepth == 0u64 {
+            let _ = df_eval_entry();
+        }
+        return;
+    }
+
+    if !depth_mode {
+        if mindepth == 0u64 {
+            let _ = df_eval_entry();
+        }
+        if df_opt_get(DF_OPT_QUIT_NOW) != 0u64 || df_cx_get(DF_CX_PRUNED) != 0u64 || maxdepth == 0u64 {
+            return;
+        }
+    } else if maxdepth == 0u64 {
+        if mindepth == 0u64 {
+            let _ = df_eval_entry();
+        }
+        return;
+    }
+
+    let root_oflags = DF_O_RDONLY | DF_O_DIRECTORY | DF_O_CLOEXEC |
+                      (if root_follow { 0u64 } else { DF_O_NOFOLLOW });
+    let root_fd = df_openat(DF_AT_FDCWD, init_pbuf, root_oflags);
+    if root_fd < 0i64 {
+        df_report_errno(root_fd, "cannot open directory: ", init_pbuf, root_len);
+        if depth_mode && mindepth == 0u64 {
+            let _ = df_eval_entry();
+        }
+        return;
+    }
+
+    if !df_push_child_frame(0usize, root_fd, DF_AT_FDCWD, root_len, 0usize, 0usize) {
+        let _ = df_close(root_fd);
+        df_report_path_err("out of memory: ", init_pbuf, root_len);
+        return;
+    }
+    df_set_frame_meta(0usize, root_dev, root_ino, 0u32, DF_DT_UNKNOWN, 1u8);
+    var sp = 1usize;
+
+    var dfs_steps = 0u64;
+    while sp > 0usize && dfs_steps < 1000000000000u64 {
+        invariant dfs_steps <= 1000000000000u64
+        decreases 1000000000000u64 - dfs_steps
+        dfs_steps = dfs_steps + 1u64;
+        if df_opt_get(DF_OPT_QUIT_NOW) != 0u64 { break; }
+
+        let f = sp - 1usize;
+        let dirfd = i64_from_u64_bits(df_fr_get(f, DF_FR_DIRFD));
+        let dlen = usize_from_u64(df_fr_get(f, DF_FR_PATH_LEN));
+        let abase = usize_from_u64(df_fr_get(f, DF_FR_ARENA_BASE));
+        let cptr = usize_from_u64(df_fr_get(f, DF_FR_CHUNK_PTR));
+        let ccap = usize_from_u64(df_fr_get(f, DF_FR_CHUNK_CAP));
+        let cend = usize_from_u64(df_fr_get(f, DF_FR_CHUNK_END));
+        let cpos = usize_from_u64(df_fr_get(f, DF_FR_CHUNK_POS));
+        let fdepth = u32_from_u64_trunc(df_fr_get(f, DF_FR_DEPTH));
+        let fflags = df_fr_get(f, DF_FR_FLAGS);
+        let pbuf = df_dyn_get(DF_DYN_PATH_PTR);
+        let pcap = df_dyn_get(DF_DYN_PATH_CAP);
+
+        if cpos >= cend {
+            let is_eof = (fflags & 1u64) != 0u64;
+            if !is_eof && dirfd >= 0i64 && cptr != 0usize && ccap >= 512usize {
+                let nread = df_getdents64(dirfd, cptr, u64_from_usize(ccap));
+                if nread == DF_EINTR { continue; }
+                if nread > 0i64 {
+                    let got = usize_from_u64(u64_from_i64_bits(nread));
+                    if got <= ccap {
+                        df_fr_set(f, DF_FR_CHUNK_POS, 0u64);
+                        df_fr_set(f, DF_FR_CHUNK_END, u64_from_usize(got));
+                        continue;
+                    }
+                } else if nread < 0i64 {
+                    if pbuf != 0usize && dlen < pcap {
+                        prove pbuf != 0usize && dlen < pcap;
+                        // SAFETY:
+                        // Validity/Bounds: dlen < pcap inside current path buffer.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Single-threaded DFS path buffer.
+                        // Context: NUL-terminating dir path for getdents64 error report.
+                        // Proof: pbuf != 0 && dlen < pcap proved above.
+                        unsafe { raw_write::<U8>(pbuf + dlen, 0u8); }
+                    }
+                    df_report_errno(nread, "getdents64 failed: ", pbuf, dlen);
+                }
+                df_fr_set(f, DF_FR_FLAGS, fflags | 1u64);
+            }
+
+            let pfd = i64_from_u64_bits(df_fr_get(f, DF_FR_PARENT_FD));
+            let roff = usize_from_u64(df_fr_get(f, DF_FR_REL_OFF));
+            let fdtype = u8_from_u32_trunc(u32_from_u64_trunc((fflags >> 8u64) & 0xFFu64));
+            let fis_root = if (fflags & 2u64) != 0u64 { 1u8 } else { 0u8 };
+            df_release_frame(f);
+            sp = sp - 1usize;
+
+            if depth_mode && pbuf != 0usize && dlen < pcap {
+                prove pbuf != 0usize && dlen < pcap;
+                // SAFETY:
+                // Validity/Bounds: dlen < pcap inside current path buffer.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Single-threaded DFS path buffer.
+                // Context: Restoring directory path for -depth post-order evaluation.
+                // Proof: pbuf != 0 && dlen < pcap proved above.
+                unsafe { raw_write::<U8>(pbuf + dlen, 0u8); }
+                let d64 = u64_from_u32(fdepth);
+                if d64 >= mindepth && d64 <= maxdepth {
+                    let rel = if pfd == DF_AT_FDCWD || roff >= dlen { pbuf } else { pbuf + roff };
+                    df_cx_init(pbuf, dlen, pfd, rel, fdepth, fdtype);
+                    let ffollow = follow_mode == DF_FOLLOW_L || (follow_mode == DF_FOLLOW_H && fdepth == 0u32);
+                    df_cx_set(DF_CX_FOLLOW, if ffollow { 1u64 } else { 0u64 });
+                    df_cx_set(DF_CX_IS_ROOT, u64_from_u32(u32_from_u8(fis_root)));
+                    let _ = df_eval_entry();
+                }
+            }
+            continue;
+        }
+
+        if cptr == 0usize || cend > ccap || cpos > cend {
+            df_fr_set(f, DF_FR_CHUNK_POS, u64_from_usize(cend));
+            continue;
+        }
+        let rem = cend - cpos;
+        if rem <= 19usize {
+            df_fr_set(f, DF_FR_CHUNK_POS, u64_from_usize(cend));
+            continue;
+        }
+        prove rem > 19usize && cptr != 0usize;
+        var reclen = 0usize;
+        var dtype = 0u8;
+        // SAFETY:
+        // Validity/Bounds: cpos + 19 < cend <= ccap inside live dirent buffer cptr.
+        // Alignment: Unaligned U16 load for d_reclen, 1-byte load for d_type.
+        // Aliasing: Single-threaded DFS dirent buffer.
+        // Context: Parsing linux_dirent64 record header.
+        // Proof: rem > 19 && cptr != 0 proved above.
+        unsafe {
+            reclen = usize_from_u32(u32_from_u16(raw_read_unaligned::<U16>(cptr + cpos + 16usize)));
+            dtype = raw_read::<U8>(cptr + cpos + 18usize);
+        }
+        if reclen < 20usize || reclen > rem {
+            df_fr_set(f, DF_FR_CHUNK_POS, u64_from_usize(cend));
+            continue;
+        }
+        let name_p = cptr + cpos + 19usize;
+        let max_n = reclen - 19usize;
+        let nlen = df_strnlen_swar(name_p, max_n);
+        df_fr_set(f, DF_FR_CHUNK_POS, u64_from_usize(cpos + reclen));
+
+        if nlen == 0usize || name_p == 0usize { continue; }
+        prove nlen >= 1usize && name_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: nlen >= 1 inside current dirent name (and nlen == 2 => offset 1 < nlen).
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Single-threaded DFS dirent buffer.
+        // Context: Filtering out "." and ".." entries.
+        // Proof: nlen >= 1 proved above.
+        let is_dot = unsafe {
+            let c0 = raw_read::<U8>(name_p);
+            (c0 == b'.' && nlen == 1usize) || (c0 == b'.' && nlen == 2usize && raw_read::<U8>(name_p + 1usize) == b'.')
+        };
+        if is_dot { continue; }
+
+        // Dynamically grow path buffer if child path exceeds current capacity (ZERO silent drops!)
+        if dlen == 0usize { continue; }
+        if !df_path_ensure_cap(dlen + nlen + 3usize, dlen) {
+            df_report_path_err("out of memory growing path buffer: ", pbuf, dlen);
+            break;
+        }
+        let cur_pbuf = df_dyn_get(DF_DYN_PATH_PTR);
+        let cur_pcap = df_dyn_get(DF_DYN_PATH_CAP);
+        if cur_pbuf == 0usize || dlen >= cur_pcap { continue; }
+        let dlen1 = dlen - 1usize;
+        prove cur_pbuf != 0usize && dlen1 < cur_pcap;
+        // SAFETY:
+        // Validity/Bounds: dlen >= 1 && dlen < cur_pcap => dlen1 < cur_pcap inside cur_pbuf.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded DFS path buffer.
+        // Context: Checking whether parent path already ends with '/'.
+        // Proof: cur_pbuf != 0 && dlen1 < cur_pcap proved above.
+        let has_slash = unsafe { raw_read::<U8>(cur_pbuf + dlen1) } == b'/';
+        let name_off = if has_slash { dlen } else { dlen + 1usize };
+        let child_len = name_off + nlen;
+        if child_len >= cur_pcap {
+            df_report_path_err("path buffer overflow: ", cur_pbuf, dlen);
+            continue;
+        }
+        if !has_slash {
+            prove cur_pbuf != 0usize && dlen < cur_pcap;
+            // SAFETY:
+            // Validity/Bounds: dlen < cur_pcap inside cur_pbuf.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Single-threaded DFS path buffer.
+            // Context: Writing '/' path separator before child filename.
+            // Proof: cur_pbuf != 0 && dlen < cur_pcap proved above.
+            unsafe { raw_write::<U8>(cur_pbuf + dlen, b'/'); }
+        }
+        df_memcpy_fast(cur_pbuf + name_off, name_p, nlen);
+        prove cur_pbuf != 0usize && child_len < cur_pcap;
+        // SAFETY:
+        // Validity/Bounds: child_len < cur_pcap inside cur_pbuf.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded DFS path buffer.
+        // Context: NUL-terminating constructed child path.
+        // Proof: cur_pbuf != 0 && child_len < cur_pcap proved above.
+        unsafe { raw_write::<U8>(cur_pbuf + child_len, 0u8); }
+
+        let child_depth = fdepth + 1u32;
+        let child_d64 = u64_from_u32(child_depth);
+        let next_abase = if (fflags & 4u64) != 0u64 {
+            DF_DENT_ARENA_CAP
+        } else {
+            let aligned = (abase + cend + 7usize) & (0usize - 8usize);
+            if aligned <= DF_DENT_ARENA_CAP { aligned } else { DF_DENT_ARENA_CAP }
+        };
+
+        // ULTRA-FAST PATH: default `dewfind [PATH]` (0 stat syscalls, 0 VM overhead!)
+        if trivial_print && dtype != DF_DT_UNKNOWN {
+            if child_d64 >= mindepth && child_d64 <= maxdepth {
+                df_out_bytes_delim(cur_pbuf, child_len, b'\n');
+            }
+            if dtype == DF_DT_DIR && child_d64 < maxdepth {
+                let cfd = df_openat(dirfd, cur_pbuf + name_off, DF_O_RDONLY | DF_O_DIRECTORY | DF_O_CLOEXEC | DF_O_NOFOLLOW);
+                if cfd >= 0i64 {
+                    if df_push_child_frame(sp, cfd, dirfd, child_len, name_off, next_abase) {
+                        df_set_frame_meta(sp, 0u64, 0u64, child_depth, dtype, 0u8);
+                        sp = sp + 1usize;
+                    } else {
+                        let _ = df_close(cfd);
+                        df_report_path_err("out of memory pushing directory frame: ", cur_pbuf, child_len);
+                    }
+                } else if !(ignore_race && cfd == DF_ENOENT) {
+                    df_report_errno(cfd, "cannot open directory: ", cur_pbuf, child_len);
+                }
+            }
+            continue;
+        }
+
+        // General entry evaluation context (lazy stat! Pre-populated basename for O(1) -name!)
+        df_cx_init(cur_pbuf, child_len, dirfd, cur_pbuf + name_off, child_depth, dtype);
+        df_cx_set(DF_CX_BASE_PTR, u64_from_usize(cur_pbuf + name_off));
+        df_cx_set(DF_CX_BASE_LEN, u64_from_usize(nlen));
+        df_cx_set(DF_CX_FOLLOW, if follow_mode == DF_FOLLOW_L { 1u64 } else { 0u64 });
+        df_cx_set(DF_CX_IS_ROOT, 0u64);
+
+        var is_dir = false;
+        if follow_mode != DF_FOLLOW_L {
+            if dtype == DF_DT_DIR {
+                is_dir = true;
+            } else if dtype == DF_DT_UNKNOWN {
+                if !df_cx_ensure_stat() { continue; }
+                is_dir = (u32_from_u64_trunc(df_cstat_get(DF_ST_F_MODE)) & DF_S_IFMT) == DF_S_IFDIR;
+            }
+        } else {
+            if dtype == DF_DT_DIR {
+                is_dir = true;
+            } else if dtype == DF_DT_LNK || dtype == DF_DT_UNKNOWN {
+                // P1-4: On -ELOOP under -L, df_cx_ensure_stat reports error and returns false -> skip entry!
+                if !df_cx_ensure_stat() { continue; }
+                is_dir = (u32_from_u64_trunc(df_cstat_get(DF_ST_F_MODE)) & DF_S_IFMT) == DF_S_IFDIR;
+            }
+        }
+
+        if is_dir && follow_mode == DF_FOLLOW_L {
+            if !df_cx_ensure_stat() { continue; }
+            if df_has_ancestor_loop(sp, df_cstat_get(DF_ST_F_DEV), df_cstat_get(DF_ST_F_INO)) {
+                df_report_path_err("File system loop detected: ", cur_pbuf, child_len);
+                continue;
+            }
+        }
+
+        if !depth_mode {
+            if child_d64 >= mindepth && child_d64 <= maxdepth {
+                let _ = df_eval_entry();
+                if df_opt_get(DF_OPT_QUIT_NOW) != 0u64 { break; }
+            }
+        }
+
+        var should_descend = is_dir && df_cx_get(DF_CX_PRUNED) == 0u64 && child_d64 < maxdepth;
+        if should_descend && xdev {
+            if df_cx_ensure_stat() {
+                if df_cstat_get(DF_ST_F_DEV) != root_dev {
+                    should_descend = false;
+                }
+            } else {
+                should_descend = false;
+            }
+        }
+
+        if should_descend {
+            let oflags = DF_O_RDONLY | DF_O_DIRECTORY | DF_O_CLOEXEC |
+                         (if follow_mode == DF_FOLLOW_L { 0u64 } else { DF_O_NOFOLLOW });
+            let cfd = df_openat(dirfd, cur_pbuf + name_off, oflags);
+            if cfd >= 0i64 {
+                var cdev = 0u64;
+                var cino = 0u64;
+                if follow_mode == DF_FOLLOW_L {
+                    if df_cx_get(DF_CX_STAT_STATE) == 1u64 {
+                        cdev = df_cstat_get(DF_ST_F_DEV);
+                        cino = df_cstat_get(DF_ST_F_INO);
+                    } else {
+                        var fst: [U64; 14] = zeroed;
+                        let fstp = addr_of_mut(fst);
+                        if df_fstat(cfd, fstp) == 0i64 {
+                            prove fstp != 0usize;
+                            // SAFETY:
+                            // Validity/Bounds: Offsets 0 and 8 < 112 inside local [U64; 14] fst.
+                            // Alignment: Natural U64 stack array alignment.
+                            // Aliasing: Exclusive local stat buffer.
+                            // Context: Capturing (dev, ino) for -L ancestor loop stack.
+                            // Proof: fstp != 0usize proved above; 8 + 8 <= 112.
+                            unsafe {
+                                cdev = raw_read::<U64>(fstp + (DF_ST_F_DEV << 3usize));
+                                cino = raw_read::<U64>(fstp + (DF_ST_F_INO << 3usize));
+                            }
+                        }
+                    }
+                }
+                if df_push_child_frame(sp, cfd, dirfd, child_len, name_off, next_abase) {
+                    df_set_frame_meta(sp, cdev, cino, child_depth, dtype, 0u8);
+                    sp = sp + 1usize;
+                    continue;
+                } else {
+                    let _ = df_close(cfd);
+                    df_report_path_err("out of memory pushing directory frame: ", cur_pbuf, child_len);
+                }
+            } else if !(ignore_race && cfd == DF_ENOENT) {
+                df_report_errno(cfd, "cannot open directory: ", cur_pbuf, child_len);
+            }
+            if depth_mode && child_d64 >= mindepth && child_d64 <= maxdepth {
+                let _ = df_eval_entry();
+                if df_opt_get(DF_OPT_QUIT_NOW) != 0u64 { break; }
+            }
+        } else if depth_mode {
+            if child_d64 >= mindepth && child_d64 <= maxdepth {
+                let _ = df_eval_entry();
+                if df_opt_get(DF_OPT_QUIT_NOW) != 0u64 { break; }
+            }
+        }
+    }
+
+    var clean_g = 0u64;
+    while sp > 0usize && clean_g < 1000000000u64 {
+        invariant clean_g <= 1000000000u64
+        decreases 1000000000u64 - clean_g
+        clean_g = clean_g + 1u64;
+        sp = sp - 1usize;
+        df_release_frame(sp);
+    }
+}

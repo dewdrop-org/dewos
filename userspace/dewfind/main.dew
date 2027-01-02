@@ -1,0 +1,294 @@
+// DewFind CLI Entry Point (`userspace/dewfind/main.dew`).
+// Pure Dew, zero libc, zero silent argument truncation (dynamic mmap growth for arbitrary
+// arg lengths and unlimited starting points > 1,024), --prove-strict verified, 0 assume.
+// Usage: dewfind [-H|-L|-P] [starting-point...] [expression]
+
+pub const DF_STATIC_ROOTS: USize = 1024usize
+pub const DF_STATIC_TOKS: USize = 1024usize
+pub const DF_STATIC_TOK_BUF: USize = 131072usize
+
+#align(16)
+static mut DF_ROOT_IDX_STATIC: [U32; 1024] = zeroed
+#align(16)
+static mut DF_TOK_BUF_STATIC: [U8; 131072] = zeroed
+#align(16)
+static mut DF_TOK_OFFS_STATIC: [U32; 1024] = zeroed
+#align(16)
+static mut DF_TOK_LENS_STATIC: [U32; 1024] = zeroed
+#align(16)
+static mut DF_ARG_SCRATCH_STATIC: [U8; 4096] = zeroed
+
+// Returns true if argument token begins the find expression (rather than a starting path).
+// Exact GNU find 4.11 rule: only `(`, `!`, or multi-char `-...` start an expression!
+// Standalone `-`, `,`, and `)` are starting-point paths.
+local fn df_is_expr_start(ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize || len == 0usize { return false; }
+    prove ptr != 0usize && len > 0usize;
+    // SAFETY:
+    // Validity/Bounds: 0 < len inside live argument buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only argument string.
+    // Context: Distinguishing starting paths from expression tokens.
+    // Proof: len > 0 && ptr != 0usize proved above.
+    let c0 = unsafe { raw_read::<U8>(ptr) };
+    if len == 1usize {
+        return c0 == b'(' || c0 == b'!';
+    }
+    c0 == b'-'
+}
+
+pub fn main() -> U32 {
+    returns(_ => true)
+    df_expr_reset();
+    df_glob_set_utf8(df_detect_utf8_locale());
+
+    // Capture startup wall clock for -mtime / -mmin
+    var now_sec = 0i64;
+    var now_nsec = 0i64;
+    let _ = df_clock_gettime_realtime(addr_of_mut(now_sec), addr_of_mut(now_nsec));
+    df_opt_set(DF_OPT_NOW_SEC, u64_from_i64_bits(now_sec));
+    df_opt_set(DF_OPT_NOW_NSEC, u64_from_i64_bits(now_nsec));
+
+    let argc = df_args_count();
+    if argc == 0u32 { return 1u32; }
+
+    // Pre-scan exact argument lengths so NO argument is EVER silently truncated!
+    var max_arg_len = 0usize;
+    var scan_i = 1u32;
+    while scan_i < argc {
+        invariant scan_i <= argc
+        decreases argc - scan_i
+        let l = df_args_len(scan_i);
+        if l > max_arg_len { max_arg_len = l; }
+        scan_i = scan_i + 1u32;
+    }
+
+    var scratch = addr_of_mut(DF_ARG_SCRATCH_STATIC);
+    var scratch_cap = 4096usize;
+    var scratch_mmap = false;
+    if max_arg_len >= 4096usize {
+        let need_sc = max_arg_len + 16usize;
+        let dyn_sc = df_mmap_anon(need_sc);
+        if dyn_sc == 0usize {
+            df_err_lit(bytes_ptr(b"dewfind: out of memory\n"), 23usize);
+            return 1u32;
+        }
+        scratch = dyn_sc;
+        scratch_cap = need_sc;
+        scratch_mmap = true;
+    }
+
+    var ai = 1u32;
+
+    // Phase 1: Parse leading symlink-handling options (-H, -L, -P, and optional --)
+    if scratch == 0usize { return 1u32; }
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        let alen = df_args_copy_exact(ai, scratch, scratch_cap);
+        if alen == DF_COPY_TOO_BIG || alen != 2usize { break; }
+        prove scratch != 0usize && alen == 2usize;
+        var c0 = 0u8;
+        var c1 = 0u8;
+        // SAFETY:
+        // Validity/Bounds: alen == 2 < scratch_cap inside live scratch buffer.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Single-threaded CLI parse.
+        // Context: Checking leading -H/-L/-P/-- flags.
+        // Proof: scratch != 0 && alen == 2 proved above.
+        unsafe {
+            c0 = raw_read::<U8>(scratch);
+            c1 = raw_read::<U8>(scratch + 1usize);
+        }
+        if c0 != b'-' { break; }
+        if c1 == b'H' {
+            df_opt_set(DF_OPT_FOLLOW, u64_from_u32(DF_FOLLOW_H));
+            ai = ai + 1u32;
+            continue;
+        }
+        if c1 == b'L' {
+            df_opt_set(DF_OPT_FOLLOW, u64_from_u32(DF_FOLLOW_L));
+            ai = ai + 1u32;
+            continue;
+        }
+        if c1 == b'P' {
+            df_opt_set(DF_OPT_FOLLOW, u64_from_u32(DF_FOLLOW_P));
+            ai = ai + 1u32;
+            continue;
+        }
+        if c1 == b'-' {
+            ai = ai + 1u32;
+            break;
+        }
+        break;
+    }
+
+    // Phase 2: Collect ALL starting paths dynamically (unlimited count > 1,024!)
+    let max_possible_roots = usize_from_u32(argc);
+    var root_idx_ptr = addr_of_mut(DF_ROOT_IDX_STATIC);
+    var root_cap = DF_STATIC_ROOTS;
+    var root_mmap = false;
+    if max_possible_roots > DF_STATIC_ROOTS {
+        let dyn_r = df_mmap_anon(max_possible_roots << 2usize);
+        if dyn_r == 0usize {
+            df_err_lit(bytes_ptr(b"dewfind: out of memory\n"), 23usize);
+            return 1u32;
+        }
+        root_idx_ptr = dyn_r;
+        root_cap = max_possible_roots;
+        root_mmap = true;
+    }
+
+    var root_cnt = 0usize;
+    if ai > argc { ai = argc; }
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        let alen = df_args_copy_exact(ai, scratch, scratch_cap);
+        if alen == DF_COPY_TOO_BIG {
+            df_err_lit(bytes_ptr(b"dewfind: argument copy error\n"), 29usize);
+            return 1u32;
+        }
+        if df_is_expr_start(scratch, alen) { break; }
+        if root_cnt < root_cap && root_idx_ptr != 0usize {
+            prove root_cnt < root_cap && root_idx_ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: root_cnt < root_cap inside root_idx_ptr [U32; root_cap].
+            // Alignment: 4-byte aligned U32 store.
+            // Aliasing: Single-threaded CLI parse.
+            // Context: Recording starting path argv index.
+            // Proof: root_cnt < root_cap && root_idx_ptr != 0 proved above.
+            unsafe { raw_write::<U32>(root_idx_ptr + (root_cnt << 2usize), ai); }
+            root_cnt = root_cnt + 1usize;
+        }
+        ai = ai + 1u32;
+    }
+
+    // Phase 3: Compute exact expression token count & byte size (dynamic mmap if > static limits!)
+    if ai > argc { return 1u32; }
+    let expr_start = ai;
+    let tok_cnt_u32 = argc - expr_start;
+    let tok_cnt = usize_from_u32(tok_cnt_u32);
+    var total_tok_bytes = 0usize;
+    var bi = expr_start;
+    while bi < argc {
+        invariant bi <= argc
+        decreases argc - bi
+        total_tok_bytes = total_tok_bytes + df_args_len(bi) + 1usize;
+        bi = bi + 1u32;
+    }
+
+    var tbuf = addr_of_mut(DF_TOK_BUF_STATIC);
+    var tbuf_cap = DF_STATIC_TOK_BUF;
+    var tbuf_mmap = false;
+    if total_tok_bytes > DF_STATIC_TOK_BUF {
+        let dyn_tb = df_mmap_anon(total_tok_bytes + 16usize);
+        if dyn_tb == 0usize {
+            df_err_lit(bytes_ptr(b"dewfind: out of memory\n"), 23usize);
+            return 1u32;
+        }
+        tbuf = dyn_tb;
+        tbuf_cap = total_tok_bytes + 16usize;
+        tbuf_mmap = true;
+    }
+
+    var toffs_p = addr_of_mut(DF_TOK_OFFS_STATIC);
+    var tlens_p = addr_of_mut(DF_TOK_LENS_STATIC);
+    var toffs_cap = DF_STATIC_TOKS;
+    var toffs_mmap = false;
+    if tok_cnt > DF_STATIC_TOKS {
+        let dyn_o = df_mmap_anon(tok_cnt << 2usize);
+        let dyn_l = df_mmap_anon(tok_cnt << 2usize);
+        if dyn_o == 0usize || dyn_l == 0usize {
+            df_err_lit(bytes_ptr(b"dewfind: out of memory\n"), 23usize);
+            return 1u32;
+        }
+        toffs_p = dyn_o;
+        tlens_p = dyn_l;
+        toffs_cap = tok_cnt;
+        toffs_mmap = true;
+    }
+
+    if tbuf == 0usize || toffs_p == 0usize || tlens_p == 0usize || root_idx_ptr == 0usize { return 1u32; }
+    var packed = 0usize;
+    var tok_used = 0usize;
+    while ai < argc {
+        invariant ai <= argc
+        decreases argc - ai
+        let alen = df_args_copy_exact(ai, scratch, scratch_cap);
+        if alen == DF_COPY_TOO_BIG || packed >= toffs_cap || tok_used > tbuf_cap {
+            df_err_lit(bytes_ptr(b"dewfind: expression buffer error\n"), 33usize);
+            return 1u32;
+        }
+        let avail = tbuf_cap - tok_used;
+        if avail == 0usize || alen >= avail {
+            df_err_lit(bytes_ptr(b"dewfind: expression buffer error\n"), 33usize);
+            return 1u32;
+        }
+        if alen > 0usize {
+            df_memcpy_fast(tbuf + tok_used, scratch, alen);
+        }
+        prove packed < toffs_cap && alen < avail && tbuf != 0usize && toffs_p != 0usize && tlens_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: packed < toffs_cap and tok_used + alen < tbuf_cap.
+        // Alignment: 1-byte NUL store + 4-byte aligned U32 array stores.
+        // Aliasing: Disjoint scratch, tbuf, toffs_p, and tlens_p.
+        // Context: Packing untruncated expression token for parser.
+        // Proof: Bounds proved above.
+        unsafe {
+            raw_write::<U8>(tbuf + tok_used + alen, 0u8);
+            raw_write::<U32>(toffs_p + (packed << 2usize), u32_from_usize_trunc(tok_used));
+            raw_write::<U32>(tlens_p + (packed << 2usize), u32_from_usize_trunc(alen));
+        }
+        tok_used = tok_used + alen + 1usize;
+        packed = packed + 1usize;
+        ai = ai + 1u32;
+    }
+
+    if !df_parse_expr_tokens(tbuf, toffs_p, tlens_p, u32_from_usize_trunc(packed), true) {
+        return 1u32;
+    }
+
+    // Phase 4: Walk ALL starting paths (default ".")
+    let rcnt = if root_cnt <= root_cap { root_cnt } else { root_cap };
+    if rcnt == 0usize {
+        df_walk_root(bytes_ptr(b".\0"), 1usize);
+    } else {
+        var ri = 0usize;
+        while ri < rcnt {
+            invariant ri <= rcnt && rcnt <= root_cap
+            decreases rcnt - ri
+            if df_opt_get(DF_OPT_QUIT_NOW) != 0u64 { break; }
+            prove ri < root_cap && root_idx_ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: ri < rcnt <= root_cap inside root_idx_ptr.
+            // Alignment: 4-byte aligned U32 load.
+            // Aliasing: Single-threaded CLI driver.
+            // Context: Fetching starting path argv index.
+            // Proof: ri < root_cap && root_idx_ptr != 0 proved above.
+            let idx = unsafe { raw_read::<U32>(root_idx_ptr + (ri << 2usize)) };
+            let rlen = df_args_copy_exact(idx, scratch, scratch_cap);
+            if rlen != DF_COPY_TOO_BIG {
+                df_walk_root(scratch, rlen);
+            } else {
+                df_opt_set(DF_OPT_HAD_ERR, 1u64);
+                df_err_lit(bytes_ptr(b"dewfind: starting path copy error\n"), 34usize);
+            }
+            ri = ri + 1usize;
+        }
+    }
+
+    df_out_flush();
+    if scratch_mmap { df_munmap(scratch, scratch_cap); }
+    if root_mmap { df_munmap(root_idx_ptr, root_cap << 2usize); }
+    if tbuf_mmap { df_munmap(tbuf, tbuf_cap); }
+    if toffs_mmap {
+        df_munmap(toffs_p, toffs_cap << 2usize);
+        df_munmap(tlens_p, toffs_cap << 2usize);
+    }
+    if df_opt_get(DF_OPT_HAD_ERR) != 0u64 || df_out_get_err() != 0u32 {
+        return 1u32;
+    }
+    0u32
+}
