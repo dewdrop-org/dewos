@@ -1,28 +1,40 @@
 #!/usr/bin/env python3
-"""Differential correctness test suite for DewGrep vs GNU grep."""
+"""Differential correctness & fuzz test suite for DewGrep vs GNU grep (LC_ALL=C)."""
 
 from __future__ import annotations
 
 import os
 import pathlib
+import random
 import subprocess
 import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEWGREP = ROOT / "build" / "dewgrep" / "dewgrep"
+ENV_C = {**os.environ, "LC_ALL": "C"}
+TEST_COUNT = 0
 
 
 def run_cmd(cmd: list[str], stdin_bytes: bytes | None = None) -> tuple[int, bytes, bytes]:
-    p = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV_C)
     return p.returncode, p.stdout, p.stderr
 
 
-def assert_same(desc: str, dg_args: list[str], grep_args: list[str], stdin_bytes: bytes | None = None, fixed: bool = False) -> None:
+def assert_same(
+    desc: str,
+    dg_args: list[str],
+    grep_args: list[str],
+    stdin_bytes: bytes | None = None,
+    fixed: bool = False,
+    quiet: bool = False,
+    check_err_nonempty_on_2: bool = True,
+) -> None:
+    global TEST_COUNT
     d_rc, d_out, d_err = run_cmd([str(DEWGREP), *dg_args], stdin_bytes)
     g_cmd = ["grep", "-F", *grep_args] if fixed else ["grep", "-E", *grep_args]
     g_rc, g_out, g_err = run_cmd(g_cmd, stdin_bytes)
-    if d_rc != g_rc or d_out != g_out:
+    if d_rc != g_rc or d_out != g_out or (check_err_nonempty_on_2 and d_rc == 2 and len(d_err) == 0):
         print(f"FAIL [{desc}]")
         print(f"  dewgrep args: {dg_args} -> rc={d_rc}, out_len={len(d_out)}, err={d_err!r}")
         print(f"  grep    args: {grep_args} -> rc={g_rc}, out_len={len(g_out)}, err={g_err!r}")
@@ -30,7 +42,9 @@ def assert_same(desc: str, dg_args: list[str], grep_args: list[str], stdin_bytes
             print(f"  dewgrep out[:300]: {d_out[:300]!r}")
             print(f"  grep    out[:300]: {g_out[:300]!r}")
         sys.exit(1)
-    print(f"  [ok] {desc}")
+    TEST_COUNT += 1
+    if not quiet:
+        print(f"  [ok] {desc}")
 
 
 def main() -> None:
@@ -47,7 +61,6 @@ def main() -> None:
             pad = b"a" * off
             lines.append(pad + b"NeedleXYZ" + b"b" * (off % 17) + b"\n")
             lines.append(pad + b"no_hit_here_" + bytes(str(off), "ascii") + b"\n")
-        # Add edge cases: uppercase, mixed case, UTF-8, word boundaries, repeated chars, empty lines
         lines.extend([
             b"\n",
             b"X\n",
@@ -76,7 +89,7 @@ def main() -> None:
         f_none = tdir / "none.txt"
         f_none.write_bytes(b"nothing interesting here\n" * 500)
 
-        print("==> Running differential tests vs GNU grep -E")
+        print("==> Running differential tests vs GNU grep -E/-F (LC_ALL=C)")
         for label, fpath in [("small/read", str(f_small)), ("large/mmap", str(f_large))]:
             assert_same(f"{label}: multi-byte literal", ["NeedleXYZ", fpath], ["NeedleXYZ", fpath])
             assert_same(f"{label}: -F literal", ["-F", "NeedleXYZ", fpath], ["NeedleXYZ", fpath], fixed=True)
@@ -96,7 +109,7 @@ def main() -> None:
             assert_same(f"{label}: -q quiet hit", ["-q", "NeedleXYZ", fpath], ["-q", "NeedleXYZ", fpath])
             assert_same(f"{label}: -q quiet miss", ["-q", "ZZZZ_NOT_FOUND", fpath], ["-q", "ZZZZ_NOT_FOUND", fpath])
             assert_same(f"{label}: 3-branch multi-lit (AVX2+SWAR)", ["alpha|beta|gamma", fpath], ["alpha|beta|gamma", fpath])
-            assert_same(f"{label}: 5-branch multi-lit (bitmap)", ["alpha|beta|gamma|delta|epsilon", fpath], ["alpha|beta|gamma|delta|epsilon", fpath])
+            assert_same(f"{label}: 5-branch multi-lit (Teddy)", ["alpha|beta|gamma|delta|epsilon", fpath], ["alpha|beta|gamma|delta|epsilon", fpath])
             assert_same(f"{label}: prefiltered regex", ["fn [a-z_]+", fpath], ["fn [a-z_]+", fpath])
             assert_same(f"{label}: prefiltered regex .*", ["error: .*timeout", fpath], ["error: .*timeout", fpath])
             assert_same(f"{label}: anchored digits regex", ["^[0-9]+$", fpath], ["^[0-9]+$", fpath])
@@ -107,19 +120,149 @@ def main() -> None:
         assert_same("multi-file -c", ["-c", "NeedleXYZ", str(f_small), str(f_none)], ["-c", "NeedleXYZ", str(f_small), str(f_none)])
         assert_same("multi-file -l", ["-l", "NeedleXYZ", str(f_small), str(f_none)], ["-l", "NeedleXYZ", str(f_small), str(f_none)])
 
-        # Streaming stdin > 256 KiB test (exercises chunk boundary carry-over!)
+        # Streaming stdin > 256 KiB test (chunk boundary carry-over)
         large_bytes = f_large.read_bytes()
         assert_same("stdin stream 1.3 MiB -n", ["-n", "NeedleXYZ"], ["-n", "NeedleXYZ"], stdin_bytes=large_bytes)
         assert_same("stdin stream 1.3 MiB -c", ["-c", "NeedleXYZ"], ["-c", "NeedleXYZ"], stdin_bytes=large_bytes)
+
+        # === Permanent Astra Review Regressions ===
+        print("==> Running Astra P1/P2 regression tests")
+        # P1 #1: SWAR borrow on adjacent '\n' (0x0A) + '\v' (0x0B)
+        assert_same("SWAR zero-borrow: -n with \\n\\v", ["-n", "x"], ["-n", "x"], stdin_bytes=b"\n\v12345\nx\n")
+        assert_same("SWAR zero-borrow: line-start with \\n\\v", ["x"], ["x"], stdin_bytes=b"\n\v123456x\n")
+        assert_same("SWAR zero-borrow: 17KB \\n\\v count", ["-n", "END"], ["-n", "END"],
+                    stdin_bytes=(b"\n\v" * 8500) + b"END\n")
+
+        # P1 #2: Streaming logical lines > 256 KiB (must NOT split at 262144!)
+        long_line_ab = b"a" * 262144 + b"b\n"
+        assert_same("stream >256KiB line: -c ab", ["-c", "ab"], ["-c", "ab"], stdin_bytes=long_line_ab)
+        assert_same("stream >256KiB line: -c a", ["-c", "a"], ["-c", "a"], stdin_bytes=long_line_ab)
+        long_line_a = b"a" * 262145 + b"\n"
+        assert_same("stream >256KiB line: -c a (262145)", ["-c", "a"], ["-c", "a"], stdin_bytes=long_line_a)
+        assert_same("stream >256KiB line: ^a$ no false match", ["^a$"], ["^a$"], stdin_bytes=long_line_a)
+
+        # P1 #3: -o on regex, zero-length, empty, and -v
+        assert_same("-o regex a+", ["-o", "a+"], ["-o", "a+"], stdin_bytes=b"baacaa\n")
+        assert_same("-o zero-length ^", ["-o", "^"], ["-o", "^"], stdin_bytes=b"x\n")
+        assert_same("-o empty pattern", ["-o", ""], ["-o", ""], stdin_bytes=b"foo\n")
+        assert_same("-vo inverted only-matching", ["-vo", "a"], ["-vo", "a"], stdin_bytes=b"b\n")
+
+        # P1 #4: -w word boundaries + leftmost-longest alternation
+        assert_same("-w regex oo+ on foo", ["-w", "oo+"], ["-w", "oo+"], stdin_bytes=b"foo\n")
+        assert_same("-w multi-lit f|foo on foo", ["-w", "f|foo"], ["-w", "f|foo"], stdin_bytes=b"foo\n")
+        assert_same("-o longest alt a|aa on aa", ["-o", "a|aa"], ["-o", "a|aa"], stdin_bytes=b"aa\n")
+        assert_same("-wi FOO|BAR on foobar", ["-wi", "FOO|BAR"], ["-wi", "FOO|BAR"], stdin_bytes=b"foobar\n")
+        assert_same("-wi FOO|BAR on BAR!", ["-wi", "FOO|BAR"], ["-wi", "FOO|BAR"], stdin_bytes=b"bar!\n")
+
+        # P1 #5: Multiple -e patterns, 4096B pattern, >4096 file operands
+        assert_same("multiple -e regex", ["-e", "one", "-e", "two"], ["-e", "one", "-e", "two"], stdin_bytes=b"one\nthree\ntwo\n")
+        assert_same("multiple -F -e fixed", ["-F", "-e", "one", "-e", "two"], ["-e", "one", "-e", "two"], stdin_bytes=b"one\nthree\ntwo\n", fixed=True)
+        assert_same("newline-separated pattern", ["one\ntwo"], ["one\ntwo"], stdin_bytes=b"one\nthree\ntwo\n")
+        p4096 = "x" * 4096
+        assert_same("4096-byte fixed pat no false match on 4095", ["-F", p4096], [p4096], stdin_bytes=(b"x" * 4095 + b"\n"), fixed=True)
+        assert_same("4096-byte fixed pat exact match", ["-F", p4096], [p4096], stdin_bytes=(b"x" * 4096 + b"\n"), fixed=True)
+        # > 4096 file operands
+        f_hit = tdir / "hit_last.txt"
+        f_hit.write_bytes(b"FOUND_4097\n")
+        many_args = ["-l", "FOUND_4097", *([str(f_none)] * 4096), str(f_hit)]
+        assert_same(">4096 file operands", many_args, many_args)
+
+        # P1 #6: Strict ERE parser, POSIX classes, {m,n}, []a], 255-char anchored regex
+        assert_same("malformed ERE unclosed (", ["(foo"], ["(foo"], stdin_bytes=b"foo\n")
+        assert_same("malformed ERE trailing \\", ["foo\\"], ["foo\\"], stdin_bytes=b"foo\n")
+        assert_same("malformed ERE reversed [z-a]", ["[z-a]"], ["[z-a]"], stdin_bytes=b"a\n")
+        assert_same("malformed ERE {3,1}", ["a{3,1}"], ["a{3,1}"], stdin_bytes=b"aa\n")
+        assert_same("POSIX class [[:digit:]]", ["[[:digit:]]+"], ["[[:digit:]]+"], stdin_bytes=b"d]\n123\n")
+        assert_same("interval quantifier a{2}", ["a{2}"], ["a{2}"], stdin_bytes=b"a{2}\naa\n")
+        assert_same("interval quantifier a{2,3}", ["^a{2,3}$"], ["^a{2,3}$"], stdin_bytes=b"a\naa\naaa\naaaa\n")
+        assert_same("bracket class []a] matches ]", ["[]a]"], ["[]a]"], stdin_bytes=b"]\nb\n")
+        assert_same("255-char anchored ^a...a$ rejects 256", ["^" + ("a" * 255) + "$"], ["^" + ("a" * 255) + "$"],
+                    stdin_bytes=(b"a" * 256 + b"\n"))
+        assert_same("255-char anchored ^a...a$ accepts 255", ["^" + ("a" * 255) + "$"], ["^" + ("a" * 255) + "$"],
+                    stdin_bytes=(b"a" * 255 + b"\n"))
+
+        # P2 regressions: -m0, invalid -m, seekable stdin, /proc/version, direct dir, -r single file, -R symlink
+        assert_same("-m0 matches nothing", ["-m0", "a"], ["-m0", "a"], stdin_bytes=b"a\na\n")
+        assert_same("invalid -m 3abc -> exit 2", ["-m", "3abc", "a"], ["-m", "3abc", "a"], stdin_bytes=b"a\n")
+        assert_same("overflow -m saturates (no wrap to 1)", ["-m", "18446744073709551617", "a"], ["-m", "18446744073709551617", "a"], stdin_bytes=b"a\na\n")
+        assert_same("missing trailing -m -> exit 2", ["a", "-m"], ["a", "-m"], stdin_bytes=b"a\n")
+        assert_same("/proc/version zero-size pseudo-file", ["-c", "Linux", "/proc/version"], ["-c", "Linux", "/proc/version"])
+        assert_same("direct dir without -r -> exit 2", ["a", str(tdir)], ["a", str(tdir)])
+        assert_same("-r on single regular file omits prefix", ["-r", "NeedleXYZ", str(f_small)], ["-r", "NeedleXYZ", str(f_small)])
+
+        # Seekable stdin position check after -m1
+        f_seek = tdir / "seek.txt"
+        f_seek.write_bytes(b"one\ntwo\nthree\n")
+        with open(f_seek, "rb") as sf:
+            p_seek = subprocess.run([str(DEWGREP), "-m1", "one"], stdin=sf, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV_C)
+            pos_after = os.lseek(sf.fileno(), 0, os.SEEK_CUR)
+            assert p_seek.returncode == 0 and p_seek.stdout == b"one\n", f"seek -m1 bad output: {p_seek.stdout!r}"
+            assert pos_after == 4, f"seekable stdin offset after -m1 was {pos_after}, expected 4"
+        global TEST_COUNT
+        TEST_COUNT += 1
+        print("  [ok] seekable stdin offset restored after -m1")
+
+        # -R follows symlinks
+        sym_dir = tdir / "symtree"
+        sym_dir.mkdir()
+        target_f = tdir / "symlink_target.txt"
+        target_f.write_bytes(b"SYMLINK_HIT_99\n")
+        os.symlink(target_f, sym_dir / "link.txt")
+        d_rc, d_out, _ = run_cmd([str(DEWGREP), "-R", "SYMLINK_HIT_99", str(sym_dir)])
+        g_rc, g_out, _ = run_cmd(["grep", "-ER", "SYMLINK_HIT_99", str(sym_dir)])
+        assert d_rc == g_rc == 0 and d_out == g_out, f"-R symlink mismatch: {d_out!r} vs {g_out!r}"
+        TEST_COUNT += 1
+        print("  [ok] -R follows symlinks")
 
         # Recursive directory walk test (compare sorted output lines vs grep -rn)
         d_rc, d_out, _ = run_cmd([str(DEWGREP), "-rn", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])
         g_rc, g_out, _ = run_cmd(["grep", "-Ern", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])
         assert d_rc == g_rc == 0, f"recursive rc mismatch: {d_rc} vs {g_rc}"
         assert sorted(d_out.splitlines()) == sorted(g_out.splitlines()), "recursive output mismatch!"
+        TEST_COUNT += 1
         print("  [ok] recursive -rn directory walk")
 
-    print("ALL 50 DIFFERENTIAL TESTS PASSED 100% IDENTICAL TO GNU GREP!")
+        # === Randomized Differential Fuzzing (500 cases vs GNU grep LC_ALL=C) ===
+        print("==> Running 500 randomized differential fuzz cases vs GNU grep (LC_ALL=C)")
+        rng = random.Random(20270101)
+        alphabet = [b"a", b"b", b"c", b"A", b"B", b"1", b"2", b"_", b" ", b"\t", b"\v", b"\r", b":", b"-"]
+        pats_ere = [
+            "ab", "a+", "a|aa", "ab|ba|abc", "a|b|c|1|2", "a{2,3}", "[[:digit:]]+",
+            "^[a-c]+$", "ab.*12", "[]a]", "A|b", "", "(ab|ba)+", "\\ba+\\b",
+        ]
+        flag_sets = [
+            [], ["-c"], ["-n"], ["-i"], ["-ic"], ["-w"], ["-wi"], ["-v"], ["-vc"],
+            ["-o"], ["-oi"], ["-ow"], ["-vo"], ["-m", "2"], ["-m", "0"], ["-q"],
+        ]
+        for idx in range(500):
+            nlines = rng.randint(0, 25)
+            buf_parts: list[bytes] = []
+            for _ in range(nlines):
+                llen = rng.randint(0, 48)
+                buf_parts.append(b"".join(rng.choice(alphabet) for _ in range(llen)))
+                if rng.random() < 0.9:
+                    buf_parts.append(b"\n")
+            data = b"".join(buf_parts)
+            flags = rng.choice(flag_sets)
+            if rng.random() < 0.3:
+                # Fixed literal (including multi -e)
+                p1 = b"".join(rng.choice(alphabet[:8]) for _ in range(rng.randint(1, 5))).decode("ascii")
+                if rng.random() < 0.4:
+                    p2 = b"".join(rng.choice(alphabet[:8]) for _ in range(rng.randint(1, 5))).decode("ascii")
+                    args = ["-F", *flags, "-e", p1, "-e", p2]
+                    gargs = [*flags, "-e", p1, "-e", p2]
+                    assert_same(f"fuzz#{idx}", args, gargs, stdin_bytes=data, fixed=True, quiet=True)
+                else:
+                    args = ["-F", *flags, "--", p1]
+                    gargs = [*flags, "--", p1]
+                    assert_same(f"fuzz#{idx}", args, gargs, stdin_bytes=data, fixed=True, quiet=True)
+            else:
+                pat = rng.choice(pats_ere)
+                args = [*flags, "--", pat]
+                assert_same(f"fuzz#{idx}", args, args, stdin_bytes=data, fixed=False, quiet=True)
+        print("  [ok] 500/500 randomized differential fuzz cases matched GNU grep byte-for-byte!")
+
+    print(f"ALL {TEST_COUNT} DIFFERENTIAL & FUZZ TESTS PASSED 100% IDENTICAL TO GNU GREP!")
 
 
 if __name__ == "__main__":
