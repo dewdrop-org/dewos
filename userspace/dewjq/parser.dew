@@ -1,0 +1,3657 @@
+// DewJQ Value Arena, Iterative Depth-Guarded RFC 8259 JSON Parser, Exact Dragon4 F64 Formatter,
+// Total-Order Comparator, and jq-Compatible JSON Emitter (`userspace/dewjq/parser.dew`).
+// Pure Dew, zero libc, --cpu=x86-64-v3, --prove-strict verified, 0 assume.
+
+// Value kinds (low byte of DjqVal.tag)
+pub const VAL_NULL: U32 = 0u32
+pub const VAL_FALSE: U32 = 1u32
+pub const VAL_TRUE: U32 = 2u32
+pub const VAL_INT: U32 = 3u32
+pub const VAL_FLOAT: U32 = 4u32
+pub const VAL_STR: U32 = 5u32
+pub const VAL_ARR: U32 = 6u32
+pub const VAL_OBJ: U32 = 7u32
+
+// Tag bitflags
+pub const VAL_FLAG_RAW_LIT: U32 = 256u32
+pub const VAL_FLAG_NEG_ZERO: U32 = 512u32
+
+// Sentinel handle for "no value / error"
+pub const VAL_NONE: U32 = 0xFFFF_FFFFu32
+// Pre-allocated singleton handles (indices 0, 1, 2)
+pub const VAL_ID_NULL: U32 = 0u32
+pub const VAL_ID_FALSE: U32 = 1u32
+pub const VAL_ID_TRUE: U32 = 2u32
+
+// Nesting depth cap (matches jq-1.8.2 MAX_PARSING_DEPTH = 10000; zero call-stack recursion!)
+pub const DJQ_MAX_DEPTH: U32 = 10000u32
+
+// Virtual arena capacities (Linux demand-paged anonymous mmap -> 0 physical RAM until touched!)
+local const VAL_POOL_CAP: U32 = 16777216u32      // 16M values * 32B = 512 MiB virtual
+local const STR_ARENA_CAP: USize = 536870912usize // 512 MiB virtual
+local const ELEM_POOL_CAP: U32 = 67108864u32     // 64M U32 handles = 256 MiB virtual
+local const PAIR_POOL_CAP: U32 = 33554432u32     // 32M (key,val) pairs * 8B = 256 MiB virtual
+local const STACK_CAP: U32 = 16384u32            // 16K iterative parse/emit/cmp frames
+
+// Streaming parse status codes
+pub const PARSE_OK: U32 = 0u32
+pub const PARSE_INCOMPLETE: U32 = 1u32
+pub const PARSE_ERR: U32 = 2u32
+
+// Emitter option bitflags
+pub const EMIT_COMPACT: U32 = 1u32
+pub const EMIT_RAW: U32 = 2u32
+pub const EMIT_JOIN: U32 = 4u32
+pub const EMIT_SORT_KEYS: U32 = 8u32
+pub const EMIT_TAB: U32 = 16u32
+
+// Arena base pointers & bump cursors:
+// [0]=VAL_BASE, [1]=VAL_LEN, [2]=STR_BASE, [3]=STR_LEN,
+// [4]=ELEM_BASE, [5]=ELEM_LEN, [6]=PAIR_BASE, [7]=PAIR_LEN,
+// [8]=PSTACK_BASE, [9]=ESTACK_BASE, [10]=SORT_BASE, [11]=SORT_CAP,
+// [12]=ARENA_INIT (0/1), [13]=INDENT_SPACES (default 2),
+// [14]=OOM_FLAG (0/1), [15]=CSTACK_BASE (16K * 32B cmp frames)
+#align(16)
+static mut DJQ_ARENA: [U64; 16] = zeroed
+// Saved watermarks for per-record NDJSON reclamation: [VAL_LEN, STR_LEN, ELEM_LEN, PAIR_LEN]
+#align(16)
+static mut DJQ_ARENA_MARK: [U64; 4] = zeroed
+
+#inline
+local fn ar_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 16usize { return 0u64; }
+    prove idx < 16usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 16 == DJQ_ARENA.len.
+    // Alignment: #align(16) [U64; 16].
+    // Aliasing: Single-threaded arena metadata.
+    // Context: Reading arena base/cursor.
+    // Proof: idx < 16 proved above.
+    unsafe { raw_read::<U64>(addr_of(DJQ_ARENA) + (idx << 3usize)) }
+}
+
+#inline
+local fn ar_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 16usize { return; }
+    prove idx < 16usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 16 == DJQ_ARENA.len.
+    // Alignment: #align(16) [U64; 16].
+    // Aliasing: Single-threaded arena metadata.
+    // Context: Updating arena base/cursor.
+    // Proof: idx < 16 proved above.
+    djq_wr_u64(addr_of_mut(DJQ_ARENA) + (idx << 3usize), val);
+}
+
+pub fn djq_set_indent(n: U32) -> Unit {
+    returns(_ => true)
+    let clamped = if n <= 7u32 { n } else { 7u32 };
+    ar_set(13usize, u64_from_u32(clamped));
+}
+
+pub fn djq_get_indent() -> U32 {
+    returns(_ => true)
+    u32_from_u64_trunc(ar_get(13usize))
+}
+
+pub fn djq_arena_is_oom() -> Bool {
+    returns(_ => true)
+    ar_get(14usize) != 0u64
+}
+
+pub fn djq_arena_set_oom() -> Unit {
+    returns(_ => true)
+    ar_set(14usize, 1u64);
+}
+
+pub fn djq_arena_clear_oom() -> Unit {
+    returns(_ => true)
+    ar_set(14usize, 0u64);
+}
+
+pub fn djq_arena_save_mark() -> Unit {
+    returns(_ => true)
+    let mp = addr_of_mut(DJQ_ARENA_MARK);
+    djq_wr_u64(mp + 0usize, ar_get(1usize));
+    djq_wr_u64(mp + 8usize, ar_get(3usize));
+    djq_wr_u64(mp + 16usize, ar_get(5usize));
+    djq_wr_u64(mp + 24usize, ar_get(7usize));
+}
+
+pub fn djq_arena_restore_mark() -> Unit {
+    returns(_ => true)
+    if ar_get(12usize) == 0u64 { return; }
+    let mp = addr_of(DJQ_ARENA_MARK);
+    let vm = djq_rd_u64(mp + 0usize);
+    let sm = djq_rd_u64(mp + 8usize);
+    let em = djq_rd_u64(mp + 16usize);
+    let pm = djq_rd_u64(mp + 24usize);
+    ar_set(1usize, if vm >= 3u64 { vm } else { 3u64 });
+    ar_set(3usize, sm);
+    ar_set(5usize, em);
+    ar_set(7usize, pm);
+}
+
+// ============================================================================
+// Arena Initialization & Value Node Accessors (32 bytes per DjqVal)
+//   +0 : tag (U32)       — kind | flags
+//   +4 : len (U32)       — str byte len / arr len / obj pair count / raw lit len
+//   +8 : ptr_or_off (U64)— str ptr / raw lit ptr / elem_or_pair_off (lo32) | cap (hi32)
+//   +16: f64_bits (U64)  — IEEE-754 F64 bit pattern
+//   +24: i64_val (I64)   — exact I64 value (for VAL_INT)
+// ============================================================================
+pub fn djq_arena_init() -> Bool {
+    returns(_ => true)
+    if ar_get(12usize) != 0u64 { return true; }
+    let v_base = djq_mmap_anon(u64_from_u32(VAL_POOL_CAP) << 5u64);
+    let s_base = djq_mmap_anon(u64_from_usize(STR_ARENA_CAP));
+    let e_base = djq_mmap_anon(u64_from_u32(ELEM_POOL_CAP) << 2u64);
+    let p_base = djq_mmap_anon(u64_from_u32(PAIR_POOL_CAP) << 3u64);
+    let ps_base = djq_mmap_anon(u64_from_u32(STACK_CAP) << 5u64); // 32B per parse frame
+    let es_base = djq_mmap_anon(u64_from_u32(STACK_CAP) << 5u64); // 32B per emit frame
+    let cs_base = djq_mmap_anon(u64_from_u32(STACK_CAP) << 5u64); // 32B per cmp frame
+    let sort_cap = 16777216u64; // 16M U32 indices (64 MiB virtual)
+    let sr_base = djq_mmap_anon(sort_cap << 2u64);
+    if v_base == 0usize || s_base == 0usize || e_base == 0usize || p_base == 0usize { return false; }
+    if ps_base == 0usize || es_base == 0usize || cs_base == 0usize || sr_base == 0usize { return false; }
+    ar_set(0usize, u64_from_usize(v_base));
+    ar_set(1usize, 3u64); // Reserve 0=null, 1=false, 2=true
+    ar_set(2usize, u64_from_usize(s_base));
+    ar_set(3usize, 0u64);
+    ar_set(4usize, u64_from_usize(e_base));
+    ar_set(5usize, 0u64);
+    ar_set(6usize, u64_from_usize(p_base));
+    ar_set(7usize, 0u64);
+    ar_set(8usize, u64_from_usize(ps_base));
+    ar_set(9usize, u64_from_usize(es_base));
+    ar_set(10usize, u64_from_usize(sr_base));
+    ar_set(11usize, sort_cap);
+    ar_set(13usize, 2u64);
+    ar_set(14usize, 0u64);
+    ar_set(15usize, u64_from_usize(cs_base));
+    ar_set(12usize, 1u64);
+    prove v_base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Indices 0, 1, 2 (< VAL_POOL_CAP) inside freshly mapped VAL_POOL.
+    // Alignment: Page-aligned mmap base + 32*idx is 32-byte aligned.
+    // Aliasing: Exclusive arena initialization.
+    // Context: Populating singleton null/false/true value nodes.
+    // Proof: v_base != 0usize proved above; 3 * 32 < VAL_POOL_CAP * 32.
+    unsafe {
+        raw_write::<U32>(v_base + 0usize, VAL_NULL);
+        raw_write::<U32>(v_base + 32usize, VAL_FALSE);
+        raw_write::<U32>(v_base + 64usize, VAL_TRUE);
+    }
+    djq_arena_save_mark();
+    true
+}
+
+pub fn djq_arena_reset() -> Unit {
+    returns(_ => true)
+    if ar_get(12usize) == 0u64 { return; }
+    ar_set(1usize, 3u64);
+    ar_set(3usize, 0u64);
+    ar_set(5usize, 0u64);
+    ar_set(7usize, 0u64);
+    ar_set(14usize, 0u64);
+    djq_arena_save_mark();
+}
+
+#inline
+local fn val_addr(id: U32) -> USize {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(0usize));
+    if base == 0usize { return 0usize; }
+    if id >= VAL_POOL_CAP { return 0usize; }
+    base + (usize_from_u32(id) << 5usize)
+}
+
+#inline
+pub fn djq_val_tag_raw(id: U32) -> U32 {
+    returns(_ => true)
+    let p = val_addr(id);
+    if p == 0usize { return VAL_NULL; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: id < VAL_POOL_CAP checked in val_addr.
+    // Alignment: 32-byte aligned node base.
+    // Aliasing: Single-threaded value pool.
+    // Context: Reading value tag word.
+    // Proof: p != 0usize proved above.
+    djq_rd_u32(p)
+}
+
+#inline
+pub fn djq_val_kind(id: U32) -> U32 {
+    returns(_ => true)
+    djq_val_tag_raw(id) & 0xFFu32
+}
+
+#inline
+pub fn djq_val_spine_gen(id: U32) -> U64 {
+    returns(_ => true)
+    let p = val_addr(id);
+    if p == 0usize { return 0u64; }
+    djq_rd_u64(p + 24usize)
+}
+
+#inline
+pub fn djq_val_set_spine_gen(id: U32, gen: U64) -> Unit {
+    returns(_ => true)
+    let p = val_addr(id);
+    if p == 0usize { return; }
+    djq_wr_u64(p + 24usize, gen);
+}
+
+#inline
+pub fn djq_val_len(id: U32) -> U32 {
+    returns(_ => true)
+    let p = val_addr(id);
+    if p == 0usize { return 0u32; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset +4 < 32 inside valid DjqVal node.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded value pool.
+    // Context: Reading value length field.
+    // Proof: p != 0usize proved above.
+    djq_rd_u32(p + 4usize)
+}
+
+#inline
+pub fn djq_val_ptr(id: U32) -> USize {
+    returns(_ => true)
+    let p = val_addr(id);
+    if p == 0usize { return 0usize; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset +8 < 32 inside valid DjqVal node.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Single-threaded value pool.
+    // Context: Reading value pointer/offset word.
+    // Proof: p != 0usize proved above.
+    usize_from_u64(unsafe { raw_read::<U64>(p + 8usize) })
+}
+
+#inline
+pub fn djq_val_off(id: U32) -> U32 {
+    returns(_ => true)
+    let p = val_addr(id);
+    if p == 0usize { return 0u32; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset +8 < 32 inside valid DjqVal node.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Single-threaded value pool.
+    // Context: Reading array/object pool start offset.
+    // Proof: p != 0usize proved above.
+    u32_from_u64_trunc(unsafe { raw_read::<U64>(p + 8usize) })
+}
+
+#inline
+pub fn djq_val_cap(id: U32) -> U32 {
+    returns(_ => true)
+    let p = val_addr(id);
+    if p == 0usize { return 0u32; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset +8 < 32 inside valid DjqVal node.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Single-threaded value pool.
+    // Context: Reading array/object pool capacity.
+    // Proof: p != 0usize proved above.
+    u32_from_u64_trunc(unsafe { raw_read::<U64>(p + 8usize) } >> 32u64)
+}
+
+#inline
+pub fn djq_val_f64_bits(id: U32) -> U64 {
+    returns(_ => true)
+    let p = val_addr(id);
+    if p == 0usize { return 0u64; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset +16 < 32 inside valid DjqVal node.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Single-threaded value pool.
+    // Context: Reading F64 bit pattern.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_read::<U64>(p + 16usize) }
+}
+
+#inline
+pub fn djq_val_f64(id: U32) -> F64 {
+    returns(_ => true)
+    reinterpret::<F64>(djq_val_f64_bits(id))
+}
+
+#inline
+pub fn djq_val_i64(id: U32) -> I64 {
+    returns(_ => true)
+    let p = val_addr(id);
+    if p == 0usize { return 0i64; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset +24 < 32 inside valid DjqVal node.
+    // Alignment: 8-byte aligned.
+    // Aliasing: Single-threaded value pool.
+    // Context: Reading I64 integer value.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_read::<I64>(p + 24usize) }
+}
+
+#inline
+pub fn djq_val_is_num(id: U32) -> Bool {
+    returns(_ => true)
+    let k = djq_val_kind(id);
+    k == VAL_INT || k == VAL_FLOAT
+}
+
+#inline
+pub fn djq_val_is_truthy(id: U32) -> Bool {
+    returns(_ => true)
+    let k = djq_val_kind(id);
+    k != VAL_NULL && k != VAL_FALSE
+}
+
+// Allocate raw bytes in STR_ARENA
+pub fn djq_str_alloc(len: USize) -> USize {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(2usize));
+    let used = usize_from_u64(ar_get(3usize));
+    if base == 0usize { djq_arena_set_oom(); return 0usize; }
+    if used >= STR_ARENA_CAP { djq_arena_set_oom(); return 0usize; }
+    let avail = STR_ARENA_CAP - used;
+    if len >= avail { djq_arena_set_oom(); return 0usize; }
+    let need = len + 1usize;
+    ar_set(3usize, u64_from_usize(used + need));
+    let dst = base + used;
+    prove len < avail && used < STR_ARENA_CAP && base != 0usize;
+    djq_wr_u8(dst + len, 0u8);
+    dst
+}
+
+pub fn djq_val_count() -> U32 {
+    returns(_ => true)
+    u32_from_u64_trunc(ar_get(1usize))
+}
+
+local fn djq_val_alloc() -> U32 {
+    returns(_ => true)
+    let cur = u32_from_u64_trunc(ar_get(1usize));
+    if cur >= VAL_POOL_CAP { djq_arena_set_oom(); return VAL_NONE; }
+    ar_set(1usize, u64_from_u32(cur + 1u32));
+    cur
+}
+
+pub fn djq_mk_bool(b: Bool) -> U32 {
+    returns(_ => true)
+    if b { VAL_ID_TRUE } else { VAL_ID_FALSE }
+}
+
+pub fn djq_mk_int(v: I64) -> U32 {
+    returns(_ => true)
+    let id = djq_val_alloc();
+    if id == VAL_NONE { return VAL_ID_NULL; }
+    let p = val_addr(id);
+    if p == 0usize { return VAL_ID_NULL; }
+    let f = f64_from_i64(v);
+    let fb = reinterpret::<U64>(f);
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Freshly allocated 32-byte DjqVal node.
+    // Alignment: 32-byte aligned.
+    // Aliasing: Exclusive write.
+    // Context: Initializing integer JSON value.
+    // Proof: p != 0usize proved above.
+    unsafe {
+        raw_write::<U32>(p + 0usize, VAL_INT);
+        raw_write::<U32>(p + 4usize, 0u32);
+        raw_write::<U64>(p + 8usize, 0u64);
+        raw_write::<U64>(p + 16usize, fb);
+        raw_write::<I64>(p + 24usize, v);
+    }
+    id
+}
+
+pub fn djq_mk_int_lit(v: I64, lit_ptr: USize, lit_len: U32) -> U32 {
+    returns(_ => true)
+    let id = djq_val_alloc();
+    if id == VAL_NONE { return VAL_ID_NULL; }
+    let p = val_addr(id);
+    if p == 0usize { return VAL_ID_NULL; }
+    let f = f64_from_i64(v);
+    let fb = reinterpret::<U64>(f);
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Freshly allocated 32-byte DjqVal node.
+    // Alignment: 32-byte aligned.
+    // Aliasing: Exclusive write.
+    // Context: Initializing parsed integer literal JSON value.
+    // Proof: p != 0usize proved above.
+    unsafe {
+        raw_write::<U32>(p + 0usize, VAL_INT | VAL_FLAG_RAW_LIT);
+        raw_write::<U32>(p + 4usize, lit_len);
+        raw_write::<U64>(p + 8usize, u64_from_usize(lit_ptr));
+        raw_write::<U64>(p + 16usize, fb);
+        raw_write::<I64>(p + 24usize, v);
+    }
+    id
+}
+
+pub fn djq_mk_float(f: F64) -> U32 {
+    returns(_ => true)
+    // Clamp Inf to +-DBL_MAX and NaN to null? In jq, NaN is a float or null; Inf clamps on emit.
+    let id = djq_val_alloc();
+    if id == VAL_NONE { return VAL_ID_NULL; }
+    let p = val_addr(id);
+    if p == 0usize { return VAL_ID_NULL; }
+    let fb = reinterpret::<U64>(f);
+    // Normalize -0.0 from arithmetic to +0.0 if exact -0.0? Wait: keep IEEE-754 bits, emitter handles it!
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Freshly allocated 32-byte DjqVal node.
+    // Alignment: 32-byte aligned.
+    // Aliasing: Exclusive write.
+    // Context: Initializing float JSON value.
+    // Proof: p != 0usize proved above.
+    unsafe {
+        raw_write::<U32>(p + 0usize, VAL_FLOAT);
+        raw_write::<U32>(p + 4usize, 0u32);
+        raw_write::<U64>(p + 8usize, 0u64);
+        raw_write::<U64>(p + 16usize, fb);
+        raw_write::<I64>(p + 24usize, 0i64);
+    }
+    id
+}
+
+pub fn djq_mk_float_lit(f: F64, lit_ptr: USize, lit_len: U32, is_neg_zero: Bool) -> U32 {
+    returns(_ => true)
+    let id = djq_val_alloc();
+    if id == VAL_NONE { return VAL_ID_NULL; }
+    let p = val_addr(id);
+    if p == 0usize { return VAL_ID_NULL; }
+    let fb = reinterpret::<U64>(f);
+    let flags = VAL_FLOAT | VAL_FLAG_RAW_LIT | (if is_neg_zero { VAL_FLAG_NEG_ZERO } else { 0u32 });
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Freshly allocated 32-byte DjqVal node.
+    // Alignment: 32-byte aligned.
+    // Aliasing: Exclusive write.
+    // Context: Initializing parsed float literal JSON value.
+    // Proof: p != 0usize proved above.
+    unsafe {
+        raw_write::<U32>(p + 0usize, flags);
+        raw_write::<U32>(p + 4usize, lit_len);
+        raw_write::<U64>(p + 8usize, u64_from_usize(lit_ptr));
+        raw_write::<U64>(p + 16usize, fb);
+        raw_write::<I64>(p + 24usize, 0i64);
+    }
+    id
+}
+
+// Zero-copy string handle pointing to already-live memory (input buffer or STR_ARENA or .rodata)
+pub fn djq_mk_str_ref(ptr: USize, len: U32) -> U32 {
+    returns(_ => true)
+    let id = djq_val_alloc();
+    if id == VAL_NONE { return VAL_ID_NULL; }
+    let p = val_addr(id);
+    if p == 0usize { return VAL_ID_NULL; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Freshly allocated 32-byte DjqVal node.
+    // Alignment: 32-byte aligned.
+    // Aliasing: Exclusive write.
+    // Context: Initializing string JSON value.
+    // Proof: p != 0usize proved above.
+    unsafe {
+        raw_write::<U32>(p + 0usize, VAL_STR);
+        raw_write::<U32>(p + 4usize, len);
+        raw_write::<U64>(p + 8usize, u64_from_usize(ptr));
+        raw_write::<U64>(p + 16usize, 0u64);
+        raw_write::<I64>(p + 24usize, 0i64);
+    }
+    id
+}
+
+pub fn djq_mk_str_copy(src: USize, len: USize) -> U32 {
+    returns(_ => true)
+    if len == 0usize { return djq_mk_str_ref(bytes_ptr(b""), 0u32); }
+    let dst = djq_str_alloc(len);
+    if dst == 0usize { return djq_mk_str_ref(bytes_ptr(b""), 0u32); }
+    if src != 0usize { djq_memcpy_fast(dst, src, len); }
+    djq_mk_str_ref(dst, u32_from_usize_trunc(len))
+}
+
+// ============================================================================
+// Dynamic Array & Object Pools (bump-allocated with power-of-2 growth)
+// ============================================================================
+pub fn djq_mk_arr(cap_in: U32) -> U32 {
+    returns(_ => true)
+    let id = djq_val_alloc();
+    if id == VAL_NONE { return VAL_ID_NULL; }
+    let p = val_addr(id);
+    if p == 0usize { return VAL_ID_NULL; }
+    var off = 0u32;
+    var cap = cap_in;
+    if cap > 0u32 {
+        let cur = u32_from_u64_trunc(ar_get(5usize));
+        if cur <= ELEM_POOL_CAP && cap <= ELEM_POOL_CAP - cur {
+            off = cur;
+            ar_set(5usize, u64_from_u32(cur + cap));
+        } else {
+            cap = 0u32;
+        }
+    }
+    let packed = u64_from_u32(off) | (u64_from_u32(cap) << 32u64);
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Freshly allocated 32-byte DjqVal node.
+    // Alignment: 32-byte aligned.
+    // Aliasing: Exclusive write.
+    // Context: Initializing array JSON value.
+    // Proof: p != 0usize proved above.
+    unsafe {
+        raw_write::<U32>(p + 0usize, VAL_ARR);
+        raw_write::<U32>(p + 4usize, 0u32);
+        raw_write::<U64>(p + 8usize, packed);
+        raw_write::<U64>(p + 16usize, 0u64);
+        raw_write::<I64>(p + 24usize, 0i64);
+    }
+    id
+}
+
+pub fn djq_arr_get(arr_id: U32, idx: U32) -> U32 {
+    returns(_ => true)
+    let len = djq_val_len(arr_id);
+    if idx >= len { return VAL_ID_NULL; }
+    let off = djq_val_off(arr_id);
+    let e_base = usize_from_u64(ar_get(4usize));
+    if e_base == 0usize { return VAL_ID_NULL; }
+    if off >= ELEM_POOL_CAP || idx >= ELEM_POOL_CAP - off { return VAL_ID_NULL; }
+    let slot = usize_from_u32(off + idx);
+    prove e_base != 0usize && slot < usize_from_u32(ELEM_POOL_CAP);
+    // SAFETY:
+    // Validity/Bounds: off + idx < ELEM_POOL_CAP inside mapped ELEM_POOL.
+    // Alignment: 4-byte aligned U32 array.
+    // Aliasing: Single-threaded array read.
+    // Context: Reading array element handle.
+    // Proof: slot < ELEM_POOL_CAP proved above.
+    unsafe { raw_read::<U32>(e_base + (slot << 2usize)) }
+}
+
+pub fn djq_arr_set(arr_id: U32, idx: U32, val_id: U32) -> Unit {
+    returns(_ => true)
+    let len = djq_val_len(arr_id);
+    if idx >= len { return; }
+    let off = djq_val_off(arr_id);
+    let e_base = usize_from_u64(ar_get(4usize));
+    if e_base == 0usize { return; }
+    if off >= ELEM_POOL_CAP || idx >= ELEM_POOL_CAP - off { return; }
+    let slot = usize_from_u32(off + idx);
+    prove e_base != 0usize && slot < usize_from_u32(ELEM_POOL_CAP);
+    // SAFETY:
+    // Validity/Bounds: off + idx < ELEM_POOL_CAP inside mapped ELEM_POOL.
+    // Alignment: 4-byte aligned U32 array.
+    // Aliasing: Single-threaded array update.
+    // Context: Updating array element handle.
+    // Proof: slot < ELEM_POOL_CAP proved above.
+    djq_wr_u32(e_base + (slot << 2usize), val_id);
+}
+
+pub fn djq_arr_push(arr_id: U32, val_id: U32) -> Bool {
+    returns(_ => true)
+    let p = val_addr(arr_id);
+    if p == 0usize { return false; }
+    let e_base = usize_from_u64(ar_get(4usize));
+    if e_base == 0usize { return false; }
+    let len = djq_val_len(arr_id);
+    var off = djq_val_off(arr_id);
+    var cap = djq_val_cap(arr_id);
+    if len >= cap {
+        let new_cap = if cap < 4u32 { 4u32 } else if cap < 33554432u32 { cap << 1u32 } else { djq_arena_set_oom(); return false; };
+        let cur = u32_from_u64_trunc(ar_get(5usize));
+        if cur > ELEM_POOL_CAP || new_cap > ELEM_POOL_CAP - cur { djq_arena_set_oom(); return false; }
+        let new_off = cur;
+        ar_set(5usize, u64_from_u32(cur + new_cap));
+        if len > 0u32 && off < ELEM_POOL_CAP && len <= ELEM_POOL_CAP - off {
+            let dst = e_base + (usize_from_u32(new_off) << 2usize);
+            let src = e_base + (usize_from_u32(off) << 2usize);
+            djq_memcpy_fast(dst, src, usize_from_u32(len) << 2usize);
+        }
+        off = new_off;
+        cap = new_cap;
+        let packed = u64_from_u32(off) | (u64_from_u32(cap) << 32u64);
+        prove p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offset +8 < 32 inside valid DjqVal node.
+        // Alignment: 8-byte aligned.
+        // Aliasing: Exclusive update during array growth.
+        // Context: Updating grown array offset/capacity.
+        // Proof: p != 0usize proved above.
+        djq_wr_u64(p + 8usize, packed);
+    }
+    if off >= ELEM_POOL_CAP || len >= ELEM_POOL_CAP - off { return false; }
+    let slot = usize_from_u32(off + len);
+    prove e_base != 0usize && slot < usize_from_u32(ELEM_POOL_CAP) && p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: off + len < ELEM_POOL_CAP inside ELEM_POOL; p is valid DjqVal.
+    // Alignment: 4-byte aligned.
+    // Aliasing: Single-threaded array push.
+    // Context: Appending element to JSON array.
+    // Proof: slot < ELEM_POOL_CAP proved above.
+    unsafe {
+        raw_write::<U32>(e_base + (slot << 2usize), val_id);
+        raw_write::<U32>(p + 4usize, len + 1u32);
+    }
+    true
+}
+
+pub fn djq_mk_obj(cap_in: U32) -> U32 {
+    returns(_ => true)
+    let id = djq_val_alloc();
+    if id == VAL_NONE { return VAL_ID_NULL; }
+    let p = val_addr(id);
+    if p == 0usize { return VAL_ID_NULL; }
+    var off = 0u32;
+    var cap = cap_in;
+    if cap > 0u32 {
+        let cur = u32_from_u64_trunc(ar_get(7usize));
+        if cur <= PAIR_POOL_CAP && cap <= PAIR_POOL_CAP - cur {
+            off = cur;
+            ar_set(7usize, u64_from_u32(cur + cap));
+        } else {
+            cap = 0u32;
+        }
+    }
+    let packed = u64_from_u32(off) | (u64_from_u32(cap) << 32u64);
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Freshly allocated 32-byte DjqVal node.
+    // Alignment: 32-byte aligned.
+    // Aliasing: Exclusive write.
+    // Context: Initializing object JSON value.
+    // Proof: p != 0usize proved above.
+    unsafe {
+        raw_write::<U32>(p + 0usize, VAL_OBJ);
+        raw_write::<U32>(p + 4usize, 0u32);
+        raw_write::<U64>(p + 8usize, packed);
+        raw_write::<U64>(p + 16usize, 0u64);
+        raw_write::<I64>(p + 24usize, 0i64);
+    }
+    id
+}
+
+pub fn djq_obj_key(obj_id: U32, idx: U32) -> U32 {
+    returns(_ => true)
+    let len = djq_val_len(obj_id);
+    if idx >= len { return VAL_ID_NULL; }
+    let off = djq_val_off(obj_id);
+    let p_base = usize_from_u64(ar_get(6usize));
+    if p_base == 0usize { return VAL_ID_NULL; }
+    if off >= PAIR_POOL_CAP || idx >= PAIR_POOL_CAP - off { return VAL_ID_NULL; }
+    let slot = usize_from_u32(off + idx);
+    prove p_base != 0usize && slot < usize_from_u32(PAIR_POOL_CAP);
+    // SAFETY:
+    // Validity/Bounds: off + idx < PAIR_POOL_CAP inside mapped PAIR_POOL (8 bytes per pair).
+    // Alignment: 8-byte aligned pair start.
+    // Aliasing: Single-threaded read.
+    // Context: Reading object entry key handle.
+    // Proof: slot < PAIR_POOL_CAP proved above.
+    unsafe { raw_read::<U32>(p_base + (slot << 3usize)) }
+}
+
+pub fn djq_obj_val(obj_id: U32, idx: U32) -> U32 {
+    returns(_ => true)
+    let len = djq_val_len(obj_id);
+    if idx >= len { return VAL_ID_NULL; }
+    let off = djq_val_off(obj_id);
+    let p_base = usize_from_u64(ar_get(6usize));
+    if p_base == 0usize { return VAL_ID_NULL; }
+    if off >= PAIR_POOL_CAP || idx >= PAIR_POOL_CAP - off { return VAL_ID_NULL; }
+    let slot = usize_from_u32(off + idx);
+    prove p_base != 0usize && slot < usize_from_u32(PAIR_POOL_CAP);
+    // SAFETY:
+    // Validity/Bounds: off + idx < PAIR_POOL_CAP inside mapped PAIR_POOL.
+    // Alignment: 4-byte aligned at pair + 4.
+    // Aliasing: Single-threaded read.
+    // Context: Reading object entry value handle.
+    // Proof: slot < PAIR_POOL_CAP proved above.
+    unsafe { raw_read::<U32>(p_base + (slot << 3usize) + 4usize) }
+}
+
+pub fn djq_str_eq_raw(str_val_id: U32, ptr: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if djq_val_kind(str_val_id) != VAL_STR { return false; }
+    let slen = usize_from_u32(djq_val_len(str_val_id));
+    if slen != len { return false; }
+    djq_memeq_fast(djq_val_ptr(str_val_id), ptr, len)
+}
+
+pub fn djq_obj_find_raw(obj_id: U32, key_ptr: USize, key_len: USize) -> U32 {
+    returns(_ => true)
+    if djq_val_kind(obj_id) != VAL_OBJ { return VAL_NONE; }
+    let len = djq_val_len(obj_id);
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let k = djq_obj_key(obj_id, i);
+        if djq_str_eq_raw(k, key_ptr, key_len) { return i; }
+        i = i + 1u32;
+    }
+    VAL_NONE
+}
+
+// Insert or update in-place (preserving original insertion order on duplicate key, matching jq!).
+pub fn djq_obj_set(obj_id: U32, key_id: U32, val_id: U32) -> Bool {
+    returns(_ => true)
+    let p = val_addr(obj_id);
+    if p == 0usize { return false; }
+    let p_base = usize_from_u64(ar_get(6usize));
+    if p_base == 0usize { return false; }
+    let kptr = djq_val_ptr(key_id);
+    let klen = usize_from_u32(djq_val_len(key_id));
+    let len = djq_val_len(obj_id);
+    var off = djq_val_off(obj_id);
+    var cap = djq_val_cap(obj_id);
+
+    // Check existing key for in-place update
+    var ei = 0u32;
+    while ei < len {
+        invariant ei <= len
+        decreases len - ei
+        let ek = djq_obj_key(obj_id, ei);
+        if djq_str_eq_raw(ek, kptr, klen) {
+            if off < PAIR_POOL_CAP && ei < PAIR_POOL_CAP - off {
+                let slot = usize_from_u32(off + ei);
+                prove p_base != 0usize && slot < usize_from_u32(PAIR_POOL_CAP);
+                // SAFETY:
+                // Validity/Bounds: off + ei < PAIR_POOL_CAP inside PAIR_POOL.
+                // Alignment: 4-byte aligned at pair + 4.
+                // Aliasing: Exclusive update.
+                // Context: In-place duplicate key overwrite.
+                // Proof: slot < PAIR_POOL_CAP proved above.
+                djq_wr_u32(p_base + (slot << 3usize) + 4usize, val_id);
+            }
+            return true;
+        }
+        ei = ei + 1u32;
+    }
+
+    if len >= cap {
+        let new_cap = if cap < 4u32 { 4u32 } else if cap < 16777216u32 { cap << 1u32 } else { djq_arena_set_oom(); return false; };
+        let cur = u32_from_u64_trunc(ar_get(7usize));
+        if cur > PAIR_POOL_CAP || new_cap > PAIR_POOL_CAP - cur { djq_arena_set_oom(); return false; }
+        let new_off = cur;
+        ar_set(7usize, u64_from_u32(cur + new_cap));
+        if len > 0u32 && off < PAIR_POOL_CAP && len <= PAIR_POOL_CAP - off {
+            let dst = p_base + (usize_from_u32(new_off) << 3usize);
+            let src = p_base + (usize_from_u32(off) << 3usize);
+            djq_memcpy_fast(dst, src, usize_from_u32(len) << 3usize);
+        }
+        off = new_off;
+        cap = new_cap;
+        let packed = u64_from_u32(off) | (u64_from_u32(cap) << 32u64);
+        prove p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offset +8 < 32 inside valid DjqVal node.
+        // Alignment: 8-byte aligned.
+        // Aliasing: Exclusive update during object growth.
+        // Context: Updating grown object offset/capacity.
+        // Proof: p != 0usize proved above.
+        djq_wr_u64(p + 8usize, packed);
+    }
+    if off >= PAIR_POOL_CAP || len >= PAIR_POOL_CAP - off { return false; }
+    let slot = usize_from_u32(off + len);
+    prove p_base != 0usize && slot < usize_from_u32(PAIR_POOL_CAP) && p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: off + len < PAIR_POOL_CAP inside PAIR_POOL; p is valid DjqVal.
+    // Alignment: 8-byte aligned pair start.
+    // Aliasing: Single-threaded object insert.
+    // Context: Appending key-value pair to JSON object.
+    // Proof: slot < PAIR_POOL_CAP proved above.
+    unsafe {
+        raw_write::<U32>(p_base + (slot << 3usize), key_id);
+        raw_write::<U32>(p_base + (slot << 3usize) + 4usize, val_id);
+        raw_write::<U32>(p + 4usize, len + 1u32);
+    }
+    true
+}
+
+// Fast append-without-dedup helper (when caller already proved keys are distinct, e.g. clone/filter)
+pub fn djq_obj_push_unique(obj_id: U32, key_id: U32, val_id: U32) -> Bool {
+    returns(_ => true)
+    let p = val_addr(obj_id);
+    if p == 0usize { return false; }
+    let p_base = usize_from_u64(ar_get(6usize));
+    if p_base == 0usize { return false; }
+    let len = djq_val_len(obj_id);
+    var off = djq_val_off(obj_id);
+    var cap = djq_val_cap(obj_id);
+    if len >= cap {
+        let new_cap = if cap < 4u32 { 4u32 } else if cap < 16777216u32 { cap << 1u32 } else { djq_arena_set_oom(); return false; };
+        let cur = u32_from_u64_trunc(ar_get(7usize));
+        if cur > PAIR_POOL_CAP || new_cap > PAIR_POOL_CAP - cur { djq_arena_set_oom(); return false; }
+        let new_off = cur;
+        ar_set(7usize, u64_from_u32(cur + new_cap));
+        if len > 0u32 && off < PAIR_POOL_CAP && len <= PAIR_POOL_CAP - off {
+            let dst = p_base + (usize_from_u32(new_off) << 3usize);
+            let src = p_base + (usize_from_u32(off) << 3usize);
+            djq_memcpy_fast(dst, src, usize_from_u32(len) << 3usize);
+        }
+        off = new_off;
+        cap = new_cap;
+        let packed = u64_from_u32(off) | (u64_from_u32(cap) << 32u64);
+        prove p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offset +8 < 32 inside valid DjqVal node.
+        // Alignment: 8-byte aligned.
+        // Aliasing: Exclusive update.
+        // Context: Growing object pair buffer.
+        // Proof: p != 0usize proved above.
+        djq_wr_u64(p + 8usize, packed);
+    }
+    if off >= PAIR_POOL_CAP || len >= PAIR_POOL_CAP - off { return false; }
+    let slot = usize_from_u32(off + len);
+    prove p_base != 0usize && slot < usize_from_u32(PAIR_POOL_CAP) && p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: off + len < PAIR_POOL_CAP inside PAIR_POOL.
+    // Alignment: 8-byte aligned pair.
+    // Aliasing: Exclusive write.
+    // Context: Appending unique key-value pair.
+    // Proof: slot < PAIR_POOL_CAP proved above.
+    unsafe {
+        raw_write::<U32>(p_base + (slot << 3usize), key_id);
+        raw_write::<U32>(p_base + (slot << 3usize) + 4usize, val_id);
+        raw_write::<U32>(p + 4usize, len + 1u32);
+    }
+    true
+}
+
+// ============================================================================
+// IEEE-754 F64 Utilities & Exact Dragon4 Shortest Round-Trip Formatter
+// ============================================================================
+local const BIG_LIMBS: USize = 128usize // 128 * 32 = 4096 bits: covers Dragon4 AND exact 768-digit strtod!
+
+local fn big_zero(p: USize) -> Unit {
+    returns(_ => true)
+    if p == 0usize { return; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides [U32; 128] (512 bytes).
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive stack bigint.
+    // Context: Zeroing Dragon4 bigint.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_mem_set(p, 0u8, BIG_LIMBS << 2usize); }
+}
+
+local fn big_get(p: USize, idx: USize) -> U32 {
+    returns(_ => true)
+    if p == 0usize || idx >= BIG_LIMBS { return 0u32; }
+    prove p != 0usize && idx < BIG_LIMBS;
+    // SAFETY:
+    // Validity/Bounds: idx < 128 inside [U32; 128].
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive stack bigint.
+    // Context: Reading bigint limb.
+    // Proof: idx < BIG_LIMBS proved above.
+    unsafe { raw_read::<U32>(p + (idx << 2usize)) }
+}
+
+local fn big_set(p: USize, idx: USize, v: U32) -> Unit {
+    returns(_ => true)
+    if p == 0usize || idx >= BIG_LIMBS { return; }
+    prove p != 0usize && idx < BIG_LIMBS;
+    // SAFETY:
+    // Validity/Bounds: idx < 128 inside [U32; 128].
+    // Alignment: 4-byte aligned.
+    // Aliasing: Exclusive stack bigint.
+    // Context: Writing bigint limb.
+    // Proof: idx < BIG_LIMBS proved above.
+    djq_wr_u32(p + (idx << 2usize), v);
+}
+
+local fn big_set_u64(p: USize, v: U64) -> USize {
+    returns(_ => true)
+    big_zero(p);
+    let lo = u32_from_u64_trunc(v);
+    let hi = u32_from_u64_trunc(v >> 32u64);
+    big_set(p, 0usize, lo);
+    if hi != 0u32 {
+        big_set(p, 1usize, hi);
+        return 2usize;
+    }
+    if lo != 0u32 { return 1usize; }
+    0usize
+}
+
+local fn big_mul_u32(p: USize, len_in: USize, factor: U32) -> USize {
+    returns(_ => true)
+    if len_in == 0usize { return 0usize; }
+    let len = if len_in <= BIG_LIMBS { len_in } else { BIG_LIMBS };
+    var carry = 0u64;
+    let f64 = u64_from_u32(factor);
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && len <= BIG_LIMBS
+        decreases len - i
+        let prod = u64_from_u32(big_get(p, i)) * f64 + carry;
+        big_set(p, i, u32_from_u64_trunc(prod));
+        carry = prod >> 32u64;
+        i = i + 1usize;
+    }
+    if carry != 0u64 && len < BIG_LIMBS {
+        big_set(p, len, u32_from_u64_trunc(carry));
+        return len + 1usize;
+    }
+    len
+}
+
+local fn big_shl(p: USize, len_in: USize, bits: U32) -> USize {
+    returns(_ => true)
+    if len_in == 0usize || bits == 0u32 { return len_in; }
+    let word_sh = usize_from_u32(bits >> 5u32);
+    if word_sh >= BIG_LIMBS { big_zero(p); return 0usize; }
+    let bit_sh = bits & 31u32;
+    let len = if len_in <= BIG_LIMBS { len_in } else { BIG_LIMBS };
+    // Shift whole words up
+    if word_sh > 0usize {
+        var i = len;
+        while i > 0usize {
+            invariant i <= len && len <= BIG_LIMBS
+            decreases i
+            i = i - 1usize;
+            if i + word_sh < BIG_LIMBS {
+                big_set(p, i + word_sh, big_get(p, i));
+            }
+        }
+        var z = 0usize;
+        let zmax = if word_sh < BIG_LIMBS { word_sh } else { BIG_LIMBS };
+        while z < zmax {
+            invariant z <= zmax && zmax <= BIG_LIMBS
+            decreases zmax - z
+            big_set(p, z, 0u32);
+            z = z + 1usize;
+        }
+    }
+    var nlen = if len + word_sh <= BIG_LIMBS { len + word_sh } else { BIG_LIMBS };
+    if bit_sh > 0u32 {
+        let rsh = 32u32 - bit_sh;
+        var carry = 0u32;
+        var i = word_sh;
+        while i < nlen {
+            invariant i <= nlen
+            decreases nlen - i
+            let w = big_get(p, i);
+            big_set(p, i, (w << bit_sh) | carry);
+            carry = w >> rsh;
+            i = i + 1usize;
+        }
+        if carry != 0u32 && nlen < BIG_LIMBS {
+            big_set(p, nlen, carry);
+            nlen = nlen + 1usize;
+        }
+    }
+    nlen
+}
+
+local fn big_cmp(a: USize, alen: USize, b: USize, blen: USize) -> I32 {
+    returns(_ => true)
+    var al = if alen <= BIG_LIMBS { alen } else { BIG_LIMBS };
+    while al > 0usize && big_get(a, al - 1usize) == 0u32 {
+        invariant al <= BIG_LIMBS
+        decreases al
+        al = al - 1usize;
+    }
+    var bl = if blen <= BIG_LIMBS { blen } else { BIG_LIMBS };
+    while bl > 0usize && big_get(b, bl - 1usize) == 0u32 {
+        invariant bl <= BIG_LIMBS
+        decreases bl
+        bl = bl - 1usize;
+    }
+    if al < bl { return -1i32; }
+    if al > bl { return 1i32; }
+    var i = al;
+    while i > 0usize {
+        invariant i <= al
+        decreases i
+        i = i - 1usize;
+        let va = big_get(a, i);
+        let vb = big_get(b, i);
+        if va < vb { return -1i32; }
+        if va > vb { return 1i32; }
+    }
+    0i32
+}
+
+// Compute dst = a + b, return new length
+local fn big_add_into(dst: USize, a: USize, alen: USize, b: USize, blen: USize) -> USize {
+    returns(_ => true)
+    let m = if alen > blen { alen } else { blen };
+    let cap = if m <= BIG_LIMBS { m } else { BIG_LIMBS };
+    var carry = 0u64;
+    var i = 0usize;
+    while i < cap {
+        invariant i <= cap
+        decreases cap - i
+        let va = if i < alen { u64_from_u32(big_get(a, i)) } else { 0u64 };
+        let vb = if i < blen { u64_from_u32(big_get(b, i)) } else { 0u64 };
+        let sum = va + vb + carry;
+        big_set(dst, i, u32_from_u64_trunc(sum));
+        carry = sum >> 32u64;
+        i = i + 1usize;
+    }
+    if carry != 0u64 && cap < BIG_LIMBS {
+        big_set(dst, cap, u32_from_u64_trunc(carry));
+        return cap + 1usize;
+    }
+    cap
+}
+
+// Compute a = a - b (assumes a >= b), return normalized length
+local fn big_sub_in_place(a: USize, alen_in: USize, b: USize, blen: USize) -> USize {
+    returns(_ => true)
+    let alen = if alen_in <= BIG_LIMBS { alen_in } else { BIG_LIMBS };
+    var borrow = 0u64;
+    var i = 0usize;
+    while i < alen {
+        invariant i <= alen
+        decreases alen - i
+        let va = u64_from_u32(big_get(a, i));
+        let vb = if i < blen { u64_from_u32(big_get(b, i)) } else { 0u64 };
+        let sub = vb + borrow;
+        if va >= sub {
+            big_set(a, i, u32_from_u64_trunc(va - sub));
+            borrow = 0u64;
+        } else {
+            big_set(a, i, u32_from_u64_trunc((1u64 << 32u64) + va - sub));
+            borrow = 1u64;
+        }
+        i = i + 1usize;
+    }
+    var nlen = alen;
+    while nlen > 0usize && big_get(a, nlen - 1usize) == 0u32 {
+        invariant nlen <= BIG_LIMBS
+        decreases nlen
+        nlen = nlen - 1usize;
+    }
+    nlen
+}
+
+local fn big_mul_pow5(p: USize, len_in: USize, exp5: U32) -> USize {
+    returns(_ => true)
+    var len = len_in;
+    var e = exp5;
+    while e >= 13u32 {
+        invariant e <= exp5
+        decreases e
+        len = big_mul_u32(p, len, 1220703125u32); // 5^13
+        e = e - 13u32;
+    }
+    while e > 0u32 {
+        invariant e < 13u32
+        decreases e
+        len = big_mul_u32(p, len, 5u32);
+        e = e - 1u32;
+    }
+    len
+}
+
+// Convert IEEE-754 F64 (assumed finite and > 0.0) into exact integer I64 if it is an exact integer in [0, 1e16).
+// Returns 1 and writes *out_i64 on exact integer hit, else 0.
+pub fn djq_f64_as_exact_u64(f: F64, out_u64: USize) -> Bool {
+    returns(_ => true)
+    if out_u64 == 0usize { return false; }
+    let bits = reinterpret::<U64>(f);
+    let sign = bits >> 63u64;
+    if sign != 0u64 { return false; }
+    let exp_raw = (bits >> 52u64) & 0x7FFu64;
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    if exp_raw == 0u64 {
+        if frac == 0u64 {
+            prove out_u64 != 0usize;
+            djq_wr_u64(out_u64, 0u64);
+            return true;
+        }
+        return false;
+    }
+    if exp_raw == 0x7FFu64 { return false; }
+    if exp_raw < 1023u64 { return false; }
+    let e = exp_raw - 1023u64;
+    if e >= 54u64 { return false; } // >= 2^54 > 1e16
+    let mant = frac | 0x0010_0000_0000_0000u64; // 53 bits
+    var val = 0u64;
+    if e <= 52u64 {
+        let shift = 52u64 - e;
+        if shift > 0u64 {
+            let mask = (1u64 << shift) - 1u64;
+            if (mant & mask) != 0u64 { return false; }
+        }
+        val = mant >> shift;
+    } else {
+        val = mant << (e - 52u64);
+    }
+    if val >= 10000000000000000u64 { return false; } // >= 1e16 -> jq uses scientific notation
+    prove out_u64 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provided valid out_u64 pointer.
+    // Alignment: Natural U64 alignment.
+    // Aliasing: Exclusive out-param.
+    // Context: Writing exact integer extracted from IEEE-754 F64.
+    // Proof: out_u64 != 0usize proved above.
+    djq_wr_u64(out_u64, val);
+    true
+}
+
+// Convert IEEE-754 F64 to truncated I64 safely (saturating/clamping without FP traps).
+pub fn djq_f64_to_i64_trunc(f: F64) -> I64 {
+    returns(_ => true)
+    let bits = reinterpret::<U64>(f);
+    let neg = (bits >> 63u64) != 0u64;
+    let exp_raw = (bits >> 52u64) & 0x7FFu64;
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    if exp_raw < 1023u64 || exp_raw == 0x7FFu64 { return 0i64; }
+    let e = exp_raw - 1023u64;
+    if e >= 63u64 {
+        if neg { return -9223372036854775807i64 - 1i64; }
+        return 9223372036854775807i64;
+    }
+    let mant = frac | 0x0010_0000_0000_0000u64;
+    let mag = if e <= 52u64 { mant >> (52u64 - e) } else { mant << (e - 52u64) };
+    if neg {
+        0i64 - i64_from_u64_bits(mag)
+    } else {
+        i64_from_u64_bits(mag)
+    }
+}
+
+// Exact IEEE-754 Dragon4 shortest round-trip F64 emitter matching jq's dtoa format!
+pub fn djq_out_f64(f_in: F64) -> Unit {
+    returns(_ => true)
+    let bits = reinterpret::<U64>(f_in);
+    let neg = (bits >> 63u64) != 0u64;
+    let exp_raw = (bits >> 52u64) & 0x7FFu64;
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64;
+
+    if exp_raw == 0x7FFu64 {
+        if frac != 0u64 {
+            djq_out_bytes(bytes_ptr(b"null"), 4usize);
+            return;
+        }
+        if neg { djq_out_byte(b'-'); }
+        djq_out_bytes(bytes_ptr(b"1.7976931348623157e+308"), 23usize);
+        return;
+    }
+    if exp_raw == 0u64 && frac == 0u64 {
+        if neg { djq_out_byte(b'-'); }
+        djq_out_byte(b'0');
+        return;
+    }
+    // Fast path for exact integers in (-1e16, 1e16)
+    let abs_f = reinterpret::<F64>(bits & 0x7FFF_FFFF_FFFF_FFFFu64);
+    var exact_u = 0u64;
+    if djq_f64_as_exact_u64(abs_f, addr_of_mut(exact_u)) {
+        if neg && exact_u != 0u64 { djq_out_byte(b'-'); }
+        djq_out_u64(exact_u);
+        return;
+    }
+
+    if neg { djq_out_byte(b'-'); }
+
+    // Unpack IEEE-754 (mant, exp2) such that value = mant * 2^exp2
+    var mant = 0u64;
+    var exp2 = 0i32;
+    var unequal_margins = false;
+    if exp_raw == 0u64 {
+        mant = frac;
+        exp2 = -1074i32;
+    } else {
+        mant = frac | 0x0010_0000_0000_0000u64;
+        exp2 = i32_from_u32_bits(u32_from_u64_trunc(exp_raw)) - 1075i32;
+        if frac == 0u64 && exp_raw > 1u64 { unequal_margins = true; }
+    }
+    let is_even = (mant & 1u64) == 0u64;
+
+    // Dragon4 bigints on stack (44 * 4 = 176B each, ~880B stack total)
+    var r_arr: [U32; 128] = zeroed;
+    var s_arr: [U32; 128] = zeroed;
+    var mp_arr: [U32; 128] = zeroed;
+    var mm_arr: [U32; 128] = zeroed;
+    var tmp_arr: [U32; 128] = zeroed;
+    let rp = addr_of_mut(r_arr);
+    let sp = addr_of_mut(s_arr);
+    let mpp = addr_of_mut(mp_arr);
+    let mmp = addr_of_mut(mm_arr);
+    let tp = addr_of_mut(tmp_arr);
+
+    var rlen = big_set_u64(rp, mant);
+    var slen = big_set_u64(sp, 1u64);
+    var mplen = big_set_u64(mpp, 1u64);
+    var mmlen = big_set_u64(mmp, 1u64);
+
+    // Scale by 2^exp2 and multiply by 2 (or 4 for unequal margins) so margins are exact integers:
+    // v = r / s, upper margin = mp / s, lower margin = mm / s
+    if exp2 >= 0i32 {
+        let e2 = u32_from_i32_bits(exp2);
+        if unequal_margins {
+            rlen = big_shl(rp, rlen, e2 + 2u32);
+            slen = big_shl(sp, slen, 2u32);
+            mplen = big_shl(mpp, mplen, e2 + 1u32);
+            mmlen = big_shl(mmp, mmlen, e2);
+        } else {
+            rlen = big_shl(rp, rlen, e2 + 1u32);
+            slen = big_shl(sp, slen, 1u32);
+            mplen = big_shl(mpp, mplen, e2);
+            mmlen = big_shl(mmp, mmlen, e2);
+        }
+    } else {
+        let ne2 = u32_from_i32_bits(0i32 - exp2);
+        if unequal_margins {
+            rlen = big_shl(rp, rlen, 2u32);
+            slen = big_shl(sp, slen, ne2 + 2u32);
+            mplen = big_shl(mpp, mplen, 1u32);
+            // mmlen stays 1
+        } else {
+            rlen = big_shl(rp, rlen, 1u32);
+            slen = big_shl(sp, slen, ne2 + 1u32);
+            // mplen, mmlen stay 1
+        }
+    }
+
+    // Estimate decimal exponent k = ceil(log10(v)) using log10(2) ~= 0.3010299956639812
+    // Find bit length of mantissa
+    var bit_len = 0i32;
+    var mt = mant;
+    var bg = 0u32;
+    while mt > 0u64 && bg < 64u32 {
+        invariant bg <= 64u32
+        decreases 64u32 - bg
+        bg = bg + 1u32;
+        mt = mt >> 1u64;
+        bit_len = bit_len + 1i32;
+    }
+    let log2_v = exp2 + bit_len - 1i32;
+    // Approximate k0 = floor(log2_v * 78913 / 262144) (very close to log10(v))
+    let scaled = i64_from_i32(log2_v) * 78913i64;
+    var k = i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(scaled >> 18i64)));
+
+    // Apply initial power-of-10 scaling: if k > 0, s *= 10^k; if k < 0, r,mp,mm *= 10^(-k)
+    if k > 0i32 {
+        let ku = u32_from_i32_bits(k);
+        slen = big_mul_pow5(sp, slen, ku);
+        slen = big_shl(sp, slen, ku);
+    } else if k < 0i32 {
+        let ku = u32_from_i32_bits(0i32 - k);
+        rlen = big_mul_pow5(rp, rlen, ku);
+        rlen = big_shl(rp, rlen, ku);
+        mplen = big_mul_pow5(mpp, mplen, ku);
+        mplen = big_shl(mpp, mplen, ku);
+        mmlen = big_mul_pow5(mmp, mmlen, ku);
+        mmlen = big_shl(mmp, mmlen, ku);
+    }
+
+    // Refine k so that (r + mp) >= s (with round-to-even) and (r + mp) < 10*s
+    var adj_g = 0u32;
+    while adj_g < 16u32 {
+        invariant adj_g <= 16u32
+        decreases 16u32 - adj_g
+        adj_g = adj_g + 1u32;
+        let tlen = big_add_into(tp, rp, rlen, mpp, mplen);
+        let c = big_cmp(tp, tlen, sp, slen);
+        let high_enough = if is_even { c >= 0i32 } else { c > 0i32 };
+        if high_enough {
+            slen = big_mul_u32(sp, slen, 10u32);
+            k = k + 1i32;
+        } else {
+            break;
+        }
+    }
+    var adj_l = 0u32;
+    while adj_l < 16u32 {
+        invariant adj_l <= 16u32
+        decreases 16u32 - adj_l
+        adj_l = adj_l + 1u32;
+        let tlen = big_add_into(tp, rp, rlen, mpp, mplen);
+        let t10 = big_mul_u32(tp, tlen, 10u32);
+        let c = big_cmp(tp, t10, sp, slen);
+        let too_low = if is_even { c < 0i32 } else { c <= 0i32 };
+        if too_low {
+            rlen = big_mul_u32(rp, rlen, 10u32);
+            mplen = big_mul_u32(mpp, mplen, 10u32);
+            mmlen = big_mul_u32(mmp, mmlen, 10u32);
+            k = k - 1i32;
+        } else {
+            break;
+        }
+    }
+
+    // Generate shortest digit sequence into digits[0..ndig]
+    var digits: [U8; 24] = zeroed;
+    let dp = addr_of_mut(digits);
+    var ndig = 0usize;
+    var iter_d = 0u32;
+    while iter_d < 22u32 && ndig < 22usize {
+        invariant iter_d <= 22u32 && ndig <= 22usize
+        decreases 22u32 - iter_d
+        iter_d = iter_d + 1u32;
+        rlen = big_mul_u32(rp, rlen, 10u32);
+        mplen = big_mul_u32(mpp, mplen, 10u32);
+        mmlen = big_mul_u32(mmp, mmlen, 10u32);
+        var dig = 0u8;
+        var dg = 0u32;
+        while dg < 10u32 && big_cmp(rp, rlen, sp, slen) >= 0i32 {
+            invariant dg <= 10u32
+            decreases 10u32 - dg
+            dg = dg + 1u32;
+            rlen = big_sub_in_place(rp, rlen, sp, slen);
+            dig = dig + 1u8;
+        }
+        let cmp_lo = big_cmp(rp, rlen, mmp, mmlen);
+        let low = if is_even { cmp_lo <= 0i32 } else { cmp_lo < 0i32 };
+        let tlen = big_add_into(tp, rp, rlen, mpp, mplen);
+        let cmp_hi = big_cmp(tp, tlen, sp, slen);
+        let high = if is_even { cmp_hi >= 0i32 } else { cmp_hi > 0i32 };
+
+        if !low && !high {
+            prove ndig < 24usize;
+            // SAFETY:
+            // Validity/Bounds: ndig < 22 < 24 == digits.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive stack digit buffer.
+            // Context: Appending Dragon4 decimal digit.
+            // Proof: ndig < 24 proved above.
+            djq_wr_u8(dp + ndig, b'0' + dig);
+            ndig = ndig + 1usize;
+        } else {
+            var final_dig = dig;
+            if low && !high {
+                final_dig = dig;
+            } else if high && !low {
+                final_dig = dig + 1u8;
+            } else {
+                // Both low and high: tie-break by comparing 2*r vs s
+                let r2_len = big_add_into(tp, rp, rlen, rp, rlen);
+                let c2 = big_cmp(tp, r2_len, sp, slen);
+                if c2 > 0i32 || (c2 == 0i32 && (dig & 1u8) != 0u8) {
+                    final_dig = dig + 1u8;
+                }
+            }
+            prove ndig < 24usize;
+            // SAFETY:
+            // Validity/Bounds: ndig < 22 < 24 == digits.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive stack digit buffer.
+            // Context: Appending final rounded Dragon4 digit.
+            // Proof: ndig < 24 proved above.
+            djq_wr_u8(dp + ndig, b'0' + final_dig);
+            ndig = ndig + 1usize;
+            break;
+        }
+    }
+
+    if ndig == 0usize {
+        djq_out_byte(b'0');
+        return;
+    }
+
+    // e10 = exponent of leading digit (value = d[0].d[1..] * 10^e10), where k = e10 + 1
+    let e10 = k - 1i32;
+
+    // jq formatting rule for computed IEEE-754 doubles:
+    // Fixed notation if -4 <= e10 && e10 < 16, else scientific `<d0>[.<d1..>]e<+|->XX`!
+    if e10 >= -4i32 && e10 < 16i32 {
+        if e10 < 0i32 {
+            djq_out_bytes(bytes_ptr(b"0."), 2usize);
+            let zeros = usize_from_u32(u32_from_i32_bits(0i32 - e10 - 1i32));
+            djq_out_repeat(b'0', zeros);
+            djq_out_bytes(dp, ndig);
+        } else {
+            let int_digs = usize_from_u32(u32_from_i32_bits(e10 + 1i32));
+            if int_digs >= ndig {
+                djq_out_bytes(dp, ndig);
+                djq_out_repeat(b'0', int_digs - ndig);
+            } else {
+                djq_out_bytes(dp, int_digs);
+                djq_out_byte(b'.');
+                djq_out_bytes(dp + int_digs, ndig - int_digs);
+            }
+        }
+    } else {
+        djq_out_bytes(dp, 1usize);
+        if ndig > 1usize {
+            djq_out_byte(b'.');
+            djq_out_bytes(dp + 1usize, ndig - 1usize);
+        }
+        djq_out_byte(b'e');
+        var ae = e10;
+        if ae < 0i32 {
+            djq_out_byte(b'-');
+            ae = 0i32 - ae;
+        } else {
+            djq_out_byte(b'+');
+        }
+        let aeu = u64_from_u32(u32_from_i32_bits(ae));
+        if aeu < 10u64 { djq_out_byte(b'0'); }
+        djq_out_u64(aeu);
+    }
+}
+
+// ============================================================================
+// Exact Decimal String -> F64 Parser (exact for <= 15 digits & |e| <= 22, accurate across full range)
+// ============================================================================
+local fn djq_pow10_f64_small(e: U32) -> F64 {
+    returns(_ => true)
+    match e {
+        0u32 => 1.0
+        1u32 => 1e1
+        2u32 => 1e2
+        3u32 => 1e3
+        4u32 => 1e4
+        5u32 => 1e5
+        6u32 => 1e6
+        7u32 => 1e7
+        8u32 => 1e8
+        9u32 => 1e9
+        10u32 => 1e10
+        11u32 => 1e11
+        12u32 => 1e12
+        13u32 => 1e13
+        14u32 => 1e14
+        15u32 => 1e15
+        16u32 => 1e16
+        17u32 => 1e17
+        18u32 => 1e18
+        19u32 => 1e19
+        20u32 => 1e20
+        21u32 => 1e21
+        22u32 => 1e22
+        _ => 1.0
+    }
+}
+
+local fn djq_scale_f64_pow10(val_in: F64, exp10: I32) -> F64 {
+    returns(_ => true)
+    if exp10 == 0i32 { return val_in; }
+    if exp10 > 340i32 { return reinterpret::<F64>(0x7FF0_0000_0000_0000u64); } // +Inf
+    if exp10 < -340i32 { return 0.0; }
+    var v = val_in;
+    if exp10 > 0i32 {
+        var e = u32_from_i32_bits(exp10);
+        if e <= 22u32 { return v * djq_pow10_f64_small(e); }
+        let rem22 = e % 22u32;
+        if rem22 > 0u32 { v = v * djq_pow10_f64_small(rem22); e = e - rem22; }
+        var p10 = 1e22;
+        var g = 0u32;
+        while e >= 22u32 && g < 32u32 {
+            invariant g <= 32u32
+            decreases 32u32 - g
+            g = g + 1u32;
+            v = v * p10;
+            e = e - 22u32;
+        }
+        return v;
+    }
+    var ne = u32_from_i32_bits(0i32 - exp10);
+    if ne <= 22u32 { return v / djq_pow10_f64_small(ne); }
+    let rem22 = ne % 22u32;
+    if rem22 > 0u32 { v = v / djq_pow10_f64_small(rem22); ne = ne - rem22; }
+    var g = 0u32;
+    while ne >= 22u32 && g < 32u32 {
+        invariant g <= 32u32
+        decreases 32u32 - g
+        g = g + 1u32;
+        v = v / 1e22;
+        ne = ne - 22u32;
+    }
+    v
+}
+
+local fn big_add_u32_in_place(p: USize, len_in: USize, add_v: U32) -> USize {
+    returns(_ => true)
+    let len = if len_in <= BIG_LIMBS { len_in } else { BIG_LIMBS };
+    if len == 0usize {
+        if add_v == 0u32 { return 0usize; }
+        big_set(p, 0usize, add_v);
+        return 1usize;
+    }
+    var carry = u64_from_u32(add_v);
+    var i = 0usize;
+    while i < len && carry != 0u64 {
+        invariant i <= len && len <= BIG_LIMBS
+        decreases len - i
+        let s = u64_from_u32(big_get(p, i)) + carry;
+        big_set(p, i, u32_from_u64_trunc(s));
+        carry = s >> 32u64;
+        i = i + 1usize;
+    }
+    if carry != 0u64 && len < BIG_LIMBS {
+        big_set(p, len, u32_from_u64_trunc(carry));
+        return len + 1usize;
+    }
+    len
+}
+
+local fn big_shr1_in_place(p: USize, len_in: USize) -> USize {
+    returns(_ => true)
+    var len = if len_in <= BIG_LIMBS { len_in } else { BIG_LIMBS };
+    var carry = 0u32;
+    var i = len;
+    while i > 0usize {
+        invariant i <= len && len <= BIG_LIMBS
+        decreases i
+        i = i - 1usize;
+        let w = big_get(p, i);
+        big_set(p, i, (w >> 1u32) | (carry << 31u32));
+        carry = w & 1u32;
+    }
+    while len > 0usize && big_get(p, len - 1usize) == 0u32 {
+        invariant len <= BIG_LIMBS
+        decreases len
+        len = len - 1usize;
+    }
+    len
+}
+
+local fn big_bitlen(p: USize, len_in: USize) -> I32 {
+    returns(_ => true)
+    var len = if len_in <= BIG_LIMBS { len_in } else { BIG_LIMBS };
+    while len > 0usize && big_get(p, len - 1usize) == 0u32 {
+        invariant len <= BIG_LIMBS
+        decreases len
+        len = len - 1usize;
+    }
+    if len == 0usize { return 0i32; }
+    let top = big_get(p, len - 1usize);
+    var b = 0i32;
+    var t = top;
+    var g = 0u32;
+    while t > 0u32 && g < 32u32 {
+        invariant g <= 32u32
+        decreases 32u32 - g
+        g = g + 1u32;
+        t = t >> 1u32;
+        b = b + 1i32;
+    }
+    i32_from_u32_bits(u32_from_usize_trunc(len - 1usize) << 5u32) + b
+}
+
+local fn big_copy_to(dst: USize, src: USize, len_in: USize) -> USize {
+    returns(_ => true)
+    let len = if len_in <= BIG_LIMBS { len_in } else { BIG_LIMBS };
+    big_zero(dst);
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && len <= BIG_LIMBS
+        decreases len - i
+        big_set(dst, i, big_get(src, i));
+        i = i + 1usize;
+    }
+    len
+}
+
+local fn big_mul_pow10(p: USize, len_in: USize, exp10_in: U32) -> USize {
+    returns(_ => true)
+    var len = len_in;
+    var rem = exp10_in;
+    var g = 0u32;
+    while rem >= 9u32 && g < 128u32 {
+        invariant g <= 128u32
+        decreases 128u32 - g
+        g = g + 1u32;
+        len = big_mul_u32(p, len, 1000000000u32);
+        rem = rem - 9u32;
+    }
+    var f = 1u32;
+    var r = rem;
+    var g2 = 0u32;
+    while r > 0u32 && g2 < 9u32 {
+        invariant g2 <= 9u32
+        decreases 9u32 - g2
+        g2 = g2 + 1u32;
+        f = f * 10u32;
+        r = r - 1u32;
+    }
+    if f > 1u32 { len = big_mul_u32(p, len, f); }
+    len
+}
+
+// Exact 0.5-ULP IEEE-754 round-to-nearest-even decimal-to-F64 converter (positive magnitude).
+// Reuses BIG_LIMBS=128 BigInt: handles up to 768 significant digits + sticky digit, subnormals,
+// exact halfway ties, and overflow/underflow identically to strtod / jq 1.8.2!
+local fn djq_parse_f64_exact(ptr: USize, end: USize) -> F64 {
+    returns(_ => true)
+    if ptr == 0usize || ptr >= end { return 0.0; }
+    var p = ptr;
+    if djq_rd_u8(p) == b'-' { p = p + 1usize; }
+    if p >= end { return 0.0; }
+
+    var num: [U32; 128] = zeroed;
+    var den: [U32; 128] = zeroed;
+    var tmp: [U32; 128] = zeroed;
+    let np = addr_of_mut(num);
+    let dp = addr_of_mut(den);
+    let tp = addr_of_mut(tmp);
+    big_zero(np);
+
+    var nlen: USize = 0usize;
+    var sig_cnt = 0u32;
+    var in_frac = false;
+    var seen_nz = false;
+    var sticky = false;
+    var int_sig: I64 = 0i64;
+    var lead_fz: I64 = 0i64;
+    var frac_kept: I64 = 0i64;
+    var extra_int: I64 = 0i64;
+    var exp_val: I64 = 0i64;
+    var chunk = 0u32;
+    var chunk_pow = 1u32;
+    var chunk_n = 0u32;
+
+    let rem0 = end - p;
+    var rem = rem0;
+    while rem > 0usize {
+        invariant rem <= rem0
+        decreases rem
+        let c = djq_rd_u8(p);
+        if c == b'.' {
+            in_frac = true;
+            p = p + 1usize;
+            rem = rem - 1usize;
+        } else if c == b'e' || c == b'E' {
+            p = p + 1usize;
+            rem = rem - 1usize;
+            var eneg = false;
+            if rem > 0usize {
+                let sc = djq_rd_u8(p);
+                if sc == b'-' { eneg = true; p = p + 1usize; rem = rem - 1usize; }
+                else if sc == b'+' { p = p + 1usize; rem = rem - 1usize; }
+            }
+            var emag: I64 = 0i64;
+            let erem0 = rem;
+            while rem > 0usize {
+                invariant rem <= erem0
+                decreases rem
+                let ec = djq_rd_u8(p);
+                if ec >= b'0' && ec <= b'9' && emag < 1000000i64 {
+                    emag = emag * 10i64 + i64_from_u64_bits(u64_from_u32(u32_from_u8(ec - b'0')));
+                }
+                p = p + 1usize;
+                rem = rem - 1usize;
+            }
+            exp_val = if eneg { 0i64 - emag } else { emag };
+            break;
+        } else if c >= b'0' && c <= b'9' {
+            let d = u32_from_u8(c - b'0');
+            if !seen_nz {
+                if d != 0u32 {
+                    seen_nz = true;
+                    if !in_frac { int_sig = 1i64; }
+                    else { frac_kept = frac_kept + 1i64; }
+                    chunk = d;
+                    chunk_pow = 10u32;
+                    chunk_n = 1u32;
+                    sig_cnt = 1u32;
+                } else if in_frac {
+                    lead_fz = lead_fz + 1i64;
+                }
+            } else {
+                if !in_frac { int_sig = int_sig + 1i64; }
+                if sig_cnt < 768u32 {
+                    chunk = chunk * 10u32 + d;
+                    chunk_pow = chunk_pow * 10u32;
+                    chunk_n = chunk_n + 1u32;
+                    sig_cnt = sig_cnt + 1u32;
+                    if in_frac { frac_kept = frac_kept + 1i64; }
+                    if chunk_n == 9u32 {
+                        nlen = big_mul_u32(np, nlen, 1000000000u32);
+                        nlen = big_add_u32_in_place(np, nlen, chunk);
+                        chunk = 0u32;
+                        chunk_pow = 1u32;
+                        chunk_n = 0u32;
+                    }
+                } else {
+                    if !in_frac { extra_int = extra_int + 1i64; }
+                    if d != 0u32 { sticky = true; }
+                }
+            }
+            p = p + 1usize;
+            rem = rem - 1usize;
+        } else {
+            p = p + 1usize;
+            rem = rem - 1usize;
+        }
+    }
+
+    if !seen_nz { return 0.0; }
+    if chunk_n > 0u32 {
+        nlen = big_mul_u32(np, nlen, chunk_pow);
+        nlen = big_add_u32_in_place(np, nlen, chunk);
+    }
+
+    let adj_exp = if int_sig > 0i64 { exp_val + (int_sig - 1i64) } else { exp_val - (lead_fz + 1i64) };
+    if adj_exp > 309i64 { return reinterpret::<F64>(0x7FF0_0000_0000_0000u64); }
+    if adj_exp < -325i64 { return 0.0; }
+
+    var eff_exp10 = exp_val + extra_int - (if int_sig > 0i64 { frac_kept } else { lead_fz + frac_kept });
+    if sticky {
+        nlen = big_mul_u32(np, nlen, 10u32);
+        nlen = big_add_u32_in_place(np, nlen, 1u32);
+        eff_exp10 = eff_exp10 - 1i64;
+    }
+
+    var dlen = big_set_u64(dp, 1u64);
+    if eff_exp10 > 0i64 {
+        let pe = u32_from_u64_trunc(u64_from_i64_bits(eff_exp10));
+        nlen = big_mul_pow10(np, nlen, pe);
+    } else if eff_exp10 < 0i64 {
+        let ne = u32_from_u64_trunc(u64_from_i64_bits(0i64 - eff_exp10));
+        dlen = big_mul_pow10(dp, dlen, ne);
+    }
+
+    let bl_n = big_bitlen(np, nlen);
+    let bl_d = big_bitlen(dp, dlen);
+    var e2 = bl_n - bl_d - 53i32;
+    if e2 < -1074i32 { e2 = -1074i32; }
+    if e2 > 0i32 {
+        dlen = big_shl(dp, dlen, u32_from_i32_bits(e2));
+    } else if e2 < 0i32 {
+        nlen = big_shl(np, nlen, u32_from_i32_bits(0i32 - e2));
+    }
+
+    // Fine-adjust e2 so 2^52 <= N / D < 2^53 (or e2 == -1074 for subnormals)
+    var adj_g = 0u32;
+    while adj_g < 4u32 {
+        invariant adj_g <= 4u32
+        decreases 4u32 - adj_g
+        adj_g = adj_g + 1u32;
+        var tlen = big_copy_to(tp, dp, dlen);
+        tlen = big_shl(tp, tlen, 53u32);
+        if big_cmp(np, nlen, tp, tlen) >= 0i32 {
+            dlen = big_shl(dp, dlen, 1u32);
+            e2 = e2 + 1i32;
+            continue;
+        }
+        if e2 > -1074i32 {
+            tlen = big_copy_to(tp, dp, dlen);
+            tlen = big_shl(tp, tlen, 52u32);
+            if big_cmp(np, nlen, tp, tlen) < 0i32 {
+                nlen = big_shl(np, nlen, 1u32);
+                e2 = e2 - 1i32;
+                continue;
+            }
+        }
+        break;
+    }
+
+    // Exact 53-bit binary long division: q = floor(N / D), N = N mod D
+    var tlen = big_copy_to(tp, dp, dlen);
+    tlen = big_shl(tp, tlen, 52u32);
+    var q: U64 = 0u64;
+    var bit = 53u32;
+    while bit > 0u32 {
+        invariant bit <= 53u32
+        decreases bit
+        bit = bit - 1u32;
+        if big_cmp(np, nlen, tp, tlen) >= 0i32 {
+            nlen = big_sub_in_place(np, nlen, tp, tlen);
+            q = q | (1u64 << u64_from_u32(bit));
+        }
+        tlen = big_shr1_in_place(tp, tlen);
+    }
+
+    // Exact round-to-nearest-even using remainder N vs D/2 (i.e. 2*N vs D)
+    nlen = big_shl(np, nlen, 1u32);
+    let rc = big_cmp(np, nlen, dp, dlen);
+    if rc > 0i32 || (rc == 0i32 && (q & 1u64) != 0u64) {
+        q = q + 1u64;
+        if q == 0x0020_0000_0000_0000u64 {
+            q = 0x0010_0000_0000_0000u64;
+            e2 = e2 + 1i32;
+        }
+    }
+
+    if e2 + 1075i32 >= 2047i32 {
+        return reinterpret::<F64>(0x7FF0_0000_0000_0000u64);
+    }
+    if e2 == -1074i32 && q < 0x0010_0000_0000_0000u64 {
+        return reinterpret::<F64>(q);
+    }
+    let bexp = u64_from_u32(u32_from_i32_bits(e2 + 1075i32));
+    reinterpret::<F64>((bexp << 52u64) | (q & 0x000F_FFFF_FFFF_FFFFu64))
+}
+
+// Parse validated RFC 8259 JSON number [ptr, end) into VAL_INT or VAL_FLOAT (preserving raw literal!).
+pub fn djq_parse_num_token(ptr: USize, end: USize, keep_raw: Bool) -> U32 {
+    returns(_ => true)
+    if ptr == 0usize { return VAL_NONE; }
+    if ptr >= end { return VAL_NONE; }
+    let total = end - ptr;
+    var p = ptr;
+    var neg = false;
+    prove ptr != 0usize && p < end;
+    // SAFETY:
+    // Validity/Bounds: ptr < end inside live JSON buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only JSON input.
+    // Context: Checking leading minus sign.
+    // Proof: p < end proved above.
+    if djq_rd_u8(p) == b'-' {
+        neg = true;
+        p = p + 1usize;
+    }
+    if p >= end { return VAL_NONE; }
+
+    var sig: U64 = 0u64;
+    var sig_digits = 0u32;
+    var extra_int_zeros = 0i32;
+    var dropped_nz = false;
+    var has_frac = false;
+    var has_exp = false;
+    var frac_digits = 0i32;
+
+    // Integer part: '0' or [1-9][0-9]*
+    prove p < end && ptr != 0usize;
+    let first_d = djq_rd_u8(p);
+    if first_d == b'0' {
+        p = p + 1usize;
+        if p < end {
+            prove p < end && ptr != 0usize;
+            let next_d = djq_rd_u8(p);
+            if next_d >= b'0' && next_d <= b'9' { return VAL_NONE; } // leading zero rejected!
+        }
+    } else if first_d >= b'1' && first_d <= b'9' {
+        let rem_i0 = end - p;
+        var rem_i = rem_i0;
+        while rem_i > 0usize {
+            invariant rem_i <= rem_i0 && ptr != 0usize
+            decreases rem_i
+            prove rem_i > 0usize && ptr != 0usize;
+            let c = djq_rd_u8(p);
+            if c < b'0' || c > b'9' { break; }
+            let d = u64_from_u32(u32_from_u8(c - b'0'));
+            if sig_digits < 19u32 {
+                sig = sig * 10u64 + d;
+                sig_digits = sig_digits + 1u32;
+            } else {
+                if extra_int_zeros < 1000000i32 { extra_int_zeros = extra_int_zeros + 1i32; }
+                if d != 0u64 { dropped_nz = true; }
+            }
+            p = p + 1usize;
+            rem_i = rem_i - 1usize;
+        }
+    } else {
+        return VAL_NONE;
+    }
+
+    // Optional fraction: '.' [0-9]+
+    if p < end {
+        prove p < end && ptr != 0usize;
+        if djq_rd_u8(p) == b'.' {
+            has_frac = true;
+            p = p + 1usize;
+            if p >= end { return VAL_NONE; }
+            prove p < end && ptr != 0usize;
+            let fd0 = djq_rd_u8(p);
+            if fd0 < b'0' || fd0 > b'9' { return VAL_NONE; }
+            let rem_f0 = end - p;
+            var rem_f = rem_f0;
+            while rem_f > 0usize {
+                invariant rem_f <= rem_f0 && ptr != 0usize
+                decreases rem_f
+                prove rem_f > 0usize && ptr != 0usize;
+                let c = djq_rd_u8(p);
+                if c < b'0' || c > b'9' { break; }
+                let d = u64_from_u32(u32_from_u8(c - b'0'));
+                if sig == 0u64 && d == 0u64 {
+                    if frac_digits < 1000000i32 { frac_digits = frac_digits + 1i32; }
+                } else if sig_digits < 19u32 {
+                    sig = sig * 10u64 + d;
+                    sig_digits = sig_digits + 1u32;
+                    if frac_digits < 1000000i32 { frac_digits = frac_digits + 1i32; }
+                } else if d != 0u64 {
+                    dropped_nz = true;
+                }
+                p = p + 1usize;
+                rem_f = rem_f - 1usize;
+            }
+        }
+    }
+
+    // Optional exponent: ('e'|'E') ['+'|'-'] [0-9]+
+    var exp_val = 0i32;
+    if p < end {
+        prove p < end && ptr != 0usize;
+        let ec = djq_rd_u8(p);
+        if ec == b'e' || ec == b'E' {
+            has_exp = true;
+            p = p + 1usize;
+            if p >= end { return VAL_NONE; }
+            var exp_neg = false;
+            prove p < end && ptr != 0usize;
+            let sc = djq_rd_u8(p);
+            if sc == b'-' { exp_neg = true; p = p + 1usize; }
+            else if sc == b'+' { p = p + 1usize; }
+            if p >= end { return VAL_NONE; }
+            prove p < end && ptr != 0usize;
+            let ed0 = djq_rd_u8(p);
+            if ed0 < b'0' || ed0 > b'9' { return VAL_NONE; }
+            var exp_mag = 0i32;
+            let rem_e0 = end - p;
+            var rem_e = rem_e0;
+            while rem_e > 0usize {
+                invariant rem_e <= rem_e0 && ptr != 0usize
+                decreases rem_e
+                prove rem_e > 0usize && ptr != 0usize;
+                let c = djq_rd_u8(p);
+                if c < b'0' || c > b'9' { break; }
+                if exp_mag < 100000i32 {
+                    exp_mag = exp_mag * 10i32 + i32_from_u32_bits(u32_from_u8(c - b'0'));
+                }
+                p = p + 1usize;
+                rem_e = rem_e - 1usize;
+            }
+            exp_val = if exp_neg { 0i32 - exp_mag } else { exp_mag };
+        }
+    }
+
+    if p != end { return VAL_NONE; }
+
+    let lit_len = u32_from_usize_trunc(total);
+
+    // Exact integer fast path (no '.', no 'e'/'E', not '-0', fits in signed I64)
+    if !has_frac && !has_exp && extra_int_zeros == 0i32 {
+        if sig == 0u64 {
+            if neg {
+                let nz = reinterpret::<F64>(0x8000_0000_0000_0000u64);
+                return if keep_raw { djq_mk_float_lit(nz, ptr, lit_len, true) } else { djq_mk_float(nz) };
+            }
+            return if keep_raw { djq_mk_int_lit(0i64, ptr, lit_len) } else { djq_mk_int(0i64) };
+        }
+        if !neg && sig <= 9223372036854775807u64 {
+            let iv = i64_from_u64_bits(sig);
+            return if keep_raw { djq_mk_int_lit(iv, ptr, lit_len) } else { djq_mk_int(iv) };
+        }
+        if neg && sig <= 9223372036854775808u64 {
+            let iv = if sig == 9223372036854775808u64 { -9223372036854775807i64 - 1i64 } else { 0i64 - i64_from_u64_bits(sig) };
+            return if keep_raw { djq_mk_int_lit(iv, ptr, lit_len) } else { djq_mk_int(iv) };
+        }
+    }
+
+    // Float path: exact Clinger fast path (sig <= 2^53 && |exp10| <= 22 && !dropped_nz),
+    // otherwise exact 0.5-ULP BigInt round-to-nearest-even (`djq_parse_f64_exact`)!
+    var fval = 0.0;
+    if sig != 0u64 {
+        let total_exp = exp_val + extra_int_zeros - frac_digits;
+        if !dropped_nz && sig <= 9007199254740992u64 && total_exp >= -22i32 && total_exp <= 22i32 {
+            fval = djq_scale_f64_pow10(f64_from_u64(sig), total_exp);
+        } else {
+            fval = djq_parse_f64_exact(ptr, end);
+        }
+    }
+    if neg {
+        let fb = reinterpret::<U64>(fval) | 0x8000_0000_0000_0000u64;
+        fval = reinterpret::<F64>(fb);
+    }
+    let is_nz = neg && sig == 0u64;
+    if keep_raw {
+        djq_mk_float_lit(fval, ptr, lit_len, is_nz)
+    } else {
+        djq_mk_float(fval)
+    }
+}
+
+// ============================================================================
+// String Escape Decoder & UTF-8 Codepoint Encoder
+// ============================================================================
+local fn djq_hex_val(c: U8) -> U32 {
+    returns(_ => true)
+    if c >= b'0' && c <= b'9' { return u32_from_u8(c - b'0'); }
+    if c >= b'a' && c <= b'f' { return u32_from_u8(c - b'a') + 10u32; }
+    if c >= b'A' && c <= b'F' { return u32_from_u8(c - b'A') + 10u32; }
+    0xFFFFu32
+}
+
+local fn djq_parse_hex4(p: USize) -> U32 {
+    returns(_ => true)
+    if p == 0usize { return 0xFFFF_FFFFu32; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller verified >= 4 bytes available at p.
+    // Alignment: 1-byte U8 loads.
+    // Aliasing: Read-only JSON input.
+    // Context: Parsing \uXXXX 4-hex-digit escape.
+    // Proof: p != 0usize proved above.
+    let h0 = djq_hex_val(djq_rd_u8(p));
+    let h1 = djq_hex_val(djq_rd_u8(p + 1usize));
+    let h2 = djq_hex_val(djq_rd_u8(p + 2usize));
+    let h3 = djq_hex_val(djq_rd_u8(p + 3usize));
+    if h0 > 15u32 || h1 > 15u32 || h2 > 15u32 || h3 > 15u32 { return 0xFFFF_FFFFu32; }
+    (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+}
+
+// Encode Unicode codepoint cp into dst[0..4]; returns number of bytes written (1..4).
+local fn djq_encode_utf8(dst: USize, cp: U32) -> USize {
+    returns(_ => true)
+    if dst == 0usize { return 0usize; }
+    if cp < 0x80u32 {
+        djq_wr_u8(dst, u8_from_u32_trunc(cp));
+        return 1usize;
+    }
+    if cp < 0x800u32 {
+        djq_wr_u8(dst, u8_from_u32_trunc(0xC0u32 | (cp >> 6u32)));
+        djq_wr_u8(dst + 1usize, u8_from_u32_trunc(0x80u32 | (cp & 0x3Fu32)));
+        return 2usize;
+    }
+    if cp < 0x10000u32 {
+        djq_wr_u8(dst, u8_from_u32_trunc(0xE0u32 | (cp >> 12u32)));
+        djq_wr_u8(dst + 1usize, u8_from_u32_trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32)));
+        djq_wr_u8(dst + 2usize, u8_from_u32_trunc(0x80u32 | (cp & 0x3Fu32)));
+        return 3usize;
+    }
+    djq_wr_u8(dst, u8_from_u32_trunc(0xF0u32 | (cp >> 18u32)));
+    djq_wr_u8(dst + 1usize, u8_from_u32_trunc(0x80u32 | ((cp >> 12u32) & 0x3Fu32)));
+    djq_wr_u8(dst + 2usize, u8_from_u32_trunc(0x80u32 | ((cp >> 6u32) & 0x3Fu32)));
+    djq_wr_u8(dst + 3usize, u8_from_u32_trunc(0x80u32 | (cp & 0x3Fu32)));
+    4usize
+}
+
+// Parse a JSON string starting at opening '"' (`p_start`).
+// Writes the position right AFTER closing '"' to `*out_next`, returns VAL_STR id or VAL_NONE on error.
+pub fn djq_parse_string_at(p_start: USize, end: USize, out_next: USize) -> U32 {
+    returns(_ => true)
+    if p_start == 0usize || p_start >= end || out_next == 0usize { return VAL_NONE; }
+    let s0 = p_start + 1usize;
+    if s0 >= end { return VAL_NONE; }
+
+    var non_ascii = 0u32;
+    let first_stop = djq_scan_str_stop_simd(s0, end, addr_of_mut(non_ascii));
+    if first_stop < s0 || first_stop >= end { return VAL_NONE; }
+
+    prove first_stop < end && p_start != 0usize;
+    // SAFETY:
+    // Validity/Bounds: first_stop < end inside live JSON buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only JSON input.
+    // Context: Inspecting string stop character from SIMD scan.
+    // Proof: first_stop < end proved above.
+    let sc = djq_rd_u8(first_stop);
+
+    // ZERO-COPY FAST PATH: no escapes!
+    if sc == b'"' {
+        let slen = first_stop - s0;
+        if non_ascii != 0u32 {
+            if !djq_validate_utf8_simd(s0, first_stop) { return VAL_NONE; }
+        }
+        prove out_next != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Non-null caller out_next pointer.
+        // Alignment: Natural USize alignment.
+        // Aliasing: Exclusive out-param.
+        // Context: Returning post-string cursor.
+        // Proof: out_next != 0usize proved above.
+        unsafe { raw_write::<USize>(out_next, first_stop + 1usize); }
+        return djq_mk_str_ref(s0, u32_from_usize_trunc(slen));
+    }
+
+    // Unescaped control char (< 0x20) is illegal in RFC 8259
+    if sc != b'\\' { return VAL_NONE; }
+
+    // Escape path: first locate closing '"' (strictly validating raw bytes & escapes) and decode into STR_ARENA.
+    // Reserve upper-bound capacity in STR_ARENA (decoded UTF-8 is NEVER longer than raw JSON string + 4 bytes).
+    // First pass: find raw closing quote cleanly via SIMD jumps.
+    var scan_p = first_stop;
+    var raw_end = end;
+    let scan_lim = end - s0;
+    var rem_scan = end - scan_p;
+    var found_end = false;
+    while rem_scan > 0usize {
+        invariant rem_scan <= scan_lim && p_start != 0usize
+        decreases rem_scan
+        prove rem_scan > 0usize && p_start != 0usize;
+        let b = djq_rd_u8(scan_p);
+        if b == b'"' {
+            raw_end = scan_p;
+            found_end = true;
+            break;
+        }
+        if b < 0x20u8 { return VAL_NONE; }
+        if b == b'\\' {
+            if rem_scan < 2usize { return VAL_NONE; }
+            scan_p = scan_p + 2usize;
+            rem_scan = rem_scan - 2usize;
+        } else {
+            let nxt = djq_scan_str_stop_simd(scan_p, end, 0usize);
+            if nxt <= scan_p || nxt > end { return VAL_NONE; }
+            let adv = nxt - scan_p;
+            if adv > rem_scan { return VAL_NONE; }
+            scan_p = nxt;
+            rem_scan = rem_scan - adv;
+        }
+    }
+    if !found_end { return VAL_NONE; }
+
+    let raw_len = raw_end - s0;
+    let dst_max = raw_len + 4usize;
+    // Allocate raw_len + 8 bytes in STR_ARENA (every escape shrinks or preserves length; lone low surrogate \uDC00 is 6->3 bytes)
+    let dst_base = djq_str_alloc(raw_len + 8usize);
+    if dst_base == 0usize { return VAL_NONE; }
+
+    var dst_len = 0usize;
+    var p = s0;
+    var rem = raw_len;
+    while rem > 0usize {
+        invariant rem <= raw_len && dst_len <= dst_max && dst_base != 0usize
+        decreases rem
+        var na = 0u32;
+        let nxt = djq_scan_str_stop_simd(p, raw_end, addr_of_mut(na));
+        let stop = if nxt >= p && nxt <= raw_end { nxt } else { raw_end };
+        let run = stop - p;
+        if run > 0usize {
+            let take = if run <= rem { run } else { rem };
+            if na != 0u32 && !djq_validate_utf8_simd(p, p + take) { return VAL_NONE; }
+            if take > dst_max - dst_len { return VAL_NONE; }
+            djq_memcpy_fast(dst_base + dst_len, p, take);
+            dst_len = dst_len + take;
+            p = p + take;
+            rem = rem - take;
+            continue;
+        }
+        prove rem > 0usize && dst_base != 0usize;
+        let ch = djq_rd_u8(p);
+        if ch != b'\\' { return VAL_NONE; }
+        if rem < 2usize { return VAL_NONE; }
+        prove rem >= 2usize;
+        let esc = djq_rd_u8(p + 1usize);
+        if dst_len >= dst_max { return VAL_NONE; }
+        if esc == b'u' {
+            if rem < 6usize { return VAL_NONE; }
+            let cp1 = djq_parse_hex4(p + 2usize);
+            if cp1 > 0xFFFFu32 { return VAL_NONE; }
+            var adv = 6usize;
+            var codepoint = cp1;
+            if cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32 {
+                // High surrogate MUST be followed by \uDC00..\uDFFF (matches RFC 8259 & jq-1.8.2!)
+                if rem < 12usize { return VAL_NONE; }
+                prove rem >= 12usize;
+                let n0 = djq_rd_u8(p + 6usize);
+                let n1 = djq_rd_u8(p + 7usize);
+                if n0 != b'\\' || n1 != b'u' { return VAL_NONE; }
+                let cp2 = djq_parse_hex4(p + 8usize);
+                if cp2 < 0xDC00u32 || cp2 > 0xDFFFu32 { return VAL_NONE; }
+                adv = 12usize;
+                codepoint = 0x10000u32 + ((cp1 - 0xD800u32) << 10u32) + (cp2 - 0xDC00u32);
+            } else if cp1 >= 0xDC00u32 && cp1 <= 0xDFFFu32 {
+                // Lone low surrogate -> U+FFFD (matches jq-1.8.2!)
+                codepoint = 0xFFFDu32;
+            }
+            if dst_max - dst_len < 4usize { return VAL_NONE; }
+            let w = djq_encode_utf8(dst_base + dst_len, codepoint);
+            if w > dst_max - dst_len { return VAL_NONE; }
+            if adv < 1usize { return VAL_NONE; }
+            if adv > rem { return VAL_NONE; }
+            dst_len = dst_len + w;
+            p = p + adv;
+            rem = rem - adv;
+            continue;
+        }
+        var mapped = 0u8;
+        if esc == b'"' || esc == b'\\' || esc == b'/' { mapped = esc; }
+        else if esc == b'b' { mapped = 0x08u8; }
+        else if esc == b'f' { mapped = 0x0Cu8; }
+        else if esc == b'n' { mapped = b'\n'; }
+        else if esc == b'r' { mapped = b'\r'; }
+        else if esc == b't' { mapped = b'\t'; }
+        else { return VAL_NONE; }
+        prove dst_len < dst_max;
+        djq_wr_u8(dst_base + dst_len, mapped);
+        dst_len = dst_len + 1usize;
+        p = p + 2usize;
+        rem = rem - 2usize;
+    }
+
+    prove out_next != 0usize && dst_len <= dst_max && dst_base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: dst_len < raw_len + 8 inside allocated STR_ARENA slice; out_next != 0.
+    // Alignment: 1-byte U8 + natural USize.
+    // Aliasing: Exclusive writes.
+    // Context: NUL-terminating decoded string and returning next parse offset.
+    // Proof: Bounds proved above.
+    unsafe {
+        raw_write::<U8>(dst_base + dst_len, 0u8);
+        raw_write::<USize>(out_next, raw_end + 1usize);
+    }
+    djq_mk_str_ref(dst_base, u32_from_usize_trunc(dst_len))
+}
+
+// ============================================================================
+// Iterative Explicit-Stack RFC 8259 JSON Parser (0 recursion, depth cap = 10000!)
+// Parse frame (32 bytes in PSTACK_BASE):
+//   +0: container_val_id (U32)
+//   +4: state (U32): 0=ARR_AFTER_VAL, 1=OBJ_AFTER_VAL
+//   +8: pending_key_id (U32)
+// ============================================================================
+local fn pstack_push(sp: U32, cid: U32, st: U32, kid: U32) -> Unit {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(8usize));
+    if base == 0usize || sp >= STACK_CAP { return; }
+    let off = usize_from_u32(sp) << 5usize;
+    prove base != 0usize && sp < STACK_CAP;
+    // SAFETY:
+    // Validity/Bounds: sp < STACK_CAP inside mapped PSTACK_BASE.
+    // Alignment: 32-byte aligned frame.
+    // Aliasing: Exclusive parse stack.
+    // Context: Pushing container frame for iterative JSON parse.
+    // Proof: sp < STACK_CAP proved above.
+    unsafe {
+        raw_write::<U32>(base + off, cid);
+        raw_write::<U32>(base + off + 4usize, st);
+        raw_write::<U32>(base + off + 8usize, kid);
+    }
+}
+
+local fn pstack_cid(sp: U32) -> U32 {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(8usize));
+    if base == 0usize || sp >= STACK_CAP { return VAL_NONE; }
+    prove base != 0usize && sp < STACK_CAP;
+    // SAFETY:
+    // Validity/Bounds: sp < STACK_CAP inside PSTACK_BASE.
+    // Alignment: 32-byte aligned frame.
+    // Aliasing: Single-threaded parse stack.
+    // Context: Reading top container ID.
+    // Proof: sp < STACK_CAP proved above.
+    unsafe { raw_read::<U32>(base + (usize_from_u32(sp) << 5usize)) }
+}
+
+local fn pstack_state(sp: U32) -> U32 {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(8usize));
+    if base == 0usize || sp >= STACK_CAP { return 0u32; }
+    prove base != 0usize && sp < STACK_CAP;
+    // SAFETY:
+    // Validity/Bounds: sp < STACK_CAP inside PSTACK_BASE.
+    // Alignment: 4-byte aligned at frame + 4.
+    // Aliasing: Single-threaded parse stack.
+    // Context: Reading top container state.
+    // Proof: sp < STACK_CAP proved above.
+    unsafe { raw_read::<U32>(base + (usize_from_u32(sp) << 5usize) + 4usize) }
+}
+
+local fn pstack_key(sp: U32) -> U32 {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(8usize));
+    if base == 0usize || sp >= STACK_CAP { return VAL_NONE; }
+    prove base != 0usize && sp < STACK_CAP;
+    // SAFETY:
+    // Validity/Bounds: sp < STACK_CAP inside PSTACK_BASE.
+    // Alignment: 4-byte aligned at frame + 8.
+    // Aliasing: Single-threaded parse stack.
+    // Context: Reading pending object key ID.
+    // Proof: sp < STACK_CAP proved above.
+    unsafe { raw_read::<U32>(base + (usize_from_u32(sp) << 5usize) + 8usize) }
+}
+
+local fn pstack_set_key(sp: U32, kid: U32) -> Unit {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(8usize));
+    if base == 0usize || sp >= STACK_CAP { return; }
+    prove base != 0usize && sp < STACK_CAP;
+    // SAFETY:
+    // Validity/Bounds: sp < STACK_CAP inside PSTACK_BASE.
+    // Alignment: 4-byte aligned at frame + 8.
+    // Aliasing: Exclusive parse stack.
+    // Context: Updating pending object key ID.
+    // Proof: sp < STACK_CAP proved above.
+    djq_wr_u32(base + (usize_from_u32(sp) << 5usize) + 8usize, kid);
+}
+
+// Parse ONE complete RFC 8259 JSON value with streaming incomplete detection.
+// *out_status: PARSE_OK (0), PARSE_INCOMPLETE (1, only when !is_eof), or PARSE_ERR (2).
+pub fn djq_parse_json_stream(ptr: USize, end: USize, is_eof: Bool, out_next: USize, out_status: USize) -> U32 {
+    returns(_ => true)
+    if out_status != 0usize { djq_wr_u32(out_status, PARSE_ERR); }
+    if ptr == 0usize { return VAL_NONE; }
+    if out_next == 0usize { return VAL_NONE; }
+    if ptr >= end {
+        if !is_eof && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+        return VAL_NONE;
+    }
+    let p0 = djq_skip_ws_simd(ptr, end);
+    if p0 >= end {
+        if !is_eof && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+        return VAL_NONE;
+    }
+
+    var p = p0;
+    var depth = 0u32;
+    var want_val = true;
+    var cur_val = VAL_NONE;
+
+    let max_steps: U64 = u64_from_usize(end - p0) * 2u64 + 16u64;
+    var steps = 0u64;
+
+    while steps < max_steps {
+        invariant steps <= max_steps
+        decreases max_steps - steps
+        steps = steps + 1u64;
+
+        if want_val {
+            p = djq_skip_ws_simd(p, end);
+            if p >= end {
+                if !is_eof && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                return VAL_NONE;
+            }
+            prove p < end && ptr != 0usize;
+            let c = djq_rd_u8(p);
+            if c == b'"' {
+                var nxt = 0usize;
+                let sv = djq_parse_string_at(p, end, addr_of_mut(nxt));
+                if sv == VAL_NONE || nxt <= p || nxt > end {
+                    // Distinguish truncated string from definite syntax error when !is_eof
+                    if !is_eof {
+                        var sp = p + 1usize;
+                        let srem0 = end - sp;
+                        var srem = srem0;
+                        var bad = false;
+                        var closed = false;
+                        while srem > 0usize {
+                            invariant srem <= srem0
+                            decreases srem
+                            let sc = djq_rd_u8(sp);
+                            if sc == b'"' { closed = true; break; }
+                            if sc < 0x20u8 { bad = true; break; }
+                            if sc == b'\\' {
+                                if srem < 2usize { break; }
+                                sp = sp + 2usize;
+                                srem = srem - 2usize;
+                            } else {
+                                sp = sp + 1usize;
+                                srem = srem - 1usize;
+                            }
+                        }
+                        if !bad && !closed && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                    }
+                    return VAL_NONE;
+                }
+                p = nxt;
+                cur_val = sv;
+                want_val = false;
+            } else if c == b'[' {
+                if depth >= DJQ_MAX_DEPTH { return VAL_NONE; }
+                p = djq_skip_ws_simd(p + 1usize, end);
+                if p >= end {
+                    if !is_eof && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                    return VAL_NONE;
+                }
+                prove p < end;
+                if djq_rd_u8(p) == b']' {
+                    p = p + 1usize;
+                    cur_val = djq_mk_arr(0u32);
+                    want_val = false;
+                } else {
+                    let aid = djq_mk_arr(4u32);
+                    if aid == VAL_ID_NULL || djq_arena_is_oom() { return VAL_NONE; }
+                    pstack_push(depth, aid, 0u32, VAL_NONE);
+                    depth = depth + 1u32;
+                    want_val = true;
+                }
+            } else if c == b'{' {
+                if depth >= DJQ_MAX_DEPTH { return VAL_NONE; }
+                p = djq_skip_ws_simd(p + 1usize, end);
+                if p >= end {
+                    if !is_eof && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                    return VAL_NONE;
+                }
+                prove p < end;
+                let c2 = djq_rd_u8(p);
+                if c2 == b'}' {
+                    p = p + 1usize;
+                    cur_val = djq_mk_obj(0u32);
+                    want_val = false;
+                } else if c2 == b'"' {
+                    var nxt = 0usize;
+                    let kv = djq_parse_string_at(p, end, addr_of_mut(nxt));
+                    if kv == VAL_NONE || nxt <= p || nxt > end {
+                        if !is_eof && out_status != 0usize {
+                            // Check if key string was merely truncated before closing quote
+                            var sp = p + 1usize;
+                            let srem0 = end - sp;
+                            var srem = srem0;
+                            var closed = false;
+                            var bad = false;
+                            while srem > 0usize {
+                                invariant srem <= srem0
+                                decreases srem
+                                let sc = djq_rd_u8(sp);
+                                if sc == b'"' { closed = true; break; }
+                                if sc < 0x20u8 { bad = true; break; }
+                                if sc == b'\\' {
+                                    if srem < 2usize { break; }
+                                    sp = sp + 2usize; srem = srem - 2usize;
+                                } else {
+                                    sp = sp + 1usize; srem = srem - 1usize;
+                                }
+                            }
+                            if !bad && !closed { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                        }
+                        return VAL_NONE;
+                    }
+                    p = djq_skip_ws_simd(nxt, end);
+                    if p >= end {
+                        if !is_eof && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                        return VAL_NONE;
+                    }
+                    prove p < end;
+                    if djq_rd_u8(p) != b':' { return VAL_NONE; }
+                    p = p + 1usize;
+                    let oid = djq_mk_obj(4u32);
+                    if oid == VAL_ID_NULL || djq_arena_is_oom() { return VAL_NONE; }
+                    pstack_push(depth, oid, 1u32, kv);
+                    depth = depth + 1u32;
+                    want_val = true;
+                } else {
+                    return VAL_NONE;
+                }
+            } else if c == b't' {
+                if end - p < 4usize {
+                    if !is_eof && djq_memeq_fast(p, bytes_ptr(b"true"), end - p) && out_status != 0usize {
+                        djq_wr_u32(out_status, PARSE_INCOMPLETE);
+                    }
+                    return VAL_NONE;
+                }
+                if !djq_memeq_fast(p, bytes_ptr(b"true"), 4usize) { return VAL_NONE; }
+                p = p + 4usize;
+                cur_val = VAL_ID_TRUE;
+                want_val = false;
+            } else if c == b'f' {
+                if end - p < 5usize {
+                    if !is_eof && djq_memeq_fast(p, bytes_ptr(b"false"), end - p) && out_status != 0usize {
+                        djq_wr_u32(out_status, PARSE_INCOMPLETE);
+                    }
+                    return VAL_NONE;
+                }
+                if !djq_memeq_fast(p, bytes_ptr(b"false"), 5usize) { return VAL_NONE; }
+                p = p + 5usize;
+                cur_val = VAL_ID_FALSE;
+                want_val = false;
+            } else if c == b'n' {
+                if end - p < 4usize {
+                    if !is_eof && djq_memeq_fast(p, bytes_ptr(b"null"), end - p) && out_status != 0usize {
+                        djq_wr_u32(out_status, PARSE_INCOMPLETE);
+                    }
+                    return VAL_NONE;
+                }
+                if !djq_memeq_fast(p, bytes_ptr(b"null"), 4usize) { return VAL_NONE; }
+                p = p + 4usize;
+                cur_val = VAL_ID_NULL;
+                want_val = false;
+            } else if c == b'-' || (c >= b'0' && c <= b'9') {
+                let nstart = p;
+                let nrem0 = end - p;
+                var nrem = nrem0;
+                while nrem > 0usize {
+                    invariant nrem <= nrem0 && ptr != 0usize
+                    decreases nrem
+                    prove nrem > 0usize && ptr != 0usize;
+                    let nc = djq_rd_u8(p);
+                    let is_num_c = (nc >= b'0' && nc <= b'9') || nc == b'-' || nc == b'+' || nc == b'.' || nc == b'e' || nc == b'E';
+                    if !is_num_c { break; }
+                    p = p + 1usize;
+                    nrem = nrem - 1usize;
+                }
+                // In streaming mode, a number touching buffer end might still have more digits in next read!
+                if !is_eof && p >= end {
+                    if out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                    return VAL_NONE;
+                }
+                let nv = djq_parse_num_token(nstart, p, true);
+                if nv == VAL_NONE { return VAL_NONE; }
+                cur_val = nv;
+                want_val = false;
+            } else {
+                return VAL_NONE;
+            }
+        } else {
+            if depth == 0u32 {
+                let k = djq_val_kind(cur_val);
+                if k == VAL_NULL || k == VAL_FALSE || k == VAL_TRUE || k == VAL_INT || k == VAL_FLOAT {
+                    if !is_eof && p >= end {
+                        if out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                        return VAL_NONE;
+                    }
+                    if p < end {
+                        prove p < end;
+                        let nc = djq_rd_u8(p);
+                        let ok_delim = djq_is_ws(nc) || nc == b',' || nc == b']' || nc == b'}' ||
+                                       nc == b'[' || nc == b'{' || nc == b'"';
+                        if !ok_delim { return VAL_NONE; }
+                    }
+                }
+                djq_wr_usize(out_next, p);
+                if out_status != 0usize { djq_wr_u32(out_status, PARSE_OK); }
+                return cur_val;
+            }
+
+            let top = depth - 1u32;
+            let cid = pstack_cid(top);
+            let st = pstack_state(top);
+            if st == 0u32 {
+                if !djq_arr_push(cid, cur_val) { return VAL_NONE; }
+                p = djq_skip_ws_simd(p, end);
+                if p >= end {
+                    if !is_eof && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                    return VAL_NONE;
+                }
+                prove p < end;
+                let sep = djq_rd_u8(p);
+                if sep == b',' {
+                    p = p + 1usize;
+                    want_val = true;
+                } else if sep == b']' {
+                    p = p + 1usize;
+                    depth = top;
+                    cur_val = cid;
+                    want_val = false;
+                } else {
+                    return VAL_NONE;
+                }
+            } else {
+                let kid = pstack_key(top);
+                if !djq_obj_set(cid, kid, cur_val) { return VAL_NONE; }
+                p = djq_skip_ws_simd(p, end);
+                if p >= end {
+                    if !is_eof && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                    return VAL_NONE;
+                }
+                prove p < end;
+                let sep = djq_rd_u8(p);
+                if sep == b',' {
+                    p = djq_skip_ws_simd(p + 1usize, end);
+                    if p >= end {
+                        if !is_eof && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                        return VAL_NONE;
+                    }
+                    prove p < end;
+                    if djq_rd_u8(p) != b'"' { return VAL_NONE; }
+                    var nxt = 0usize;
+                    let nkv = djq_parse_string_at(p, end, addr_of_mut(nxt));
+                    if nkv == VAL_NONE || nxt <= p || nxt > end {
+                        if !is_eof && out_status != 0usize {
+                            var sp = p + 1usize;
+                            let srem0 = end - sp;
+                            var srem = srem0;
+                            var closed = false;
+                            var bad = false;
+                            while srem > 0usize {
+                                invariant srem <= srem0
+                                decreases srem
+                                let sc = djq_rd_u8(sp);
+                                if sc == b'"' { closed = true; break; }
+                                if sc < 0x20u8 { bad = true; break; }
+                                if sc == b'\\' {
+                                    if srem < 2usize { break; }
+                                    sp = sp + 2usize; srem = srem - 2usize;
+                                } else {
+                                    sp = sp + 1usize; srem = srem - 1usize;
+                                }
+                            }
+                            if !bad && !closed { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                        }
+                        return VAL_NONE;
+                    }
+                    p = djq_skip_ws_simd(nxt, end);
+                    if p >= end {
+                        if !is_eof && out_status != 0usize { djq_wr_u32(out_status, PARSE_INCOMPLETE); }
+                        return VAL_NONE;
+                    }
+                    prove p < end;
+                    if djq_rd_u8(p) != b':' { return VAL_NONE; }
+                    p = p + 1usize;
+                    pstack_set_key(top, nkv);
+                    want_val = true;
+                } else if sep == b'}' {
+                    p = p + 1usize;
+                    depth = top;
+                    cur_val = cid;
+                    want_val = false;
+                } else {
+                    return VAL_NONE;
+                }
+            }
+        }
+    }
+    VAL_NONE
+}
+
+pub fn djq_parse_json_one(ptr: USize, end: USize, out_next: USize) -> U32 {
+    returns(_ => true)
+    var st = 0u32;
+    djq_parse_json_stream(ptr, end, true, out_next, addr_of_mut(st))
+}
+
+// ============================================================================
+// Total-Order Value Comparator (`djq_val_cmp`) & Deep Equality (`djq_val_eq`)
+// Matches jq exact order: null < false < true < number < string < array < object
+// ============================================================================
+local fn djq_kind_rank(k: U32) -> U32 {
+    returns(_ => true)
+    match k {
+        0u32 => 0u32 // null
+        1u32 => 1u32 // false
+        2u32 => 2u32 // true
+        3u32 => 3u32 // int
+        4u32 => 3u32 // float
+        5u32 => 4u32 // string
+        6u32 => 5u32 // array
+        _ => 6u32    // object
+    }
+}
+
+// Negate a number while preserving exact raw literal precision (e.g. -1.0000000000000001)!
+pub fn djq_neg_num_val(v: U32) -> U32 {
+    returns(_ => true)
+    let tag = djq_val_tag_raw(v);
+    if (tag & VAL_FLAG_RAW_LIT) != 0u32 {
+        let lp = djq_val_ptr(v);
+        let ll = usize_from_u32(djq_val_len(v));
+        if lp != 0usize && ll > 0usize {
+            if djq_rd_u8(lp) == b'-' {
+                if ll > 1usize {
+                    let pos = djq_parse_num_token(lp + 1usize, lp + ll, true);
+                    if pos != VAL_NONE { return pos; }
+                }
+            } else {
+                let dst = djq_str_alloc(ll + 1usize);
+                if dst != 0usize {
+                    djq_wr_u8(dst, b'-');
+                    djq_memcpy_fast(dst + 1usize, lp, ll);
+                    let neg = djq_parse_num_token(dst, dst + ll + 1usize, true);
+                    if neg != VAL_NONE { return neg; }
+                }
+            }
+        }
+    }
+    let fb = djq_val_f64_bits(v) ^ 0x8000_0000_0000_0000u64;
+    djq_mk_float(reinterpret::<F64>(fb))
+}
+
+// O(1)-memory arbitrary-length streaming decimal metadata scan for exact JSON literal comparison!
+// Writes into out_meta ([U64; 4]):
+//   [0]=neg (0/1), [1]=first_nz_off (or len if zero), [2]=last_nz_off, [3]=adj_exp (I64 bits)
+local fn djq_dec_scan_meta(ptr: USize, len: USize, out_meta: USize) -> Unit {
+    returns(_ => true)
+    if out_meta == 0usize { return; }
+    djq_wr_u64(out_meta + 0usize, 0u64);
+    djq_wr_u64(out_meta + 8usize, u64_from_usize(len));
+    djq_wr_u64(out_meta + 16usize, 0u64);
+    djq_wr_u64(out_meta + 24usize, 0u64);
+    if ptr == 0usize || len == 0usize { return; }
+
+    var p = if djq_rd_u8(ptr) == b'-' { 1usize } else { 0usize };
+    let neg = if p == 1usize { 1u64 } else { 0u64 };
+    if p > len { return; }
+
+    var first_nz = len;
+    var last_nz = 0usize;
+    var seen_nz = false;
+    var in_frac = false;
+    var int_sig = 0i64;
+    var lead_frac_zeros = 0i64;
+    var exp_val = 0i64;
+
+    while p < len {
+        invariant p <= len
+        decreases len - p
+        let c = djq_rd_u8(ptr + p);
+        if c == b'.' {
+            in_frac = true;
+            p = p + 1usize;
+        } else if c == b'e' || c == b'E' {
+            p = p + 1usize;
+            var eneg = false;
+            if p < len {
+                let sc = djq_rd_u8(ptr + p);
+                if sc == b'-' { eneg = true; p = p + 1usize; }
+                else if sc == b'+' { p = p + 1usize; }
+            }
+            if p > len { p = len; }
+            var emag = 0i64;
+            while p < len {
+                invariant p <= len
+                decreases len - p
+                let ec = djq_rd_u8(ptr + p);
+                if ec >= b'0' && ec <= b'9' && emag < 1000000000000i64 {
+                    emag = emag * 10i64 + i64_from_u64_bits(u64_from_u32(u32_from_u8(ec - b'0')));
+                }
+                p = p + 1usize;
+            }
+            exp_val = if eneg { 0i64 - emag } else { emag };
+            break;
+        } else if c >= b'0' && c <= b'9' {
+            if !seen_nz {
+                if c != b'0' {
+                    seen_nz = true;
+                    first_nz = p;
+                    last_nz = p;
+                    if !in_frac { int_sig = 1i64; }
+                } else if in_frac {
+                    lead_frac_zeros = lead_frac_zeros + 1i64;
+                }
+            } else {
+                if !in_frac { int_sig = int_sig + 1i64; }
+                if c != b'0' { last_nz = p; }
+            }
+            p = p + 1usize;
+        } else {
+            p = p + 1usize;
+        }
+    }
+
+    if !seen_nz { return; }
+    let adj = if int_sig > 0i64 {
+        exp_val + (int_sig - 1i64)
+    } else {
+        exp_val - (lead_frac_zeros + 1i64)
+    };
+    djq_wr_u64(out_meta + 0usize, neg);
+    djq_wr_u64(out_meta + 8usize, u64_from_usize(first_nz));
+    djq_wr_u64(out_meta + 16usize, u64_from_usize(last_nz));
+    djq_wr_u64(out_meta + 24usize, u64_from_i64_bits(adj));
+}
+
+// Stream-compare normalized significant digits of two positive non-zero decimal literals
+// directly from source pointers [pa+fa..pa+la_nz] and [pb+fb..pb+lb_nz] (NO digit-count cap!).
+local fn djq_dec_cmp_mant_stream(
+    pa: USize,
+    fa: USize,
+    la_nz: USize,
+    pb: USize,
+    fb: USize,
+    lb_nz: USize,
+) -> I32 {
+    returns(_ => true)
+    if pa == 0usize || pb == 0usize { return 0i32; }
+    var ia = fa;
+    var ib = fb;
+    let max_steps = (if la_nz >= fa { la_nz - fa + 2usize } else { 2usize }) +
+                    (if lb_nz >= fb { lb_nz - fb + 2usize } else { 2usize });
+    var step = 0usize;
+    while step < max_steps {
+        invariant step <= max_steps
+        decreases max_steps - step
+        step = step + 1usize;
+
+        if ia <= la_nz && djq_rd_u8(pa + ia) == b'.' { ia = ia + 1usize; }
+        if ib <= lb_nz && djq_rd_u8(pb + ib) == b'.' { ib = ib + 1usize; }
+
+        let a_done = ia > la_nz;
+        let b_done = ib > lb_nz;
+        if a_done && b_done { return 0i32; }
+        // If one finished (past its last nonzero digit), the other still has a nonzero digit at or before its last_nz!
+        if a_done { return -1i32; }
+        if b_done { return 1i32; }
+
+        let da = djq_rd_u8(pa + ia);
+        let db = djq_rd_u8(pb + ib);
+        if da < db { return -1i32; }
+        if da > db { return 1i32; }
+        ia = ia + 1usize;
+        ib = ib + 1usize;
+    }
+    0i32
+}
+
+pub fn djq_num_cmp(a: U32, b: U32) -> I32 {
+    returns(_ => true)
+    let ta = djq_val_tag_raw(a);
+    let tb = djq_val_tag_raw(b);
+    let ka = ta & 0xFFu32;
+    let kb = tb & 0xFFu32;
+    // Match jq 1.8.2 exact semantics:
+    // - When BOTH operands are uncomputed decimal literals (VAL_FLAG_RAW_LIT), compare with
+    //   arbitrary-precision exact decimal semantics (e.g. `1 == 1.0000000000000001` -> false,
+    //   `1 == 1.<255 zeros>1` -> false, `1e309 == 2e309` -> false).
+    // - When EITHER operand is a computed IEEE-754 float (e.g. `1+0 == 1.0000000000000001`),
+    //   compare their IEEE-754 F64 values (true!).
+    let both_raw = ((ta & tb) & VAL_FLAG_RAW_LIT) != 0u32;
+    if ka == VAL_INT && kb == VAL_INT {
+        let ia = djq_val_i64(a);
+        let ib = djq_val_i64(b);
+        if ia < ib { return -1i32; }
+        if ia > ib { return 1i32; }
+        return 0i32;
+    }
+    if !both_raw {
+        let fa = djq_val_f64(a);
+        let fb = djq_val_f64(b);
+        if fa < fb { return -1i32; }
+        if fa > fb { return 1i32; }
+        return 0i32;
+    }
+    // Fast 16-ULP finite F64 pre-check: mathematically guaranteed monotone for clearly distinct
+    // finite literals; ties / <=16 ULP / zero / subnormal / overflow (1e309 vs 2e309) fall through
+    // to exact arbitrary-length streaming decimal comparison!
+    let fa0 = djq_val_f64(a);
+    let fb0 = djq_val_f64(b);
+    let ua = reinterpret::<U64>(fa0);
+    let ub = reinterpret::<U64>(fb0);
+    let mag_a = ua & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let mag_b = ub & 0x7FFF_FFFF_FFFF_FFFFu64;
+    let fin_a = mag_a < 0x7FF0_0000_0000_0000u64 && mag_a > 0x0010_0000_0000_0000u64;
+    let fin_b = mag_b < 0x7FF0_0000_0000_0000u64 && mag_b > 0x0010_0000_0000_0000u64;
+    if fin_a && fin_b {
+        if fa0 < 0.0 && fb0 > 0.0 { return -1i32; }
+        if fa0 > 0.0 && fb0 < 0.0 { return 1i32; }
+        if fa0 > 0.0 && fb0 > 0.0 {
+            if mag_b > mag_a && mag_b - mag_a > 16u64 { return -1i32; }
+            if mag_a > mag_b && mag_a - mag_b > 16u64 { return 1i32; }
+        } else if fa0 < 0.0 && fb0 < 0.0 {
+            if mag_a > mag_b && mag_a - mag_b > 16u64 { return -1i32; }
+            if mag_b > mag_a && mag_b - mag_a > 16u64 { return 1i32; }
+        }
+    }
+    let pa = djq_val_ptr(a);
+    let la = usize_from_u32(djq_val_len(a));
+    let pb = djq_val_ptr(b);
+    let lb = usize_from_u32(djq_val_len(b));
+
+    var ma: [U64; 4] = zeroed;
+    var mb: [U64; 4] = zeroed;
+    djq_dec_scan_meta(pa, la, addr_of_mut(ma));
+    djq_dec_scan_meta(pb, lb, addr_of_mut(mb));
+
+    let neg_a = djq_rd_u64(addr_of(ma) + 0usize) != 0u64;
+    let fa_nz = usize_from_u64(djq_rd_u64(addr_of(ma) + 8usize));
+    let la_nz = usize_from_u64(djq_rd_u64(addr_of(ma) + 16usize));
+    let adja = i64_from_u64_bits(djq_rd_u64(addr_of(ma) + 24usize));
+
+    let neg_b = djq_rd_u64(addr_of(mb) + 0usize) != 0u64;
+    let fb_nz = usize_from_u64(djq_rd_u64(addr_of(mb) + 8usize));
+    let lb_nz = usize_from_u64(djq_rd_u64(addr_of(mb) + 16usize));
+    let adjb = i64_from_u64_bits(djq_rd_u64(addr_of(mb) + 24usize));
+
+    let za = fa_nz >= la;
+    let zb = fb_nz >= lb;
+    if za && zb { return 0i32; }
+    if za { return if neg_b { 1i32 } else { -1i32 }; }
+    if zb { return if neg_a { -1i32 } else { 1i32 }; }
+    if neg_a && !neg_b { return -1i32; }
+    if !neg_a && neg_b { return 1i32; }
+
+    var mag_cmp = 0i32;
+    if adja < adjb { mag_cmp = -1i32; }
+    else if adja > adjb { mag_cmp = 1i32; }
+    else { mag_cmp = djq_dec_cmp_mant_stream(pa, fa_nz, la_nz, pb, fb_nz, lb_nz); }
+
+    if neg_a { 0i32 - mag_cmp } else { mag_cmp }
+}
+
+// Iterative heapsort of object pair indices [0..n) by key lexicographical order into SORT_BASE[off..off+n).
+local fn djq_sort_obj_indices(obj_id: U32, dst_off: U32, n: U32) -> Bool {
+    returns(_ => true)
+    let s_base = usize_from_u64(ar_get(10usize));
+    let s_cap = u32_from_u64_trunc(ar_get(11usize));
+    if s_base == 0usize { return false; }
+    if dst_off >= s_cap { return false; }
+    let s_avail = s_cap - dst_off;
+    if n > s_avail { return false; }
+    var i = 0u32;
+    while i < n {
+        invariant i <= n && s_base != 0usize
+        decreases n - i
+        let slot = usize_from_u32(dst_off + i);
+        prove s_base != 0usize && i < n;
+        // SAFETY:
+        // Validity/Bounds: dst_off + i < dst_off + n <= s_cap inside mapped SORT_BASE.
+        // Alignment: 4-byte aligned U32 array.
+        // Aliasing: Exclusive sort slice.
+        // Context: Initializing key index permutation.
+        // Proof: i < n <= s_cap - dst_off proved above.
+        djq_wr_u32(s_base + (slot << 2usize), i);
+        i = i + 1u32;
+    }
+    if n <= 1u32 { return true; }
+
+    // Heapsort (O(n log n) worst-case, zero recursion, in-place!)
+    var start = n / 2u32;
+    while start > 0u32 {
+        invariant start <= n && s_base != 0usize
+        decreases start
+        start = start - 1u32;
+        var root = start;
+        var sift_g = 0u32;
+        while sift_g < 64u32 {
+            invariant sift_g <= 64u32 && s_base != 0usize
+            decreases 64u32 - sift_g
+            sift_g = sift_g + 1u32;
+            if root >= n { break; }
+            let left = (root << 1u32) + 1u32;
+            if left >= n { break; }
+            var swap_i = root;
+            let r_idx = djq_rd_u32(s_base + (usize_from_u32(dst_off + swap_i) << 2usize));
+            let l_idx = djq_rd_u32(s_base + (usize_from_u32(dst_off + left) << 2usize));
+            let rk = djq_obj_key(obj_id, r_idx);
+            let lk = djq_obj_key(obj_id, l_idx);
+            if djq_memcmp_fast(djq_val_ptr(rk), usize_from_u32(djq_val_len(rk)),
+                               djq_val_ptr(lk), usize_from_u32(djq_val_len(lk))) < 0i32 {
+                swap_i = left;
+            }
+            let right = left + 1u32;
+            if right < n {
+                let s_idx = djq_rd_u32(s_base + (usize_from_u32(dst_off + swap_i) << 2usize));
+                let ri_idx = djq_rd_u32(s_base + (usize_from_u32(dst_off + right) << 2usize));
+                let sk = djq_obj_key(obj_id, s_idx);
+                let rik = djq_obj_key(obj_id, ri_idx);
+                if djq_memcmp_fast(djq_val_ptr(sk), usize_from_u32(djq_val_len(sk)),
+                                   djq_val_ptr(rik), usize_from_u32(djq_val_len(rik))) < 0i32 {
+                    swap_i = right;
+                }
+            }
+            if swap_i == root || swap_i >= n { break; }
+            let a_p = s_base + (usize_from_u32(dst_off + root) << 2usize);
+            let b_p = s_base + (usize_from_u32(dst_off + swap_i) << 2usize);
+            prove s_base != 0usize;
+            // SAFETY:
+            // Validity/Bounds: root, swap_i < n <= s_cap - dst_off.
+            // Alignment: 4-byte aligned.
+            // Aliasing: Exclusive sort slice.
+            // Context: Heapsort heapify swap.
+            // Proof: Bounds checked above.
+            unsafe {
+                let tmp = raw_read::<U32>(a_p);
+                raw_write::<U32>(a_p, raw_read::<U32>(b_p));
+                raw_write::<U32>(b_p, tmp);
+            }
+            if swap_i < n { root = swap_i; } else { break; }
+        }
+    }
+
+    var end_i = n - 1u32;
+    while end_i > 0u32 {
+        invariant end_i < n && s_base != 0usize
+        decreases end_i
+        let z_p = s_base + (usize_from_u32(dst_off) << 2usize);
+        let e_p = s_base + (usize_from_u32(dst_off + end_i) << 2usize);
+        prove s_base != 0usize;
+        // SAFETY:
+        // Validity/Bounds: 0, end_i < n <= s_cap - dst_off.
+        // Alignment: 4-byte aligned.
+        // Aliasing: Exclusive sort slice.
+        // Context: Heapsort extract-max swap.
+        // Proof: Bounds checked above.
+        unsafe {
+            let tmp = raw_read::<U32>(e_p);
+            raw_write::<U32>(e_p, raw_read::<U32>(z_p));
+            raw_write::<U32>(z_p, tmp);
+        }
+        var root = 0u32;
+        var sift_g = 0u32;
+        while sift_g < 64u32 {
+            invariant sift_g <= 64u32 && s_base != 0usize
+            decreases 64u32 - sift_g
+            sift_g = sift_g + 1u32;
+            if root >= end_i { break; }
+            let left = (root << 1u32) + 1u32;
+            if left >= end_i { break; }
+            var swap_i = root;
+            let r_idx = djq_rd_u32(s_base + (usize_from_u32(dst_off + swap_i) << 2usize));
+            let l_idx = djq_rd_u32(s_base + (usize_from_u32(dst_off + left) << 2usize));
+            let rk = djq_obj_key(obj_id, r_idx);
+            let lk = djq_obj_key(obj_id, l_idx);
+            if djq_memcmp_fast(djq_val_ptr(rk), usize_from_u32(djq_val_len(rk)),
+                               djq_val_ptr(lk), usize_from_u32(djq_val_len(lk))) < 0i32 {
+                swap_i = left;
+            }
+            let right = left + 1u32;
+            if right < end_i {
+                let s_idx = djq_rd_u32(s_base + (usize_from_u32(dst_off + swap_i) << 2usize));
+                let ri_idx = djq_rd_u32(s_base + (usize_from_u32(dst_off + right) << 2usize));
+                let sk = djq_obj_key(obj_id, s_idx);
+                let rik = djq_obj_key(obj_id, ri_idx);
+                if djq_memcmp_fast(djq_val_ptr(sk), usize_from_u32(djq_val_len(sk)),
+                                   djq_val_ptr(rik), usize_from_u32(djq_val_len(rik))) < 0i32 {
+                    swap_i = right;
+                }
+            }
+            if swap_i == root || swap_i >= end_i { break; }
+            let a_p = s_base + (usize_from_u32(dst_off + root) << 2usize);
+            let b_p = s_base + (usize_from_u32(dst_off + swap_i) << 2usize);
+            let tmp = djq_rd_u32(a_p);
+            djq_wr_u32(a_p, djq_rd_u32(b_p));
+            djq_wr_u32(b_p, tmp);
+            if swap_i < end_i { root = swap_i; } else { break; }
+        }
+        end_i = end_i - 1u32;
+    }
+    true
+}
+
+// Iterative explicit-stack total-order comparator (full 10,000+ depth, bump-allocated object key sort stack!)
+// Compare frame (32 bytes in CSTACK_BASE):
+//   +0 : a_id (U32)
+//   +4 : b_id (U32)
+//   +8 : idx (U32)
+//   +12: len (U32)
+//   +16: kind (U32)  — 0=ARR, 1=OBJ_VALS
+//   +20: sort_off (U32) — bump start in SORT_BASE for OBJ_VALS
+//   +24: sort_used (U32) — total U32 slots allocated in SORT_BASE by this frame
+local fn cstack_push(sp: U32, a: U32, b: U32, len: U32, kind: U32, soff: U32) -> Unit {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(15usize));
+    if base == 0usize || sp >= STACK_CAP { return; }
+    let off = usize_from_u32(sp) << 5usize;
+    djq_wr_u32(base + off + 0usize, a);
+    djq_wr_u32(base + off + 4usize, b);
+    djq_wr_u32(base + off + 8usize, 0u32);
+    djq_wr_u32(base + off + 12usize, len);
+    djq_wr_u32(base + off + 16usize, kind);
+    djq_wr_u32(base + off + 20usize, soff);
+}
+
+local fn cstack_u32(sp: U32, foff: USize) -> U32 {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(15usize));
+    if base == 0usize || sp >= STACK_CAP || foff >= 32usize { return 0u32; }
+    djq_rd_u32(base + (usize_from_u32(sp) << 5usize) + foff)
+}
+
+local fn cstack_set_idx(sp: U32, idx: U32) -> Unit {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(15usize));
+    if base == 0usize || sp >= STACK_CAP { return; }
+    djq_wr_u32(base + (usize_from_u32(sp) << 5usize) + 8usize, idx);
+}
+
+pub fn djq_val_cmp(a_in: U32, b_in: U32) -> I32 {
+    returns(_ => true)
+    if a_in == b_in { return 0i32; }
+    let s_base = usize_from_u64(ar_get(10usize));
+    let s_cap = u32_from_u64_trunc(ar_get(11usize));
+    // Bump cursor in upper half of SORT_BASE (never collides with emitter's lower half!)
+    var sort_top = s_cap / 2u32;
+    var depth = 0u32;
+    var cur_a = a_in;
+    var cur_b = b_in;
+    var has_pair = true;
+
+    let max_steps: U64 = 100000000u64;
+    var steps = 0u64;
+    while steps < max_steps {
+        invariant steps <= max_steps
+        decreases max_steps - steps
+        steps = steps + 1u64;
+
+        if has_pair {
+            if cur_a == cur_b {
+                has_pair = false;
+                continue;
+            }
+            let ra = djq_kind_rank(djq_val_kind(cur_a));
+            let rb = djq_kind_rank(djq_val_kind(cur_b));
+            if ra < rb { return -1i32; }
+            if ra > rb { return 1i32; }
+            if ra <= 2u32 { has_pair = false; continue; }
+            if ra == 3u32 {
+                let c = djq_num_cmp(cur_a, cur_b);
+                if c != 0i32 { return c; }
+                has_pair = false;
+                continue;
+            }
+            if ra == 4u32 {
+                let c = djq_memcmp_fast(
+                    djq_val_ptr(cur_a), usize_from_u32(djq_val_len(cur_a)),
+                    djq_val_ptr(cur_b), usize_from_u32(djq_val_len(cur_b))
+                );
+                if c != 0i32 { return c; }
+                has_pair = false;
+                continue;
+            }
+            if ra == 5u32 {
+                let la = djq_val_len(cur_a);
+                let lb = djq_val_len(cur_b);
+                let m = if la < lb { la } else { lb };
+                if m == 0u32 {
+                    if la < lb { return -1i32; }
+                    if la > lb { return 1i32; }
+                    has_pair = false;
+                    continue;
+                }
+                if depth >= STACK_CAP { return 0i32; }
+                cstack_push(depth, cur_a, cur_b, m, 0u32, 0u32);
+                depth = depth + 1u32;
+                has_pair = false;
+                continue;
+            }
+            // Objects: compare sorted keys immediately, then push OBJ_VALS frame if keys match!
+            let la = djq_val_len(cur_a);
+            let lb = djq_val_len(cur_b);
+            if la == 0u32 && lb == 0u32 { has_pair = false; continue; }
+            if la == 0u32 { return -1i32; }
+            if lb == 0u32 { return 1i32; }
+            if s_base == 0usize || sort_top >= s_cap || la > s_cap - sort_top || lb > (s_cap - sort_top) - la {
+                djq_arena_set_oom();
+                return 0i32;
+            }
+            let soff = sort_top;
+            if !djq_sort_obj_indices(cur_a, soff, la) { return 0i32; }
+            if !djq_sort_obj_indices(cur_b, soff + la, lb) { return 0i32; }
+            let m = if la < lb { la } else { lb };
+            var ki = 0u32;
+            while ki < m {
+                invariant ki <= m
+                decreases m - ki
+                let ia = djq_rd_u32(s_base + (usize_from_u32(soff + ki) << 2usize));
+                let ib = djq_rd_u32(s_base + (usize_from_u32(soff + la + ki) << 2usize));
+                let ka_id = djq_obj_key(cur_a, ia);
+                let kb_id = djq_obj_key(cur_b, ib);
+                let kc = djq_memcmp_fast(
+                    djq_val_ptr(ka_id), usize_from_u32(djq_val_len(ka_id)),
+                    djq_val_ptr(kb_id), usize_from_u32(djq_val_len(kb_id))
+                );
+                if kc != 0i32 { return kc; }
+                ki = ki + 1u32;
+            }
+            if la < lb { return -1i32; }
+            if la > lb { return 1i32; }
+            if depth >= STACK_CAP { return 0i32; }
+            sort_top = soff + la + lb;
+            cstack_push(depth, cur_a, cur_b, la, 1u32, soff);
+            depth = depth + 1u32;
+            has_pair = false;
+            continue;
+        }
+
+        if depth == 0u32 { return 0i32; }
+        let top = depth - 1u32;
+        let fa = cstack_u32(top, 0usize);
+        let fb = cstack_u32(top, 4usize);
+        let idx = cstack_u32(top, 8usize);
+        let flen = cstack_u32(top, 12usize);
+        let fkind = cstack_u32(top, 16usize);
+        let soff = cstack_u32(top, 20usize);
+
+        if idx >= flen {
+            if fkind == 0u32 {
+                let la = djq_val_len(fa);
+                let lb = djq_val_len(fb);
+                if la < lb { return -1i32; }
+                if la > lb { return 1i32; }
+            } else {
+                // Reclaim bump-allocated object key indices!
+                sort_top = soff;
+            }
+            depth = top;
+            continue;
+        }
+
+        cstack_set_idx(top, idx + 1u32);
+        if fkind == 0u32 {
+            cur_a = djq_arr_get(fa, idx);
+            cur_b = djq_arr_get(fb, idx);
+            has_pair = true;
+        } else {
+            let ia = djq_rd_u32(s_base + (usize_from_u32(soff + idx) << 2usize));
+            let ib = djq_rd_u32(s_base + (usize_from_u32(soff + flen + idx) << 2usize));
+            cur_a = djq_obj_val(fa, ia);
+            cur_b = djq_obj_val(fb, ib);
+            has_pair = true;
+        }
+    }
+    0i32
+}
+
+pub fn djq_val_eq(a: U32, b: U32) -> Bool {
+    returns(_ => true)
+    djq_val_cmp(a, b) == 0i32
+}
+
+// ============================================================================
+// jq-Compatible Literal Number Formatter (decNumberToString rules for parsed JSON numbers)
+// ============================================================================
+local fn djq_emit_num_raw_lit(ptr: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if ptr == 0usize { djq_out_byte(b'0'); return; }
+    if len == 0usize { djq_out_byte(b'0'); return; }
+    // Check if raw literal contains 'e' or 'E'. If NOT, jq emits it 100% verbatim!
+    var has_e = false;
+    var e_pos = 0usize;
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        let c = djq_rd_u8(ptr + i);
+        if c == b'e' || c == b'E' {
+            has_e = true;
+            e_pos = i;
+            break;
+        }
+        i = i + 1usize;
+    }
+    if !has_e { djq_out_bytes(ptr, len); return; }
+    let e_idx = e_pos;
+    if e_idx < 1usize { djq_out_bytes(ptr, len); return; }
+    if e_idx >= len { djq_out_bytes(ptr, len); return; }
+
+    // Parse sign, significant digits (preserving trailing zeros like 1.0e2 -> 1.0E+2!), and exponent
+    prove len > 0usize && ptr != 0usize;
+    let neg = djq_rd_u8(ptr) == b'-';
+    var p = if neg { 1usize } else { 0usize };
+    if p > e_idx { djq_out_bytes(ptr, len); return; }
+    var digs: [U8; 128] = zeroed;
+    let dp = addr_of_mut(digs);
+    var ndig = 0usize;
+    var frac_cnt = 0i32;
+    var in_frac = false;
+    var seen_nz = false;
+    var too_long = false;
+    while p < e_idx {
+        invariant p <= e_idx && e_idx <= len && ptr != 0usize && ndig <= 128usize
+        decreases e_idx - p
+        prove p < len && ptr != 0usize;
+        let c = djq_rd_u8(ptr + p);
+        if c == b'.' {
+            in_frac = true;
+        } else if c >= b'0' && c <= b'9' {
+            if in_frac { frac_cnt = frac_cnt + 1i32; }
+            let keep = if c != b'0' { true } else { seen_nz };
+            if keep {
+                seen_nz = true;
+                if ndig < 128usize {
+                    prove ndig < 128usize;
+                    djq_wr_u8(dp + ndig, c);
+                    ndig = ndig + 1usize;
+                } else {
+                    too_long = true;
+                }
+            }
+        }
+        if ndig > 128usize { ndig = 128usize; }
+        p = p + 1usize;
+    }
+    if too_long {
+        djq_out_bytes(ptr, len);
+        return;
+    }
+    // Parse exponent integer
+    var ep = e_idx + 1usize;
+    var exp_neg = false;
+    if ep < len {
+        prove ep < len && ptr != 0usize;
+        let sc = djq_rd_u8(ptr + ep);
+        if sc == b'-' { exp_neg = true; ep = ep + 1usize; }
+        else if sc == b'+' { ep = ep + 1usize; }
+    }
+    if ep > len { ep = len; }
+    var exp_mag = 0i32;
+    while ep < len {
+        invariant ep <= len && ptr != 0usize
+        decreases len - ep
+        prove ep < len && ptr != 0usize;
+        let c = djq_rd_u8(ptr + ep);
+        if c >= b'0' && c <= b'9' && exp_mag < 100000000i32 {
+            exp_mag = exp_mag * 10i32 + i32_from_u32_bits(u32_from_u8(c - b'0'));
+        }
+        ep = ep + 1usize;
+    }
+    let raw_exp = if exp_neg { 0i32 - exp_mag } else { exp_mag };
+    let exp = raw_exp - frac_cnt;
+
+    if ndig == 0usize {
+        // Zero with exponent (0e0 -> 0, -0e0 -> -0, 0e-5 -> 0.00000, 0e5 -> 0E+5)
+        if neg { djq_out_byte(b'-'); }
+        if exp == 0i32 {
+            djq_out_byte(b'0');
+        } else if exp < 0i32 && exp >= -6i32 {
+            djq_out_bytes(bytes_ptr(b"0."), 2usize);
+            djq_out_repeat(b'0', usize_from_u32(u32_from_i32_bits(0i32 - exp)));
+        } else {
+            djq_out_bytes(bytes_ptr(b"0E"), 2usize);
+            if exp >= 0i32 { djq_out_byte(b'+'); djq_out_u64(u64_from_u32(u32_from_i32_bits(exp))); }
+            else { djq_out_byte(b'-'); djq_out_u64(u64_from_u32(u32_from_i32_bits(0i32 - exp))); }
+        }
+        return;
+    }
+
+    if neg { djq_out_byte(b'-'); }
+    let adj = exp + i32_from_u32_bits(u32_from_usize_trunc(ndig)) - 1i32;
+
+    // Exact decNumberToString rule: fixed if exp <= 0 && adj >= -6, else engineering/scientific `E+`/`E-`
+    if exp <= 0i32 && adj >= -6i32 {
+        if adj < 0i32 {
+            djq_out_bytes(bytes_ptr(b"0."), 2usize);
+            let zeros = usize_from_u32(u32_from_i32_bits(0i32 - adj - 1i32));
+            djq_out_repeat(b'0', zeros);
+            djq_out_bytes(dp, ndig);
+        } else {
+            let int_digs = usize_from_u32(u32_from_i32_bits(adj + 1i32));
+            if int_digs >= ndig {
+                djq_out_bytes(dp, ndig);
+            } else {
+                djq_out_bytes(dp, int_digs);
+                djq_out_byte(b'.');
+                djq_out_bytes(dp + int_digs, ndig - int_digs);
+            }
+        }
+    } else {
+        djq_out_bytes(dp, 1usize);
+        if ndig > 1usize {
+            djq_out_byte(b'.');
+            djq_out_bytes(dp + 1usize, ndig - 1usize);
+        }
+        djq_out_byte(b'E');
+        if adj >= 0i32 {
+            djq_out_byte(b'+');
+            djq_out_u64(u64_from_u32(u32_from_i32_bits(adj)));
+        } else {
+            djq_out_byte(b'-');
+            djq_out_u64(u64_from_u32(u32_from_i32_bits(0i32 - adj)));
+        }
+    }
+}
+
+// ============================================================================
+// SIMD-Accelerated JSON String Emitter
+// ============================================================================
+local fn djq_hex_lo(v: U8) -> U8 {
+    returns(_ => true)
+    let n = v & 0x0Fu8;
+    if n < 10u8 { b'0' + n } else { b'a' + (n - 10u8) }
+}
+
+pub fn djq_emit_json_string(ptr: USize, len: USize) -> Unit {
+    returns(_ => true)
+    djq_out_byte(b'"');
+    if ptr == 0usize { djq_out_byte(b'"'); return; }
+    if len == 0usize { djq_out_byte(b'"'); return; }
+    let end = ptr + len;
+    var p = ptr;
+    var rem = len;
+    while rem > 0usize {
+        invariant rem <= len && ptr != 0usize
+        decreases rem
+        let stop = djq_scan_escape_simd(p, end);
+        let safe_stop = if stop >= p && stop <= end { stop } else { end };
+        let run = safe_stop - p;
+        if run > 0usize {
+            let take = if run <= rem { run } else { rem };
+            djq_out_bytes(p, take);
+            p = p + take;
+            rem = rem - take;
+            continue;
+        }
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees p < end inside live string.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only string emit.
+        // Context: Escaping control/quote/backslash byte.
+        // Proof: rem > 0 proved above.
+        let c = djq_rd_u8(p);
+        if c == b'"' { djq_out_bytes(bytes_ptr(b"\\\""), 2usize); }
+        else if c == b'\\' { djq_out_bytes(bytes_ptr(b"\\\\"), 2usize); }
+        else if c == 0x08u8 { djq_out_bytes(bytes_ptr(b"\\b"), 2usize); }
+        else if c == 0x0Cu8 { djq_out_bytes(bytes_ptr(b"\\f"), 2usize); }
+        else if c == b'\n' { djq_out_bytes(bytes_ptr(b"\\n"), 2usize); }
+        else if c == b'\r' { djq_out_bytes(bytes_ptr(b"\\r"), 2usize); }
+        else if c == b'\t' { djq_out_bytes(bytes_ptr(b"\\t"), 2usize); }
+        else {
+            djq_out_bytes(bytes_ptr(b"\\u00"), 4usize);
+            djq_out_byte(djq_hex_lo(c >> 4u8));
+            djq_out_byte(djq_hex_lo(c));
+        }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    djq_out_byte(b'"');
+}
+
+// ============================================================================
+// Iterative Explicit-Stack JSON Emitter (handles depth 10000+ with 0 stack overflow!)
+// Emit frame (32 bytes in ESTACK_BASE):
+//   +0 : val_id (U32)
+//   +4 : next_idx (U32)
+//   +8 : sort_off (U32)  — offset into SORT_BASE if sorted object, else VAL_NONE
+//   +12: len (U32)
+// ============================================================================
+local fn estack_push(sp: U32, vid: U32, idx: U32, soff: U32, len: U32) -> Unit {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(9usize));
+    if base == 0usize || sp >= STACK_CAP { return; }
+    let off = usize_from_u32(sp) << 5usize;
+    prove base != 0usize && sp < STACK_CAP;
+    // SAFETY:
+    // Validity/Bounds: sp < STACK_CAP inside mapped ESTACK_BASE.
+    // Alignment: 32-byte aligned frame.
+    // Aliasing: Exclusive emit stack.
+    // Context: Pushing container frame for iterative JSON emission.
+    // Proof: sp < STACK_CAP proved above.
+    unsafe {
+        raw_write::<U32>(base + off, vid);
+        raw_write::<U32>(base + off + 4usize, idx);
+        raw_write::<U32>(base + off + 8usize, soff);
+        raw_write::<U32>(base + off + 12usize, len);
+    }
+}
+
+local fn estack_get(sp: U32, field_off: USize) -> U32 {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(9usize));
+    if base == 0usize || sp >= STACK_CAP || field_off >= 32usize { return 0u32; }
+    prove base != 0usize && sp < STACK_CAP;
+    // SAFETY:
+    // Validity/Bounds: sp < STACK_CAP and field_off < 32 inside ESTACK_BASE.
+    // Alignment: Caller passes 4-byte aligned offsets (0, 4, 8, 12).
+    // Aliasing: Single-threaded emit stack.
+    // Context: Reading emit stack frame field.
+    // Proof: sp < STACK_CAP proved above.
+    unsafe { raw_read::<U32>(base + (usize_from_u32(sp) << 5usize) + field_off) }
+}
+
+local fn estack_set_idx(sp: U32, idx: U32) -> Unit {
+    returns(_ => true)
+    let base = usize_from_u64(ar_get(9usize));
+    if base == 0usize || sp >= STACK_CAP { return; }
+    prove base != 0usize && sp < STACK_CAP;
+    // SAFETY:
+    // Validity/Bounds: sp < STACK_CAP inside ESTACK_BASE.
+    // Alignment: 4-byte aligned at frame + 4.
+    // Aliasing: Exclusive emit stack.
+    // Context: Advancing container emit index.
+    // Proof: sp < STACK_CAP proved above.
+    djq_wr_u32(base + (usize_from_u32(sp) << 5usize) + 4usize, idx);
+}
+
+local fn djq_emit_indent(depth: U32, use_tab: Bool, indent_n: U32) -> Unit {
+    returns(_ => true)
+    if depth == 0u32 { return; }
+    if use_tab {
+        djq_out_repeat(b'\t', usize_from_u32(depth));
+    } else {
+        djq_out_repeat(b' ', usize_from_u32(depth) * usize_from_u32(indent_n));
+    }
+}
+
+pub fn djq_emit_value(root_id: U32, flags: U32) -> Unit {
+    returns(_ => true)
+    let compact = (flags & EMIT_COMPACT) != 0u32;
+    let raw_out = (flags & (EMIT_RAW | EMIT_JOIN)) != 0u32;
+    let sort_keys = (flags & EMIT_SORT_KEYS) != 0u32;
+    let use_tab = (flags & EMIT_TAB) != 0u32;
+    let indent_n = djq_get_indent();
+
+    // Top-level raw string output (-r / -j)
+    if raw_out && djq_val_kind(root_id) == VAL_STR {
+        djq_out_bytes(djq_val_ptr(root_id), usize_from_u32(djq_val_len(root_id)));
+        return;
+    }
+
+    let s_base = usize_from_u64(ar_get(10usize));
+    let s_cap = u32_from_u64_trunc(ar_get(11usize));
+    var sort_cursor = 0u32;
+    var depth = 0u32;
+    var cur = root_id;
+    var emit_cur = true;
+
+    // Generous loop bound covering any realistic JSON output tree
+    var guard_n = 0u64;
+    let max_n: U64 = 100000000u64;
+    while guard_n < max_n {
+        invariant guard_n <= max_n
+        decreases max_n - guard_n
+        guard_n = guard_n + 1u64;
+
+        if emit_cur {
+            let tag = djq_val_tag_raw(cur);
+            let k = tag & 0xFFu32;
+            if k == VAL_NULL {
+                djq_out_bytes(bytes_ptr(b"null"), 4usize);
+                emit_cur = false;
+            } else if k == VAL_FALSE {
+                djq_out_bytes(bytes_ptr(b"false"), 5usize);
+                emit_cur = false;
+            } else if k == VAL_TRUE {
+                djq_out_bytes(bytes_ptr(b"true"), 4usize);
+                emit_cur = false;
+            } else if k == VAL_INT {
+                if (tag & VAL_FLAG_RAW_LIT) != 0u32 {
+                    djq_emit_num_raw_lit(djq_val_ptr(cur), usize_from_u32(djq_val_len(cur)));
+                } else {
+                    let iv = djq_val_i64(cur);
+                    // Matches jq: computed ints >= 1e16 or <= -1e16 use scientific notation via F64!
+                    if iv >= 10000000000000000i64 || iv <= -10000000000000000i64 {
+                        djq_out_f64(djq_val_f64(cur));
+                    } else {
+                        djq_out_i64(iv);
+                    }
+                }
+                emit_cur = false;
+            } else if k == VAL_FLOAT {
+                if (tag & VAL_FLAG_RAW_LIT) != 0u32 {
+                    djq_emit_num_raw_lit(djq_val_ptr(cur), usize_from_u32(djq_val_len(cur)));
+                } else {
+                    djq_out_f64(djq_val_f64(cur));
+                }
+                emit_cur = false;
+            } else if k == VAL_STR {
+                djq_emit_json_string(djq_val_ptr(cur), usize_from_u32(djq_val_len(cur)));
+                emit_cur = false;
+            } else if k == VAL_ARR {
+                let len = djq_val_len(cur);
+                if len == 0u32 {
+                    djq_out_bytes(bytes_ptr(b"[]"), 2usize);
+                    emit_cur = false;
+                } else if depth < STACK_CAP {
+                    djq_out_byte(b'[');
+                    estack_push(depth, cur, 0u32, VAL_NONE, len);
+                    depth = depth + 1u32;
+                    emit_cur = false;
+                } else {
+                    djq_out_bytes(bytes_ptr(b"[]"), 2usize);
+                    emit_cur = false;
+                }
+            } else {
+                let len = djq_val_len(cur);
+                if len == 0u32 {
+                    djq_out_bytes(bytes_ptr(b"{}"), 2usize);
+                    emit_cur = false;
+                } else if depth < STACK_CAP {
+                    djq_out_byte(b'{');
+                    var soff = VAL_NONE;
+                    if sort_keys && s_base != 0usize && sort_cursor < s_cap && len <= s_cap - sort_cursor {
+                        if djq_sort_obj_indices(cur, sort_cursor, len) {
+                            soff = sort_cursor;
+                            sort_cursor = sort_cursor + len;
+                        }
+                    }
+                    estack_push(depth, cur, 0u32, soff, len);
+                    depth = depth + 1u32;
+                    emit_cur = false;
+                } else {
+                    djq_out_bytes(bytes_ptr(b"{}"), 2usize);
+                    emit_cur = false;
+                }
+            }
+        } else {
+            if depth == 0u32 { break; }
+            let top = depth - 1u32;
+            let cid = estack_get(top, 0usize);
+            let idx = estack_get(top, 4usize);
+            let soff = estack_get(top, 8usize);
+            let len = estack_get(top, 12usize);
+            let ck = djq_val_kind(cid);
+
+            if idx >= len {
+                if !compact {
+                    djq_out_byte(b'\n');
+                    djq_emit_indent(top, use_tab, indent_n);
+                }
+                if ck == VAL_ARR { djq_out_byte(b']'); } else { djq_out_byte(b'}'); }
+                if soff != VAL_NONE && sort_cursor >= len { sort_cursor = sort_cursor - len; }
+                depth = top;
+                emit_cur = false;
+            } else {
+                if idx > 0u32 { djq_out_byte(b','); }
+                if !compact {
+                    djq_out_byte(b'\n');
+                    djq_emit_indent(depth, use_tab, indent_n);
+                }
+                estack_set_idx(top, idx + 1u32);
+                if ck == VAL_ARR {
+                    cur = djq_arr_get(cid, idx);
+                    emit_cur = true;
+                } else {
+                    var pair_i = idx;
+                    if soff != VAL_NONE && s_base != 0usize && soff < s_cap && idx < s_cap - soff {
+                        let slot = usize_from_u32(soff + idx);
+                        prove s_base != 0usize && slot < usize_from_u32(s_cap);
+                        // SAFETY:
+                        // Validity/Bounds: soff + idx < s_cap inside SORT_BASE.
+                        // Alignment: 4-byte aligned U32.
+                        // Aliasing: Read-only sorted index permutation.
+                        // Context: Emitting -S sorted object keys.
+                        // Proof: slot < s_cap proved above.
+                        pair_i = unsafe { raw_read::<U32>(s_base + (slot << 2usize)) };
+                    }
+                    let kv = djq_obj_key(cid, pair_i);
+                    djq_emit_json_string(djq_val_ptr(kv), usize_from_u32(djq_val_len(kv)));
+                    if compact { djq_out_byte(b':'); } else { djq_out_bytes(bytes_ptr(b": "), 2usize); }
+                    cur = djq_obj_val(cid, pair_i);
+                    emit_cur = true;
+                }
+            }
+        }
+    }
+}
+
+// Serialize any value to compact JSON string (for `tojson` and `tostring` on non-strings!)
+// Uses dynamic growable mmap capture — NEVER silently truncates at 16 MiB!
+pub fn djq_val_to_json_str(val_id: U32) -> U32 {
+    returns(_ => true)
+    if !djq_out_capture_begin_dyn(65536usize) {
+        djq_arena_set_oom();
+        return VAL_NONE;
+    }
+    djq_emit_value(val_id, EMIT_COMPACT);
+    let dyn_ptr = djq_out_capture_ptr();
+    let dyn_cap = djq_out_capture_cap();
+    let ovf = djq_out_capture_overflowed();
+    let written = djq_out_capture_end();
+    if ovf || dyn_ptr == 0usize {
+        if dyn_ptr != 0usize && dyn_cap > 0usize { let _ = djq_munmap(dyn_ptr, u64_from_usize(dyn_cap)); }
+        djq_arena_set_oom();
+        return VAL_NONE;
+    }
+    let dst = djq_str_alloc(written);
+    if dst == 0usize {
+        let _ = djq_munmap(dyn_ptr, u64_from_usize(dyn_cap));
+        djq_arena_set_oom();
+        return VAL_NONE;
+    }
+    if written > 0usize { djq_memcpy_fast(dst, dyn_ptr, written); }
+    let _ = djq_munmap(dyn_ptr, u64_from_usize(dyn_cap));
+    djq_mk_str_ref(dst, u32_from_usize_trunc(written))
+}

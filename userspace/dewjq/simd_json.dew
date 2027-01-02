@@ -1,0 +1,1061 @@
+// DewJQ Fused AVX2 (`U8x32`) + SSSE3 `vpshufb` (`U8x16`) + 64-bit (`U64`) SWAR JSON Kernels
+// (`userspace/dewjq/simd_json.dew`).
+// Pure Dew, zero libc, --cpu=x86-64-v3, --prove-strict verified, 0 assume.
+
+local const SWAR_ONES: U64 = 0x0101_0101_0101_0101u64
+local const SWAR_HIGHS: U64 = 0x8080_8080_8080_8080u64
+local const SWAR_LO7: U64 = 0x7F7F_7F7F_7F7F_7F7Fu64
+local const SWAR_ALL1: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Exact 8-bit vpshufb classification masks (zero false positives across all 256 byte values!):
+//   bit 0 (0x01): ' ' (0x20)                 | hi=2, lo=0
+//   bit 1 (0x02): '\t','\n','\r' (09,0A,0D)  | hi=0, lo in {9,A,D}
+//   bit 2 (0x04): ',' (0x2C)                 | hi=2, lo=C
+//   bit 3 (0x08): ':' (0x3A)                 | hi=3, lo=A
+//   bit 4 (0x10): '[',']','{','}' (5B,5D,7B,7D) | hi in {5,7}, lo in {B,D}
+//   bit 5 (0x20): '"' (0x22)                 | hi=2, lo=2
+//   bit 6 (0x40): '\\' (0x5C)                | hi=5, lo=C
+//   bit 7 (0x80): control < 0x20 (0x00..0x1F)| hi in {0,1}, lo in 0..15
+pub const DJQ_CLS_WS: U8 = 0x03u8
+pub const DJQ_CLS_STRUCT: U8 = 0x1Cu8
+pub const DJQ_CLS_QUOTE: U8 = 0x20u8
+pub const DJQ_CLS_BSLASH: U8 = 0x40u8
+pub const DJQ_CLS_CTRL: U8 = 0x80u8
+pub const DJQ_CLS_STR_STOP: U8 = 0xE0u8
+
+#align(16)
+static DJQ_VPSHUFB_LO: [U8; 16] = [
+    0x81u8, // lo=0: ' ' (0x01) | ctrl (0x80)
+    0x80u8, // lo=1: ctrl
+    0xA0u8, // lo=2: '"' (0x20) | ctrl (0x80)
+    0x80u8, // lo=3: ctrl
+    0x80u8, // lo=4: ctrl
+    0x80u8, // lo=5: ctrl
+    0x80u8, // lo=6: ctrl
+    0x80u8, // lo=7: ctrl
+    0x80u8, // lo=8: ctrl
+    0x82u8, // lo=9: '\t' (0x02) | ctrl (0x80)
+    0x8Au8, // lo=A: '\n' (0x02) | ':' (0x08) | ctrl (0x80)
+    0x90u8, // lo=B: '[','{' (0x10) | ctrl (0x80)
+    0xC4u8, // lo=C: ',' (0x04) | '\\' (0x40) | ctrl (0x80)
+    0x92u8, // lo=D: '\r' (0x02) | ']','}' (0x10) | ctrl (0x80)
+    0x80u8, // lo=E: ctrl
+    0x80u8  // lo=F: ctrl
+]
+
+#align(16)
+static DJQ_VPSHUFB_HI: [U8; 16] = [
+    0x82u8, // hi=0: '\t','\n','\r' (0x02) | ctrl (0x80)
+    0x80u8, // hi=1: ctrl (0x80)
+    0x25u8, // hi=2: ' ' (0x01) | ',' (0x04) | '"' (0x20)
+    0x08u8, // hi=3: ':' (0x08)
+    0x00u8, // hi=4: none
+    0x50u8, // hi=5: '[',']' (0x10) | '\\' (0x40)
+    0x00u8, // hi=6: none
+    0x10u8, // hi=7: '{','}' (0x10)
+    0x00u8, // hi=8..F: non-ASCII
+    0x00u8,
+    0x00u8,
+    0x00u8,
+    0x00u8,
+    0x00u8,
+    0x00u8,
+    0x00u8
+]
+
+// ============================================================================
+// Hardware-lifted 32-bit & 64-bit bit operations (popcnt, tzcnt, lzcnt)
+// ============================================================================
+#inline
+pub fn djq_popcnt32(v: U32) -> U32 {
+    returns(r => r <= 255u32)
+    let b = v - ((v >> 1u32) & 1431655765u32);
+    let c = (b & 858993459u32) + ((b >> 2u32) & 858993459u32);
+    let d = (c + (c >> 4u32)) & 252645135u32;
+    (d * 16843009u32) >> 24u32
+}
+
+#inline
+pub fn djq_ctz32(x: U32) -> U32 {
+    returns(r => r <= 255u32)
+    let v = (x & (0u32 - x)) - 1u32;
+    let b = v - ((v >> 1u32) & 1431655765u32);
+    let c = (b & 858993459u32) + ((b >> 2u32) & 858993459u32);
+    let d = (c + (c >> 4u32)) & 252645135u32;
+    (d * 16843009u32) >> 24u32
+}
+
+#inline
+pub fn djq_popcnt64(v: U64) -> U64 {
+    returns(r => r <= 255u64)
+    let b = v - ((v >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    let d = (c + (c >> 4u64)) & 1085102592571150095u64;
+    (d * 72340172838076673u64) >> 56u64
+}
+
+#inline
+pub fn djq_ctz64(x: U64) -> U64 {
+    returns(r => r <= 255u64)
+    let v = (x & (0u64 - x)) - 1u64;
+    let b = v - ((v >> 1u64) & 6148914691236517205u64);
+    let c = (b & 3689348814741910323u64) + ((b >> 2u64) & 3689348814741910323u64);
+    let d = (c + (c >> 4u64)) & 1085102592571150095u64;
+    (d * 72340172838076673u64) >> 56u64
+}
+
+// ============================================================================
+// 64-bit SWAR Primitives
+// ============================================================================
+#inline
+pub fn djq_swar_splat(b: U8) -> U64 {
+    returns(_ => true)
+    u64_from_u32(u32_from_u8(b)) * SWAR_ONES
+}
+
+// Carry/borrow-free exact per-byte zero-byte mask (zero cross-lane borrow propagation!).
+#inline
+local fn djq_swar_zero_mask(x: U64) -> U64 {
+    returns(_ => true)
+    let t = (x & SWAR_LO7) + SWAR_LO7;
+    ((t | x) ^ SWAR_ALL1) & SWAR_HIGHS
+}
+
+#inline
+pub fn djq_swar_eq_mask(word: U64, splat: U64) -> U64 {
+    returns(_ => true)
+    djq_swar_zero_mask(word ^ splat)
+}
+
+// Carry/borrow-free exact 8-byte SWAR mask for bytes < 0x20: (b & 0xE0) == 0x00!
+#inline
+local fn djq_swar_ctrl_mask(word: U64) -> U64 {
+    returns(_ => true)
+    djq_swar_zero_mask(word & 0xE0E0_E0E0_E0E0_E0E0u64)
+}
+
+// Branchless 8-byte SWAR ASCII lowercase (only touches 'A'..'Z', UTF-8 safe).
+#inline
+pub fn djq_swar_ascii_lower(w: U64) -> U64 {
+    returns(_ => true)
+    let lo = w & SWAR_LO7;
+    let ge_a = lo + 0x3F3F_3F3F_3F3F_3F3Fu64;
+    let gt_z = lo + 0x2525_2525_2525_2525u64;
+    let upper_msb = ge_a & (gt_z ^ SWAR_ALL1) & (w ^ SWAR_ALL1) & SWAR_HIGHS;
+    w | (upper_msb >> 2u64)
+}
+
+// Branchless 8-byte SWAR ASCII uppercase (only touches 'a'..'z', UTF-8 safe).
+#inline
+pub fn djq_swar_ascii_upper(w: U64) -> U64 {
+    returns(_ => true)
+    let lo = w & SWAR_LO7;
+    let ge_a = lo + 0x1F1F_1F1F_1F1F_1F1Fu64;
+    let gt_z = lo + 0x0505_0505_0505_0505u64;
+    let lower_msb = ge_a & (gt_z ^ SWAR_ALL1) & (w ^ SWAR_ALL1) & SWAR_HIGHS;
+    w ^ (lower_msb >> 2u64)
+}
+
+pub fn djq_ascii_case_copy(dst: USize, src: USize, len: USize, to_upper: Bool) -> Unit {
+    returns(_ => true)
+    if dst == 0usize { return; }
+    if src == 0usize { return; }
+    if len == 0usize { return; }
+    var d = dst;
+    var s = src;
+    var rem = len;
+    while rem >= 8usize {
+        invariant rem <= len && dst != 0usize && src != 0usize
+        decreases rem
+        prove rem >= 8usize && dst != 0usize && src != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [s, s+8) inside live caller src buffer.
+        // Alignment: Unaligned 8-byte U64 load.
+        // Aliasing: Disjoint src and dst string buffers.
+        // Context: 8-byte SWAR ASCII case conversion load.
+        // Proof: rem >= 8 proved above.
+        let w = unsafe { raw_read_unaligned::<U64>(s) };
+        let out = if to_upper { djq_swar_ascii_upper(w) } else { djq_swar_ascii_lower(w) };
+        prove rem >= 8usize && dst != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [d, d+8) inside live caller dst buffer.
+        // Alignment: Unaligned 8-byte U64 store.
+        // Aliasing: Disjoint src and dst string buffers.
+        // Context: 8-byte SWAR ASCII case conversion store.
+        // Proof: rem >= 8 proved above.
+        unsafe { raw_write_unaligned::<U64>(d, out); }
+        d = d + 8usize;
+        s = s + 8usize;
+        rem = rem - 8usize;
+    }
+    while rem > 0usize {
+        invariant rem < 8usize && dst != 0usize && src != 0usize
+        decreases rem
+        prove rem > 0usize && dst != 0usize && src != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees s and d inside live caller buffers.
+        // Alignment: 1-byte U8 load/store.
+        // Aliasing: Disjoint src and dst string buffers.
+        // Context: Scalar tail for ASCII case conversion.
+        // Proof: rem > 0 proved above.
+        let c = djq_rd_u8(s);
+        let out_c = if to_upper {
+            if c >= b'a' && c <= b'z' { c ^ 0x20u8 } else { c }
+        } else {
+            if c >= b'A' && c <= b'Z' { c | 0x20u8 } else { c }
+        };
+        djq_wr_u8(d, out_c);
+        d = d + 1usize;
+        s = s + 1usize;
+        rem = rem - 1usize;
+    }
+}
+
+// ============================================================================
+// Fast SWAR Memory Equality & Lexicographical Comparison (for keys & sorting)
+// ============================================================================
+#inline
+pub fn djq_memeq_fast(a: USize, b: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if len == 0usize { return true; }
+    if a == 0usize { return false; }
+    if b == 0usize { return false; }
+    if a == b { return true; }
+    if len >= 8usize {
+        var i = 0usize;
+        while len - i >= 8usize {
+            invariant i <= len && a != 0usize && b != 0usize
+            decreases len - i
+            prove len - i >= 8usize && a != 0usize && b != 0usize;
+            // SAFETY:
+            // Validity/Bounds: i + 8 <= len inside live caller buffers.
+            // Alignment: Unaligned U64 load.
+            // Aliasing: Read-only comparison.
+            // Context: Fast 8-byte SWAR string/key equality.
+            // Proof: len - i >= 8 proved above.
+            if unsafe { raw_read_unaligned::<U64>(a + i) != raw_read_unaligned::<U64>(b + i) } { return false; }
+            i = i + 8usize;
+        }
+        let tail = len - 8usize;
+        prove len >= 8usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: tail + 8 == len inside live caller buffers.
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only comparison.
+        // Context: Overlapping 8-byte tail equality.
+        // Proof: len >= 8 proved above.
+        return unsafe { raw_read_unaligned::<U64>(a + tail) == raw_read_unaligned::<U64>(b + tail) };
+    }
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && a != 0usize && b != 0usize
+        decreases len - i
+        prove i < len && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside live caller buffers.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only comparison.
+        // Context: Short string equality.
+        // Proof: i < len proved above.
+        if unsafe { raw_read::<U8>(a + i) != raw_read::<U8>(b + i) } { return false; }
+        i = i + 1usize;
+    }
+    true
+}
+
+// Fast 64-bit SWAR lexicographical unsigned byte compare (< 0, 0, > 0).
+pub fn djq_memcmp_fast(a: USize, alen: USize, b: USize, blen: USize) -> I32 {
+    returns(_ => true)
+    let min_len = if alen < blen { alen } else { blen };
+    if min_len == 0usize {
+        if alen < blen { return -1i32; }
+        if alen > blen { return 1i32; }
+        return 0i32;
+    }
+    if a == 0usize { return -1i32; }
+    if b == 0usize { return 1i32; }
+    if a == b {
+        if alen < blen { return -1i32; }
+        if alen > blen { return 1i32; }
+        return 0i32;
+    }
+    var p_a = a;
+    var p_b = b;
+    var rem = min_len;
+    while rem >= 8usize {
+        invariant rem <= min_len && a != 0usize && b != 0usize
+        decreases rem
+        prove rem >= 8usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p_a, p_a+8) inside live string a.
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only lexicographical compare.
+        // Context: 8-byte SWAR key/string load for a.
+        // Proof: rem >= 8 proved above.
+        let wa = unsafe { raw_read_unaligned::<U64>(p_a) };
+        prove rem >= 8usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p_b, p_b+8) inside live string b.
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only lexicographical compare.
+        // Context: 8-byte SWAR key/string load for b.
+        // Proof: rem >= 8 proved above.
+        let wb = unsafe { raw_read_unaligned::<U64>(p_b) };
+        if wa != wb {
+            let diff = wa ^ wb;
+            let byte_idx = usize_from_u64(djq_ctz64(diff) >> 3u64);
+            if byte_idx < 8usize {
+                let ca = djq_rd_u8(p_a + byte_idx);
+                let cb = djq_rd_u8(p_b + byte_idx);
+                if ca < cb { return -1i32; }
+                if ca > cb { return 1i32; }
+            }
+        }
+        p_a = p_a + 8usize;
+        p_b = p_b + 8usize;
+        rem = rem - 8usize;
+    }
+    while rem > 0usize {
+        invariant rem < 8usize && a != 0usize && b != 0usize
+        decreases rem
+        prove rem > 0usize && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees p_a, p_b inside live strings.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only compare.
+        // Context: Scalar tail of lexicographical compare.
+        // Proof: rem > 0 proved above.
+        let ca = djq_rd_u8(p_a);
+        let cb = djq_rd_u8(p_b);
+        if ca < cb { return -1i32; }
+        if ca > cb { return 1i32; }
+        p_a = p_a + 1usize;
+        p_b = p_b + 1usize;
+        rem = rem - 1usize;
+    }
+    if alen < blen { return -1i32; }
+    if alen > blen { return 1i32; }
+    0i32
+}
+
+// ============================================================================
+// 1. `U8x16` `vpshufb` (`simd_swizzle`) JSON Byte Classifier (16 bytes at once!)
+// ============================================================================
+#inline
+pub fn djq_vpshufb_classify16(p: USize) -> U8x16 {
+    returns(_ => true)
+    let m0f = simd_splat::<U8x16>(0x0Fu8);
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees [p, p+16) is live.
+    // Alignment: Unaligned 16-byte load for p.
+    // Aliasing: Read-only classification.
+    // Context: Loading 16 JSON input bytes for vpshufb classification.
+    // Proof: Enforced by caller rem >= 16 guard.
+    let v = unsafe { raw_read_unaligned::<U8x16>(p) };
+    // SAFETY:
+    // Validity/Bounds: DJQ_VPSHUFB_LO is a 16-byte static array.
+    // Alignment: #align(16) static LUT.
+    // Aliasing: Immutable static lookup table.
+    // Context: Loading low-nibble vpshufb LUT.
+    // Proof: Static array size == 16 bytes.
+    let lut_lo = unsafe { raw_read_unaligned::<U8x16>(addr_of(DJQ_VPSHUFB_LO)) };
+    // SAFETY:
+    // Validity/Bounds: DJQ_VPSHUFB_HI is a 16-byte static array.
+    // Alignment: #align(16) static LUT.
+    // Aliasing: Immutable static lookup table.
+    // Context: Loading high-nibble vpshufb LUT.
+    // Proof: Static array size == 16 bytes.
+    let lut_hi = unsafe { raw_read_unaligned::<U8x16>(addr_of(DJQ_VPSHUFB_HI)) };
+    let lo = simd_and(v, m0f);
+    let hi = simd_and(reinterpret::<U8x16>(simd_shr(reinterpret::<U32x4>(v), 4)), m0f);
+    simd_and(simd_swizzle(lut_lo, lo), simd_swizzle(lut_hi, hi))
+}
+
+// Pure scalar helper matching DJQ_VPSHUFB_* tables (for unit verification & scalar tails).
+#inline
+pub fn djq_is_ws(b: U8) -> Bool {
+    returns(ok => ok <==> (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8))
+    if b == 32u8 { return true; }
+    if b == 9u8 { return true; }
+    if b == 10u8 { return true; }
+    if b == 13u8 { return true; }
+    false
+}
+
+// ============================================================================
+// 2. Fused AVX2 (`U8x32`) + `vpshufb` (`U8x16`) + SWAR (`U64`) Whitespace Skipper
+// ============================================================================
+pub fn djq_skip_ws_simd(ptr: USize, end: USize) -> USize {
+    returns(_ => true)
+    if ptr == 0usize { return end; }
+    if ptr >= end { return end; }
+    // Fast 1-byte probe: in compact or typical JSON, 90% of calls have 0 or 1 whitespace byte!
+    prove ptr != 0usize && ptr < end;
+    // SAFETY:
+    // Validity/Bounds: ptr < end inside live JSON buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only JSON input.
+    // Context: Fast 0/1-byte whitespace probe before SIMD setup.
+    // Proof: ptr < end proved above.
+    let c0 = djq_rd_u8(ptr);
+    if !djq_is_ws(c0) { return ptr; }
+    var p = ptr + 1usize;
+    if p >= end { return end; }
+    prove p < end && ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: p < end inside live JSON buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only JSON input.
+    // Context: Second-byte whitespace probe (e.g. "\n  ").
+    // Proof: p < end proved above.
+    if !djq_is_ws(djq_rd_u8(p)) { return p; }
+    p = p + 1usize;
+
+    let total = end - p;
+    var rem = total;
+
+    // 32-byte AVX2 (`U8x32`) whitespace skip loop
+    if rem >= 32usize {
+        let v_sp = simd_splat::<U8x32>(b' ');
+        let v_nl = simd_splat::<U8x32>(b'\n');
+        let v_tb = simd_splat::<U8x32>(b'\t');
+        let v_cr = simd_splat::<U8x32>(b'\r');
+        while rem >= 32usize {
+            invariant rem <= total && ptr != 0usize
+            decreases rem
+            prove rem >= 32usize && ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 32 guarantees [p, p+32) is within [ptr, end).
+            // Alignment: Unaligned AVX2 load.
+            // Aliasing: Read-only JSON scan.
+            // Context: 32-byte AVX2 whitespace skipping.
+            // Proof: rem >= 32 proved above.
+            let v = unsafe { raw_read_unaligned::<U8x32>(p) };
+            let ws = simd_or(
+                simd_or(simd_cmpeq(v, v_sp), simd_cmpeq(v, v_nl)),
+                simd_or(simd_cmpeq(v, v_tb), simd_cmpeq(v, v_cr))
+            );
+            let m = simd_movemask(ws);
+            let non_ws = m ^ 0xFFFF_FFFFu32;
+            if non_ws != 0u32 {
+                let off = usize_from_u32(djq_ctz32(non_ws));
+                if off < 32usize { return p + off; }
+            }
+            p = p + 32usize;
+            rem = rem - 32usize;
+        }
+    }
+
+    // 16-byte `vpshufb` (`U8x16`) whitespace skip
+    if rem >= 16usize {
+        let cls = djq_vpshufb_classify16(p);
+        let ws_only = simd_and(cls, simd_splat::<U8x16>(DJQ_CLS_WS));
+        let non_ws_v = simd_cmpeq(ws_only, simd_splat::<U8x16>(0u8));
+        let nm = simd_movemask(non_ws_v) & 0xFFFFu32;
+        if nm != 0u32 {
+            let off = usize_from_u32(djq_ctz32(nm));
+            if off < 16usize { return p + off; }
+        }
+        p = p + 16usize;
+        rem = rem - 16usize;
+    }
+
+    // 8-byte SWAR whitespace skip
+    let s_sp = djq_swar_splat(b' ');
+    let s_nl = djq_swar_splat(b'\n');
+    let s_tb = djq_swar_splat(b'\t');
+    let s_cr = djq_swar_splat(b'\r');
+    let rem_8 = rem;
+    while rem >= 8usize {
+        invariant rem <= rem_8 && ptr != 0usize
+        decreases rem
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p, p+8) is within [ptr, end).
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only JSON scan.
+        // Context: 8-byte SWAR whitespace skipping.
+        // Proof: rem >= 8 proved above.
+        let w = unsafe { raw_read_unaligned::<U64>(p) };
+        let ws_m = djq_swar_eq_mask(w, s_sp) | djq_swar_eq_mask(w, s_nl) |
+                   djq_swar_eq_mask(w, s_tb) | djq_swar_eq_mask(w, s_cr);
+        let non_ws_m = ws_m ^ SWAR_HIGHS;
+        if non_ws_m != 0u64 {
+            let off = usize_from_u64(djq_ctz64(non_ws_m) >> 3u64);
+            if off < 8usize { return p + off; }
+        }
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    // Scalar tail (< 8 bytes)
+    let rem_tail = rem;
+    while rem > 0usize {
+        invariant rem <= rem_tail && ptr != 0usize
+        decreases rem
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees p < end.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only JSON scan.
+        // Context: Scalar tail for whitespace skipping.
+        // Proof: rem > 0 proved above.
+        if !djq_is_ws(djq_rd_u8(p)) { return p; }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    end
+}
+
+// ============================================================================
+// 3. Fused AVX2 (`U8x32`) + `vpshufb` (`U8x16`) + SWAR (`U64`) String Scanner
+//    Finds the first `"`, `\`, or control char (< 0x20) inside [ptr, end).
+//    Also sets `*out_non_ascii = 1` if ANY byte >= 0x80 was crossed in the clean prefix!
+// ============================================================================
+pub fn djq_scan_str_stop_simd(ptr: USize, end: USize, out_non_ascii: USize) -> USize {
+    returns(_ => true)
+    if ptr == 0usize { return end; }
+    if ptr >= end { return end; }
+    let total = end - ptr;
+    var p = ptr;
+    var rem = total;
+    var hi_seen = 0u64;
+
+    let v_q = simd_splat::<U8x32>(b'"');
+    let v_b = simd_splat::<U8x32>(b'\\');
+    let v_e0 = simd_splat::<U8x32>(0xE0u8);
+    let v_zero = simd_splat::<U8x32>(0u8);
+
+    // Dual-pipe 64B/iter AVX2 string scan loop (zero spills!)
+    while rem >= 64usize {
+        invariant rem <= total && ptr != 0usize
+        decreases rem
+        prove rem >= 64usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 64 guarantees [p, p+64) is within [ptr, end).
+        // Alignment: Unaligned AVX2 loads.
+        // Aliasing: Read-only JSON string scan.
+        // Context: 64-byte/iter AVX2 string-stop + ASCII fast-path scanner.
+        // Proof: rem >= 64 proved above.
+        let x0 = unsafe { raw_read_unaligned::<U8x32>(p) };
+        let s0 = simd_or(
+            simd_or(simd_cmpeq(x0, v_q), simd_cmpeq(x0, v_b)),
+            simd_cmpeq(simd_and(x0, v_e0), v_zero)
+        );
+        let m0 = simd_movemask(s0);
+        if m0 != 0u32 {
+            let off = usize_from_u32(djq_ctz32(m0));
+            let hi0 = simd_movemask(x0);
+            if off > 0usize && off < 32usize {
+                let prefix_mask = (1u32 << u32_from_usize_trunc(off)) - 1u32;
+                hi_seen = hi_seen | u64_from_u32(hi0 & prefix_mask);
+            }
+            if out_non_ascii != 0usize && hi_seen != 0u64 {
+                prove out_non_ascii != 0usize;
+                djq_wr_u32(out_non_ascii, 1u32);
+            }
+            if off < 32usize { return p + off; }
+        }
+        hi_seen = hi_seen | u64_from_u32(simd_movemask(x0));
+
+        prove rem >= 64usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 64 guarantees [p+32, p+64) is within [ptr, end).
+        // Alignment: Unaligned AVX2 load.
+        // Aliasing: Read-only JSON string scan.
+        // Context: Second 32-byte half of 64-byte/iter AVX2 string-stop scanner.
+        // Proof: rem >= 64 proved above.
+        let x1 = unsafe { raw_read_unaligned::<U8x32>(p + 32usize) };
+        let s1 = simd_or(
+            simd_or(simd_cmpeq(x1, v_q), simd_cmpeq(x1, v_b)),
+            simd_cmpeq(simd_and(x1, v_e0), v_zero)
+        );
+        let m1 = simd_movemask(s1);
+        if m1 != 0u32 {
+            let off = usize_from_u32(djq_ctz32(m1));
+            let hi1 = simd_movemask(x1);
+            if off > 0usize && off < 32usize {
+                let prefix_mask = (1u32 << u32_from_usize_trunc(off)) - 1u32;
+                hi_seen = hi_seen | u64_from_u32(hi1 & prefix_mask);
+            }
+            if out_non_ascii != 0usize && hi_seen != 0u64 {
+                prove out_non_ascii != 0usize;
+                djq_wr_u32(out_non_ascii, 1u32);
+            }
+            if off < 32usize { return p + 32usize + off; }
+        }
+        hi_seen = hi_seen | u64_from_u32(simd_movemask(x1));
+        p = p + 64usize;
+        rem = rem - 64usize;
+    }
+
+    // 32-byte AVX2 tail
+    if rem >= 32usize {
+        prove rem >= 32usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [p, p+32) is within [ptr, end).
+        // Alignment: Unaligned AVX2 load.
+        // Aliasing: Read-only string scan.
+        // Context: 32-byte AVX2 string-stop tail.
+        // Proof: rem >= 32 proved above.
+        let x0 = unsafe { raw_read_unaligned::<U8x32>(p) };
+        let s0 = simd_or(
+            simd_or(simd_cmpeq(x0, v_q), simd_cmpeq(x0, v_b)),
+            simd_cmpeq(simd_and(x0, v_e0), v_zero)
+        );
+        let m0 = simd_movemask(s0);
+        if m0 != 0u32 {
+            let off = usize_from_u32(djq_ctz32(m0));
+            let hi0 = simd_movemask(x0);
+            if off > 0usize && off < 32usize {
+                let prefix_mask = (1u32 << u32_from_usize_trunc(off)) - 1u32;
+                hi_seen = hi_seen | u64_from_u32(hi0 & prefix_mask);
+            }
+            if out_non_ascii != 0usize && hi_seen != 0u64 {
+                prove out_non_ascii != 0usize;
+                djq_wr_u32(out_non_ascii, 1u32);
+            }
+            if off < 32usize { return p + off; }
+        }
+        hi_seen = hi_seen | u64_from_u32(simd_movemask(x0));
+        p = p + 32usize;
+        rem = rem - 32usize;
+    }
+
+    // 16-byte `vpshufb` (`U8x16`) tail!
+    if rem >= 16usize {
+        prove rem >= 16usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 16 guarantees [p, p+16) is within [ptr, end).
+        // Alignment: Unaligned 16-byte load.
+        // Aliasing: Read-only string scan.
+        // Context: 16-byte vpshufb string-stop tail.
+        // Proof: rem >= 16 proved above.
+        let raw16 = unsafe { raw_read_unaligned::<U8x16>(p) };
+        let cls = djq_vpshufb_classify16(p);
+        let stop_v = simd_and(cls, simd_splat::<U8x16>(DJQ_CLS_STR_STOP));
+        let non_stop = simd_cmpeq(stop_v, simd_splat::<U8x16>(0u8));
+        let sm = (simd_movemask(non_stop) ^ 0xFFFFu32) & 0xFFFFu32;
+        if sm != 0u32 {
+            let off = usize_from_u32(djq_ctz32(sm));
+            let hi16 = simd_movemask(raw16) & 0xFFFFu32;
+            if off > 0usize && off < 16usize {
+                let prefix_mask = (1u32 << u32_from_usize_trunc(off)) - 1u32;
+                hi_seen = hi_seen | u64_from_u32(hi16 & prefix_mask);
+            }
+            if out_non_ascii != 0usize && hi_seen != 0u64 {
+                prove out_non_ascii != 0usize;
+                djq_wr_u32(out_non_ascii, 1u32);
+            }
+            if off < 16usize { return p + off; }
+        }
+        hi_seen = hi_seen | u64_from_u32(simd_movemask(raw16) & 0xFFFFu32);
+        p = p + 16usize;
+        rem = rem - 16usize;
+    }
+
+    // 8-byte SWAR tail
+    let s_q = djq_swar_splat(b'"');
+    let s_b = djq_swar_splat(b'\\');
+    if rem >= 8usize {
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p, p+8) is within [ptr, end).
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only string scan.
+        // Context: 8-byte SWAR string-stop tail.
+        // Proof: rem >= 8 proved above.
+        let w = unsafe { raw_read_unaligned::<U64>(p) };
+        let sm = djq_swar_eq_mask(w, s_q) | djq_swar_eq_mask(w, s_b) | djq_swar_ctrl_mask(w);
+        if sm != 0u64 {
+            let off = usize_from_u64(djq_ctz64(sm) >> 3u64);
+            if off > 0usize && off < 8usize {
+                let bit_shift = u64_from_usize(off << 3usize);
+                let prefix_mask = (1u64 << bit_shift) - 1u64;
+                hi_seen = hi_seen | (w & SWAR_HIGHS & prefix_mask);
+            }
+            if out_non_ascii != 0usize && hi_seen != 0u64 {
+                prove out_non_ascii != 0usize;
+                djq_wr_u32(out_non_ascii, 1u32);
+            }
+            if off < 8usize { return p + off; }
+        }
+        hi_seen = hi_seen | (w & SWAR_HIGHS);
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    // Scalar tail (< 8 bytes)
+    let rem_tail = rem;
+    while rem > 0usize {
+        invariant rem <= rem_tail && ptr != 0usize
+        decreases rem
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees p < end.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only string scan.
+        // Context: Scalar string-stop tail.
+        // Proof: rem > 0 proved above.
+        let c = djq_rd_u8(p);
+        if c == b'"' || c == b'\\' || c < 0x20u8 {
+            if out_non_ascii != 0usize && hi_seen != 0u64 {
+                prove out_non_ascii != 0usize;
+                djq_wr_u32(out_non_ascii, 1u32);
+            }
+            return p;
+        }
+        if (c & 0x80u8) != 0u8 { hi_seen = 1u64; }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    if out_non_ascii != 0usize && hi_seen != 0u64 {
+        prove out_non_ascii != 0usize;
+        // SAFETY:
+        // Validity/Bounds: out_non_ascii != 0usize caller out-param.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Exclusive out-param.
+        // Context: Reporting non-ASCII presence.
+        // Proof: out_non_ascii != 0usize proved above.
+        djq_wr_u32(out_non_ascii, 1u32);
+    }
+    end
+}
+
+// Fast AVX2+SWAR scan for JSON string emitter (finds next `"`, `\`, or `< 0x20` to escape).
+pub fn djq_scan_escape_simd(ptr: USize, end: USize) -> USize {
+    returns(_ => true)
+    djq_scan_str_stop_simd(ptr, end, 0usize)
+}
+
+// ============================================================================
+// 4. Fused AVX2 (`U8x32`) + SWAR (`U64`) Strict RFC 3629 UTF-8 Validator
+// ============================================================================
+pub fn djq_validate_utf8_simd(ptr: USize, end: USize) -> Bool {
+    returns(_ => true)
+    if ptr == 0usize { return ptr == end; }
+    if ptr >= end { return true; }
+    let total = end - ptr;
+    var p = ptr;
+    var rem = total;
+    while rem > 0usize {
+        invariant rem <= total && ptr != 0usize
+        decreases rem
+        var step = 0usize;
+        // 32-byte AVX2 ASCII fast path
+        if rem >= 32usize {
+            prove rem >= 32usize && ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 32 guarantees [p, p+32) is within [ptr, end).
+            // Alignment: Unaligned AVX2 load.
+            // Aliasing: Read-only UTF-8 validation.
+            // Context: 32-byte AVX2 ASCII fast-skip.
+            // Proof: rem >= 32 proved above.
+            let v = unsafe { raw_read_unaligned::<U8x32>(p) };
+            let m = simd_movemask(v);
+            if m == 0u32 {
+                step = 32usize;
+            } else {
+                let off = usize_from_u32(djq_ctz32(m));
+                if off > 0usize && off < 32usize {
+                    step = off;
+                }
+            }
+        } else if rem >= 8usize {
+            prove rem >= 8usize && ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem >= 8 guarantees [p, p+8) is within [ptr, end).
+            // Alignment: Unaligned U64 load.
+            // Aliasing: Read-only UTF-8 validation.
+            // Context: 8-byte SWAR ASCII fast-skip.
+            // Proof: rem >= 8 proved above.
+            let w = unsafe { raw_read_unaligned::<U64>(p) };
+            if (w & SWAR_HIGHS) == 0u64 {
+                step = 8usize;
+            }
+        }
+
+        if step == 0usize {
+            // Scalar / multi-byte RFC 3629 validation at p
+            prove rem > 0usize && ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem > 0 proved by loop condition.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only UTF-8 validation.
+            // Context: Multi-byte UTF-8 sequence validation.
+            // Proof: rem > 0 proved above.
+            let b0 = djq_rd_u8(p);
+            if b0 < 0x80u8 {
+                step = 1usize;
+            } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+                if rem < 2usize { return false; }
+                prove rem >= 2usize && ptr != 0usize;
+                let b1 = djq_rd_u8(p + 1usize);
+                if (b1 & 0xC0u8) != 0x80u8 { return false; }
+                step = 2usize;
+            } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+                if rem < 3usize { return false; }
+                prove rem >= 3usize && ptr != 0usize;
+                let b1 = djq_rd_u8(p + 1usize);
+                let b2 = djq_rd_u8(p + 2usize);
+                if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false; }
+                if b0 == 0xE0u8 && b1 < 0xA0u8 { return false; } // overlong
+                if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false; } // UTF-16 surrogates U+D800..U+DFFF
+                step = 3usize;
+            } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+                if rem < 4usize { return false; }
+                prove rem >= 4usize && ptr != 0usize;
+                let b1 = djq_rd_u8(p + 1usize);
+                let b2 = djq_rd_u8(p + 2usize);
+                let b3 = djq_rd_u8(p + 3usize);
+                if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return false; }
+                if b0 == 0xF0u8 && b1 < 0x90u8 { return false; } // overlong
+                if b0 == 0xF4u8 && b1 > 0x8Fu8 { return false; } // > U+10FFFF
+                step = 4usize;
+            } else {
+                return false;
+            }
+        }
+        if step == 0usize || step > rem { return false; }
+        p = p + step;
+        rem = rem - step;
+    }
+    true
+}
+
+// ============================================================================
+// 5. Fused AVX2 (`U8x32`) + SWAR (`U64`) UTF-8 Codepoint Counter (for `length`)
+//    Counts bytes where (b & 0xC0) != 0x80 (i.e. non-continuation bytes).
+// ============================================================================
+pub fn djq_utf8_codepoint_len(ptr: USize, len: USize) -> U64 {
+    returns(_ => true)
+    if ptr == 0usize { return 0u64; }
+    if len == 0usize { return 0u64; }
+    var p = ptr;
+    var rem = len;
+    var conts = 0u64;
+
+    let v_c0 = simd_splat::<U8x32>(0xC0u8);
+    let v_80 = simd_splat::<U8x32>(0x80u8);
+    while rem >= 32usize {
+        invariant rem <= len && ptr != 0usize
+        decreases rem
+        prove rem >= 32usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [p, p+32) is within [ptr, ptr+len).
+        // Alignment: Unaligned AVX2 load.
+        // Aliasing: Read-only string scan.
+        // Context: 32-byte AVX2 UTF-8 codepoint counting.
+        // Proof: rem >= 32 proved above.
+        let v = unsafe { raw_read_unaligned::<U8x32>(p) };
+        let is_cont = simd_cmpeq(simd_and(v, v_c0), v_80);
+        let m = simd_movemask(is_cont);
+        conts = conts + u64_from_u32(djq_popcnt32(m));
+        p = p + 32usize;
+        rem = rem - 32usize;
+    }
+
+    while rem >= 8usize {
+        invariant rem < 32usize && ptr != 0usize
+        decreases rem
+        prove rem >= 8usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 8 guarantees [p, p+8) is within [ptr, ptr+len).
+        // Alignment: Unaligned U64 load.
+        // Aliasing: Read-only string scan.
+        // Context: 8-byte SWAR UTF-8 continuation byte counting.
+        // Proof: rem >= 8 proved above.
+        let w = unsafe { raw_read_unaligned::<U64>(p) };
+        // Continuation byte iff bit 7 == 1 and bit 6 == 0: (w & 0x80..) & ((~w << 1) & 0x80..)
+        let cm = (w & SWAR_HIGHS) & (((w ^ SWAR_ALL1) << 1u64) & SWAR_HIGHS);
+        conts = conts + djq_popcnt64(cm);
+        p = p + 8usize;
+        rem = rem - 8usize;
+    }
+
+    while rem > 0usize {
+        invariant rem < 8usize && ptr != 0usize
+        decreases rem
+        prove rem > 0usize && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem > 0 guarantees p < ptr + len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only string scan.
+        // Context: Scalar tail for UTF-8 codepoint counting.
+        // Proof: rem > 0 proved above.
+        let b = djq_rd_u8(p);
+        if (b & 0xC0u8) == 0x80u8 { conts = conts + 1u64; }
+        p = p + 1usize;
+        rem = rem - 1usize;
+    }
+    let total = u64_from_usize(len);
+    if conts <= total { total - conts } else { 0u64 }
+}
+
+// Convert Unicode codepoint index `cp_target` to byte offset in valid UTF-8 string [ptr, ptr+len).
+pub fn djq_utf8_cp_to_byte(ptr: USize, len: USize, cp_target: U64) -> USize {
+    returns(_ => true)
+    if ptr == 0usize { return 0usize; }
+    if cp_target == 0u64 { return 0usize; }
+    var off = 0usize;
+    var cp = 0u64;
+    while off < len {
+        invariant off <= len && ptr != 0usize
+        decreases len - off
+        if cp >= cp_target { return off; }
+        prove off < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: off < len inside valid UTF-8 string.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only string.
+        // Context: Advancing by one UTF-8 codepoint for string slicing.
+        // Proof: off < len proved above.
+        let b = djq_rd_u8(ptr + off);
+        var step = 1usize;
+        if b >= 0xF0u8 { step = 4usize; }
+        else if b >= 0xE0u8 { step = 3usize; }
+        else if b >= 0xC0u8 { step = 2usize; }
+        if step > len - off { return len; }
+        off = off + step;
+        cp = cp + 1u64;
+    }
+    len
+}
+
+// Sanitize raw bytes [src, src+len) into valid UTF-8 in `dst` (capacity >= len * 3),
+// replacing invalid UTF-8 sequences with U+FFFD (0xEF 0xBF 0xBD) matching jq 1.8.2
+// (`jvp_utf8_next`: if fewer bytes remain than the lead byte's sequence length, consume the
+// truncated tail as ONE U+FFFD; otherwise consume lead byte + up to need-1 continuation bytes!).
+// Returns sanitized byte length.
+pub fn djq_sanitize_utf8_copy(dst: USize, dst_cap: USize, src: USize, len: USize) -> USize {
+    returns(_ => true)
+    if dst == 0usize { return 0usize; }
+    if src == 0usize { return 0usize; }
+    if len == 0usize { return 0usize; }
+    var p = src;
+    var rem = len;
+    var out = 0usize;
+    while rem > 0usize {
+        invariant rem <= len && src != 0usize && dst != 0usize
+        decreases rem
+        let b0 = djq_rd_u8(p);
+        var step = 1usize;
+        if b0 < 0x80u8 {
+            if out < dst_cap { djq_wr_u8(dst + out, b0); out = out + 1usize; }
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if rem < 2usize {
+                step = rem;
+                if out + 3usize <= dst_cap {
+                    djq_wr_u8(dst + out, 0xEFu8);
+                    djq_wr_u8(dst + out + 1usize, 0xBFu8);
+                    djq_wr_u8(dst + out + 2usize, 0xBDu8);
+                    out = out + 3usize;
+                }
+            } else if (djq_rd_u8(p + 1usize) & 0xC0u8) == 0x80u8 {
+                if out + 2usize <= dst_cap {
+                    djq_wr_u8(dst + out, b0);
+                    djq_wr_u8(dst + out + 1usize, djq_rd_u8(p + 1usize));
+                    out = out + 2usize;
+                }
+                step = 2usize;
+            } else {
+                if out + 3usize <= dst_cap {
+                    djq_wr_u8(dst + out, 0xEFu8);
+                    djq_wr_u8(dst + out + 1usize, 0xBFu8);
+                    djq_wr_u8(dst + out + 2usize, 0xBDu8);
+                    out = out + 3usize;
+                }
+            }
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if rem < 3usize {
+                // Truncated 3-byte sequence at EOF (e.g. "4kE=" = 0xE2 0x41, "4oI=" = 0xE2 0x82):
+                // jq's jvp_utf8_next consumes the entire truncated tail into ONE U+FFFD!
+                step = rem;
+                if out + 3usize <= dst_cap {
+                    djq_wr_u8(dst + out, 0xEFu8);
+                    djq_wr_u8(dst + out + 1usize, 0xBFu8);
+                    djq_wr_u8(dst + out + 2usize, 0xBDu8);
+                    out = out + 3usize;
+                }
+            } else {
+                let b1 = djq_rd_u8(p + 1usize);
+                let b2 = djq_rd_u8(p + 2usize);
+                let valid3 = (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 &&
+                             !(b0 == 0xE0u8 && b1 < 0xA0u8) && !(b0 == 0xEDu8 && b1 >= 0xA0u8);
+                if valid3 {
+                    if out + 3usize <= dst_cap {
+                        djq_wr_u8(dst + out, b0);
+                        djq_wr_u8(dst + out + 1usize, b1);
+                        djq_wr_u8(dst + out + 2usize, b2);
+                        out = out + 3usize;
+                    }
+                    step = 3usize;
+                } else {
+                    if (b1 & 0xC0u8) == 0x80u8 {
+                        step = 2usize;
+                        if (b2 & 0xC0u8) == 0x80u8 { step = 3usize; }
+                    }
+                    if out + 3usize <= dst_cap {
+                        djq_wr_u8(dst + out, 0xEFu8);
+                        djq_wr_u8(dst + out + 1usize, 0xBFu8);
+                        djq_wr_u8(dst + out + 2usize, 0xBDu8);
+                        out = out + 3usize;
+                    }
+                }
+            }
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if rem < 4usize {
+                // Truncated 4-byte sequence at EOF: jq's jvp_utf8_next consumes tail into ONE U+FFFD!
+                step = rem;
+                if out + 3usize <= dst_cap {
+                    djq_wr_u8(dst + out, 0xEFu8);
+                    djq_wr_u8(dst + out + 1usize, 0xBFu8);
+                    djq_wr_u8(dst + out + 2usize, 0xBDu8);
+                    out = out + 3usize;
+                }
+            } else {
+                let b1 = djq_rd_u8(p + 1usize);
+                let b2 = djq_rd_u8(p + 2usize);
+                let b3 = djq_rd_u8(p + 3usize);
+                let valid4 = (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 &&
+                             !(b0 == 0xF0u8 && b1 < 0x90u8) && !(b0 == 0xF4u8 && b1 > 0x8Fu8);
+                if valid4 {
+                    if out + 4usize <= dst_cap {
+                        djq_wr_u8(dst + out, b0);
+                        djq_wr_u8(dst + out + 1usize, b1);
+                        djq_wr_u8(dst + out + 2usize, b2);
+                        djq_wr_u8(dst + out + 3usize, b3);
+                        out = out + 4usize;
+                    }
+                    step = 4usize;
+                } else {
+                    if (b1 & 0xC0u8) == 0x80u8 {
+                        step = 2usize;
+                        if (b2 & 0xC0u8) == 0x80u8 {
+                            step = 3usize;
+                            if (b3 & 0xC0u8) == 0x80u8 { step = 4usize; }
+                        }
+                    }
+                    if out + 3usize <= dst_cap {
+                        djq_wr_u8(dst + out, 0xEFu8);
+                        djq_wr_u8(dst + out + 1usize, 0xBFu8);
+                        djq_wr_u8(dst + out + 2usize, 0xBDu8);
+                        out = out + 3usize;
+                    }
+                }
+            }
+        } else {
+            if out + 3usize <= dst_cap {
+                djq_wr_u8(dst + out, 0xEFu8);
+                djq_wr_u8(dst + out + 1usize, 0xBFu8);
+                djq_wr_u8(dst + out + 2usize, 0xBDu8);
+                out = out + 3usize;
+            }
+        }
+        if step == 0usize { step = 1usize; }
+        if step > rem { step = rem; }
+        p = p + step;
+        rem = rem - step;
+    }
+    out
+}
