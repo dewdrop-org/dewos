@@ -298,6 +298,16 @@ arch_arm64_syscall_arg5:
     ldr  x0, [x0]
     ret
 
+.globl arch_arm64_set_tls
+arch_arm64_set_tls:
+    msr tpidr_el0, x0
+    ret
+
+.globl arch_arm64_get_tls
+arch_arm64_get_tls:
+    mrs x0, tpidr_el0
+    ret
+
 .global arch_arm64_syscall_frame_ptr
 .type arch_arm64_syscall_frame_ptr, @function
 arch_arm64_syscall_frame_ptr:

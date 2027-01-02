@@ -90,6 +90,7 @@ def compile_user_elf(
     elf_path: pathlib.Path,
     ld_path: pathlib.Path,
     strict_warnings: bool,
+    compact: bool = False,
 ) -> bytes:
     cfg = ARCH_CFG[arch]
     warn_flags = ["-Wall", "-Wextra", "-Werror"] if strict_warnings else []
@@ -103,7 +104,8 @@ def compile_user_elf(
             "-fno-stack-protector",
             "-fno-pic",
             "-fno-pie",
-            "-Os",
+            # Test init has three pages for its text, rodata and ELF headers.
+            "-Oz" if compact else "-Os",
             "-c",
             str(src_path),
             "-o",
@@ -146,6 +148,7 @@ def build_arch(
     arch: str,
     init_src: pathlib.Path | None = None,
     out_dir: pathlib.Path | None = None,
+    init_only: bool = False,
 ) -> None:
     cfg = ARCH_CFG[arch]
     if out_dir is None:
@@ -179,6 +182,8 @@ SECTIONS {{
     cpio_entries: list[tuple[str, int, bytes]] = []
     size_parts: list[str] = []
     for default_src, stem, cpio_name, strict_warn in USER_BINS:
+        if init_only and cpio_name != "sbin/init":
+            continue
         src_path = init_src if (cpio_name == "sbin/init" and init_src is not None) else default_src
         elf_bytes = compile_user_elf(
             arch,
@@ -187,6 +192,7 @@ SECTIONS {{
             out_dir / f"{stem}.elf",
             init_ld,
             strict_warn,
+            compact=init_only,
         )
         cpio_entries.append((cpio_name, 0o100755, elf_bytes))
         size_parts.append(f"{cpio_name.split('/')[-1]}={len(elf_bytes)} B")
@@ -225,10 +231,11 @@ def main() -> int:
         default=None,
         help="Optional output directory for build artifacts (default: build/<arch>)",
     )
+    ap.add_argument("--init-only", action="store_true", help="Only package /sbin/init and /etc/motd")
     args = ap.parse_args()
     init_src = _resolve_path(args.init_src) if args.init_src else None
     out_dir = _resolve_path(args.out_dir) if args.out_dir else None
-    build_arch(args.arch, init_src=init_src, out_dir=out_dir)
+    build_arch(args.arch, init_src=init_src, out_dir=out_dir, init_only=args.init_only)
     return 0
 
 

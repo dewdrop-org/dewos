@@ -104,13 +104,13 @@ def _find_tool(name: str) -> str | None:
     return None
 
 
-def ensure_ext2_disk() -> pathlib.Path:
+def ensure_ext2_disk(path: pathlib.Path = EXT2_DISK) -> pathlib.Path:
     mk_script = ROOT / "tools" / "mk_ext2_disk.py"
     subprocess.run(
-        [sys.executable, str(mk_script), "--out", str(EXT2_DISK)],
+        [sys.executable, str(mk_script), "--out", str(path)],
         check=True,
     )
-    return EXT2_DISK
+    return path
 
 
 def verify_persisted_ext2(arch: str, arch_disk: pathlib.Path) -> tuple[bool, str]:
@@ -153,26 +153,11 @@ def verify_persisted_ext2(arch: str, arch_disk: pathlib.Path) -> tuple[bool, str
     return True, f"persist.txt=ok, e2fsck=not-installed ({arch})"
 
 
-def run_arch(
-    arch: str,
-    timeout_s: int,
-    disk: pathlib.Path | None = None,
-    *,
-    upstream: bool = False,
-    elf_override: pathlib.Path | None = None,
-    smp: int = 1,
-) -> int:
+def boot_command(
+    arch: str, arch_disk: pathlib.Path, elf_override: pathlib.Path | None, smp: int, *,
+    network: bool = True,
+) -> tuple[list[str], set[int], pathlib.Path, str]:
     qemu = f"qemu-system-{arch}"
-    if shutil.which(qemu) is None:
-        print(f"run_qemu ({arch}): SKIP ({qemu} not installed on host PATH)", file=sys.stderr)
-        return 2
-
-    if disk is None:
-        disk = ensure_ext2_disk()
-
-    arch_disk = ROOT / "build" / f"test_disk_{arch}.ext2"
-    shutil.copyfile(disk, arch_disk)
-
     if arch == "x86_64":
         label = "x86_64"
         elf = elf_override if elf_override is not None else (ROOT / "build" / "dewos-x86_64.elf")
@@ -190,8 +175,6 @@ def run_arch(
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-drive", f"if=none,file={arch_disk},format=raw,id=hd0",
             "-device", "virtio-blk-pci,disable-legacy=off,drive=hd0",
-            "-netdev", "user,id=net0",
-            "-device", "virtio-net-pci,disable-legacy=off,netdev=net0",
             "-kernel", str(elf),
         ]
         ok_codes = {0, 33}  # isa-debug-exit value 0x10 -> (0x10 << 1) | 1 = 33
@@ -210,8 +193,6 @@ def run_arch(
             "-bios", "default",
             "-drive", f"if=none,file={arch_disk},format=raw,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
-            "-netdev", "user,id=net0",
-            "-device", "virtio-net-device,netdev=net0",
             "-kernel", str(elf),
         ]
         ok_codes = {0}
@@ -246,15 +227,42 @@ def run_arch(
             "-serial", "stdio",
             "-drive", f"if=none,file={arch_disk},format=raw,id=hd0",
             "-device", "virtio-blk-device,drive=hd0",
-            "-netdev", "user,id=net0",
-            "-device", "virtio-net-device,netdev=net0",
             "-device", f"loader,file={arm_dtb},addr=0x44000000,force-raw=on",
             "-kernel", str(elf),
         ]
         ok_codes = {0}
     else:
-        print(f"run_qemu: unsupported arch {arch}", file=sys.stderr)
-        return 1
+        raise ValueError(arch)
+
+    if network:
+        device = "virtio-net-pci,disable-legacy=off" if arch == "x86_64" else "virtio-net-device"
+        cmd.extend(["-netdev", "user,id=net0", "-device", f"{device},netdev=net0"])
+    else:
+        cmd.extend(["-nic", "none"])
+    return cmd, ok_codes, elf, label
+
+
+def run_arch(
+    arch: str,
+    timeout_s: int,
+    disk: pathlib.Path | None = None,
+    *,
+    upstream: bool = False,
+    elf_override: pathlib.Path | None = None,
+    smp: int = 1,
+) -> int:
+    qemu = f"qemu-system-{arch}"
+    if shutil.which(qemu) is None:
+        print(f"run_qemu ({arch}): SKIP ({qemu} not installed on host PATH)", file=sys.stderr)
+        return 2
+
+    if disk is None:
+        disk = ensure_ext2_disk()
+
+    arch_disk = ROOT / "build" / f"test_disk_{arch}.ext2"
+    shutil.copyfile(disk, arch_disk)
+
+    cmd, ok_codes, elf, label = boot_command(arch, arch_disk, elf_override, smp)
 
     expected = [
         f"DewOS {label}",

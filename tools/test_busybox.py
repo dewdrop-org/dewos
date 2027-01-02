@@ -639,6 +639,11 @@ static int run_child(const char *path, const char *const *argv) {
         return -1;
     }
     if (pid == 0) {
+        // Closing the last user FD during exec must not invalidate the ELF loader's stream.
+        if (sc6(257, (u64)-100, (u64)path, 0x80000, 0, 0, 0) < 0) {
+            wr("LAUNCHER_CLOEXEC_OPEN_ERR\n");
+            (void)sc6(231, 126, 0, 0, 0, 0, 0);
+        }
         i64 rc = sc6(59, (u64)path, (u64)argv, 0, 0, 0, 0); // execve
         wr("LAUNCHER_EXEC_ERR="); wr_hex((u64)rc); wr("\n");
         (void)sc6(231, 127, 0, 0, 0, 0, 0);

@@ -251,6 +251,23 @@ arch_rv64_syscall_arg5:
     ld a0, 0(t0)
     ret
 
+/* Only access the saved U-mode tp, never the kernel per-hart register. */
+.globl arch_rv64_set_tls
+arch_rv64_set_tls:
+    la t0, saved_rv64_syscall_frame
+    ld t0, 0(t0)
+    beqz t0, 1f
+    sd a0, 160(t0)
+1:  ret
+
+.globl arch_rv64_get_tls
+arch_rv64_get_tls:
+    la t0, saved_rv64_syscall_frame
+    ld a0, 0(t0)
+    beqz a0, 1f
+    ld a0, 160(a0)
+1:  ret
+
 .globl arch_rv64_syscall_frame_ptr
 .type arch_rv64_syscall_frame_ptr, @function
 arch_rv64_syscall_frame_ptr:

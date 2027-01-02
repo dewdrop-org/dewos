@@ -13,7 +13,8 @@ This guide walks you through installing the toolchain, verifying the proofs, bui
 | **`python3`** (3.10+) | Verification & audit tooling | Standard library only — no `pip` packages needed. |
 | **`just`** | Command runner | [github.com/casey/just](https://github.com/casey/just) |
 | **Linux kernel UABI headers** (`/usr/include/linux/*`) | `just check-uabi` | Usually `linux-headers` / `linux-libc-dev`. |
-| **`qemu-system-x86_64`, `qemu-system-riscv64`, `qemu-system-aarch64`** | `just test-qemu`, `just fuzz`, `just bench` | Optional for host-only `just check-all`; KVM (`/dev/kvm`) recommended for `just fuzz` and `just bench`. |
+| **`qemu-system-x86_64`, `qemu-system-riscv64`, `qemu-system-aarch64`** | `just test-qemu`, `just test-regressions`, `just fuzz`, `just bench` | Optional for host-only `just check-all`; KVM (`/dev/kvm`) recommended for `just fuzz` and `just bench`. |
+| **`e2fsprogs`** | `just test-regressions`, `just check-full` | Put `mke2fs`, `debugfs` and `e2fsck` on your `PATH` for the ext2 image checks. |
 
 Check that Dewdrop is on your `PATH`:
 
@@ -66,6 +67,12 @@ just test-qemu aarch64
 ```
 
 On each architecture, DewOS boots from firmware/OpenSBI/PVH, enables hardware W^X paging and traps, runs its built-in multi-subsystem selftests, unpacks the embedded CPIO `newc` initramfs, loads `/sbin/init` (an unmodified static Linux ELF64 binary) with a Linux `AT_*` auxv stack, enters userspace, executes real syscalls (`write`, `getpid`, `uname`, `clock_gettime`, `getrandom`, `pipe2`, `openat`, `read`, `close`, `brk`, `mmap`, `munmap`, `epoll_create1`, `rt_sigprocmask`, `futex`, `exit_group`), and shuts down cleanly.
+
+### Syscall regression tests
+
+`just test-regressions` runs the [syscall tests](../tests/upstream/syscall_regressions.c) as PID 1 on each architecture with fresh 64 KiB and 8 MiB ext2 images. After shutdown the [runner](../tools/test_regressions.py) checks filenames, reads the saved bytes through `debugfs` and runs `e2fsck -fn`. The images remain in `build/regressions/<arch>/` for inspection. This suite also runs in `just check-full`.
+
+On Linux x86-64 the runner first builds the same program with `-DHOST` and runs it in a temporary directory. This comparison needs a host that permits `clone3`. The larger guest image and the native test directory each contain 64 directories so failed truncation attempts exercise the entire open-file table.
 
 ---
 
