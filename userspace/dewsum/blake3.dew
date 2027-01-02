@@ -1,0 +1,1208 @@
+// DewSum BLAKE3 — Spec-Compliant Merkle Tree + 8-Way AVX2 (`U32x8`) Parallel Chunk Hashing
+// (`userspace/dewsum/blake3.dew`).
+// 100% pure Dew, zero libc, zero heap allocations, 0 assume, --prove-strict verified.
+//
+// Features:
+//   - Full BLAKE3 specification (1024-byte chunks, 64-byte blocks, 54-level CV stack supporting
+//     inputs up to 2^64 - 1 bytes, full XOF extensible output length `--length N`).
+//   - 8-way AVX2 `U32x8` parallel chunk hashing (`b3_hash8_chunks_avx2`) with 24-instruction
+//     in-register 8x8 `U32` AVX2 matrix transpose and statically permuted 7-round unrolling:
+//     hashes 8 independent 1024-byte chunks (8192 bytes) simultaneously in YMM registers!
+//   - Clean scalar single-chunk & parent compression for small inputs, tails, and tree merges.
+
+pub const B3_OUT_LEN: U32 = 32u32
+pub const B3_BLOCK_LEN: U32 = 64u32
+pub const B3_CHUNK_LEN: U32 = 1024u32
+pub const B3_MAX_DEPTH: U32 = 54u32
+
+local const B3_FLAG_CHUNK_START: U32 = 1u32
+local const B3_FLAG_CHUNK_END: U32 = 2u32
+local const B3_FLAG_PARENT: U32 = 4u32
+local const B3_FLAG_ROOT: U32 = 8u32
+
+local const B3_IV0: U32 = 0x6A09E667u32
+local const B3_IV1: U32 = 0xBB67AE85u32
+local const B3_IV2: U32 = 0x3C6EF372u32
+local const B3_IV3: U32 = 0xA54FF53Au32
+local const B3_IV4: U32 = 0x510E527Fu32
+local const B3_IV5: U32 = 0x9B05688Cu32
+local const B3_IV6: U32 = 0x1F83D9ABu32
+local const B3_IV7: U32 = 0x5BE0CD19u32
+
+// BLAKE3 Hasher Context layout: [U32; 468] = 1872 bytes (16-byte aligned recommended):
+//   [0..8)     chunk_cv: [U32; 8] (32 B, offset 0)
+//   [8..10)    chunk_counter: U64 (8 B, offset 32)
+//   [10]       block_len: U32 (0..64, offset 40)
+//   [11]       blocks_compressed: U32 (0..16, offset 44)
+//   [12]       cv_stack_len: U32 (0..54, offset 48)
+//   [13]       pad
+//   [14..30)   block_buf: [U8; 64] (64 B, offset 56)
+//   [30..462)  cv_stack: [U32; 432] = 54 * 8 U32s (1728 B, offset 120)
+//   [462..468) pad
+pub const B3_CTX_U32S: U32 = 468u32
+
+local const B3_OFF_CV: USize = 0usize
+local const B3_OFF_CTR: USize = 32usize
+local const B3_OFF_BLEN: USize = 40usize
+local const B3_OFF_BCOMP: USize = 44usize
+local const B3_OFF_STKLEN: USize = 48usize
+local const B3_OFF_BLOCK: USize = 56usize
+local const B3_OFF_STACK: USize = 120usize
+
+#inline
+local fn b3_rotr32(x: U32, n: U32) -> U32 {
+    returns(_ => true)
+    let s = n & 31u32;
+    (x >> s) | (x << (32u32 - s))
+}
+
+// ============================================================================
+// Scalar BLAKE3 Compression Function (outputs full 16 U32 words into `out16`)
+// ============================================================================
+// Keeps `h_save[8]` and `m[16]` on stack so only `s0..s15` are live across the 7 rounds,
+// avoiding high GPR pressure / XMM register spills across both strict and release builds.
+#noinline
+local fn b3_compress_scalar(
+    cv8: USize,
+    block64: USize,
+    counter: U64,
+    block_len: U32,
+    flags: U32,
+    out16: USize
+) -> Unit {
+    returns(_ => true)
+    if cv8 == 0usize || block64 == 0usize || out16 == 0usize { return; }
+
+    var h_save: [U32; 8] = zeroed;
+    var m: [U32; 16] = zeroed;
+    let hp = addr_of_mut(h_save);
+    let mp = addr_of_mut(m);
+
+    prove cv8 != 0usize && block64 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides 32-byte cv8 and 64-byte block64; h_save is 32 B and m is 64 B.
+    // Alignment: Byte copies via raw_mem_copy and aligned U32 loads from stack h_save.
+    // Aliasing: Local stack h_save/m are disjoint from cv8, block64, and out16 (so cv8 == out16 is safe!).
+    // Context: Saving input CV and loading 16 message words before 7-round BLAKE3 compression.
+    // Proof: Non-null proved above.
+    unsafe {
+        raw_mem_copy(hp, cv8, 32usize);
+        raw_mem_copy(mp, block64, 64usize);
+    }
+
+    var s0 = unsafe { raw_read::<U32>(hp + 0usize) };
+    var s1 = unsafe { raw_read::<U32>(hp + 4usize) };
+    var s2 = unsafe { raw_read::<U32>(hp + 8usize) };
+    var s3 = unsafe { raw_read::<U32>(hp + 12usize) };
+    var s4 = unsafe { raw_read::<U32>(hp + 16usize) };
+    var s5 = unsafe { raw_read::<U32>(hp + 20usize) };
+    var s6 = unsafe { raw_read::<U32>(hp + 24usize) };
+    var s7 = unsafe { raw_read::<U32>(hp + 28usize) };
+    var s8 = B3_IV0;
+    var s9 = B3_IV1;
+    var s10 = B3_IV2;
+    var s11 = B3_IV3;
+    var s12 = u32_from_u64_trunc(counter);
+    var s13 = u32_from_u64_trunc(counter >> 32u64);
+    var s14 = block_len;
+    var s15 = flags;
+
+    var r = 0u32;
+    while r < 7u32 {
+        invariant r <= 7u32
+        decreases 7u32 - r
+
+        // SAFETY:
+        // Validity/Bounds: m is [U32; 16] (64 bytes, offsets 0..60).
+        // Alignment: 4-byte aligned stack array m.
+        // Aliasing: Exclusive local stack buffer m.
+        // Context: BLAKE3 scalar round message loads and permutation.
+        // Proof: All constant offsets 0..60 + 4 <= 64.
+        unsafe {
+            // Column 0: g(s0, s4, s8, s12, m[0], m[1])
+            s0 = s0 + s4 + raw_read::<U32>(mp + 0usize);  s12 = b3_rotr32(s12 ^ s0, 16u32);
+            s8 = s8 + s12;                                s4 = b3_rotr32(s4 ^ s8, 12u32);
+            s0 = s0 + s4 + raw_read::<U32>(mp + 4usize);  s12 = b3_rotr32(s12 ^ s0, 8u32);
+            s8 = s8 + s12;                                s4 = b3_rotr32(s4 ^ s8, 7u32);
+
+            // Column 1: g(s1, s5, s9, s13, m[2], m[3])
+            s1 = s1 + s5 + raw_read::<U32>(mp + 8usize);  s13 = b3_rotr32(s13 ^ s1, 16u32);
+            s9 = s9 + s13;                                s5 = b3_rotr32(s5 ^ s9, 12u32);
+            s1 = s1 + s5 + raw_read::<U32>(mp + 12usize); s13 = b3_rotr32(s13 ^ s1, 8u32);
+            s9 = s9 + s13;                                s5 = b3_rotr32(s5 ^ s9, 7u32);
+
+            // Column 2: g(s2, s6, s10, s14, m[4], m[5])
+            s2 = s2 + s6 + raw_read::<U32>(mp + 16usize); s14 = b3_rotr32(s14 ^ s2, 16u32);
+            s10 = s10 + s14;                              s6 = b3_rotr32(s6 ^ s10, 12u32);
+            s2 = s2 + s6 + raw_read::<U32>(mp + 20usize); s14 = b3_rotr32(s14 ^ s2, 8u32);
+            s10 = s10 + s14;                              s6 = b3_rotr32(s6 ^ s10, 7u32);
+
+            // Column 3: g(s3, s7, s11, s15, m[6], m[7])
+            s3 = s3 + s7 + raw_read::<U32>(mp + 24usize); s15 = b3_rotr32(s15 ^ s3, 16u32);
+            s11 = s11 + s15;                              s7 = b3_rotr32(s7 ^ s11, 12u32);
+            s3 = s3 + s7 + raw_read::<U32>(mp + 28usize); s15 = b3_rotr32(s15 ^ s3, 8u32);
+            s11 = s11 + s15;                              s7 = b3_rotr32(s7 ^ s11, 7u32);
+
+            // Diagonal 0: g(s0, s5, s10, s15, m[8], m[9])
+            s0 = s0 + s5 + raw_read::<U32>(mp + 32usize); s15 = b3_rotr32(s15 ^ s0, 16u32);
+            s10 = s10 + s15;                              s5 = b3_rotr32(s5 ^ s10, 12u32);
+            s0 = s0 + s5 + raw_read::<U32>(mp + 36usize); s15 = b3_rotr32(s15 ^ s0, 8u32);
+            s10 = s10 + s15;                              s5 = b3_rotr32(s5 ^ s10, 7u32);
+
+            // Diagonal 1: g(s1, s6, s11, s12, m[10], m[11])
+            s1 = s1 + s6 + raw_read::<U32>(mp + 40usize); s12 = b3_rotr32(s12 ^ s1, 16u32);
+            s11 = s11 + s12;                              s6 = b3_rotr32(s6 ^ s11, 12u32);
+            s1 = s1 + s6 + raw_read::<U32>(mp + 44usize); s12 = b3_rotr32(s12 ^ s1, 8u32);
+            s11 = s11 + s12;                              s6 = b3_rotr32(s6 ^ s11, 7u32);
+
+            // Diagonal 2: g(s2, s7, s8, s13, m[12], m[13])
+            s2 = s2 + s7 + raw_read::<U32>(mp + 48usize); s13 = b3_rotr32(s13 ^ s2, 16u32);
+            s8 = s8 + s13;                                s7 = b3_rotr32(s7 ^ s8, 12u32);
+            s2 = s2 + s7 + raw_read::<U32>(mp + 52usize); s13 = b3_rotr32(s13 ^ s2, 8u32);
+            s8 = s8 + s13;                                s7 = b3_rotr32(s7 ^ s8, 7u32);
+
+            // Diagonal 3: g(s3, s4, s9, s14, m[14], m[15])
+            s3 = s3 + s4 + raw_read::<U32>(mp + 56usize); s14 = b3_rotr32(s14 ^ s3, 16u32);
+            s9 = s9 + s14;                                s4 = b3_rotr32(s4 ^ s9, 12u32);
+            s3 = s3 + s4 + raw_read::<U32>(mp + 60usize); s14 = b3_rotr32(s14 ^ s3, 8u32);
+            s9 = s9 + s14;                                s4 = b3_rotr32(s4 ^ s9, 7u32);
+        }
+
+        if r < 6u32 {
+            // Permute message words: [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+            var tmp: [U32; 16] = zeroed;
+            let tp = addr_of_mut(tmp);
+            // SAFETY:
+            // Validity/Bounds: m and tmp are both [U32; 16] (64 bytes, offsets 0..60).
+            // Alignment: 4-byte aligned stack arrays.
+            // Aliasing: Disjoint stack arrays m and tmp.
+            // Context: BLAKE3 message schedule permutation between rounds.
+            // Proof: All constant offsets 0..60 + 4 <= 64.
+            unsafe {
+                raw_write::<U32>(tp + 0usize, raw_read::<U32>(mp + 8usize));
+                raw_write::<U32>(tp + 4usize, raw_read::<U32>(mp + 24usize));
+                raw_write::<U32>(tp + 8usize, raw_read::<U32>(mp + 12usize));
+                raw_write::<U32>(tp + 12usize, raw_read::<U32>(mp + 40usize));
+                raw_write::<U32>(tp + 16usize, raw_read::<U32>(mp + 28usize));
+                raw_write::<U32>(tp + 20usize, raw_read::<U32>(mp + 0usize));
+                raw_write::<U32>(tp + 24usize, raw_read::<U32>(mp + 16usize));
+                raw_write::<U32>(tp + 28usize, raw_read::<U32>(mp + 52usize));
+                raw_write::<U32>(tp + 32usize, raw_read::<U32>(mp + 4usize));
+                raw_write::<U32>(tp + 36usize, raw_read::<U32>(mp + 44usize));
+                raw_write::<U32>(tp + 40usize, raw_read::<U32>(mp + 48usize));
+                raw_write::<U32>(tp + 44usize, raw_read::<U32>(mp + 20usize));
+                raw_write::<U32>(tp + 48usize, raw_read::<U32>(mp + 36usize));
+                raw_write::<U32>(tp + 52usize, raw_read::<U32>(mp + 56usize));
+                raw_write::<U32>(tp + 56usize, raw_read::<U32>(mp + 60usize));
+                raw_write::<U32>(tp + 60usize, raw_read::<U32>(mp + 32usize));
+                raw_mem_copy(mp, tp, 64usize);
+            }
+        }
+        r = r + 1u32;
+    }
+
+    prove out16 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides 64-byte (16 U32) out16 buffer; h_save is 32 bytes.
+    // Alignment: Unaligned little-endian U32 stores; aligned stack reads from h_save.
+    // Aliasing: Exclusive destination out16; h_save is disjoint local stack copy of cv8.
+    // Context: BLAKE3 compression XOR feed-forward writeback (first 8 words + XOF upper 8 words).
+    // Proof: out16 != 0usize proved above.
+    unsafe {
+        raw_write_unaligned::<U32>(out16 + 0usize, s0 ^ s8);
+        raw_write_unaligned::<U32>(out16 + 4usize, s1 ^ s9);
+        raw_write_unaligned::<U32>(out16 + 8usize, s2 ^ s10);
+        raw_write_unaligned::<U32>(out16 + 12usize, s3 ^ s11);
+        raw_write_unaligned::<U32>(out16 + 16usize, s4 ^ s12);
+        raw_write_unaligned::<U32>(out16 + 20usize, s5 ^ s13);
+        raw_write_unaligned::<U32>(out16 + 24usize, s6 ^ s14);
+        raw_write_unaligned::<U32>(out16 + 28usize, s7 ^ s15);
+        raw_write_unaligned::<U32>(out16 + 32usize, s8 ^ raw_read::<U32>(hp + 0usize));
+        raw_write_unaligned::<U32>(out16 + 36usize, s9 ^ raw_read::<U32>(hp + 4usize));
+        raw_write_unaligned::<U32>(out16 + 40usize, s10 ^ raw_read::<U32>(hp + 8usize));
+        raw_write_unaligned::<U32>(out16 + 44usize, s11 ^ raw_read::<U32>(hp + 12usize));
+        raw_write_unaligned::<U32>(out16 + 48usize, s12 ^ raw_read::<U32>(hp + 16usize));
+        raw_write_unaligned::<U32>(out16 + 52usize, s13 ^ raw_read::<U32>(hp + 20usize));
+        raw_write_unaligned::<U32>(out16 + 56usize, s14 ^ raw_read::<U32>(hp + 24usize));
+        raw_write_unaligned::<U32>(out16 + 60usize, s15 ^ raw_read::<U32>(hp + 28usize));
+    }
+}
+
+// Scalar 8-word chaining-value compression (writes first 8 U32s directly to `out_cv8`).
+local fn b3_compress_cv_scalar(
+    cv8: USize,
+    block64: USize,
+    counter: U64,
+    block_len: U32,
+    flags: U32,
+    out_cv8: USize
+) -> Unit {
+    returns(_ => true)
+    if cv8 == 0usize || block64 == 0usize || out_cv8 == 0usize { return; }
+    var full: [U32; 16] = zeroed;
+    let fp = addr_of_mut(full);
+    b3_compress_scalar(cv8, block64, counter, block_len, flags, fp);
+    prove out_cv8 != 0usize;
+    // SAFETY:
+    // Validity/Bounds: full is 64 B (we copy first 32 B); caller provides 32-byte out_cv8.
+    // Alignment: Byte copy via raw_mem_copy.
+    // Aliasing: Local stack `full` disjoint from caller `out_cv8`.
+    // Context: Truncating 16-word compression output to 8-word chaining value.
+    // Proof: out_cv8 != 0usize proved above.
+    unsafe { raw_mem_copy(out_cv8, fp, 32usize); }
+}
+
+// ============================================================================
+// 8-Way AVX2 (`U32x8`) Parallel Chunk Hashing (8192 bytes -> 8 x 32-byte CVs)
+// ============================================================================
+// Transpose 8 `U32x8` rows (one per chunk) into 8 `U32x8` columns (one per message word),
+// storing results at `dst_m[0..8)` (256 bytes = 8 * 32B).
+// Marked `#noinline` so the 8x8 transpose gets all 16 YMM registers with zero loop interference!
+#noinline
+local fn b3_transpose_8x8_store(
+    src_base: USize,
+    byte_off: USize,
+    dst_m: USize
+) -> Unit {
+    returns(_ => true)
+    if src_base == 0usize || dst_m == 0usize { return; }
+    prove src_base != 0usize && dst_m != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees 8 contiguous 1024-byte chunks at src_base (8192 B),
+    //   byte_off <= 992 so c*1024 + byte_off + 32 <= 8192, and dst_m has 256 B writable.
+    // Alignment: Unaligned 32-byte YMM loads/stores (`vmovdqu`).
+    // Aliasing: Disjoint input buffer and local stack message array.
+    // Context: 24-instruction in-register AVX2 8x8 U32 matrix transpose.
+    // Proof: Non-null proved above.
+    let p = src_base + byte_off;
+    let r0 = unsafe { raw_read_unaligned::<U32x8>(p + 0usize) };
+    let r1 = unsafe { raw_read_unaligned::<U32x8>(p + 1024usize) };
+    let r2 = unsafe { raw_read_unaligned::<U32x8>(p + 2048usize) };
+    let r3 = unsafe { raw_read_unaligned::<U32x8>(p + 3072usize) };
+    let r4 = unsafe { raw_read_unaligned::<U32x8>(p + 4096usize) };
+    let r5 = unsafe { raw_read_unaligned::<U32x8>(p + 5120usize) };
+    let r6 = unsafe { raw_read_unaligned::<U32x8>(p + 6144usize) };
+    let r7 = unsafe { raw_read_unaligned::<U32x8>(p + 7168usize) };
+
+    let t0 = simd_shuffle(r0, r1, 0, 8, 1, 9, 4, 12, 5, 13);
+    let t1 = simd_shuffle(r0, r1, 2, 10, 3, 11, 6, 14, 7, 15);
+    let t2 = simd_shuffle(r2, r3, 0, 8, 1, 9, 4, 12, 5, 13);
+    let t3 = simd_shuffle(r2, r3, 2, 10, 3, 11, 6, 14, 7, 15);
+    let t4 = simd_shuffle(r4, r5, 0, 8, 1, 9, 4, 12, 5, 13);
+    let t5 = simd_shuffle(r4, r5, 2, 10, 3, 11, 6, 14, 7, 15);
+    let t6 = simd_shuffle(r6, r7, 0, 8, 1, 9, 4, 12, 5, 13);
+    let t7 = simd_shuffle(r6, r7, 2, 10, 3, 11, 6, 14, 7, 15);
+
+    let u0 = simd_shuffle(t0, t2, 0, 1, 8, 9, 4, 5, 12, 13);
+    let u1 = simd_shuffle(t0, t2, 2, 3, 10, 11, 6, 7, 14, 15);
+    let u2 = simd_shuffle(t1, t3, 0, 1, 8, 9, 4, 5, 12, 13);
+    let u3 = simd_shuffle(t1, t3, 2, 3, 10, 11, 6, 7, 14, 15);
+    let u4 = simd_shuffle(t4, t6, 0, 1, 8, 9, 4, 5, 12, 13);
+    let u5 = simd_shuffle(t4, t6, 2, 3, 10, 11, 6, 7, 14, 15);
+    let u6 = simd_shuffle(t5, t7, 0, 1, 8, 9, 4, 5, 12, 13);
+    let u7 = simd_shuffle(t5, t7, 2, 3, 10, 11, 6, 7, 14, 15);
+
+    unsafe {
+        raw_write_unaligned::<U32x8>(dst_m + 0usize, simd_shuffle(u0, u4, 0, 1, 2, 3, 8, 9, 10, 11));
+        raw_write_unaligned::<U32x8>(dst_m + 32usize, simd_shuffle(u1, u5, 0, 1, 2, 3, 8, 9, 10, 11));
+        raw_write_unaligned::<U32x8>(dst_m + 64usize, simd_shuffle(u2, u6, 0, 1, 2, 3, 8, 9, 10, 11));
+        raw_write_unaligned::<U32x8>(dst_m + 96usize, simd_shuffle(u3, u7, 0, 1, 2, 3, 8, 9, 10, 11));
+        raw_write_unaligned::<U32x8>(dst_m + 128usize, simd_shuffle(u0, u4, 4, 5, 6, 7, 12, 13, 14, 15));
+        raw_write_unaligned::<U32x8>(dst_m + 160usize, simd_shuffle(u1, u5, 4, 5, 6, 7, 12, 13, 14, 15));
+        raw_write_unaligned::<U32x8>(dst_m + 192usize, simd_shuffle(u2, u6, 4, 5, 6, 7, 12, 13, 14, 15));
+        raw_write_unaligned::<U32x8>(dst_m + 224usize, simd_shuffle(u3, u7, 4, 5, 6, 7, 12, 13, 14, 15));
+    }
+}
+
+// Isolated 7-round 8-way AVX2 BLAKE3 block compression (`#noinline` so s0..s15 own ALL 16 YMM regs!).
+// Reads & updates `cv_buf[0..8)` (256 B = 8 x U32x8) in place using transposed `mp[0..16)` (512 B).
+#noinline
+local fn b3_compress_8x_avx2(
+    cv_buf: USize,
+    mp: USize,
+    clp: USize,
+    chp: USize,
+    bflags: U32
+) -> Unit {
+    returns(_ => true)
+    if cv_buf == 0usize || mp == 0usize || clp == 0usize || chp == 0usize { return; }
+
+    prove cv_buf != 0usize && mp != 0usize && clp != 0usize && chp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides 256 B cv_buf (8 x U32x8), 512 B mp (16 x U32x8),
+    //   and 32 B clp/chp counter vectors.
+    // Alignment: Unaligned 32-byte YMM loads/stores (`vmovdqu`).
+    // Aliasing: Disjoint stack arrays cv_buf, mp, clp, chp.
+    // Context: Zero-interference 7-round unrolled 8-way AVX2 BLAKE3 compression.
+    // Proof: All four pointers non-null proved above; constant offsets strictly within array bounds.
+    unsafe {
+        var s0 = raw_read_unaligned::<U32x8>(cv_buf + 0usize);
+        var s1 = raw_read_unaligned::<U32x8>(cv_buf + 32usize);
+        var s2 = raw_read_unaligned::<U32x8>(cv_buf + 64usize);
+        var s3 = raw_read_unaligned::<U32x8>(cv_buf + 96usize);
+        var s4 = raw_read_unaligned::<U32x8>(cv_buf + 128usize);
+        var s5 = raw_read_unaligned::<U32x8>(cv_buf + 160usize);
+        var s6 = raw_read_unaligned::<U32x8>(cv_buf + 192usize);
+        var s7 = raw_read_unaligned::<U32x8>(cv_buf + 224usize);
+        var s8 = simd_splat::<U32x8>(B3_IV0);
+        var s9 = simd_splat::<U32x8>(B3_IV1);
+        var s10 = simd_splat::<U32x8>(B3_IV2);
+        var s11 = simd_splat::<U32x8>(B3_IV3);
+        var s12 = raw_read_unaligned::<U32x8>(clp);
+        var s13 = raw_read_unaligned::<U32x8>(chp);
+        var s14 = simd_splat::<U32x8>(64u32);
+        var s15 = simd_splat::<U32x8>(bflags);
+
+        // ---- Round 0: [0,1,2,3,4,5,6,7, 8,9,10,11,12,13,14,15] ----
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 0usize));   s12 = simd_rotl(simd_xor(s12, s0), 16);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 20);
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 32usize));  s12 = simd_rotl(simd_xor(s12, s0), 24);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 25);
+
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 64usize));  s13 = simd_rotl(simd_xor(s13, s1), 16);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 20);
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 96usize));  s13 = simd_rotl(simd_xor(s13, s1), 24);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 25);
+
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 128usize)); s14 = simd_rotl(simd_xor(s14, s2), 16);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 20);
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 160usize)); s14 = simd_rotl(simd_xor(s14, s2), 24);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 25);
+
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 192usize)); s15 = simd_rotl(simd_xor(s15, s3), 16);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 20);
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 224usize)); s15 = simd_rotl(simd_xor(s15, s3), 24);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 25);
+
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 256usize)); s15 = simd_rotl(simd_xor(s15, s0), 16);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 20);
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 288usize)); s15 = simd_rotl(simd_xor(s15, s0), 24);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 25);
+
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 320usize)); s12 = simd_rotl(simd_xor(s12, s1), 16);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 20);
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 352usize)); s12 = simd_rotl(simd_xor(s12, s1), 24);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 25);
+
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 384usize)); s13 = simd_rotl(simd_xor(s13, s2), 16);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 20);
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 416usize)); s13 = simd_rotl(simd_xor(s13, s2), 24);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 25);
+
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 448usize)); s14 = simd_rotl(simd_xor(s14, s3), 16);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 20);
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 480usize)); s14 = simd_rotl(simd_xor(s14, s3), 24);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 25);
+
+        // ---- Round 1: [2,6,3,10,7,0,4,13, 1,11,12,5,9,14,15,8] ----
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 64usize));  s12 = simd_rotl(simd_xor(s12, s0), 16);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 20);
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 192usize)); s12 = simd_rotl(simd_xor(s12, s0), 24);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 25);
+
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 96usize));  s13 = simd_rotl(simd_xor(s13, s1), 16);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 20);
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 320usize)); s13 = simd_rotl(simd_xor(s13, s1), 24);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 25);
+
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 224usize)); s14 = simd_rotl(simd_xor(s14, s2), 16);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 20);
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 0usize));   s14 = simd_rotl(simd_xor(s14, s2), 24);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 25);
+
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 128usize)); s15 = simd_rotl(simd_xor(s15, s3), 16);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 20);
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 416usize)); s15 = simd_rotl(simd_xor(s15, s3), 24);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 25);
+
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 32usize));  s15 = simd_rotl(simd_xor(s15, s0), 16);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 20);
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 352usize)); s15 = simd_rotl(simd_xor(s15, s0), 24);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 25);
+
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 384usize)); s12 = simd_rotl(simd_xor(s12, s1), 16);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 20);
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 160usize)); s12 = simd_rotl(simd_xor(s12, s1), 24);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 25);
+
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 288usize)); s13 = simd_rotl(simd_xor(s13, s2), 16);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 20);
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 448usize)); s13 = simd_rotl(simd_xor(s13, s2), 24);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 25);
+
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 480usize)); s14 = simd_rotl(simd_xor(s14, s3), 16);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 20);
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 256usize)); s14 = simd_rotl(simd_xor(s14, s3), 24);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 25);
+
+        // ---- Round 2: [3,4,10,12,13,2,7,14, 6,5,9,0,11,15,8,1] ----
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 96usize));  s12 = simd_rotl(simd_xor(s12, s0), 16);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 20);
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 128usize)); s12 = simd_rotl(simd_xor(s12, s0), 24);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 25);
+
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 320usize)); s13 = simd_rotl(simd_xor(s13, s1), 16);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 20);
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 384usize)); s13 = simd_rotl(simd_xor(s13, s1), 24);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 25);
+
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 416usize)); s14 = simd_rotl(simd_xor(s14, s2), 16);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 20);
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 64usize));  s14 = simd_rotl(simd_xor(s14, s2), 24);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 25);
+
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 224usize)); s15 = simd_rotl(simd_xor(s15, s3), 16);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 20);
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 448usize)); s15 = simd_rotl(simd_xor(s15, s3), 24);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 25);
+
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 192usize)); s15 = simd_rotl(simd_xor(s15, s0), 16);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 20);
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 160usize)); s15 = simd_rotl(simd_xor(s15, s0), 24);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 25);
+
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 288usize)); s12 = simd_rotl(simd_xor(s12, s1), 16);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 20);
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 0usize));   s12 = simd_rotl(simd_xor(s12, s1), 24);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 25);
+
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 352usize)); s13 = simd_rotl(simd_xor(s13, s2), 16);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 20);
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 480usize)); s13 = simd_rotl(simd_xor(s13, s2), 24);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 25);
+
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 256usize)); s14 = simd_rotl(simd_xor(s14, s3), 16);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 20);
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 32usize));  s14 = simd_rotl(simd_xor(s14, s3), 24);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 25);
+
+        // ---- Round 3: [10,7,12,9,14,3,13,15, 4,0,11,2,5,8,1,6] ----
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 320usize)); s12 = simd_rotl(simd_xor(s12, s0), 16);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 20);
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 224usize)); s12 = simd_rotl(simd_xor(s12, s0), 24);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 25);
+
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 384usize)); s13 = simd_rotl(simd_xor(s13, s1), 16);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 20);
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 288usize)); s13 = simd_rotl(simd_xor(s13, s1), 24);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 25);
+
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 448usize)); s14 = simd_rotl(simd_xor(s14, s2), 16);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 20);
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 96usize));  s14 = simd_rotl(simd_xor(s14, s2), 24);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 25);
+
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 416usize)); s15 = simd_rotl(simd_xor(s15, s3), 16);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 20);
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 480usize)); s15 = simd_rotl(simd_xor(s15, s3), 24);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 25);
+
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 128usize)); s15 = simd_rotl(simd_xor(s15, s0), 16);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 20);
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 0usize));   s15 = simd_rotl(simd_xor(s15, s0), 24);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 25);
+
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 352usize)); s12 = simd_rotl(simd_xor(s12, s1), 16);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 20);
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 64usize));  s12 = simd_rotl(simd_xor(s12, s1), 24);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 25);
+
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 160usize)); s13 = simd_rotl(simd_xor(s13, s2), 16);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 20);
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 256usize)); s13 = simd_rotl(simd_xor(s13, s2), 24);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 25);
+
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 32usize));  s14 = simd_rotl(simd_xor(s14, s3), 16);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 20);
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 192usize)); s14 = simd_rotl(simd_xor(s14, s3), 24);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 25);
+
+        // ---- Round 4: [12,13,9,11,15,10,14,8, 7,2,5,3,0,1,6,4] ----
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 384usize)); s12 = simd_rotl(simd_xor(s12, s0), 16);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 20);
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 416usize)); s12 = simd_rotl(simd_xor(s12, s0), 24);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 25);
+
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 288usize)); s13 = simd_rotl(simd_xor(s13, s1), 16);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 20);
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 352usize)); s13 = simd_rotl(simd_xor(s13, s1), 24);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 25);
+
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 480usize)); s14 = simd_rotl(simd_xor(s14, s2), 16);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 20);
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 320usize)); s14 = simd_rotl(simd_xor(s14, s2), 24);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 25);
+
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 448usize)); s15 = simd_rotl(simd_xor(s15, s3), 16);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 20);
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 256usize)); s15 = simd_rotl(simd_xor(s15, s3), 24);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 25);
+
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 224usize)); s15 = simd_rotl(simd_xor(s15, s0), 16);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 20);
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 64usize));  s15 = simd_rotl(simd_xor(s15, s0), 24);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 25);
+
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 160usize)); s12 = simd_rotl(simd_xor(s12, s1), 16);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 20);
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 96usize));  s12 = simd_rotl(simd_xor(s12, s1), 24);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 25);
+
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 0usize));   s13 = simd_rotl(simd_xor(s13, s2), 16);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 20);
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 32usize));  s13 = simd_rotl(simd_xor(s13, s2), 24);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 25);
+
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 192usize)); s14 = simd_rotl(simd_xor(s14, s3), 16);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 20);
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 128usize)); s14 = simd_rotl(simd_xor(s14, s3), 24);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 25);
+
+        // ---- Round 5: [9,14,11,5,8,12,15,1, 13,3,0,10,2,6,4,7] ----
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 288usize)); s12 = simd_rotl(simd_xor(s12, s0), 16);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 20);
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 448usize)); s12 = simd_rotl(simd_xor(s12, s0), 24);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 25);
+
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 352usize)); s13 = simd_rotl(simd_xor(s13, s1), 16);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 20);
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 160usize)); s13 = simd_rotl(simd_xor(s13, s1), 24);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 25);
+
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 256usize)); s14 = simd_rotl(simd_xor(s14, s2), 16);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 20);
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 384usize)); s14 = simd_rotl(simd_xor(s14, s2), 24);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 25);
+
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 480usize)); s15 = simd_rotl(simd_xor(s15, s3), 16);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 20);
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 32usize));  s15 = simd_rotl(simd_xor(s15, s3), 24);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 25);
+
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 416usize)); s15 = simd_rotl(simd_xor(s15, s0), 16);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 20);
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 96usize));  s15 = simd_rotl(simd_xor(s15, s0), 24);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 25);
+
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 0usize));   s12 = simd_rotl(simd_xor(s12, s1), 16);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 20);
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 320usize)); s12 = simd_rotl(simd_xor(s12, s1), 24);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 25);
+
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 64usize));  s13 = simd_rotl(simd_xor(s13, s2), 16);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 20);
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 192usize)); s13 = simd_rotl(simd_xor(s13, s2), 24);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 25);
+
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 128usize)); s14 = simd_rotl(simd_xor(s14, s3), 16);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 20);
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 224usize)); s14 = simd_rotl(simd_xor(s14, s3), 24);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 25);
+
+        // ---- Round 6: [11,15,5,0,1,9,8,6, 14,10,2,12,3,4,7,13] ----
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 352usize)); s12 = simd_rotl(simd_xor(s12, s0), 16);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 20);
+        s0 = simd_add(simd_add(s0, s4), raw_read_unaligned::<U32x8>(mp + 480usize)); s12 = simd_rotl(simd_xor(s12, s0), 24);
+        s8 = simd_add(s8, s12);                                                       s4 = simd_rotl(simd_xor(s4, s8), 25);
+
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 160usize)); s13 = simd_rotl(simd_xor(s13, s1), 16);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 20);
+        s1 = simd_add(simd_add(s1, s5), raw_read_unaligned::<U32x8>(mp + 0usize));   s13 = simd_rotl(simd_xor(s13, s1), 24);
+        s9 = simd_add(s9, s13);                                                       s5 = simd_rotl(simd_xor(s5, s9), 25);
+
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 32usize));  s14 = simd_rotl(simd_xor(s14, s2), 16);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 20);
+        s2 = simd_add(simd_add(s2, s6), raw_read_unaligned::<U32x8>(mp + 288usize)); s14 = simd_rotl(simd_xor(s14, s2), 24);
+        s10 = simd_add(s10, s14);                                                     s6 = simd_rotl(simd_xor(s6, s10), 25);
+
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 256usize)); s15 = simd_rotl(simd_xor(s15, s3), 16);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 20);
+        s3 = simd_add(simd_add(s3, s7), raw_read_unaligned::<U32x8>(mp + 192usize)); s15 = simd_rotl(simd_xor(s15, s3), 24);
+        s11 = simd_add(s11, s15);                                                     s7 = simd_rotl(simd_xor(s7, s11), 25);
+
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 448usize)); s15 = simd_rotl(simd_xor(s15, s0), 16);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 20);
+        s0 = simd_add(simd_add(s0, s5), raw_read_unaligned::<U32x8>(mp + 320usize)); s15 = simd_rotl(simd_xor(s15, s0), 24);
+        s10 = simd_add(s10, s15);                                                     s5 = simd_rotl(simd_xor(s5, s10), 25);
+
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 64usize));  s12 = simd_rotl(simd_xor(s12, s1), 16);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 20);
+        s1 = simd_add(simd_add(s1, s6), raw_read_unaligned::<U32x8>(mp + 384usize)); s12 = simd_rotl(simd_xor(s12, s1), 24);
+        s11 = simd_add(s11, s12);                                                     s6 = simd_rotl(simd_xor(s6, s11), 25);
+
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 96usize));  s13 = simd_rotl(simd_xor(s13, s2), 16);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 20);
+        s2 = simd_add(simd_add(s2, s7), raw_read_unaligned::<U32x8>(mp + 128usize)); s13 = simd_rotl(simd_xor(s13, s2), 24);
+        s8 = simd_add(s8, s13);                                                       s7 = simd_rotl(simd_xor(s7, s8), 25);
+
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 224usize)); s14 = simd_rotl(simd_xor(s14, s3), 16);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 20);
+        s3 = simd_add(simd_add(s3, s4), raw_read_unaligned::<U32x8>(mp + 416usize)); s14 = simd_rotl(simd_xor(s14, s3), 24);
+        s9 = simd_add(s9, s14);                                                       s4 = simd_rotl(simd_xor(s4, s9), 25);
+
+        raw_write_unaligned::<U32x8>(cv_buf + 0usize, simd_xor(s0, s8));
+        raw_write_unaligned::<U32x8>(cv_buf + 32usize, simd_xor(s1, s9));
+        raw_write_unaligned::<U32x8>(cv_buf + 64usize, simd_xor(s2, s10));
+        raw_write_unaligned::<U32x8>(cv_buf + 96usize, simd_xor(s3, s11));
+        raw_write_unaligned::<U32x8>(cv_buf + 128usize, simd_xor(s4, s12));
+        raw_write_unaligned::<U32x8>(cv_buf + 160usize, simd_xor(s5, s13));
+        raw_write_unaligned::<U32x8>(cv_buf + 192usize, simd_xor(s6, s14));
+        raw_write_unaligned::<U32x8>(cv_buf + 224usize, simd_xor(s7, s15));
+    }
+}
+
+// Transpose 8 word-vectors `cv_buf[0..8)` into 8 contiguous 32-byte chunk CVs at `out_cvs`.
+#noinline
+local fn b3_transpose_cv_out(cv_buf: USize, out_cvs: USize) -> Unit {
+    returns(_ => true)
+    if cv_buf == 0usize || out_cvs == 0usize { return; }
+    prove cv_buf != 0usize && out_cvs != 0usize;
+    // SAFETY:
+    // Validity/Bounds: cv_buf and out_cvs are 256 bytes each (8 x U32x8).
+    // Alignment: Unaligned 32-byte YMM loads/stores (`vmovdqu`).
+    // Aliasing: Disjoint stack cv_buf and caller out_cvs.
+    // Context: Writing 8 transposed 32-byte BLAKE3 chaining values.
+    // Proof: Non-null proved above.
+    let cv0 = unsafe { raw_read_unaligned::<U32x8>(cv_buf + 0usize) };
+    let cv1 = unsafe { raw_read_unaligned::<U32x8>(cv_buf + 32usize) };
+    let cv2 = unsafe { raw_read_unaligned::<U32x8>(cv_buf + 64usize) };
+    let cv3 = unsafe { raw_read_unaligned::<U32x8>(cv_buf + 96usize) };
+    let cv4 = unsafe { raw_read_unaligned::<U32x8>(cv_buf + 128usize) };
+    let cv5 = unsafe { raw_read_unaligned::<U32x8>(cv_buf + 160usize) };
+    let cv6 = unsafe { raw_read_unaligned::<U32x8>(cv_buf + 192usize) };
+    let cv7 = unsafe { raw_read_unaligned::<U32x8>(cv_buf + 224usize) };
+
+    let t0 = simd_shuffle(cv0, cv1, 0, 8, 1, 9, 4, 12, 5, 13);
+    let t1 = simd_shuffle(cv0, cv1, 2, 10, 3, 11, 6, 14, 7, 15);
+    let t2 = simd_shuffle(cv2, cv3, 0, 8, 1, 9, 4, 12, 5, 13);
+    let t3 = simd_shuffle(cv2, cv3, 2, 10, 3, 11, 6, 14, 7, 15);
+    let t4 = simd_shuffle(cv4, cv5, 0, 8, 1, 9, 4, 12, 5, 13);
+    let t5 = simd_shuffle(cv4, cv5, 2, 10, 3, 11, 6, 14, 7, 15);
+    let t6 = simd_shuffle(cv6, cv7, 0, 8, 1, 9, 4, 12, 5, 13);
+    let t7 = simd_shuffle(cv6, cv7, 2, 10, 3, 11, 6, 14, 7, 15);
+
+    let u0 = simd_shuffle(t0, t2, 0, 1, 8, 9, 4, 5, 12, 13);
+    let u1 = simd_shuffle(t0, t2, 2, 3, 10, 11, 6, 7, 14, 15);
+    let u2 = simd_shuffle(t1, t3, 0, 1, 8, 9, 4, 5, 12, 13);
+    let u3 = simd_shuffle(t1, t3, 2, 3, 10, 11, 6, 7, 14, 15);
+    let u4 = simd_shuffle(t4, t6, 0, 1, 8, 9, 4, 5, 12, 13);
+    let u5 = simd_shuffle(t4, t6, 2, 3, 10, 11, 6, 7, 14, 15);
+    let u6 = simd_shuffle(t5, t7, 0, 1, 8, 9, 4, 5, 12, 13);
+    let u7 = simd_shuffle(t5, t7, 2, 3, 10, 11, 6, 7, 14, 15);
+
+    unsafe {
+        raw_write_unaligned::<U32x8>(out_cvs + 0usize, simd_shuffle(u0, u4, 0, 1, 2, 3, 8, 9, 10, 11));
+        raw_write_unaligned::<U32x8>(out_cvs + 32usize, simd_shuffle(u1, u5, 0, 1, 2, 3, 8, 9, 10, 11));
+        raw_write_unaligned::<U32x8>(out_cvs + 64usize, simd_shuffle(u2, u6, 0, 1, 2, 3, 8, 9, 10, 11));
+        raw_write_unaligned::<U32x8>(out_cvs + 96usize, simd_shuffle(u3, u7, 0, 1, 2, 3, 8, 9, 10, 11));
+        raw_write_unaligned::<U32x8>(out_cvs + 128usize, simd_shuffle(u0, u4, 4, 5, 6, 7, 12, 13, 14, 15));
+        raw_write_unaligned::<U32x8>(out_cvs + 160usize, simd_shuffle(u1, u5, 4, 5, 6, 7, 12, 13, 14, 15));
+        raw_write_unaligned::<U32x8>(out_cvs + 192usize, simd_shuffle(u2, u6, 4, 5, 6, 7, 12, 13, 14, 15));
+        raw_write_unaligned::<U32x8>(out_cvs + 224usize, simd_shuffle(u3, u7, 4, 5, 6, 7, 12, 13, 14, 15));
+    }
+}
+
+// Hash 8 consecutive 1024-byte chunks (8192 bytes at `chunks_ptr`) starting at `counter0`
+// simultaneously in `U32x8` AVX2 lanes! Writes 8 x 32-byte chaining values to `out_cvs` (256 B).
+pub fn b3_hash8_chunks_avx2(chunks_ptr: USize, counter0: U64, out_cvs: USize) -> Unit {
+    returns(_ => true)
+    if chunks_ptr == 0usize || out_cvs == 0usize { return; }
+
+    var msg_buf: [U32; 128] = zeroed;
+    var cv_buf: [U32; 64] = zeroed;
+    var clo_arr: [U32; 8] = zeroed;
+    var chi_arr: [U32; 8] = zeroed;
+    let mp = addr_of_mut(msg_buf);
+    let cvp = addr_of_mut(cv_buf);
+    let clp = addr_of_mut(clo_arr);
+    let chp = addr_of_mut(chi_arr);
+
+    var lane = 0u32;
+    while lane < 8u32 {
+        invariant lane <= 8u32
+        decreases 8u32 - lane
+        let c = counter0 + u64_from_u32(lane);
+        prove lane < 8u32;
+        // SAFETY:
+        // Validity/Bounds: lane < 8 == clo_arr.len == chi_arr.len.
+        // Alignment: 4-byte aligned stack U32 arrays.
+        // Aliasing: Exclusive local stack arrays.
+        // Context: Constructing 8-lane BLAKE3 chunk counter vector.
+        // Proof: lane < 8 proved above.
+        unsafe {
+            raw_write::<U32>(clp + usize_from_u32(lane << 2u32), u32_from_u64_trunc(c));
+            raw_write::<U32>(chp + usize_from_u32(lane << 2u32), u32_from_u64_trunc(c >> 32u64));
+        }
+        lane = lane + 1u32;
+    }
+
+    // Initialize cv_buf[0..8) with splatted BLAKE3 IV
+    // SAFETY:
+    // Validity/Bounds: cv_buf is 256 B (8 x U32x8, offsets 0..224).
+    // Alignment: Unaligned 32-byte YMM stores.
+    // Aliasing: Exclusive local stack buffer cv_buf.
+    // Context: Initializing 8-way BLAKE3 chaining value lanes to IV.
+    // Proof: Constant offsets 0..224 + 32 <= 256.
+    unsafe {
+        raw_write_unaligned::<U32x8>(cvp + 0usize, simd_splat::<U32x8>(B3_IV0));
+        raw_write_unaligned::<U32x8>(cvp + 32usize, simd_splat::<U32x8>(B3_IV1));
+        raw_write_unaligned::<U32x8>(cvp + 64usize, simd_splat::<U32x8>(B3_IV2));
+        raw_write_unaligned::<U32x8>(cvp + 96usize, simd_splat::<U32x8>(B3_IV3));
+        raw_write_unaligned::<U32x8>(cvp + 128usize, simd_splat::<U32x8>(B3_IV4));
+        raw_write_unaligned::<U32x8>(cvp + 160usize, simd_splat::<U32x8>(B3_IV5));
+        raw_write_unaligned::<U32x8>(cvp + 192usize, simd_splat::<U32x8>(B3_IV6));
+        raw_write_unaligned::<U32x8>(cvp + 224usize, simd_splat::<U32x8>(B3_IV7));
+    }
+
+    // 16 blocks per 1024-byte chunk (all 8 chunks lockstep!)
+    var blk = 0u32;
+    while blk < 16u32 {
+        invariant blk <= 16u32 && chunks_ptr != 0usize
+        decreases 16u32 - blk
+        let boff = usize_from_u32(blk << 6u32);
+        b3_transpose_8x8_store(chunks_ptr, boff, mp);
+        b3_transpose_8x8_store(chunks_ptr, boff + 32usize, mp + 256usize);
+        let bflags = if blk == 0u32 {
+            B3_FLAG_CHUNK_START
+        } else if blk == 15u32 {
+            B3_FLAG_CHUNK_END
+        } else {
+            0u32
+        };
+        b3_compress_8x_avx2(cvp, mp, clp, chp, bflags);
+        blk = blk + 1u32;
+    }
+
+    b3_transpose_cv_out(cvp, out_cvs);
+}
+
+// ============================================================================
+// BLAKE3 Streaming Hasher State Machine (Merkle CV Stack + XOF Finalizer)
+// ============================================================================
+local fn b3_reset_chunk(ctx: USize, new_counter: U64) -> Unit {
+    returns(_ => true)
+    if ctx == 0usize { return; }
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: ctx is [U32; 468] (1872 B); writing IV at +0, counter at +32, blen at +40, bcomp at +44.
+    // Alignment: Naturally aligned U32 / unaligned U64 stores.
+    // Aliasing: Exclusive BLAKE3 context.
+    // Context: Resetting per-chunk state for next 1024-byte chunk.
+    // Proof: ctx != 0usize proved above.
+    unsafe {
+        raw_write_unaligned::<U32>(ctx + 0usize, B3_IV0);
+        raw_write_unaligned::<U32>(ctx + 4usize, B3_IV1);
+        raw_write_unaligned::<U32>(ctx + 8usize, B3_IV2);
+        raw_write_unaligned::<U32>(ctx + 12usize, B3_IV3);
+        raw_write_unaligned::<U32>(ctx + 16usize, B3_IV4);
+        raw_write_unaligned::<U32>(ctx + 20usize, B3_IV5);
+        raw_write_unaligned::<U32>(ctx + 24usize, B3_IV6);
+        raw_write_unaligned::<U32>(ctx + 28usize, B3_IV7);
+        raw_write_unaligned::<U64>(ctx + B3_OFF_CTR, new_counter);
+        raw_write::<U32>(ctx + B3_OFF_BLEN, 0u32);
+        raw_write::<U32>(ctx + B3_OFF_BCOMP, 0u32);
+    }
+}
+
+pub fn b3_init(ctx: USize) -> Unit {
+    returns(_ => true)
+    if ctx == 0usize { return; }
+    b3_reset_chunk(ctx, 0u64);
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: B3_OFF_STKLEN = 48 < 1872.
+    // Alignment: 4-byte aligned U32 store.
+    // Aliasing: Exclusive BLAKE3 context.
+    // Context: Clearing Merkle CV stack depth.
+    // Proof: ctx != 0usize proved above.
+    unsafe { raw_write::<U32>(ctx + B3_OFF_STKLEN, 0u32); }
+}
+
+local static B3_IV_ARR: [U32; 8] = [
+    B3_IV0, B3_IV1, B3_IV2, B3_IV3, B3_IV4, B3_IV5, B3_IV6, B3_IV7
+]
+
+local fn b3_parent_cv(left_cv: USize, right_cv: USize, out_cv: USize) -> Unit {
+    returns(_ => true)
+    if left_cv == 0usize || right_cv == 0usize || out_cv == 0usize { return; }
+    var block: [U8; 64] = zeroed;
+    let bp = addr_of_mut(block);
+    prove left_cv != 0usize && right_cv != 0usize;
+    // SAFETY:
+    // Validity/Bounds: block is 64 B; left_cv and right_cv are 32 B each.
+    // Alignment: Byte copies via raw_mem_copy.
+    // Aliasing: Disjoint caller CVs and local block.
+    // Context: Packing left || right chaining values into 64-byte parent block.
+    // Proof: Non-null proved above.
+    unsafe {
+        raw_mem_copy(bp, left_cv, 32usize);
+        raw_mem_copy(bp + 32usize, right_cv, 32usize);
+    }
+    b3_compress_cv_scalar(addr_of(B3_IV_ARR), bp, 0u64, 64u32, B3_FLAG_PARENT, out_cv);
+}
+
+// Merge completed chunk CV `cv_in` (32 bytes) into Merkle stack per official BLAKE3 spec:
+// while (total_chunks & 1) == 0, pop top CV and merge(popped, new_cv) -> new_cv, total_chunks >>= 1.
+local fn b3_add_chunk_cv(ctx: USize, cv_in: USize, total_chunks_in: U64) -> Unit {
+    returns(_ => true)
+    if ctx == 0usize || cv_in == 0usize { return; }
+    var new_cv: [U32; 8] = zeroed;
+    let ncp = addr_of_mut(new_cv);
+    prove cv_in != 0usize;
+    // SAFETY:
+    // Validity/Bounds: new_cv is 32 B; cv_in is 32 B.
+    // Alignment: Byte copy.
+    // Aliasing: Disjoint local new_cv and cv_in.
+    // Context: Copying completed chunk CV for tree merge.
+    // Proof: cv_in != 0usize proved above.
+    unsafe { raw_mem_copy(ncp, cv_in, 32usize); }
+
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: B3_OFF_STKLEN = 48 < 1872.
+    // Alignment: 4-byte U32 load.
+    // Aliasing: Exclusive BLAKE3 context.
+    // Context: Reading CV stack depth.
+    // Proof: ctx != 0usize proved above.
+    var slen = unsafe { raw_read::<U32>(ctx + B3_OFF_STKLEN) };
+    if slen > B3_MAX_DEPTH { slen = B3_MAX_DEPTH; }
+
+    var tc = total_chunks_in;
+    var guard_n = 0u32;
+    while (tc & 1u64) == 0u64 && slen > 0u32 && guard_n < 64u32 {
+        invariant slen <= B3_MAX_DEPTH && guard_n <= 64u32 && ctx != 0usize
+        decreases 64u32 - guard_n
+        guard_n = guard_n + 1u32;
+        slen = slen - 1u32;
+        let top_ptr = ctx + B3_OFF_STACK + usize_from_u32(slen << 5u32);
+        b3_parent_cv(top_ptr, ncp, ncp);
+        tc = tc >> 1u64;
+    }
+
+    if slen < B3_MAX_DEPTH {
+        let dst = ctx + B3_OFF_STACK + usize_from_u32(slen << 5u32);
+        prove slen < B3_MAX_DEPTH && ctx != 0usize;
+        // SAFETY:
+        // Validity/Bounds: slen < 54 => offset 120 + slen*32 + 32 <= 1848 <= 1872.
+        // Alignment: Byte copy.
+        // Aliasing: Local new_cv disjoint from ctx cv_stack.
+        // Context: Pushing merged subtree CV onto Merkle stack.
+        // Proof: slen < B3_MAX_DEPTH && ctx != 0usize proved above.
+        unsafe { raw_mem_copy(dst, ncp, 32usize); }
+        slen = slen + 1u32;
+    }
+
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: B3_OFF_STKLEN = 48 < 1872.
+    // Alignment: 4-byte U32 store.
+    // Aliasing: Exclusive BLAKE3 context.
+    // Context: Saving updated CV stack depth.
+    // Proof: ctx != 0usize proved above.
+    unsafe { raw_write::<U32>(ctx + B3_OFF_STKLEN, slen); }
+}
+
+// Compute the chaining value of the current chunk_state (non-root) into `out_cv8` (32 B).
+local fn b3_chunk_state_cv(ctx: USize, out_cv8: USize) -> Unit {
+    returns(_ => true)
+    if ctx == 0usize || out_cv8 == 0usize { return; }
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: ctx metadata fields at offsets 32, 40, 44 within 1872 B ctx.
+    // Alignment: Unaligned U64 / aligned U32 loads.
+    // Aliasing: Exclusive BLAKE3 context.
+    // Context: Reading chunk state for final block compression.
+    // Proof: ctx != 0usize proved above.
+    let ctr = unsafe { raw_read_unaligned::<U64>(ctx + B3_OFF_CTR) };
+    var blen = unsafe { raw_read::<U32>(ctx + B3_OFF_BLEN) };
+    let bcomp = unsafe { raw_read::<U32>(ctx + B3_OFF_BCOMP) };
+    if blen > 64u32 { blen = 64u32; }
+
+    var pad_blk: [U8; 64] = zeroed;
+    let pp = addr_of_mut(pad_blk);
+    if blen > 0u32 {
+        prove blen <= 64u32 && ctx != 0usize;
+        // SAFETY:
+        // Validity/Bounds: blen <= 64 == pad_blk.len == ctx block buffer len.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint ctx and local pad_blk.
+        // Context: Zero-padding partial final block of chunk.
+        // Proof: blen <= 64 && ctx != 0usize proved above.
+        unsafe { raw_mem_copy(pp, ctx + B3_OFF_BLOCK, usize_from_u32(blen)); }
+    }
+    let start_flag = if bcomp == 0u32 { B3_FLAG_CHUNK_START } else { 0u32 };
+    b3_compress_cv_scalar(ctx + B3_OFF_CV, pp, ctr, blen, start_flag | B3_FLAG_CHUNK_END, out_cv8);
+}
+
+// Feed up to `take` bytes into current `chunk_state` (caller guarantees chunk_len + take <= 1024).
+local fn b3_chunk_state_update(ctx: USize, data: USize, take_in: U32) -> Unit {
+    returns(_ => true)
+    if ctx == 0usize || data == 0usize || take_in == 0u32 { return; }
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: ctx fields at offsets 32, 40, 44 within 1872 B ctx.
+    // Alignment: Unaligned U64 / aligned U32 loads.
+    // Aliasing: Exclusive BLAKE3 context.
+    // Context: Reading chunk state counters.
+    // Proof: ctx != 0usize proved above.
+    let ctr = unsafe { raw_read_unaligned::<U64>(ctx + B3_OFF_CTR) };
+    var blen = unsafe { raw_read::<U32>(ctx + B3_OFF_BLEN) };
+    var bcomp = unsafe { raw_read::<U32>(ctx + B3_OFF_BCOMP) };
+    if blen > 64u32 { blen = 64u32; }
+
+    var rem = take_in;
+    while rem > 0u32 {
+        invariant rem <= take_in && blen <= 64u32 && ctx != 0usize && data != 0usize
+        decreases rem
+        // If current 64-byte block buffer is full AND more bytes remain for this chunk, compress it!
+        if blen == 64u32 {
+            let start_flag = if bcomp == 0u32 { B3_FLAG_CHUNK_START } else { 0u32 };
+            b3_compress_cv_scalar(ctx + B3_OFF_CV, ctx + B3_OFF_BLOCK, ctr, 64u32, start_flag, ctx + B3_OFF_CV);
+            bcomp = bcomp + 1u32;
+            blen = 0u32;
+        }
+        let want = 64u32 - blen;
+        let step = if rem < want { rem } else { want };
+        if step == 0u32 || step > rem || step > want { break; }
+        let off = take_in - rem;
+        prove blen <= 64u32 && step <= want && step <= rem && ctx != 0usize && data != 0usize;
+        // SAFETY:
+        // Validity/Bounds: blen + step <= 64 inside ctx block buffer; off + step <= take_in inside data.
+        // Alignment: Byte copy.
+        // Aliasing: Disjoint input data and ctx block buffer.
+        // Context: Copying input bytes into chunk block buffer.
+        // Proof: Bounds proved above.
+        unsafe { raw_mem_copy(ctx + B3_OFF_BLOCK + usize_from_u32(blen), data + usize_from_u32(off), usize_from_u32(step)); }
+        blen = blen + step;
+        rem = rem - step;
+    }
+
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: offsets 40 and 44 within 1872 B ctx.
+    // Alignment: 4-byte aligned U32 stores.
+    // Aliasing: Exclusive BLAKE3 context.
+    // Context: Persisting updated chunk block length and compressed block count.
+    // Proof: ctx != 0usize proved above.
+    unsafe {
+        raw_write::<U32>(ctx + B3_OFF_BLEN, blen);
+        raw_write::<U32>(ctx + B3_OFF_BCOMP, bcomp);
+    }
+}
+
+local fn b3_push_8_cvs(ctx: USize, cvs8p: USize, ctr_start: U64) -> U64 {
+    returns(_ => true)
+    var cur_ctr = ctr_start;
+    var ci = 0u32;
+    while ci < 8u32 {
+        invariant ci <= 8u32
+        decreases 8u32 - ci
+        cur_ctr = cur_ctr + 1u64;
+        b3_add_chunk_cv(ctx, cvs8p + usize_from_u32(ci << 5u32), cur_ctr);
+        ci = ci + 1u32;
+    }
+    cur_ctr
+}
+
+local fn b3_update_avx2_bulk(ctx: USize, data: USize, rem_in: U64) -> U64 {
+    returns(r => r <= rem_in)
+    if ctx == 0usize || data == 0usize || rem_in <= 8192u64 { return rem_in; }
+    var cvs8: [U32; 64] = zeroed;
+    let cvs8p = addr_of_mut(cvs8);
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: B3_OFF_CTR = 32 < 1872 == ctx byte size.
+    // Alignment: Unaligned U64 load.
+    // Aliasing: Exclusive BLAKE3 context.
+    // Context: Reading initial chunk counter for 8-way AVX2 bulk loop.
+    // Proof: ctx != 0usize proved above.
+    var cur_ctr = unsafe { raw_read_unaligned::<U64>(ctx + B3_OFF_CTR) };
+    var rem = rem_in;
+    while rem > 8192u64 {
+        invariant rem <= rem_in && ctx != 0usize && data != 0usize
+        decreases rem
+        let off = rem_in - rem;
+        b3_hash8_chunks_avx2(data + usize_from_u64(off), cur_ctr, cvs8p);
+        cur_ctr = b3_push_8_cvs(ctx, cvs8p, cur_ctr);
+        rem = rem - 8192u64;
+    }
+    b3_reset_chunk(ctx, cur_ctr);
+    rem
+}
+
+// Streaming BLAKE3 update: automatically dispatches 8-way AVX2 `b3_hash8_chunks_avx2`
+// whenever aligned to a chunk boundary with > 8192 bytes remaining!
+pub fn b3_update(ctx: USize, data: USize, len: U64) -> Unit {
+    returns(_ => true)
+    if ctx == 0usize || data == 0usize || len == 0u64 { return; }
+
+    var rem = len;
+    while rem > 0u64 {
+        invariant rem <= len && ctx != 0usize && data != 0usize
+        decreases rem
+
+        prove ctx != 0usize;
+        // SAFETY:
+        // Validity/Bounds: offsets 32, 40, 44 inside 1872 B ctx.
+        // Alignment: Unaligned U64 / aligned U32 loads.
+        // Aliasing: Exclusive BLAKE3 context.
+        // Context: Checking chunk_state occupancy.
+        // Proof: ctx != 0usize proved above.
+        let ctr = unsafe { raw_read_unaligned::<U64>(ctx + B3_OFF_CTR) };
+        let blen = unsafe { raw_read::<U32>(ctx + B3_OFF_BLEN) };
+        let bcomp = unsafe { raw_read::<U32>(ctx + B3_OFF_BCOMP) };
+        let chunk_len = if bcomp <= 16u32 && blen <= 64u32 { (bcomp << 6u32) + blen } else { B3_CHUNK_LEN };
+
+        // If the current chunk is full (1024 B) and more input bytes remain, finalize it and push to stack!
+        if chunk_len >= B3_CHUNK_LEN {
+            var c_cv: [U32; 8] = zeroed;
+            let c_cvp = addr_of_mut(c_cv);
+            b3_chunk_state_cv(ctx, c_cvp);
+            let total_chunks = ctr + 1u64;
+            b3_add_chunk_cv(ctx, c_cvp, total_chunks);
+            b3_reset_chunk(ctx, total_chunks);
+        }
+
+        // Re-check chunk_len: if empty and strictly > 8192 bytes remain, blast 8 chunks in parallel via AVX2!
+        let blen2 = unsafe { raw_read::<U32>(ctx + B3_OFF_BLEN) };
+        let bcomp2 = unsafe { raw_read::<U32>(ctx + B3_OFF_BCOMP) };
+        if blen2 == 0u32 && bcomp2 == 0u32 && rem > 8192u64 {
+            let off = len - rem;
+            let new_rem = b3_update_avx2_bulk(ctx, data + usize_from_u64(off), rem);
+            if new_rem >= rem { break; }
+            rem = new_rem;
+        } else {
+            let cur_len = if bcomp2 <= 16u32 && blen2 <= 64u32 { (bcomp2 << 6u32) + blen2 } else { 0u32 };
+            let want = if cur_len < B3_CHUNK_LEN { B3_CHUNK_LEN - cur_len } else { B3_CHUNK_LEN };
+            let want64 = u64_from_u32(want);
+            let step64 = if rem < want64 { rem } else { want64 };
+            let step32 = u32_from_u64_trunc(step64);
+            if step32 == 0u32 || step64 == 0u64 { break; }
+            let off = len - rem;
+            b3_chunk_state_update(ctx, data + usize_from_u64(off), step32);
+            rem = rem - step64;
+        }
+    }
+}
+
+// Finalize BLAKE3 with arbitrary XOF output length `out_len` bytes into `out_buf`!
+pub fn b3_final_xof(ctx: USize, out_buf: USize, out_len: USize) -> Unit {
+    returns(_ => true)
+    if ctx == 0usize || out_len == 0usize || out_buf == 0usize { return; }
+
+    var root_cv: [U32; 8] = zeroed;
+    var root_blk: [U8; 64] = zeroed;
+    var root_blen = 0u32;
+    var root_flags = 0u32;
+
+    let rcvp = addr_of_mut(root_cv);
+    let rblkp = addr_of_mut(root_blk);
+
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: ctx fields at offsets 0..120 inside 1872 B ctx.
+    // Alignment: Aligned U32 / unaligned U64 loads.
+    // Aliasing: Exclusive BLAKE3 context.
+    // Context: Preparing root output node for XOF extraction.
+    // Proof: ctx != 0usize proved above.
+    var slen = unsafe { raw_read::<U32>(ctx + B3_OFF_STKLEN) };
+    if slen > B3_MAX_DEPTH { slen = B3_MAX_DEPTH; }
+
+    if slen == 0u32 {
+        // Single-chunk input: the current chunk IS the root!
+        var blen = unsafe { raw_read::<U32>(ctx + B3_OFF_BLEN) };
+        let bcomp = unsafe { raw_read::<U32>(ctx + B3_OFF_BCOMP) };
+        if blen > 64u32 { blen = 64u32; }
+        unsafe { raw_mem_copy(rcvp, ctx + B3_OFF_CV, 32usize); }
+        if blen > 0u32 {
+            prove blen <= 64u32;
+            // SAFETY:
+            // Validity/Bounds: blen <= 64 == root_blk.len.
+            // Alignment: Byte copy.
+            // Aliasing: Disjoint ctx and local root_blk.
+            // Context: Copying final partial block into zero-padded root_blk.
+            // Proof: blen <= 64 proved above.
+            unsafe { raw_mem_copy(rblkp, ctx + B3_OFF_BLOCK, usize_from_u32(blen)); }
+        }
+        root_blen = blen;
+        let start_flag = if bcomp == 0u32 { B3_FLAG_CHUNK_START } else { 0u32 };
+        root_flags = start_flag | B3_FLAG_CHUNK_END | B3_FLAG_ROOT;
+    } else {
+        // Multi-chunk input: finalize current chunk CV, then fold CV stack right-to-left!
+        var cur_cv: [U32; 8] = zeroed;
+        let curp = addr_of_mut(cur_cv);
+        b3_chunk_state_cv(ctx, curp);
+
+        while slen > 1u32 {
+            invariant slen >= 1u32 && slen <= B3_MAX_DEPTH && ctx != 0usize
+            decreases slen
+            slen = slen - 1u32;
+            let left_ptr = ctx + B3_OFF_STACK + usize_from_u32(slen << 5u32);
+            b3_parent_cv(left_ptr, curp, curp);
+        }
+
+        // Top remaining stack entry (index 0) + cur_cv form the ROOT parent node!
+        let left0 = ctx + B3_OFF_STACK;
+        prove ctx != 0usize;
+        // SAFETY:
+        // Validity/Bounds: root_cv is 32 B; root_blk is 64 B; left0 and curp are 32 B each.
+        // Alignment: Byte copies and U32 stores.
+        // Aliasing: Disjoint ctx and local buffers.
+        // Context: Constructing root parent node (IV, left0 || cur_cv, PARENT | ROOT).
+        // Proof: ctx != 0usize proved above.
+        unsafe {
+            raw_write::<U32>(rcvp + 0usize, B3_IV0);
+            raw_write::<U32>(rcvp + 4usize, B3_IV1);
+            raw_write::<U32>(rcvp + 8usize, B3_IV2);
+            raw_write::<U32>(rcvp + 12usize, B3_IV3);
+            raw_write::<U32>(rcvp + 16usize, B3_IV4);
+            raw_write::<U32>(rcvp + 20usize, B3_IV5);
+            raw_write::<U32>(rcvp + 24usize, B3_IV6);
+            raw_write::<U32>(rcvp + 28usize, B3_IV7);
+            raw_mem_copy(rblkp, left0, 32usize);
+            raw_mem_copy(rblkp + 32usize, curp, 32usize);
+        }
+        root_blen = 64u32;
+        root_flags = B3_FLAG_PARENT | B3_FLAG_ROOT;
+    }
+
+    // XOF output counter mode: emit 64 bytes per output block counter = 0, 1, 2, ...
+    var out_block: [U32; 16] = zeroed;
+    let obp = addr_of_mut(out_block);
+    var out_off = 0usize;
+    var out_ctr = 0u64;
+    while out_off < out_len {
+        invariant out_off <= out_len && out_buf != 0usize
+        decreases out_len - out_off
+        b3_compress_scalar(rcvp, rblkp, out_ctr, root_blen, root_flags, obp);
+        let rem = out_len - out_off;
+        let take = if rem < 64usize { rem } else { 64usize };
+        if take == 0usize || take > 64usize || take > rem { break; }
+        prove take <= 64usize && take <= rem && out_off <= out_len && out_buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: take <= 64 == out_block bytes; out_off + take <= out_len inside out_buf.
+        // Alignment: Byte copy.
+        // Aliasing: Local out_block disjoint from caller out_buf.
+        // Context: Copying XOF output block bytes.
+        // Proof: Bounds proved above.
+        unsafe { raw_mem_copy(out_buf + out_off, obp, take); }
+        out_off = out_off + take;
+        out_ctr = out_ctr + 1u64;
+    }
+}
+
+pub fn b3_final(ctx: USize, out32: USize) -> Unit {
+    returns(_ => true)
+    b3_final_xof(ctx, out32, 32usize);
+}
+
+pub fn b3_oneshot(data: USize, len: U64, out_buf: USize, out_len: USize) -> Unit {
+    returns(_ => true)
+    var ctx: [U32; 468] = zeroed;
+    let cp = addr_of_mut(ctx);
+    b3_init(cp);
+    if len > 0u64 && data != 0usize {
+        b3_update(cp, data, len);
+    }
+    b3_final_xof(cp, out_buf, out_len);
+}
