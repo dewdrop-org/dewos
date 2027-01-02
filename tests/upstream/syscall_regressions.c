@@ -509,9 +509,18 @@ static void readiness(void) {
   long pid = S(NR_CLONE, SIGCHLD, 0, 0);
   one = 1;
   if (!pid) {
-    // With no descriptors the kernel must ignore fds even on restart.
+    // Exercise DewOS's register restore with bit 63 set on a zero-fd wait.
     long delay[2] = {0, 3000000};
     long rc = S(NR_PPOLL, ~0UL, 0, delay);
+#ifdef HOST
+    // Some Linux kernels check the address even for a zero-byte copy.
+    // On those hosts require the same wait to succeed with a null pointer.
+    if (rc == -14) {
+      delay[0] = 0;
+      delay[1] = 3000000;
+      rc = S(NR_PPOLL, 0, 0, delay);
+    }
+#endif
     S(NR_EXIT, write(pol.fd, &one, 8) != 8 || rc != 0, 0, 0);
   }
   pol.revents = 0;
