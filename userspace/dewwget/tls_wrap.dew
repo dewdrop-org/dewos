@@ -1,0 +1,1446 @@
+// DewWget Verified TLS 1.3 Client Wrapper & Fail-Closed X.509 Ed25519 Chain Verifier
+// (`userspace/dewwget/tls_wrap.dew`).
+// Reuses `userspace/dewtls/tls13.dew` + `userspace/dewcrypto/*` without modification.
+// Enforces full Ed25519 X.509 chain verification (up to 8 certs):
+//   - PEM/DER `--ca-certificate` trust store (multi-cert bundles)
+//   - BasicConstraints `cA=TRUE` & `pathLenConstraint` (RFC 5280 §6.1)
+//   - KeyUsage `keyCertSign` (bit 5) when KeyUsage extension is present
+//   - UTCTime (0x17) & GeneralizedTime (0x18) validity (`notBefore <= now <= notAfter`)
+//   - SAN (`dNSName` exact + RFC 6125 leftmost wildcard, `iPAddress` v4/v6) or CN fallback
+//   - Verified BEFORE Client Finished is sent; fail-closed secret zeroization on any error.
+// 100% pure Dew, zero libc, --prove-strict verified, 0 assume, 0 vacuous returns.
+
+pub const WG_TLS_OK: U32            = 0u32
+pub const WG_TLS_ERR_IO: U32        = 1u32
+pub const WG_TLS_ERR_HANDSHAKE: U32 = 2u32
+pub const WG_TLS_ERR_VERIFY: U32    = 3u32
+pub const WG_TLS_ERR_CA_LOAD: U32   = 4u32
+
+pub const WG_X509_MAX_CHAIN: U32    = 8u32
+pub const WG_CA_MAX_CERTS: U32      = 64u32
+pub const WG_CERT_BYTES: USize      = 192usize
+
+// WgX509Cert field offsets inside 192-byte flat struct:
+pub const WG_C_OFF_TBS_PTR: USize   = 0usize
+pub const WG_C_OFF_TBS_LEN: USize   = 8usize
+pub const WG_C_OFF_VER: USize       = 12usize
+pub const WG_C_OFF_ISS_PTR: USize   = 16usize
+pub const WG_C_OFF_ISS_LEN: USize   = 24usize
+pub const WG_C_OFF_SUB_LEN: USize   = 28usize
+pub const WG_C_OFF_SUB_PTR: USize   = 32usize
+pub const WG_C_OFF_NB: USize        = 40usize
+pub const WG_C_OFF_NA: USize        = 48usize
+pub const WG_C_OFF_CN_PTR: USize    = 56usize
+pub const WG_C_OFF_CN_LEN: USize    = 64usize
+pub const WG_C_OFF_SAN_LEN: USize   = 68usize
+pub const WG_C_OFF_SAN_PTR: USize   = 72usize
+pub const WG_C_OFF_FLAGS: USize     = 80usize
+pub const WG_C_OFF_PATHLEN: USize   = 84usize
+pub const WG_C_OFF_PUB32: USize     = 88usize
+pub const WG_C_OFF_SIG64: USize     = 120usize
+
+pub const WG_CF_HAS_BC: U32         = 1u32
+pub const WG_CF_IS_CA: U32          = 2u32
+pub const WG_CF_HAS_PATHLEN: U32    = 4u32
+pub const WG_CF_HAS_KU: U32         = 8u32
+pub const WG_CF_KU_CERTSIGN: U32    = 16u32
+pub const WG_CF_HAS_SAN: U32        = 32u32
+pub const WG_CF_HAS_CN: U32         = 64u32
+pub const WG_CF_ED25519_SIG: U32    = 128u32
+pub const WG_CF_KU_DIGSIG: U32      = 256u32
+pub const WG_CF_HAS_EKU: U32        = 512u32
+pub const WG_CF_EKU_SERVER: U32     = 1024u32
+
+// Fixed offsets in `userspace/dewtls/tls13.dew` TLS13_CTX_BYTES (33792B):
+local const WG_TLS13_OFF_RX_SEQ: USize = 24usize
+local const WG_TLS13_OFF_RX_KEY: USize = 368usize
+local const WG_TLS13_OFF_RX_IV: USize  = 400usize
+local const WG_TLS13_OFF_HS_LEN: USize = 528usize
+
+// ASN.1 OIDs (DER value bytes only, without tag 0x06 + length)
+local static WG_OID_ED25519: [U8; 3]   = [0x2bu8, 0x65u8, 0x70u8] // 1.3.101.112
+local static WG_OID_CN: [U8; 3]        = [0x55u8, 0x04u8, 0x03u8] // 2.5.4.3
+local static WG_OID_SKI: [U8; 3]       = [0x55u8, 0x1du8, 0x0eu8] // 2.5.29.14 (subjectKeyIdentifier)
+local static WG_OID_KU: [U8; 3]        = [0x55u8, 0x1du8, 0x0fu8] // 2.5.29.15 (keyUsage)
+local static WG_OID_SAN: [U8; 3]       = [0x55u8, 0x1du8, 0x11u8] // 2.5.29.17 (subjectAltName)
+local static WG_OID_BC: [U8; 3]        = [0x55u8, 0x1du8, 0x13u8] // 2.5.29.19 (basicConstraints)
+local static WG_OID_AKI: [U8; 3]       = [0x55u8, 0x1du8, 0x23u8] // 2.5.29.35 (authorityKeyIdentifier)
+local static WG_OID_EKU: [U8; 3]       = [0x55u8, 0x1du8, 0x25u8] // 2.5.29.37 (extKeyUsage)
+local static WG_OID_KP_SERVER: [U8; 8] = [0x2bu8, 0x06u8, 0x01u8, 0x05u8, 0x05u8, 0x07u8, 0x03u8, 0x01u8] // 1.3.6.1.5.5.7.3.1
+local static WG_OID_ANY_EKU: [U8; 4]   = [0x55u8, 0x1du8, 0x25u8, 0x00u8] // 2.5.29.37.0 (anyExtendedKeyUsage)
+
+// Global CA Trust Store (mmap-backed DER storage + 64 parsed WgX509Cert slots)
+// Metadata [0]=der_buf_ptr, [1]=der_len, [2]=der_cap, [3]=cert_count, [4]=loaded_flag
+#align(16)
+static mut WG_CA_META: [U64; 5] = zeroed
+#align(16)
+static mut WG_CA_CERTS: [U8; 12288] = zeroed // 64 * 192 bytes
+
+// Active TLS 1.3 connection buffers (single active connection at a time)
+#align(16)
+static mut WG_TLS_CTX: [U8; 33792] = zeroed
+#align(64)
+static mut WG_TLS_RAW_RX: [U8; 131072] = zeroed
+#align(16)
+static mut WG_TLS_TX_REC: [U8; 20480] = zeroed
+#align(16)
+static mut WG_TLS_APP_RX: [U8; 20480] = zeroed
+#align(16)
+static mut WG_TLS_HS_CAP: [U8; 16384] = zeroed
+#align(16)
+static mut WG_TLS_PEEK_PT: [U8; 16640] = zeroed
+// Connection state [0]=fd(I64), [1]=raw_pos, [2]=raw_len, [3]=app_pos, [4]=app_len, [5]=eof, [6]=active, [7]=last_io_err(I64), [8]=saw_close_notify(0/1)
+#align(16)
+static mut WG_TLS_CONN: [U64; 9] = zeroed
+
+// ============================================================================
+// Strict ASN.1 / DER Primitives
+// ============================================================================
+
+local fn wg_der_read_len(der: USize, end: U32, pos: U32, len_out: USize) -> U32 {
+    returns(r => r <= 3u32)
+    if der == 0usize || len_out == 0usize || pos >= end { return 0u32; }
+    let b0 = u32_from_u8(wg_rd_u8(der, usize_from_u32(pos)));
+    if b0 < 128u32 {
+        wg_wr_u32(len_out, 0usize, b0);
+        return 1u32;
+    }
+    if b0 == 0x81u32 {
+        if pos + 2u32 > end { return 0u32; }
+        let b1 = u32_from_u8(wg_rd_u8(der, usize_from_u32(pos + 1u32)));
+        if b1 < 128u32 { return 0u32; }
+        wg_wr_u32(len_out, 0usize, b1);
+        return 2u32;
+    }
+    if b0 == 0x82u32 {
+        if pos + 3u32 > end { return 0u32; }
+        let b1 = u32_from_u8(wg_rd_u8(der, usize_from_u32(pos + 1u32)));
+        let b2 = u32_from_u8(wg_rd_u8(der, usize_from_u32(pos + 2u32)));
+        let v = (b1 << 8u32) | b2;
+        if v < 256u32 { return 0u32; }
+        wg_wr_u32(len_out, 0usize, v);
+        return 3u32;
+    }
+    0u32
+}
+
+// Enter DER TLV matching `expected_tag`. Writes [vstart, vlen] into `out2` and returns `vstart + vlen` (0 on error).
+local fn wg_der_enter(der: USize, end: U32, pos: U32, expected_tag: U8, out2: USize) -> U32 {
+    returns(r => r <= end)
+    if der == 0usize || out2 == 0usize || pos >= end { return 0u32; }
+    if wg_rd_u8(der, usize_from_u32(pos)) != expected_tag { return 0u32; }
+    var vl_box: [U32; 1] = zeroed;
+    let ll = wg_der_read_len(der, end, pos + 1u32, addr_of_mut(vl_box));
+    if ll == 0u32 { return 0u32; }
+    let vlen = wg_rd_u32(addr_of(vl_box), 0usize);
+    let vstart = pos + 1u32 + ll;
+    if vstart > end || vlen > end - vstart { return 0u32; }
+    wg_wr_u32(out2, 0usize, vstart);
+    wg_wr_u32(out2, 4usize, vlen);
+    vstart + vlen
+}
+
+// Enter any DER TLV. Writes [tag_u32, vstart, vlen] into `out3` and returns `vstart + vlen` (0 on error).
+local fn wg_der_any(der: USize, end: U32, pos: U32, out3: USize) -> U32 {
+    returns(r => r <= end)
+    if der == 0usize || out3 == 0usize || pos >= end { return 0u32; }
+    let tag = u32_from_u8(wg_rd_u8(der, usize_from_u32(pos)));
+    var vl_box: [U32; 1] = zeroed;
+    let ll = wg_der_read_len(der, end, pos + 1u32, addr_of_mut(vl_box));
+    if ll == 0u32 { return 0u32; }
+    let vlen = wg_rd_u32(addr_of(vl_box), 0usize);
+    let vstart = pos + 1u32 + ll;
+    if vstart > end || vlen > end - vstart { return 0u32; }
+    wg_wr_u32(out3, 0usize, tag);
+    wg_wr_u32(out3, 4usize, vstart);
+    wg_wr_u32(out3, 8usize, vlen);
+    vstart + vlen
+}
+
+local fn wg_x509_2dig(p: USize) -> U32 {
+    returns(r => r <= 100u32)
+    let c0 = wg_rd_u8(p, 0usize);
+    let c1 = wg_rd_u8(p, 1usize);
+    if c0 < b'0' || c0 > b'9' || c1 < b'0' || c1 > b'9' { return 100u32; }
+    u32_from_u8(c0 - b'0') * 10u32 + u32_from_u8(c1 - b'0')
+}
+
+local fn wg_x509_days_in_month(y: I64, m: U32) -> U32 {
+    returns(r => r <= 31u32)
+    if m == 1u32 || m == 3u32 || m == 5u32 || m == 7u32 || m == 8u32 || m == 10u32 || m == 12u32 { return 31u32; }
+    if m == 4u32 || m == 6u32 || m == 9u32 || m == 11u32 { return 30u32; }
+    if m == 2u32 {
+        let leap = ((y % 4i64) == 0i64) && (((y % 100i64) != 0i64) || ((y % 400i64) == 0i64));
+        return if leap { 29u32 } else { 28u32 };
+    }
+    0u32
+}
+
+// Parse ASN.1 UTCTime (0x17) or GeneralizedTime (0x18) into UTC epoch seconds. Returns next pos or 0 on error.
+local fn wg_x509_parse_time(der: USize, end: U32, pos: U32, out_sec: USize) -> U32 {
+    returns(r => r <= end)
+    var t3: [U32; 3] = zeroed;
+    let nxt = wg_der_any(der, end, pos, addr_of_mut(t3));
+    if nxt == 0u32 { return 0u32; }
+    let tag = wg_rd_u32(addr_of(t3), 0usize);
+    let vs = wg_rd_u32(addr_of(t3), 4usize);
+    let vl = wg_rd_u32(addr_of(t3), 8usize);
+    let p = der + usize_from_u32(vs);
+
+    var year = 0i64;
+    var off = 0usize;
+    if tag == 0x17u32 {
+        // UTCTime: YYMMDDHHMMSSZ (13 bytes)
+        if vl != 13u32 || wg_rd_u8(p, 12usize) != b'Z' { return 0u32; }
+        let yy = wg_x509_2dig(p);
+        if yy >= 100u32 { return 0u32; }
+        let yfull = if yy >= 50u32 { 1900u32 + yy } else { 2000u32 + yy };
+        year = i64_from_u64_bits(u64_from_u32(yfull));
+        off = 2usize;
+    } else if tag == 0x18u32 {
+        // GeneralizedTime: YYYYMMDDHHMMSSZ (15 bytes)
+        if vl != 15u32 || wg_rd_u8(p, 14usize) != b'Z' { return 0u32; }
+        let yhi = wg_x509_2dig(p);
+        let ylo = wg_x509_2dig(p + 2usize);
+        if yhi >= 100u32 || ylo >= 100u32 { return 0u32; }
+        year = i64_from_u64_bits(u64_from_u32(yhi * 100u32 + ylo));
+        off = 4usize;
+    } else {
+        return 0u32;
+    }
+
+    let mon = wg_x509_2dig(p + off);
+    let day = wg_x509_2dig(p + off + 2usize);
+    let hr = wg_x509_2dig(p + off + 4usize);
+    let mn = wg_x509_2dig(p + off + 6usize);
+    let sc = wg_x509_2dig(p + off + 8usize);
+    if mon < 1u32 || mon > 12u32 || hr > 23u32 || mn > 59u32 || sc > 59u32 { return 0u32; }
+    let md = wg_x509_days_in_month(year, mon);
+    if day < 1u32 || day > md { return 0u32; }
+    wg_wr_i64(out_sec, 0usize, wg_civil_to_epoch(year, mon, day, hr, mn, sc));
+    nxt
+}
+
+// Verify AlgorithmIdentifier SEQUENCE is strictly Ed25519 (OID 1.3.101.112, absent parameters).
+local fn wg_x509_is_alg_ed25519(der: USize, vstart: U32, vlen: U32) -> Bool {
+    if der == 0usize || vlen != 5u32 { return false; }
+    prove der != 0usize && vlen == 5u32;
+    let p = der + usize_from_u32(vstart);
+    if wg_rd_u8(p, 0usize) != 0x06u8 || wg_rd_u8(p, 1usize) != 0x03u8 { return false; }
+    wg_memeq_fast(p + 2usize, addr_of(WG_OID_ED25519), 3usize)
+}
+
+// Scan X.509 Subject Name SEQUENCE for CommonName (OID 2.5.4.3).
+local fn wg_x509_extract_cn(der: USize, sub_vstart: U32, sub_end: U32, cert_out: USize) -> Unit {
+    if sub_vstart > sub_end { return; }
+    var pos = sub_vstart;
+    var rdn_guard = 0u32;
+    while pos < sub_end && rdn_guard < 32u32 {
+        invariant pos <= sub_end && rdn_guard <= 32u32
+        decreases 32u32 - rdn_guard
+        rdn_guard = rdn_guard + 1u32;
+        var set_tlv: [U32; 2] = zeroed;
+        let set_end = wg_der_enter(der, sub_end, pos, 0x31u8, addr_of_mut(set_tlv));
+        if set_end == 0u32 || set_end > sub_end { return; }
+        var atv_pos = wg_rd_u32(addr_of(set_tlv), 0usize);
+        if atv_pos > set_end { return; }
+        var atv_guard = 0u32;
+        while atv_pos < set_end && atv_guard < 16u32 {
+            invariant atv_pos <= set_end && atv_guard <= 16u32
+            decreases 16u32 - atv_guard
+            atv_guard = atv_guard + 1u32;
+            var atv_tlv: [U32; 2] = zeroed;
+            let atv_end = wg_der_enter(der, set_end, atv_pos, 0x30u8, addr_of_mut(atv_tlv));
+            if atv_end == 0u32 || atv_end > set_end { return; }
+            let avs = wg_rd_u32(addr_of(atv_tlv), 0usize);
+            var oid_tlv: [U32; 2] = zeroed;
+            let oid_end = wg_der_enter(der, atv_end, avs, 0x06u8, addr_of_mut(oid_tlv));
+            if oid_end != 0u32 {
+                let ovs = wg_rd_u32(addr_of(oid_tlv), 0usize);
+                let ovl = wg_rd_u32(addr_of(oid_tlv), 4usize);
+                if ovl == 3u32 && wg_memeq_fast(der + usize_from_u32(ovs), addr_of(WG_OID_CN), 3usize) {
+                    var val3: [U32; 3] = zeroed;
+                    let val_end = wg_der_any(der, atv_end, oid_end, addr_of_mut(val3));
+                    if val_end != 0u32 {
+                        let v_start = wg_rd_u32(addr_of(val3), 4usize);
+                        let v_len = wg_rd_u32(addr_of(val3), 8usize);
+                        wg_wr_u64(cert_out, WG_C_OFF_CN_PTR, u64_from_usize(der + usize_from_u32(v_start)));
+                        wg_wr_u32(cert_out, WG_C_OFF_CN_LEN, v_len);
+                        wg_wr_u32(cert_out, WG_C_OFF_FLAGS, wg_rd_u32(cert_out, WG_C_OFF_FLAGS) | WG_CF_HAS_CN);
+                    }
+                }
+            }
+            atv_pos = atv_end;
+        }
+        pos = set_end;
+    }
+}
+
+// Parse X.509 v3 Extensions SEQUENCE (`BasicConstraints`, `KeyUsage`, `SubjectAlternativeName`).
+local fn wg_x509_parse_extensions(der: USize, exts_vstart: U32, exts_end: U32, cert_out: USize) -> Bool {
+    if exts_vstart > exts_end { return false; }
+    var pos = exts_vstart;
+    var eguard = 0u32;
+    while pos < exts_end && eguard < 64u32 {
+        invariant pos <= exts_end && eguard <= 64u32
+        decreases 64u32 - eguard
+        eguard = eguard + 1u32;
+
+        var ext_tlv: [U32; 2] = zeroed;
+        let ext_end = wg_der_enter(der, exts_end, pos, 0x30u8, addr_of_mut(ext_tlv));
+        if ext_end == 0u32 || ext_end > exts_end { return false; }
+        var cur = wg_rd_u32(addr_of(ext_tlv), 0usize);
+
+        var oid_tlv: [U32; 2] = zeroed;
+        let oid_end = wg_der_enter(der, ext_end, cur, 0x06u8, addr_of_mut(oid_tlv));
+        if oid_end == 0u32 { return false; }
+        let ovs = wg_rd_u32(addr_of(oid_tlv), 0usize);
+        let ovl = wg_rd_u32(addr_of(oid_tlv), 4usize);
+        cur = oid_end;
+
+        // Optional critical BOOLEAN (tag 0x01)
+        var is_critical = false;
+        if cur < ext_end && wg_rd_u8(der, usize_from_u32(cur)) == 0x01u8 {
+            var b_tlv: [U32; 2] = zeroed;
+            let b_end = wg_der_enter(der, ext_end, cur, 0x01u8, addr_of_mut(b_tlv));
+            if b_end == 0u32 || wg_rd_u32(addr_of(b_tlv), 4usize) != 1u32 { return false; }
+            let cb = wg_rd_u8(der, usize_from_u32(wg_rd_u32(addr_of(b_tlv), 0usize)));
+            if cb == 0xFFu8 { is_critical = true; }
+            else if cb != 0x00u8 { return false; } // Reject non-canonical DER BOOLEAN
+            cur = b_end;
+        }
+
+        // Required extnValue OCTET STRING (tag 0x04)
+        var oct_tlv: [U32; 2] = zeroed;
+        let oct_end = wg_der_enter(der, ext_end, cur, 0x04u8, addr_of_mut(oct_tlv));
+        if oct_end != ext_end { return false; }
+        let evs = wg_rd_u32(addr_of(oct_tlv), 0usize);
+        let evl = wg_rd_u32(addr_of(oct_tlv), 4usize);
+        let ev_end = evs + evl;
+
+        if ovl == 3u32 && wg_memeq_fast(der + usize_from_u32(ovs), addr_of(WG_OID_BC), 3usize) {
+            // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER (0..MAX) OPTIONAL }
+            var bc_tlv: [U32; 2] = zeroed;
+            let bc_end = wg_der_enter(der, ev_end, evs, 0x30u8, addr_of_mut(bc_tlv));
+            if bc_end != ev_end { return false; }
+            var bpos = wg_rd_u32(addr_of(bc_tlv), 0usize);
+            var fl = wg_rd_u32(cert_out, WG_C_OFF_FLAGS) | WG_CF_HAS_BC;
+            if bpos < bc_end && wg_rd_u8(der, usize_from_u32(bpos)) == 0x01u8 {
+                var ca_tlv: [U32; 2] = zeroed;
+                let ca_end = wg_der_enter(der, bc_end, bpos, 0x01u8, addr_of_mut(ca_tlv));
+                if ca_end == 0u32 || wg_rd_u32(addr_of(ca_tlv), 4usize) != 1u32 { return false; }
+                let bv = wg_rd_u8(der, usize_from_u32(wg_rd_u32(addr_of(ca_tlv), 0usize)));
+                if bv == 0xFFu8 { fl = fl | WG_CF_IS_CA; }
+                else if bv != 0x00u8 { return false; } // Reject non-canonical DER BOOLEAN
+                bpos = ca_end;
+            }
+            if bpos < bc_end && wg_rd_u8(der, usize_from_u32(bpos)) == 0x02u8 {
+                var pl_tlv: [U32; 2] = zeroed;
+                let pl_end = wg_der_enter(der, bc_end, bpos, 0x02u8, addr_of_mut(pl_tlv));
+                if pl_end == 0u32 { return false; }
+                let pvs = wg_rd_u32(addr_of(pl_tlv), 0usize);
+                let pvl = wg_rd_u32(addr_of(pl_tlv), 4usize);
+                if pvl == 0u32 || pvl > 4u32 { return false; }
+                // Reject negative INTEGER
+                if (wg_rd_u8(der, usize_from_u32(pvs)) & 0x80u8) != 0u8 { return false; }
+                var pval = 0u32;
+                var pi = 0u32;
+                while pi < pvl {
+                    invariant pi <= pvl && pvl <= 4u32
+                    decreases pvl - pi
+                    pval = (pval << 8u32) | u32_from_u8(wg_rd_u8(der, usize_from_u32(pvs + pi)));
+                    pi = pi + 1u32;
+                }
+                fl = fl | WG_CF_HAS_PATHLEN;
+                wg_wr_u32(cert_out, WG_C_OFF_PATHLEN, pval);
+                bpos = pl_end;
+            }
+            if bpos != bc_end { return false; }
+            wg_wr_u32(cert_out, WG_C_OFF_FLAGS, fl);
+        } else if ovl == 3u32 && wg_memeq_fast(der + usize_from_u32(ovs), addr_of(WG_OID_KU), 3usize) {
+            // KeyUsage ::= BIT STRING
+            var ku_tlv: [U32; 2] = zeroed;
+            let ku_end = wg_der_enter(der, ev_end, evs, 0x03u8, addr_of_mut(ku_tlv));
+            if ku_end != ev_end { return false; }
+            let kvs = wg_rd_u32(addr_of(ku_tlv), 0usize);
+            let kvl = wg_rd_u32(addr_of(ku_tlv), 4usize);
+            if kvl < 2u32 { return false; }
+            let unused = wg_rd_u8(der, usize_from_u32(kvs));
+            if unused > 7u8 { return false; }
+            let b0 = wg_rd_u8(der, usize_from_u32(kvs + 1u32));
+            var fl = wg_rd_u32(cert_out, WG_C_OFF_FLAGS) | WG_CF_HAS_KU;
+            // Bit 0 (digitalSignature) is 0x80 in first byte
+            if (b0 & 0x80u8) != 0u8 {
+                fl = fl | WG_CF_KU_DIGSIG;
+            }
+            // Bit 5 (keyCertSign) is 0x04 in first byte (present if kvl > 2 or unused <= 2)
+            if (b0 & 0x04u8) != 0u8 && (kvl > 2u32 || unused <= 2u8) {
+                fl = fl | WG_CF_KU_CERTSIGN;
+            }
+            wg_wr_u32(cert_out, WG_C_OFF_FLAGS, fl);
+        } else if ovl == 3u32 && wg_memeq_fast(der + usize_from_u32(ovs), addr_of(WG_OID_SAN), 3usize) {
+            // SubjectAlternativeName ::= SEQUENCE OF GeneralName
+            var san_tlv: [U32; 2] = zeroed;
+            let san_end = wg_der_enter(der, ev_end, evs, 0x30u8, addr_of_mut(san_tlv));
+            if san_end != ev_end { return false; }
+            let svs = wg_rd_u32(addr_of(san_tlv), 0usize);
+            let svl = wg_rd_u32(addr_of(san_tlv), 4usize);
+            wg_wr_u64(cert_out, WG_C_OFF_SAN_PTR, u64_from_usize(der + usize_from_u32(svs)));
+            wg_wr_u32(cert_out, WG_C_OFF_SAN_LEN, svl);
+            wg_wr_u32(cert_out, WG_C_OFF_FLAGS, wg_rd_u32(cert_out, WG_C_OFF_FLAGS) | WG_CF_HAS_SAN);
+        } else if ovl == 3u32 && wg_memeq_fast(der + usize_from_u32(ovs), addr_of(WG_OID_EKU), 3usize) {
+            // ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
+            var eku_tlv: [U32; 2] = zeroed;
+            let eku_end = wg_der_enter(der, ev_end, evs, 0x30u8, addr_of_mut(eku_tlv));
+            if eku_end != ev_end { return false; }
+            var epos = wg_rd_u32(addr_of(eku_tlv), 0usize);
+            if epos >= eku_end { return false; }
+            var fl = wg_rd_u32(cert_out, WG_C_OFF_FLAGS) | WG_CF_HAS_EKU;
+            var kp_guard = 0u32;
+            while epos < eku_end && kp_guard < 32u32 {
+                invariant epos <= eku_end && kp_guard <= 32u32
+                decreases 32u32 - kp_guard
+                kp_guard = kp_guard + 1u32;
+                var kp_tlv: [U32; 2] = zeroed;
+                let kp_end = wg_der_enter(der, eku_end, epos, 0x06u8, addr_of_mut(kp_tlv));
+                if kp_end == 0u32 || kp_end > eku_end { return false; }
+                let kps = wg_rd_u32(addr_of(kp_tlv), 0usize);
+                let kpl = wg_rd_u32(addr_of(kp_tlv), 4usize);
+                if (kpl == 8u32 && wg_memeq_fast(der + usize_from_u32(kps), addr_of(WG_OID_KP_SERVER), 8usize)) ||
+                   (kpl == 4u32 && wg_memeq_fast(der + usize_from_u32(kps), addr_of(WG_OID_ANY_EKU), 4usize)) {
+                    fl = fl | WG_CF_EKU_SERVER;
+                }
+                epos = kp_end;
+            }
+            if epos != eku_end { return false; }
+            wg_wr_u32(cert_out, WG_C_OFF_FLAGS, fl);
+        } else if ovl == 3u32 && (wg_memeq_fast(der + usize_from_u32(ovs), addr_of(WG_OID_SKI), 3usize) || wg_memeq_fast(der + usize_from_u32(ovs), addr_of(WG_OID_AKI), 3usize)) {
+            // RFC 5280 §4.2.1.1 / §4.2.1.2: SKI and AKI MUST be non-critical
+            if is_critical { return false; }
+        } else {
+            // RFC 5280 §4.2: MUST reject any unrecognized critical extension!
+            if is_critical { return false; }
+        }
+
+        pos = ext_end;
+    }
+    pos == exts_end
+}
+
+// Parse full X.509 DER Ed25519 certificate into `cert_out` (`[U8; WG_CERT_BYTES]`).
+pub fn wg_x509_parse_cert(der: USize, der_len: U32, cert_out: USize) -> Bool {
+    returns(ok => !ok || (der != 0usize && cert_out != 0usize && der_len >= 64u32 && der_len <= 16384u32))
+    if der == 0usize || cert_out == 0usize || der_len < 64u32 || der_len > 16384u32 { return false; }
+    prove der != 0usize && cert_out != 0usize && der_len >= 64u32 && der_len <= 16384u32;
+    wg_memset(cert_out, 0u8, WG_CERT_BYTES);
+
+    var tlv: [U32; 2] = zeroed;
+    let tp = addr_of_mut(tlv);
+
+    // Certificate ::= SEQUENCE
+    let cert_end = wg_der_enter(der, der_len, 0u32, 0x30u8, tp);
+    if cert_end != der_len { return false; }
+    let tbs_start = wg_rd_u32(tp, 0usize);
+
+    // tbsCertificate ::= SEQUENCE
+    let tbs_end = wg_der_enter(der, cert_end, tbs_start, 0x30u8, tp);
+    if tbs_end == 0u32 { return false; }
+    wg_wr_u64(cert_out, WG_C_OFF_TBS_PTR, u64_from_usize(der + usize_from_u32(tbs_start)));
+    wg_wr_u32(cert_out, WG_C_OFF_TBS_LEN, tbs_end - tbs_start);
+    var cur = wg_rd_u32(tp, 0usize);
+
+    // Optional [0] version
+    var ver = 0u32;
+    if cur < tbs_end && wg_rd_u8(der, usize_from_u32(cur)) == 0xA0u8 {
+        let vwrap_end = wg_der_enter(der, tbs_end, cur, 0xA0u8, tp);
+        if vwrap_end == 0u32 { return false; }
+        let v_inner = wg_rd_u32(tp, 0usize);
+        let vint_end = wg_der_enter(der, vwrap_end, v_inner, 0x02u8, tp);
+        if vint_end != vwrap_end || wg_rd_u32(tp, 4usize) != 1u32 { return false; }
+        ver = u32_from_u8(wg_rd_u8(der, usize_from_u32(wg_rd_u32(tp, 0usize))));
+        if ver > 2u32 { return false; }
+        cur = vwrap_end;
+    }
+    wg_wr_u32(cert_out, WG_C_OFF_VER, ver);
+
+    // serialNumber (INTEGER)
+    cur = wg_der_enter(der, tbs_end, cur, 0x02u8, tp);
+    if cur == 0u32 { return false; }
+
+    // tbs.signature AlgorithmIdentifier (must be Ed25519)
+    let tbs_sig_end = wg_der_enter(der, tbs_end, cur, 0x30u8, tp);
+    if tbs_sig_end == 0u32 { return false; }
+    if !wg_x509_is_alg_ed25519(der, wg_rd_u32(tp, 0usize), wg_rd_u32(tp, 4usize)) { return false; }
+    cur = tbs_sig_end;
+
+    // issuer Name (SEQUENCE)
+    let iss_start = cur;
+    let iss_end = wg_der_enter(der, tbs_end, cur, 0x30u8, tp);
+    if iss_end == 0u32 { return false; }
+    wg_wr_u64(cert_out, WG_C_OFF_ISS_PTR, u64_from_usize(der + usize_from_u32(iss_start)));
+    wg_wr_u32(cert_out, WG_C_OFF_ISS_LEN, iss_end - iss_start);
+    cur = iss_end;
+
+    // validity (SEQUENCE { notBefore, notAfter })
+    let val_end = wg_der_enter(der, tbs_end, cur, 0x30u8, tp);
+    if val_end == 0u32 { return false; }
+    var nb_sec = 0i64;
+    var na_sec = 0i64;
+    let t1_end = wg_x509_parse_time(der, val_end, wg_rd_u32(tp, 0usize), addr_of_mut(nb_sec));
+    if t1_end == 0u32 { return false; }
+    let t2_end = wg_x509_parse_time(der, val_end, t1_end, addr_of_mut(na_sec));
+    if t2_end != val_end || nb_sec > na_sec { return false; }
+    wg_wr_i64(cert_out, WG_C_OFF_NB, nb_sec);
+    wg_wr_i64(cert_out, WG_C_OFF_NA, na_sec);
+    cur = val_end;
+
+    // subject Name (SEQUENCE)
+    let sub_start = cur;
+    let sub_end = wg_der_enter(der, tbs_end, cur, 0x30u8, tp);
+    if sub_end == 0u32 { return false; }
+    let sub_vstart = wg_rd_u32(tp, 0usize);
+    wg_wr_u64(cert_out, WG_C_OFF_SUB_PTR, u64_from_usize(der + usize_from_u32(sub_start)));
+    wg_wr_u32(cert_out, WG_C_OFF_SUB_LEN, sub_end - sub_start);
+    wg_x509_extract_cn(der, sub_vstart, sub_end, cert_out);
+    cur = sub_end;
+
+    // subjectPublicKeyInfo (SEQUENCE { Ed25519 OID, BIT STRING 33B })
+    let spki_end = wg_der_enter(der, tbs_end, cur, 0x30u8, tp);
+    if spki_end == 0u32 { return false; }
+    let spki_vs = wg_rd_u32(tp, 0usize);
+    let pk_alg_end = wg_der_enter(der, spki_end, spki_vs, 0x30u8, tp);
+    if pk_alg_end == 0u32 { return false; }
+    if !wg_x509_is_alg_ed25519(der, wg_rd_u32(tp, 0usize), wg_rd_u32(tp, 4usize)) { return false; }
+    let pk_bs_end = wg_der_enter(der, spki_end, pk_alg_end, 0x03u8, tp);
+    if pk_bs_end != spki_end || wg_rd_u32(tp, 4usize) != 33u32 { return false; }
+    let pk_vs = wg_rd_u32(tp, 0usize);
+    if wg_rd_u8(der, usize_from_u32(pk_vs)) != 0u8 { return false; }
+    wg_memcpy(cert_out + WG_C_OFF_PUB32, der + usize_from_u32(pk_vs + 1u32), 32usize);
+    cur = spki_end;
+
+    // Optional [1] issuerUniqueID (0x81), [2] subjectUniqueID (0x82)
+    if cur < tbs_end && wg_rd_u8(der, usize_from_u32(cur)) == 0x81u8 {
+        var skip3: [U32; 3] = zeroed;
+        cur = wg_der_any(der, tbs_end, cur, addr_of_mut(skip3));
+        if cur == 0u32 { return false; }
+    }
+    if cur < tbs_end && wg_rd_u8(der, usize_from_u32(cur)) == 0x82u8 {
+        var skip3: [U32; 3] = zeroed;
+        cur = wg_der_any(der, tbs_end, cur, addr_of_mut(skip3));
+        if cur == 0u32 { return false; }
+    }
+    // Optional [3] extensions (0xA3)
+    if cur < tbs_end && wg_rd_u8(der, usize_from_u32(cur)) == 0xA3u8 {
+        let ew_end = wg_der_enter(der, tbs_end, cur, 0xA3u8, tp);
+        if ew_end == 0u32 { return false; }
+        let ew_vs = wg_rd_u32(tp, 0usize);
+        let eseq_end = wg_der_enter(der, ew_end, ew_vs, 0x30u8, tp);
+        if eseq_end != ew_end { return false; }
+        if !wg_x509_parse_extensions(der, wg_rd_u32(tp, 0usize), eseq_end, cert_out) { return false; }
+        cur = ew_end;
+    }
+    if cur != tbs_end { return false; }
+
+    // Outer signatureAlgorithm (must be Ed25519)
+    let osig_end = wg_der_enter(der, cert_end, tbs_end, 0x30u8, tp);
+    if osig_end == 0u32 { return false; }
+    if !wg_x509_is_alg_ed25519(der, wg_rd_u32(tp, 0usize), wg_rd_u32(tp, 4usize)) { return false; }
+
+    // Outer signatureValue BIT STRING (65 bytes: 0x00 + 64-byte Ed25519 sig)
+    let sv_end = wg_der_enter(der, cert_end, osig_end, 0x03u8, tp);
+    if sv_end != cert_end || wg_rd_u32(tp, 4usize) != 65u32 { return false; }
+    let sv_vs = wg_rd_u32(tp, 0usize);
+    if wg_rd_u8(der, usize_from_u32(sv_vs)) != 0u8 { return false; }
+    wg_memcpy(cert_out + WG_C_OFF_SIG64, der + usize_from_u32(sv_vs + 1u32), 64usize);
+    wg_wr_u32(cert_out, WG_C_OFF_FLAGS, wg_rd_u32(cert_out, WG_C_OFF_FLAGS) | WG_CF_ED25519_SIG);
+    true
+}
+
+// ============================================================================
+// Hostname / IP SAN & CN Matching (RFC 6125 / RFC 9525)
+// ============================================================================
+
+pub fn wg_x509_dns_match(pat: USize, pat_len: USize, host: USize, host_len: USize) -> Bool {
+    returns(ok => !ok || (pat != 0usize && host != 0usize && pat_len > 0usize && host_len > 0usize))
+    if pat == 0usize || host == 0usize || pat_len == 0usize || host_len == 0usize { return false; }
+    prove pat != 0usize && host != 0usize && pat_len > 0usize && host_len > 0usize;
+    // Reject embedded NULs (CVE-2009-2408)
+    if wg_memchr_avx2(pat, pat_len, 0u8) < pat_len { return false; }
+    if wg_memchr_avx2(host, host_len, 0u8) < host_len { return false; }
+
+    // Exact case-insensitive match
+    if pat_len == host_len && wg_memeq_ci_both(pat, host, pat_len) {
+        return true;
+    }
+
+    // Leftmost-label wildcard `*.<suffix>` where <suffix> contains at least one '.' and no '*'
+    if pat_len >= 4usize && wg_rd_u8(pat, 0usize) == b'*' && wg_rd_u8(pat, 1usize) == b'.' {
+        let suf = pat + 2usize;
+        let suf_len = pat_len - 2usize;
+        if wg_memchr_avx2(suf, suf_len, b'*') < suf_len { return false; }
+        let dot_in_suf = wg_memchr_avx2(suf, suf_len, b'.');
+        if dot_in_suf == 0usize || dot_in_suf + 1usize >= suf_len { return false; }
+
+        let first_dot = wg_memchr_avx2(host, host_len, b'.');
+        if first_dot == 0usize || first_dot + 1usize >= host_len { return false; }
+        let host_suf = host + first_dot + 1usize;
+        let host_suf_len = host_len - first_dot - 1usize;
+        if host_suf_len == suf_len && wg_memeq_ci_both(host_suf, suf, suf_len) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn wg_x509_match_host(cert: USize, host: USize, host_len: USize) -> Bool {
+    if cert == 0usize || host == 0usize || host_len == 0usize { return false; }
+    var ip16: [U8; 16] = zeroed;
+    let ip_p = addr_of_mut(ip16);
+    var ip_fam = 0u32;
+    if wg_parse_ipv4(host, host_len, ip_p) { ip_fam = 4u32; }
+    else if wg_parse_ipv6(host, host_len, ip_p) { ip_fam = 6u32; }
+
+    let fl = wg_rd_u32(cert, WG_C_OFF_FLAGS);
+    if (fl & WG_CF_HAS_SAN) != 0u32 {
+        // SAN is present: MUST match ONLY against SAN (never fall back to CN!)
+        let san_p = usize_from_u64(wg_rd_u64(cert, WG_C_OFF_SAN_PTR));
+        let san_l = wg_rd_u32(cert, WG_C_OFF_SAN_LEN);
+        if san_p == 0usize || san_l == 0u32 { return false; }
+        var pos = 0u32;
+        var gguard = 0u32;
+        while pos < san_l && gguard < 128u32 {
+            invariant pos <= san_l && gguard <= 128u32
+            decreases 128u32 - gguard
+            gguard = gguard + 1u32;
+            var g3: [U32; 3] = zeroed;
+            let nxt = wg_der_any(san_p, san_l, pos, addr_of_mut(g3));
+            if nxt == 0u32 || nxt > san_l { return false; }
+            let tag = wg_rd_u32(addr_of(g3), 0usize);
+            let vs = wg_rd_u32(addr_of(g3), 4usize);
+            let vl = wg_rd_u32(addr_of(g3), 8usize);
+            if ip_fam == 4u32 && tag == 0x87u32 && vl == 4u32 {
+                if wg_memeq_fast(san_p + usize_from_u32(vs), ip_p, 4usize) { return true; }
+            } else if ip_fam == 6u32 && tag == 0x87u32 && vl == 16u32 {
+                if wg_memeq_fast(san_p + usize_from_u32(vs), ip_p, 16usize) { return true; }
+            } else if ip_fam == 0u32 && tag == 0x82u32 && vl > 0u32 {
+                if wg_x509_dns_match(san_p + usize_from_u32(vs), usize_from_u32(vl), host, host_len) { return true; }
+            }
+            pos = nxt;
+        }
+        return false;
+    }
+
+    // No SAN extension: fall back to Subject CN
+    if (fl & WG_CF_HAS_CN) == 0u32 { return false; }
+    let cn_p = usize_from_u64(wg_rd_u64(cert, WG_C_OFF_CN_PTR));
+    let cn_l = usize_from_u32(wg_rd_u32(cert, WG_C_OFF_CN_LEN));
+    if cn_p == 0usize || cn_l == 0usize { return false; }
+    if wg_memchr_avx2(cn_p, cn_l, 0u8) < cn_l { return false; }
+    if ip_fam != 0u32 {
+        return cn_l == host_len && wg_memeq_ci_both(cn_p, host, host_len);
+    }
+    wg_x509_dns_match(cn_p, cn_l, host, host_len)
+}
+
+// ============================================================================
+// PEM / DER CA Trust Store Loader
+// ============================================================================
+
+pub fn wg_ca_store_clear() -> Unit {
+    let mp = addr_of_mut(WG_CA_META);
+    let ptr = usize_from_u64(wg_rd_u64(mp, 0usize));
+    let cap = wg_rd_u64(mp, 16usize);
+    if ptr != 0usize && cap > 0u64 {
+        prove ptr != 0usize && cap > 0u64;
+        let _ = wg_munmap(ptr, cap);
+    }
+    wg_memset(mp, 0u8, 40usize);
+    wg_memset(addr_of_mut(WG_CA_CERTS), 0u8, 12288usize);
+}
+
+pub fn wg_ca_store_count() -> U32 {
+    returns(r => r <= WG_CA_MAX_CERTS)
+    let c = u32_from_u64_trunc(wg_rd_u64(addr_of(WG_CA_META), 24usize));
+    if c > WG_CA_MAX_CERTS { WG_CA_MAX_CERTS } else { c }
+}
+
+local fn wg_ca_find_substr(hay: USize, hlen: USize, start: USize, needle: USize, nlen: USize) -> USize {
+    returns(r => r <= hlen)
+    if hay == 0usize || needle == 0usize || nlen == 0usize || start >= hlen || nlen > hlen - start { return hlen; }
+    let first = wg_rd_u8(needle, 0usize);
+    var pos = start;
+    let limit = hlen - nlen;
+    while pos <= limit {
+        invariant pos <= hlen
+        decreases hlen - pos
+        let span = limit - pos + 1usize;
+        let rel = wg_memchr_avx2(hay + pos, span, first);
+        if rel >= span { return hlen; }
+        let cand = pos + rel;
+        if cand < pos || cand > limit || cand >= hlen { return hlen; }
+        if wg_memeq_fast(hay + cand, needle, nlen) { return cand; }
+        pos = cand + 1usize;
+    }
+    hlen
+}
+
+// Parse PEM bundle (multiple certificates) or single DER certificate from `raw[0..raw_len)` into CA store.
+// Returns number of valid Ed25519 CA certs added (0..=64).
+pub fn wg_ca_store_load_mem(raw: USize, raw_len: USize) -> U32 {
+    returns(r => r <= WG_CA_MAX_CERTS)
+    if raw == 0usize || raw_len == 0usize { return 0u32; }
+    let mp = addr_of_mut(WG_CA_META);
+
+    // Ensure backing DER storage buffer exists (512 KiB mmap)
+    var dptr = usize_from_u64(wg_rd_u64(mp, 0usize));
+    var dcap = usize_from_u64(wg_rd_u64(mp, 16usize));
+    if dptr == 0usize {
+        let addr = wg_mmap_anon(524288u64);
+        if addr < 0i64 { return 0u32; }
+        dptr = usize_from_u64(u64_from_i64_bits(addr));
+        dcap = 524288usize;
+        wg_wr_u64(mp, 0usize, u64_from_usize(dptr));
+        wg_wr_u64(mp, 8usize, 0u64);
+        wg_wr_u64(mp, 16usize, u64_from_usize(dcap));
+    }
+
+    var added = 0u32;
+    let begin_p = bytes_ptr(b"-----BEGIN CERTIFICATE-----");
+    let end_p = bytes_ptr(b"-----END CERTIFICATE-----");
+
+    let first_pem = wg_ca_find_substr(raw, raw_len, 0usize, begin_p, 27usize);
+    if first_pem < raw_len {
+        var pos = first_pem;
+        var pguard = 0u32;
+        while pos < raw_len && pguard < 512u32 {
+            invariant pos <= raw_len && pguard <= 512u32 && added <= WG_CA_MAX_CERTS
+            decreases 512u32 - pguard
+            pguard = pguard + 1u32;
+            let bpos = wg_ca_find_substr(raw, raw_len, pos, begin_p, 27usize);
+            if bpos >= raw_len || raw_len - bpos < 27usize { break; }
+            let body_s = bpos + 27usize;
+            let epos = wg_ca_find_substr(raw, raw_len, body_s, end_p, 25usize);
+            if epos >= raw_len || raw_len - epos < 25usize { break; }
+            pos = epos + 25usize;
+            if pos > raw_len { break; }
+
+            let cnt = wg_ca_store_count();
+            if cnt >= WG_CA_MAX_CERTS { break; }
+            let dlen = usize_from_u64(wg_rd_u64(mp, 8usize));
+            if dlen >= dcap { break; }
+            let rem_cap = dcap - dlen;
+            let dec_cap = if rem_cap > 16384usize { 16384usize } else { rem_cap };
+            let dec_n = wg_b64_decode_pem(raw + body_s, epos - body_s, dptr + dlen, dec_cap);
+            if dec_n >= 64usize && dec_n <= 16384usize {
+                let slot = addr_of_mut(WG_CA_CERTS) + usize_from_u32(cnt) * WG_CERT_BYTES;
+                if wg_x509_parse_cert(dptr + dlen, u32_from_usize_trunc(dec_n), slot) {
+                    wg_wr_u64(mp, 8usize, u64_from_usize(dlen + dec_n));
+                    wg_wr_u64(mp, 24usize, u64_from_u32(cnt + 1u32));
+                    if added < WG_CA_MAX_CERTS { added = added + 1u32; }
+                }
+            }
+            if added > WG_CA_MAX_CERTS { added = WG_CA_MAX_CERTS; }
+        }
+    } else if raw_len >= 64usize && raw_len <= 16384usize && wg_rd_u8(raw, 0usize) == 0x30u8 {
+        // Raw DER certificate
+        let cnt = wg_ca_store_count();
+        let dlen = usize_from_u64(wg_rd_u64(mp, 8usize));
+        if cnt < WG_CA_MAX_CERTS && dlen <= dcap && raw_len <= dcap - dlen {
+            wg_memcpy(dptr + dlen, raw, raw_len);
+            let slot = addr_of_mut(WG_CA_CERTS) + usize_from_u32(cnt) * WG_CERT_BYTES;
+            if wg_x509_parse_cert(dptr + dlen, u32_from_usize_trunc(raw_len), slot) {
+                wg_wr_u64(mp, 8usize, u64_from_usize(dlen + raw_len));
+                wg_wr_u64(mp, 24usize, u64_from_u32(cnt + 1u32));
+                added = 1u32;
+            }
+        }
+    }
+    wg_wr_u64(mp, 32usize, 1u64);
+    added
+}
+
+// Load CA bundle from file path `path_cstr`. Returns true iff file opened & >= 1 valid Ed25519 cert loaded.
+pub fn wg_ca_store_load_file(path_cstr: USize) -> Bool {
+    if path_cstr == 0usize { return false; }
+    prove path_cstr != 0usize;
+    let fd = wg_openat(path_cstr, WG_O_RDONLY | WG_O_CLOEXEC, 0u64);
+    if fd < 0i64 { return false; }
+    var buf: [U64; 3] = zeroed;
+    let bp = addr_of_mut(buf);
+    if !wg_buf_init(bp, 16384usize) {
+        let _ = wg_close(fd);
+        return false;
+    }
+    let ok_r = wg_read_fd_into_buf(fd, bp, 4194304usize);
+    let _ = wg_close(fd);
+    if !ok_r {
+        wg_buf_free(bp);
+        return false;
+    }
+    let raw_p = usize_from_u64(wg_rd_u64(bp, 0usize));
+    let raw_l = usize_from_u64(wg_rd_u64(bp, 8usize));
+    let added = wg_ca_store_load_mem(raw_p, raw_l);
+    wg_buf_free(bp);
+    added > 0u32
+}
+
+// ============================================================================
+// Full X.509 Ed25519 Chain Verification (Up to 8 Certs)
+// ============================================================================
+
+local fn wg_x509_time_valid(cert: USize, now_sec: I64) -> Bool {
+    if cert == 0usize { return false; }
+    prove cert != 0usize;
+    let nb = wg_rd_i64(cert, WG_C_OFF_NB);
+    let na = wg_rd_i64(cert, WG_C_OFF_NA);
+    now_sec >= nb && now_sec <= na
+}
+
+local fn wg_x509_issuer_ok(issuer: USize, now_sec: I64, inter_below: U32) -> Bool {
+    if issuer == 0usize { return false; }
+    prove issuer != 0usize;
+    if !wg_x509_time_valid(issuer, now_sec) { return false; }
+    let fl = wg_rd_u32(issuer, WG_C_OFF_FLAGS);
+    // Must have BasicConstraints with cA == TRUE
+    if (fl & WG_CF_HAS_BC) == 0u32 || (fl & WG_CF_IS_CA) == 0u32 { return false; }
+    // If KeyUsage extension is present, keyCertSign (bit 5) MUST be set
+    if (fl & WG_CF_HAS_KU) != 0u32 && (fl & WG_CF_KU_CERTSIGN) == 0u32 { return false; }
+    // If ExtendedKeyUsage extension is present on CA/intermediate, id-kp-serverAuth (or anyExtendedKeyUsage) MUST be set
+    if (fl & WG_CF_HAS_EKU) != 0u32 && (fl & WG_CF_EKU_SERVER) == 0u32 { return false; }
+    // If pathLenConstraint is present, inter_below MUST be <= pathLenConstraint
+    if (fl & WG_CF_HAS_PATHLEN) != 0u32 {
+        let pl = wg_rd_u32(issuer, WG_C_OFF_PATHLEN);
+        if inter_below > pl { return false; }
+    }
+    true
+}
+
+local fn wg_x509_signed_by(child: USize, issuer: USize) -> Bool {
+    if child == 0usize || issuer == 0usize { return false; }
+    prove child != 0usize && issuer != 0usize;
+    let ilen = wg_rd_u32(child, WG_C_OFF_ISS_LEN);
+    let slen = wg_rd_u32(issuer, WG_C_OFF_SUB_LEN);
+    if ilen == 0u32 || ilen != slen { return false; }
+    let iptr = usize_from_u64(wg_rd_u64(child, WG_C_OFF_ISS_PTR));
+    let sptr = usize_from_u64(wg_rd_u64(issuer, WG_C_OFF_SUB_PTR));
+    if !wg_memeq_fast(iptr, sptr, usize_from_u32(ilen)) { return false; }
+
+    let tbs_p = usize_from_u64(wg_rd_u64(child, WG_C_OFF_TBS_PTR));
+    let tbs_l = wg_rd_u32(child, WG_C_OFF_TBS_LEN);
+    dew_ed25519_verify(child + WG_C_OFF_SIG64, tbs_p, tbs_l, issuer + WG_C_OFF_PUB32) == 1u32
+}
+
+// Verify parsed chain `certs[0..chain_len)` (leaf at 0, up to 8 certs) against loaded CA trust store.
+pub fn wg_x509_verify_chain(certs: USize, chain_len: U32, host: USize, host_len: USize, now_sec: I64) -> Bool {
+    returns(ok => !ok || (certs != 0usize && chain_len >= 1u32 && chain_len <= WG_X509_MAX_CHAIN && host != 0usize && host_len > 0usize))
+    if certs == 0usize || chain_len == 0u32 || chain_len > WG_X509_MAX_CHAIN || host == 0usize || host_len == 0usize {
+        return false;
+    }
+    let ca_cnt = wg_ca_store_count();
+    if ca_cnt == 0u32 { return false; } // Fail closed if trust store is empty
+
+    // 1. Validate leaf validity window, server-purpose KeyUsage/EKU, and hostname/IP SAN/CN match
+    if !wg_x509_time_valid(certs, now_sec) { return false; }
+    let leaf_fl = wg_rd_u32(certs, WG_C_OFF_FLAGS);
+    // RFC 8446 §4.4.2.2: if KeyUsage is present on leaf cert, digitalSignature (bit 0) MUST be set
+    if (leaf_fl & WG_CF_HAS_KU) != 0u32 && (leaf_fl & WG_CF_KU_DIGSIG) == 0u32 { return false; }
+    // RFC 5280 §4.2.1.12: if ExtendedKeyUsage is present on leaf cert, id-kp-serverAuth (or anyExtendedKeyUsage) MUST be set
+    if (leaf_fl & WG_CF_HAS_EKU) != 0u32 && (leaf_fl & WG_CF_EKU_SERVER) == 0u32 { return false; }
+    if !wg_x509_match_host(certs, host, host_len) { return false; }
+
+    // 2. Walk chain up to 8 certs to a trusted CA root
+    var cur = certs;
+    var used_mask = 1u32; // bit 0 = leaf visited
+    var depth = 0u32;
+    while depth < WG_X509_MAX_CHAIN {
+        invariant depth <= WG_X509_MAX_CHAIN
+        decreases WG_X509_MAX_CHAIN - depth
+
+        // Check if any trusted CA in WG_CA_CERTS signs `cur`
+        var ci = 0u32;
+        while ci < ca_cnt {
+            invariant ci <= ca_cnt && ca_cnt <= WG_CA_MAX_CERTS
+            decreases ca_cnt - ci
+            let ca = addr_of(WG_CA_CERTS) + usize_from_u32(ci) * WG_CERT_BYTES;
+            if wg_x509_issuer_ok(ca, now_sec, depth) {
+                if wg_x509_signed_by(cur, ca) {
+                    return true;
+                }
+            }
+            ci = ci + 1u32;
+        }
+
+        // Otherwise search for an unvisited intermediate cert in wire chain
+        var found_next = false;
+        var next_ptr = 0usize;
+        var ji = 1u32;
+        while ji < chain_len {
+            invariant ji <= chain_len && chain_len <= WG_X509_MAX_CHAIN
+            decreases chain_len - ji
+            let bit = 1u32 << ji;
+            if (used_mask & bit) == 0u32 {
+                let cand = certs + usize_from_u32(ji) * WG_CERT_BYTES;
+                if wg_x509_issuer_ok(cand, now_sec, depth) {
+                    if wg_x509_signed_by(cur, cand) {
+                        used_mask = used_mask | bit;
+                        next_ptr = cand;
+                        found_next = true;
+                        break;
+                    }
+                }
+            }
+            ji = ji + 1u32;
+        }
+        if !found_next { return false; }
+        cur = next_ptr;
+        depth = depth + 1u32;
+    }
+    false
+}
+
+// Extract up to 8 DER certificates from captured TLS 1.3 handshake stream (`hs_buf[0..hs_len)`),
+// verify leaf pubkey matches `expected_leaf_pub32`, and run `wg_x509_verify_chain` if `check_cert != 0`.
+pub fn wg_tls_verify_captured_hs(hs_buf: USize, hs_len: U32, expected_leaf_pub32: USize, host: USize, host_len: USize, check_cert: U32) -> Bool {
+    returns(ok => !ok || (hs_buf != 0usize && hs_len >= 12u32 && expected_leaf_pub32 != 0usize))
+    if hs_buf == 0usize || hs_len < 12u32 || expected_leaf_pub32 == 0usize { return false; }
+
+    // Locate TLS_HS_CERTIFICATE (type 11) in handshake message sequence
+    var pos = 0u32;
+    var cert_msg_ptr = 0usize;
+    var cert_body_len = 0u32;
+    var mguard = 0u32;
+    while pos + 4u32 <= hs_len && mguard < 16u32 {
+        invariant pos <= hs_len && mguard <= 16u32
+        decreases 16u32 - mguard
+        mguard = mguard + 1u32;
+        let htype = wg_rd_u8(hs_buf, usize_from_u32(pos));
+        let blen = wg_rd_be24(hs_buf, usize_from_u32(pos + 1u32));
+        if blen > hs_len - pos - 4u32 { return false; }
+        if htype == 11u8 {
+            cert_msg_ptr = hs_buf + usize_from_u32(pos + 4u32);
+            cert_body_len = blen;
+            break;
+        }
+        pos = pos + 4u32 + blen;
+        if pos > hs_len { return false; }
+    }
+    if cert_msg_ptr == 0usize || cert_body_len < 7u32 { return false; }
+    // certificate_request_context MUST be 0
+    if wg_rd_u8(cert_msg_ptr, 0usize) != 0u8 { return false; }
+    let list_len = wg_rd_be24(cert_msg_ptr, 1usize);
+    if list_len + 4u32 != cert_body_len || list_len < 5u32 { return false; }
+
+    var certs: [U8; 1536] = zeroed; // 8 * 192 bytes
+    let cp = addr_of_mut(certs);
+    var ccount = 0u32;
+    var loff = 4u32;
+    let lend = 4u32 + list_len;
+    while loff < lend && ccount < WG_X509_MAX_CHAIN {
+        invariant loff <= lend && ccount <= WG_X509_MAX_CHAIN
+        decreases WG_X509_MAX_CHAIN - ccount
+        if lend - loff < 5u32 { return false; }
+        let clen = wg_rd_be24(cert_msg_ptr, usize_from_u32(loff));
+        loff = loff + 3u32;
+        if clen == 0u32 || clen > lend - loff { return false; }
+        let cder = cert_msg_ptr + usize_from_u32(loff);
+        loff = loff + clen;
+        if lend - loff < 2u32 { return false; }
+        let ext_len = wg_rd_be16(cert_msg_ptr, usize_from_u32(loff));
+        loff = loff + 2u32;
+        if ext_len > lend - loff { return false; }
+        loff = loff + ext_len;
+        if loff > lend { return false; }
+
+        let slot = cp + usize_from_u32(ccount) * WG_CERT_BYTES;
+        if !wg_x509_parse_cert(cder, clen, slot) { return false; }
+        ccount = ccount + 1u32;
+    }
+    if ccount == 0u32 { return false; }
+    // Leaf public key MUST match the key verified by tls13.dew CertificateVerify!
+    if ct_mem_eq(cp + WG_C_OFF_PUB32, expected_leaf_pub32, 32u32) == 0u32 { return false; }
+    if check_cert == 0u32 { return true; }
+
+    let now_sec = wg_realtime_sec();
+    wg_x509_verify_chain(cp, ccount, host, host_len, now_sec)
+}
+
+// ============================================================================
+// Buffered TLS 1.3 Wire I/O & Handshake Driver
+// ============================================================================
+
+local fn wg_tls_peek_hs_record(tls_ctx: USize, rec: USize, rec_len: U32, hs_cap: USize, hs_len_ptr: USize) -> Unit {
+    if rec_len < 22u32 || rec_len > 5u32 + TLS_MAX_CIPHERTEXT { return; }
+    if wg_rd_u8(rec, 0usize) != 0x17u8 { return; }
+    let body_len = wg_rd_be16(rec, 3usize);
+    if body_len + 5u32 != rec_len || body_len < 17u32 || body_len > TLS_MAX_CIPHERTEXT { return; }
+
+    let seq = wg_rd_u64(tls_ctx, WG_TLS13_OFF_RX_SEQ);
+    var nonce: [U8; 12] = zeroed;
+    var seq_b: [U8; 12] = zeroed;
+    let np = addr_of_mut(nonce);
+    let sp = addr_of_mut(seq_b);
+    ct_store_be64(sp + 4usize, seq);
+    var i = 0u32;
+    while i < 12u32 {
+        invariant i <= 12u32
+        decreases 12u32 - i
+        wg_wr_u8(np, usize_from_u32(i), wg_rd_u8(tls_ctx + WG_TLS13_OFF_RX_IV, usize_from_u32(i)) ^ wg_rd_u8(sp, usize_from_u32(i)));
+        i = i + 1u32;
+    }
+
+    let inner_len = body_len - 16u32;
+    let pt = addr_of_mut(WG_TLS_PEEK_PT);
+    let ok = dew_chacha20_poly1305_open(
+        tls_ctx + WG_TLS13_OFF_RX_KEY,
+        np,
+        rec,
+        5u32,
+        rec + 5usize,
+        inner_len,
+        rec + usize_from_u32(5u32 + inner_len),
+        pt
+    );
+    ct_secure_zero(np, 12u32);
+    if ok == 0u32 {
+        ct_secure_zero(pt, inner_len);
+        return;
+    }
+
+    var end = inner_len;
+    var found = 0u32;
+    var inner_ct = 0u32;
+    while end > 0u32 && found == 0u32 {
+        invariant end <= inner_len && found <= 1u32
+        decreases end
+        end = end - 1u32;
+        let b = wg_rd_u8(pt, usize_from_u32(end));
+        if b != 0u8 {
+            inner_ct = u32_from_u8(b);
+            found = 1u32;
+        }
+    }
+    if found != 0u32 && inner_ct == TLS_CT_HANDSHAKE && end > 0u32 && end <= TLS_MAX_PLAINTEXT {
+        let cur = wg_rd_u32(hs_len_ptr, 0usize);
+        if cur <= 16384u32 && end <= 16384u32 - cur {
+            wg_memcpy(hs_cap + usize_from_u32(cur), pt, usize_from_u32(end));
+            wg_wr_u32(hs_len_ptr, 0usize, cur + end);
+        }
+    }
+    ct_secure_zero(pt, inner_len);
+}
+
+// Pull bytes into WG_TLS_RAW_RX until at least `need` bytes are available (up to 131072).
+local fn wg_tls_raw_ensure(need: USize, timeout_ms: U64) -> Bool {
+    if need > 131072usize { return false; }
+    let conn = addr_of_mut(WG_TLS_CONN);
+    let raw = addr_of_mut(WG_TLS_RAW_RX);
+    let fd = wg_rd_i64(conn, 0usize);
+    var rpos = usize_from_u64(wg_rd_u64(conn, 8usize));
+    var rlen = usize_from_u64(wg_rd_u64(conn, 16usize));
+    if rlen - rpos >= need { return true; }
+
+    // Compact remaining bytes to offset 0
+    let rem = rlen - rpos;
+    if rpos > 0usize && rem > 0usize {
+        wg_memmove_left(raw, rpos, rem);
+    }
+    rpos = 0usize;
+    rlen = rem;
+    wg_wr_u64(conn, 8usize, 0u64);
+    wg_wr_u64(conn, 16usize, u64_from_usize(rlen));
+
+    var guard_n = 0u32;
+    while rlen < need && guard_n < 4096u32 {
+        invariant rlen <= 131072usize && guard_n <= 4096u32
+        decreases 4096u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let space = 131072usize - rlen;
+        let rc = wg_read_timeout(fd, raw + rlen, space, timeout_ms);
+        if rc <= 0i64 {
+            wg_wr_i64(conn, 56usize, rc);
+            return false;
+        }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        if n == 0usize || n > space {
+            wg_wr_i64(conn, 56usize, -5i64);
+            return false;
+        }
+        rlen = rlen + n;
+        wg_wr_u64(conn, 16usize, u64_from_usize(rlen));
+    }
+    wg_wr_i64(conn, 56usize, 0i64);
+    rlen >= need
+}
+
+// Read one complete TLS wire record from buffered TCP socket; returns record ptr via `rec_ptr_out` and length (>0) or 0 on EOF/error.
+local fn wg_tls_next_record(timeout_ms: U64, rec_ptr_out: USize) -> U32 {
+    returns(r => r <= 5u32 + TLS_MAX_CIPHERTEXT)
+    if rec_ptr_out == 0usize { return 0u32; }
+    let conn = addr_of_mut(WG_TLS_CONN);
+    wg_wr_i64(conn, 56usize, 0i64);
+    if !wg_tls_raw_ensure(5usize, timeout_ms) { return 0u32; }
+    let raw = addr_of_mut(WG_TLS_RAW_RX);
+    let rpos0 = usize_from_u64(wg_rd_u64(conn, 8usize));
+    let body_len = wg_rd_be16(raw + rpos0, 3usize);
+    if body_len > TLS_MAX_CIPHERTEXT {
+        wg_wr_i64(conn, 56usize, 1i64); // positive sentinel = framing error (not network I/O)
+        return 0u32;
+    }
+    let total = 5u32 + body_len;
+    if !wg_tls_raw_ensure(usize_from_u32(total), timeout_ms) { return 0u32; }
+    let rpos1 = usize_from_u64(wg_rd_u64(conn, 8usize));
+    wg_wr_u64(rec_ptr_out, 0usize, u64_from_usize(raw + rpos1));
+    wg_wr_u64(conn, 8usize, u64_from_usize(rpos1 + usize_from_u32(total)));
+    total
+}
+
+pub fn wg_tls_saw_close_notify() -> Bool {
+    let conn = addr_of(WG_TLS_CONN);
+    if conn == 0usize { return false; }
+    prove conn != 0usize;
+    wg_rd_u64(conn, 64usize) != 0u64
+}
+
+pub fn wg_tls_last_io_err() -> I64 {
+    let conn = addr_of(WG_TLS_CONN);
+    if conn == 0usize { return 0i64; }
+    prove conn != 0usize;
+    wg_rd_i64(conn, 56usize)
+}
+
+// Establish TLS 1.3 session over connected TCP socket `fd`, verifying full X.509 chain unless `check_cert == 0`.
+pub fn wg_tls_handshake(fd: I64, host: USize, host_len: USize, check_cert: U32, timeout_ms: U64) -> U32 {
+    returns(r => r <= 4u32)
+    if fd < 0i64 || host == 0usize || host_len == 0usize { return WG_TLS_ERR_HANDSHAKE; }
+
+    let conn = addr_of_mut(WG_TLS_CONN);
+    wg_memset(conn, 0u8, 72usize);
+    wg_wr_i64(conn, 0usize, fd);
+
+    let ctx = addr_of_mut(WG_TLS_CTX);
+    let tx = addr_of_mut(WG_TLS_TX_REC);
+    let hs_cap = addr_of_mut(WG_TLS_HS_CAP);
+    ct_secure_zero(hs_cap, 16384u32);
+
+    var rand64: [U8; 64] = zeroed;
+    let rp = addr_of_mut(rand64);
+    if !wg_getrandom(rp, 64u32) { return WG_TLS_ERR_HANDSHAKE; }
+    if dew_tls13_init(ctx, rp, 0usize) != TLS_OK {
+        ct_secure_zero(rp, 64u32);
+        return WG_TLS_ERR_HANDSHAKE;
+    }
+
+    // Only send SNI for DNS hostnames (RFC 6066 §3 forbids literal IP addresses in SNI!)
+    var tmp_ip: [U8; 16] = zeroed;
+    let is_ip = wg_parse_ipv4(host, host_len, addr_of_mut(tmp_ip)) || wg_parse_ipv6(host, host_len, addr_of_mut(tmp_ip));
+    let sni_p = if is_ip || host_len > 200usize { 0usize } else { host };
+    let sni_l = if is_ip || host_len > 200usize { 0u32 } else { u32_from_usize_trunc(host_len) };
+
+    let ch_len = dew_tls13_build_client_hello(ctx, rp + 32usize, sni_p, sni_l, tx, 20480u32);
+    ct_secure_zero(rp, 64u32);
+    let deadline = if timeout_ms != 0u64 { wg_monotonic_ms() + timeout_ms } else { 0u64 };
+    if ch_len == 0u32 || !wg_write_all_fd(fd, tx, usize_from_u32(ch_len), deadline) {
+        dew_tls13_wipe(ctx);
+        return WG_TLS_ERR_IO;
+    }
+
+    var hs_cap_len = 0u32;
+    var info: [U32; 2] = zeroed;
+    let ip = addr_of_mut(info);
+    var steps = 0u32;
+    while dew_tls13_state(ctx) != TLS_ST_ESTABLISHED && steps < 64u32 {
+        invariant steps <= 64u32
+        decreases 64u32 - steps
+        steps = steps + 1u32;
+
+        var rec_ptr_box: [U64; 1] = zeroed;
+        let rlen = wg_tls_next_record(timeout_ms, addr_of_mut(rec_ptr_box));
+        if rlen == 0u32 {
+            ct_secure_zero(hs_cap, 16384u32);
+            dew_tls13_wipe(ctx);
+            let last_io = wg_rd_i64(conn, 56usize);
+            // Socket timeout (-110), reset, or premature TCP EOF during handshake is a network error (exit 4, retryable)
+            if last_io <= 0i64 { return WG_TLS_ERR_IO; }
+            return WG_TLS_ERR_HANDSHAKE;
+        }
+        let rec_p = usize_from_u64(wg_rd_u64(addr_of(rec_ptr_box), 0usize));
+
+        // Pre-peek encrypted handshake records to capture the full X.509 Certificate chain
+        let st_before = dew_tls13_state(ctx);
+        if st_before != TLS_ST_WAIT_SH {
+            wg_tls_peek_hs_record(ctx, rec_p, rlen, hs_cap, addr_of_mut(hs_cap_len));
+        }
+
+        let err = dew_tls13_feed_record(ctx, rec_p, rlen, tx, 20480u32, ip);
+        if err != TLS_OK {
+            ct_secure_zero(hs_cap, 16384u32);
+            dew_tls13_wipe(ctx);
+            return WG_TLS_ERR_VERIFY;
+        }
+
+        let out_n = wg_rd_u32(ip, 0usize);
+        let out_k = wg_rd_u32(ip, 4usize);
+
+        if dew_tls13_state(ctx) == TLS_ST_ESTABLISHED {
+            // Verify full X.509 certificate chain BEFORE transmitting Client Finished!
+            var spub: [U8; 32] = zeroed;
+            let got_pub = dew_tls13_get_server_pub(ctx, addr_of_mut(spub));
+            let ok_cert = (got_pub == 1u32) && wg_tls_verify_captured_hs(hs_cap, hs_cap_len, addr_of(spub), host, host_len, check_cert);
+            ct_secure_zero(hs_cap, 16384u32);
+            if !ok_cert {
+                dew_tls13_wipe(ctx);
+                return WG_TLS_ERR_VERIFY;
+            }
+            if out_k == 1u32 && out_n > 0u32 {
+                if !wg_write_all_fd(fd, tx, usize_from_u32(out_n), deadline) {
+                    dew_tls13_wipe(ctx);
+                    return WG_TLS_ERR_IO;
+                }
+            }
+            wg_wr_u64(conn, 48usize, 1u64); // active = 1
+            return WG_TLS_OK;
+        }
+
+        if out_k == 1u32 && out_n > 0u32 {
+            if !wg_write_all_fd(fd, tx, usize_from_u32(out_n), deadline) {
+                ct_secure_zero(hs_cap, 16384u32);
+                dew_tls13_wipe(ctx);
+                return WG_TLS_ERR_IO;
+            }
+        }
+    }
+
+    ct_secure_zero(hs_cap, 16384u32);
+    dew_tls13_wipe(ctx);
+    WG_TLS_ERR_HANDSHAKE
+}
+
+// Encrypt and transmit `buf[0..len)` over active TLS 1.3 connection.
+pub fn wg_tls_write_all(buf: USize, len: USize, timeout_ms: U64) -> Bool {
+    if len == 0usize { return true; }
+    if buf == 0usize { return false; }
+    let conn = addr_of(WG_TLS_CONN);
+    if wg_rd_u64(conn, 48usize) == 0u64 { return false; }
+    let fd = wg_rd_i64(conn, 0usize);
+    let ctx = addr_of_mut(WG_TLS_CTX);
+    let tx = addr_of_mut(WG_TLS_TX_REC);
+    let deadline = if timeout_ms != 0u64 { wg_monotonic_ms() + timeout_ms } else { 0u64 };
+
+    var off = 0usize;
+    while off < len {
+        invariant off <= len
+        decreases len - off
+        let rem = len - off;
+        let chunk = if rem > 16384usize { 16384usize } else { rem };
+        let wlen = dew_tls13_write_app(ctx, buf + off, u32_from_usize_trunc(chunk), tx, 20480u32);
+        if wlen == 0u32 { return false; }
+        if !wg_write_all_fd(fd, tx, usize_from_u32(wlen), deadline) { return false; }
+        off = off + chunk;
+    }
+    true
+}
+
+// Constant-time AVX2 6-block ChaCha20-Poly1305 fast-path ApplicationData decryption.
+// Returns: 1 = decrypted AppData into dst_p (len written to pt_len_out) and incremented rx_seq,
+//          0 = not AppData (alert/handshake -> caller falls back to dew_tls13_feed_record),
+//          2 = fatal AEAD/record/seq error (context wiped fail-closed!).
+local fn wg_tls_avx2_open_appdata(ctx: USize, rec: USize, rec_len: U32, dst_p: USize, pt_len_out: USize) -> U32 {
+    returns(r => r <= 2u32)
+    if ctx == 0usize || rec == 0usize || dst_p == 0usize || pt_len_out == 0usize { return 2u32; }
+    if dew_tls13_state(ctx) != TLS_ST_ESTABLISHED { return 0u32; }
+    if wg_rd_u32(ctx, WG_TLS13_OFF_HS_LEN) != 0u32 { return 0u32; }
+    if rec_len < 22u32 || rec_len > 5u32 + TLS_MAX_CIPHERTEXT { return 0u32; }
+    if wg_rd_u8(rec, 0usize) != 0x17u8 || wg_rd_u8(rec, 1usize) != 0x03u8 || wg_rd_u8(rec, 2usize) != 0x03u8 { return 0u32; }
+    let body_len = wg_rd_be16(rec, 3usize);
+    if body_len + 5u32 != rec_len || body_len < 17u32 || body_len > TLS_MAX_CIPHERTEXT { return 0u32; }
+
+    let seq = wg_rd_u64(ctx, WG_TLS13_OFF_RX_SEQ);
+    if seq >= 0xFFFF_FFFF_FFFF_FFFEu64 {
+        dew_tls13_wipe(ctx);
+        return 2u32;
+    }
+
+    var nonce: [U8; 12] = zeroed;
+    var seq_b: [U8; 12] = zeroed;
+    let np = addr_of_mut(nonce);
+    let sp = addr_of_mut(seq_b);
+    ct_store_be64(sp + 4usize, seq);
+    var i = 0u32;
+    while i < 12u32 {
+        invariant i <= 12u32
+        decreases 12u32 - i
+        wg_wr_u8(np, usize_from_u32(i), wg_rd_u8(ctx + WG_TLS13_OFF_RX_IV, usize_from_u32(i)) ^ wg_rd_u8(sp, usize_from_u32(i)));
+        i = i + 1u32;
+    }
+
+    let inner_len = body_len - 16u32;
+    let rx_key = ctx + WG_TLS13_OFF_RX_KEY;
+
+    // 1. Constant-time Poly1305 verification BEFORE decryption (RFC 8439 verify-then-decrypt!)
+    var calc_tag: [U8; 16] = zeroed;
+    let tp = addr_of_mut(calc_tag);
+    aead_compute_tag(rx_key, np, rec, 5u32, rec + 5usize, inner_len, tp);
+    let tag_ok = ct_mem_eq(tp, rec + usize_from_u32(5u32 + inner_len), 16u32);
+    ct_secure_zero(tp, 16u32);
+    if tag_ok == 0u32 {
+        speculation_barrier();
+        ct_secure_zero(np, 12u32);
+        dew_tls13_wipe(ctx);
+        return 2u32;
+    }
+    speculation_barrier();
+
+    // 2. 6-way AVX2 ChaCha20 decryption directly into destination buffer!
+    dew_chacha20_avx2_xor(rx_key, 1u32, np, rec + 5usize, dst_p, inner_len);
+    ct_secure_zero(np, 12u32);
+
+    // 3. Strip RFC 8446 §5.4 zero padding to recover inner ContentType
+    var end = inner_len;
+    var found = 0u32;
+    var inner_ct = 0u32;
+    while end > 0u32 && found == 0u32 {
+        invariant end <= inner_len && found <= 1u32
+        decreases end
+        end = end - 1u32;
+        let b = wg_rd_u8(dst_p, usize_from_u32(end));
+        if b != 0u8 {
+            inner_ct = u32_from_u8(b);
+            found = 1u32;
+        }
+    }
+    if found == 0u32 || end > TLS_MAX_PLAINTEXT {
+        ct_secure_zero(dst_p, inner_len);
+        dew_tls13_wipe(ctx);
+        return 2u32;
+    }
+    if inner_ct != TLS_CT_APPDATA {
+        // Alert or post-handshake control message -> wipe dst_p and delegate to dew_tls13_feed_record
+        ct_secure_zero(dst_p, inner_len);
+        return 0u32;
+    }
+
+    wg_wr_u64(ctx, WG_TLS13_OFF_RX_SEQ, seq + 1u64);
+    wg_wr_u32(pt_len_out, 0usize, end);
+    1u32
+}
+
+// Read decrypted application data into `out_buf[0..out_cap)`.
+// Returns > 0 bytes read, 0 on clean EOF (close_notify or clean TCP close), or < 0 on error.
+pub fn wg_tls_read_app(out_buf: USize, out_cap: USize, timeout_ms: U64) -> I64 {
+    if out_buf == 0usize || out_cap == 0usize { return -22i64; }
+    let conn = addr_of_mut(WG_TLS_CONN);
+    if wg_rd_u64(conn, 48usize) == 0u64 { return -9i64; }
+    let app = addr_of_mut(WG_TLS_APP_RX);
+
+    // Serve any buffered decrypted bytes first
+    let apos = usize_from_u64(wg_rd_u64(conn, 24usize));
+    let alen = usize_from_u64(wg_rd_u64(conn, 32usize));
+    if apos < alen {
+        let avail = alen - apos;
+        let take = if avail < out_cap { avail } else { out_cap };
+        wg_memcpy(out_buf, app + apos, take);
+        wg_wr_u64(conn, 24usize, u64_from_usize(apos + take));
+        return i64_from_u64_bits(u64_from_usize(take));
+    }
+    if wg_rd_u64(conn, 40usize) != 0u64 { return 0i64; }
+
+    let fd = wg_rd_i64(conn, 0usize);
+    let ctx = addr_of_mut(WG_TLS_CTX);
+    let deadline = if timeout_ms != 0u64 { wg_monotonic_ms() + timeout_ms } else { 0u64 };
+
+    var info: [U32; 2] = zeroed;
+    let ip = addr_of_mut(info);
+    var guard_n = 0u32;
+    while guard_n < 64u32 {
+        invariant guard_n <= 64u32
+        decreases 64u32 - guard_n
+        guard_n = guard_n + 1u32;
+
+        var rec_ptr_box: [U64; 1] = zeroed;
+        let rlen = wg_tls_next_record(timeout_ms, addr_of_mut(rec_ptr_box));
+        if rlen == 0u32 {
+            let last_io = wg_rd_i64(conn, 56usize);
+            if last_io < 0i64 { return last_io; }
+            let rpos = usize_from_u64(wg_rd_u64(conn, 8usize));
+            let rtotal = usize_from_u64(wg_rd_u64(conn, 16usize));
+            if rpos == rtotal {
+                wg_wr_u64(conn, 40usize, 1u64);
+                return 0i64;
+            }
+            return -5i64;
+        }
+        let rec_p = usize_from_u64(wg_rd_u64(addr_of(rec_ptr_box), 0usize));
+
+        // Zero-copy 6-way AVX2 ChaCha20-Poly1305 fast path for established ApplicationData!
+        let use_direct = out_cap >= 20480usize;
+        let dst_p = if use_direct { out_buf } else { app };
+        var fast_len = 0u32;
+        let fast_rc = wg_tls_avx2_open_appdata(ctx, rec_p, rlen, dst_p, addr_of_mut(fast_len));
+        if fast_rc == 2u32 {
+            wg_wr_u64(conn, 48usize, 0u64);
+            return -5i64;
+        }
+        if fast_rc == 1u32 {
+            let out_n = usize_from_u32(fast_len);
+            if out_n == 0usize { continue; }
+            if use_direct {
+                return i64_from_u64_bits(u64_from_usize(out_n));
+            }
+            let take = if out_n <= out_cap { out_n } else { out_cap };
+            wg_memcpy(out_buf, app, take);
+            wg_wr_u64(conn, 24usize, u64_from_usize(take));
+            wg_wr_u64(conn, 32usize, u64_from_usize(out_n));
+            return i64_from_u64_bits(u64_from_usize(take));
+        }
+
+        // Control record (Alert / NewSessionTicket / KeyUpdate): delegate to dew_tls13_feed_record
+        let err = dew_tls13_feed_record(ctx, rec_p, rlen, dst_p, 20480u32, ip);
+        if err != TLS_OK {
+            dew_tls13_wipe(ctx);
+            wg_wr_u64(conn, 48usize, 0u64);
+            return -5i64;
+        }
+        let out_n = usize_from_u32(wg_rd_u32(ip, 0usize));
+        let out_k = wg_rd_u32(ip, 4usize);
+        if out_k == 2u32 {
+            if out_n == 0usize { continue; }
+            if use_direct {
+                return i64_from_u64_bits(u64_from_usize(out_n));
+            }
+            let take = if out_n <= out_cap { out_n } else { out_cap };
+            wg_memcpy(out_buf, app, take);
+            wg_wr_u64(conn, 24usize, u64_from_usize(take));
+            wg_wr_u64(conn, 32usize, u64_from_usize(out_n));
+            return i64_from_u64_bits(u64_from_usize(take));
+        }
+        if out_k == 3u32 {
+            wg_wr_u64(conn, 40usize, 1u64);
+            wg_wr_u64(conn, 64usize, 1u64); // saw_close_notify = 1
+            return 0i64;
+        }
+        if out_k == 1u32 && out_n > 0usize {
+            // Post-handshake reciprocal KeyUpdate reply
+            if !wg_write_all_fd(fd, dst_p, out_n, deadline) { return -5i64; }
+        }
+    }
+    -5i64
+}
+
+pub fn wg_tls_close() -> Unit {
+    let conn = addr_of_mut(WG_TLS_CONN);
+    if wg_rd_u64(conn, 48usize) != 0u64 {
+        let fd = wg_rd_i64(conn, 0usize);
+        let ctx = addr_of_mut(WG_TLS_CTX);
+        let tx = addr_of_mut(WG_TLS_TX_REC);
+        if dew_tls13_state(ctx) == TLS_ST_ESTABLISHED {
+            let wlen = dew_tls13_close_notify(ctx, tx, 20480u32);
+            if wlen > 0u32 && fd >= 0i64 {
+                prove wlen > 0u32 && fd >= 0i64;
+                let _ = wg_write_all_fd(fd, tx, usize_from_u32(wlen), wg_monotonic_ms() + 1000u64);
+            }
+        } else {
+            dew_tls13_wipe(ctx);
+        }
+        wg_wr_u64(conn, 48usize, 0u64);
+    }
+}

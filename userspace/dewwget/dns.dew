@@ -1,0 +1,1040 @@
+// DewWget IPv4/IPv6 Parsing, /etc/hosts, /etc/resolv.conf, & RFC 1035 Multi-Answer UDP DNS Resolver
+// (`userspace/dewwget/dns.dew`).
+// Supports up to 16 resolved A/AAAA address candidates, `-4`/`-6` filtering, DNS label compression
+// with cycle protection, and sequential non-blocking TCP connect failover across candidates.
+// 100% pure Dew, zero libc, --prove-strict verified, 0 assume, 0 vacuous returns.
+
+pub const WG_DNS_MAX_ADDRS: U32 = 16u32
+// Layout of WgAddrList (`[U8; 324]`):
+//   [0..4)     count: U32 (0..=16)
+//   [4 + i*20) entry i: [0..4) family (4 or 6), [4..20) addr bytes (4B for IPv4, 16B for IPv6)
+pub const WG_ADDR_LIST_BYTES: USize = 324usize
+pub const WG_ADDR_ENTRY_BYTES: USize = 20usize
+
+// Nameserver list layout (`[U8; 96]` = up to 4 entries x 24 bytes):
+//   [0..4) family (4 or 6), [4..8) port (U32, default 53), [8..24) addr bytes
+local const WG_NS_MAX: U32 = 4u32
+local const WG_NS_ENTRY_BYTES: USize = 24usize
+
+#align(16)
+static mut WG_DNS_IO_BUF: [U8; 1536] = zeroed
+#align(16)
+static mut WG_DNS_TCP_BUF: [U8; 4100] = zeroed
+#align(16)
+static mut WG_HOSTS_IO_BUF: [U8; 65536] = zeroed
+#align(16)
+static mut WG_SOCKADDR_BUF: [U8; 32] = zeroed
+#align(16)
+static mut WG_SOCKOPT_BUF: [U32; 2] = zeroed
+#align(16)
+static mut WG_DNS_ENV_PATH: [U8; 512] = zeroed
+
+// ============================================================================
+// Address List Helpers
+// ============================================================================
+
+pub fn wg_addrlist_clear(list: USize) -> Unit {
+    if list == 0usize { return; }
+    prove list != 0usize;
+    wg_wr_u32(list, 0usize, 0u32);
+}
+
+pub fn wg_addrlist_count(list: USize) -> U32 {
+    returns(r => r <= WG_DNS_MAX_ADDRS)
+    if list == 0usize { return 0u32; }
+    let c = wg_rd_u32(list, 0usize);
+    if c > WG_DNS_MAX_ADDRS { WG_DNS_MAX_ADDRS } else { c }
+}
+
+pub fn wg_addrlist_family(list: USize, idx: U32) -> U32 {
+    returns(r => r == 0u32 || r == 4u32 || r == 6u32)
+    if list == 0usize || idx >= WG_DNS_MAX_ADDRS { return 0u32; }
+    let c = wg_addrlist_count(list);
+    if idx >= c { return 0u32; }
+    let f = wg_rd_u32(list, 4usize + usize_from_u32(idx) * WG_ADDR_ENTRY_BYTES);
+    if f == 4u32 { 4u32 } else if f == 6u32 { 6u32 } else { 0u32 }
+}
+
+pub fn wg_addrlist_addr_ptr(list: USize, idx: U32) -> USize {
+    if list == 0usize || idx >= WG_DNS_MAX_ADDRS { return 0usize; }
+    prove list != 0usize && idx < WG_DNS_MAX_ADDRS;
+    list + 8usize + usize_from_u32(idx) * WG_ADDR_ENTRY_BYTES
+}
+
+// Add candidate (family 4 or 6, bytes at `addr_ptr`) to `list`, deduplicating up to 16 entries.
+pub fn wg_addrlist_push(list: USize, family: U32, addr_ptr: USize) -> Bool {
+    if list == 0usize || addr_ptr == 0usize || (family != 4u32 && family != 6u32) { return false; }
+    let cnt = wg_addrlist_count(list);
+    let alen = if family == 4u32 { 4usize } else { 16usize };
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt && cnt <= WG_DNS_MAX_ADDRS
+        decreases cnt - i
+        if wg_addrlist_family(list, i) == family {
+            if wg_memeq_fast(wg_addrlist_addr_ptr(list, i), addr_ptr, alen) {
+                return true; // already present
+            }
+        }
+        i = i + 1u32;
+    }
+    if cnt >= WG_DNS_MAX_ADDRS { return false; }
+    let off = 4usize + usize_from_u32(cnt) * WG_ADDR_ENTRY_BYTES;
+    wg_wr_u32(list, off, family);
+    wg_memset(list + off + 4usize, 0u8, 16usize);
+    wg_memcpy(list + off + 4usize, addr_ptr, alen);
+    wg_wr_u32(list, 0usize, cnt + 1u32);
+    true
+}
+
+// ============================================================================
+// IPv4 & IPv6 Literal Parsing
+// ============================================================================
+
+// Parse strict IPv4 dotted-quad (no leading zeros, 0..255, 4 octets) into 4 bytes at `out4`.
+pub fn wg_parse_ipv4(host: USize, host_len: USize, out4: USize) -> Bool {
+    returns(ok => !ok || (host != 0usize && out4 != 0usize && host_len >= 7usize && host_len <= 15usize))
+    if host == 0usize || host_len < 7usize || host_len > 15usize || out4 == 0usize { return false; }
+    var oct = 0u32;
+    var val = 0u32;
+    var digits = 0u32;
+    var i = 0usize;
+    while i < host_len {
+        invariant i <= host_len && oct <= 4u32 && host != 0usize && out4 != 0usize
+        decreases host_len - i
+        let c = wg_rd_u8(host, i);
+        if c >= b'0' && c <= b'9' {
+            if digits > 0u32 && val == 0u32 { return false; }
+            val = val * 10u32 + u32_from_u8(c - b'0');
+            if val > 255u32 { return false; }
+            digits = digits + 1u32;
+        } else if c == b'.' {
+            if digits == 0u32 || oct >= 3u32 { return false; }
+            wg_wr_u8(out4, usize_from_u32(oct), u8_from_u32_trunc(val));
+            oct = oct + 1u32;
+            val = 0u32;
+            digits = 0u32;
+        } else {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    if oct != 3u32 || digits == 0u32 { return false; }
+    wg_wr_u8(out4, 3usize, u8_from_u32_trunc(val));
+    true
+}
+
+local fn wg_hex_digit(c: U8) -> U32 {
+    returns(r => r <= 15u32 || r == 255u32)
+    if c >= b'0' && c <= b'9' { return u32_from_u8(c - b'0'); }
+    if c >= b'a' && c <= b'f' { return 10u32 + u32_from_u8(c - b'a'); }
+    if c >= b'A' && c <= b'F' { return 10u32 + u32_from_u8(c - b'A'); }
+    255u32
+}
+
+// Parse IPv6 literal (without brackets; supports :: compression and IPv4-mapped tail) into 16 bytes at `out16`.
+pub fn wg_parse_ipv6(host: USize, host_len: USize, out16: USize) -> Bool {
+    returns(ok => !ok || (host != 0usize && out16 != 0usize && host_len >= 2usize && host_len <= 45usize))
+    if host == 0usize || host_len < 2usize || host_len > 45usize || out16 == 0usize { return false; }
+    var head: [U16; 8] = zeroed;
+    var tail: [U16; 8] = zeroed;
+    let hp = addr_of_mut(head);
+    let tp = addr_of_mut(tail);
+    var head_n = 0u32;
+    var tail_n = 0u32;
+    var has_dc = false;
+    var i = 0usize;
+
+    if wg_rd_u8(host, 0usize) == b':' {
+        if wg_rd_u8(host, 1usize) != b':' { return false; }
+        has_dc = true;
+        i = 2usize;
+    }
+
+    var groups_guard = 0u32;
+    while i < host_len && groups_guard < 16u32 {
+        invariant i <= host_len && host_len <= 45usize && groups_guard <= 16u32
+        decreases 16u32 - groups_guard
+        groups_guard = groups_guard + 1u32;
+
+        // Check for embedded IPv4 suffix (e.g. ::ffff:127.0.0.1)
+        let rem_len = host_len - i;
+        var v4_bytes: [U8; 4] = zeroed;
+        if rem_len >= 7usize && rem_len <= 15usize && wg_parse_ipv4(host + i, rem_len, addr_of_mut(v4_bytes)) {
+            let w_hi = u16_from_u32_trunc((u32_from_u8(wg_rd_u8(addr_of(v4_bytes), 0usize)) << 8u32) | u32_from_u8(wg_rd_u8(addr_of(v4_bytes), 1usize)));
+            let w_lo = u16_from_u32_trunc((u32_from_u8(wg_rd_u8(addr_of(v4_bytes), 2usize)) << 8u32) | u32_from_u8(wg_rd_u8(addr_of(v4_bytes), 3usize)));
+            if !has_dc {
+                if head_n > 6u32 { return false; }
+                prove head_n <= 6u32;
+                // SAFETY:
+                // Validity/Bounds: head_n <= 6 => indices head_n and head_n+1 < 8 == head.len.
+                // Alignment: 2-byte aligned stack U16 array.
+                // Aliasing: Exclusive local head.
+                // Context: Storing embedded IPv4 suffix in IPv6 head groups.
+                // Proof: head_n <= 6 proved above.
+                unsafe {
+                    raw_write::<U16>(hp + usize_from_u32(head_n << 1u32), w_hi);
+                    raw_write::<U16>(hp + usize_from_u32((head_n + 1u32) << 1u32), w_lo);
+                }
+                head_n = head_n + 2u32;
+            } else {
+                if tail_n > 6u32 { return false; }
+                prove tail_n <= 6u32;
+                // SAFETY:
+                // Validity/Bounds: tail_n <= 6 => indices tail_n and tail_n+1 < 8 == tail.len.
+                // Alignment: 2-byte aligned stack U16 array.
+                // Aliasing: Exclusive local tail.
+                // Context: Storing embedded IPv4 suffix in IPv6 tail groups.
+                // Proof: tail_n <= 6 proved above.
+                unsafe {
+                    raw_write::<U16>(tp + usize_from_u32(tail_n << 1u32), w_hi);
+                    raw_write::<U16>(tp + usize_from_u32((tail_n + 1u32) << 1u32), w_lo);
+                }
+                tail_n = tail_n + 2u32;
+            }
+            i = host_len;
+            break;
+        }
+
+        var val = 0u32;
+        var digits = 0u32;
+        while i < host_len {
+            invariant i <= host_len && host_len <= 45usize
+            decreases host_len - i
+            let c = wg_rd_u8(host, i);
+            if c == b':' { break; }
+            let hv = wg_hex_digit(c);
+            if hv > 15u32 || digits >= 4u32 { return false; }
+            val = (val << 4u32) | hv;
+            digits = digits + 1u32;
+            i = i + 1usize;
+        }
+        if digits == 0u32 { return false; }
+        if !has_dc {
+            if head_n >= 8u32 { return false; }
+            prove head_n < 8u32;
+            // SAFETY:
+            // Validity/Bounds: head_n < 8 == head.len.
+            // Alignment: 2-byte aligned U16 stack array.
+            // Aliasing: Exclusive local head.
+            // Context: Storing IPv6 group before ::.
+            // Proof: head_n < 8 proved above.
+            unsafe { raw_write::<U16>(hp + usize_from_u32(head_n << 1u32), u16_from_u32_trunc(val)); }
+            head_n = head_n + 1u32;
+        } else {
+            if tail_n >= 8u32 { return false; }
+            prove tail_n < 8u32;
+            // SAFETY:
+            // Validity/Bounds: tail_n < 8 == tail.len.
+            // Alignment: 2-byte aligned U16 stack array.
+            // Aliasing: Exclusive local tail.
+            // Context: Storing IPv6 group after ::.
+            // Proof: tail_n < 8 proved above.
+            unsafe { raw_write::<U16>(tp + usize_from_u32(tail_n << 1u32), u16_from_u32_trunc(val)); }
+            tail_n = tail_n + 1u32;
+        }
+        if i < host_len {
+            i = i + 1usize;
+            if i >= host_len { return false; }
+            if wg_rd_u8(host, i) == b':' {
+                if has_dc { return false; }
+                has_dc = true;
+                i = i + 1usize;
+                if i == host_len { break; }
+            }
+        }
+        if i > host_len { return false; }
+    }
+    if i != host_len || head_n > 8u32 || tail_n > 8u32 { return false; }
+    if has_dc {
+        if head_n + tail_n >= 8u32 { return false; }
+    } else {
+        if head_n != 8u32 { return false; }
+    }
+
+    wg_memset(out16, 0u8, 16usize);
+    var k = 0u32;
+    while k < head_n {
+        invariant k <= head_n && head_n <= 8u32
+        decreases head_n - k
+        prove k < 8u32 && out16 != 0usize;
+        // SAFETY:
+        // Validity/Bounds: k < 8 => k*2+1 < 16 == out16 len; k < 8 == head.len.
+        // Alignment: 2-byte U16 load, 1-byte U8 stores.
+        // Aliasing: Disjoint local head and caller out16.
+        // Context: Emitting IPv6 head groups in network byte order.
+        // Proof: k < 8 && out16 != 0usize proved above.
+        unsafe {
+            let w = u32_from_u16(raw_read::<U16>(hp + usize_from_u32(k << 1u32)));
+            raw_write::<U8>(out16 + usize_from_u32(k << 1u32), u8_from_u32_trunc((w >> 8u32) & 0xFFu32));
+            raw_write::<U8>(out16 + usize_from_u32((k << 1u32) + 1u32), u8_from_u32_trunc(w & 0xFFu32));
+        }
+        k = k + 1u32;
+    }
+    let tail_start = 8u32 - tail_n;
+    var m = 0u32;
+    while m < tail_n {
+        invariant m <= tail_n && tail_n <= 8u32
+        decreases tail_n - m
+        let dst_g = tail_start + m;
+        if dst_g < 8u32 {
+            prove m < 8u32 && dst_g < 8u32 && out16 != 0usize;
+            // SAFETY:
+            // Validity/Bounds: m < 8, dst_g < 8 => dst_g*2+1 < 16 == out16 len.
+            // Alignment: 2-byte U16 load, 1-byte U8 stores.
+            // Aliasing: Disjoint local tail and caller out16.
+            // Context: Emitting IPv6 tail groups in network byte order.
+            // Proof: m < 8 && dst_g < 8 && out16 != 0usize proved above.
+            unsafe {
+                let w = u32_from_u16(raw_read::<U16>(tp + usize_from_u32(m << 1u32)));
+                raw_write::<U8>(out16 + usize_from_u32(dst_g << 1u32), u8_from_u32_trunc((w >> 8u32) & 0xFFu32));
+                raw_write::<U8>(out16 + usize_from_u32((dst_g << 1u32) + 1u32), u8_from_u32_trunc(w & 0xFFu32));
+            }
+        }
+        m = m + 1u32;
+    }
+    true
+}
+
+// ============================================================================
+// Pure /etc/hosts Parser (Multi-Entry Collection)
+// ============================================================================
+
+local fn wg_hosts_match_line(line: USize, llen: USize, host: USize, host_len: USize, af_force: U32, out_list: USize) -> Unit {
+    if line == 0usize || llen == 0usize || host == 0usize || out_list == 0usize { return; }
+    var p = 0usize;
+    while p < llen {
+        invariant p <= llen
+        decreases llen - p
+        let c = wg_rd_u8(line, p);
+        if c != b' ' && c != b'\t' && c != b'\r' { break; }
+        p = p + 1usize;
+    }
+    if p >= llen || wg_rd_u8(line, p) == b'#' { return; }
+
+    let ip_start = p;
+    while p < llen {
+        invariant p <= llen
+        decreases llen - p
+        let c = wg_rd_u8(line, p);
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'#' { break; }
+        p = p + 1usize;
+    }
+    let ip_len = if p >= ip_start { p - ip_start } else { 0usize };
+    if ip_len == 0usize || p > llen { return; }
+
+    var matched = false;
+    var tok_guard = 0u32;
+    while p < llen && tok_guard < 64u32 && !matched {
+        invariant p <= llen && tok_guard <= 64u32
+        decreases 64u32 - tok_guard
+        tok_guard = tok_guard + 1u32;
+        while p < llen {
+            invariant p <= llen
+            decreases llen - p
+            let c = wg_rd_u8(line, p);
+            if c != b' ' && c != b'\t' && c != b'\r' { break; }
+            p = p + 1usize;
+        }
+        if p >= llen || wg_rd_u8(line, p) == b'#' { break; }
+        let tstart = p;
+        while p < llen {
+            invariant p <= llen
+            decreases llen - p
+            let c = wg_rd_u8(line, p);
+            if c == b' ' || c == b'\t' || c == b'\r' || c == b'#' { break; }
+            p = p + 1usize;
+        }
+        let tlen = if p >= tstart { p - tstart } else { 0usize };
+        if tlen == host_len && wg_memeq_ci_both(line + tstart, host, host_len) {
+            matched = true;
+            break;
+        }
+        if p > llen { break; }
+    }
+    if !matched { return; }
+
+    var ip16: [U8; 16] = zeroed;
+    let ip_p = addr_of_mut(ip16);
+    if af_force != 6u32 && wg_parse_ipv4(line + ip_start, ip_len, ip_p) {
+        let _ = wg_addrlist_push(out_list, 4u32, ip_p);
+        return;
+    }
+    if af_force != 4u32 && wg_parse_ipv6(line + ip_start, ip_len, ip_p) {
+        let _ = wg_addrlist_push(out_list, 6u32, ip_p);
+    }
+}
+
+pub fn wg_dns_parse_hosts_buf(buf: USize, flen: USize, host: USize, host_len: USize, af_force: U32, out_list: USize) -> U32 {
+    returns(r => r <= WG_DNS_MAX_ADDRS)
+    if buf == 0usize || flen == 0usize || host == 0usize || host_len == 0usize || out_list == 0usize { return 0u32; }
+    var pos = 0usize;
+    var lguard = 0u32;
+    while pos < flen && lguard < 8192u32 {
+        invariant pos <= flen && lguard <= 8192u32
+        decreases 8192u32 - lguard
+        lguard = lguard + 1u32;
+        let rel = wg_memchr_avx2(buf + pos, flen - pos, b'\n');
+        let llen = rel;
+        wg_hosts_match_line(buf + pos, llen, host, host_len, af_force, out_list);
+        if rel < flen - pos { pos = pos + rel + 1usize; } else { pos = flen; }
+        if pos > flen { break; }
+    }
+    wg_addrlist_count(out_list)
+}
+
+// ============================================================================
+// Pure /etc/resolv.conf Parser (Supports IPv4, IPv6, and optional :port)
+// ============================================================================
+
+local fn wg_parse_u16_dec(p: USize, len: USize) -> U32 {
+    returns(r => r <= 65535u32)
+    if p == 0usize || len == 0usize || len > 5usize { return 0u32; }
+    var acc = 0u32;
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && acc <= 65535u32
+        decreases len - i
+        let c = wg_rd_u8(p, i);
+        if c < b'0' || c > b'9' { return 0u32; }
+        let next = acc * 10u32 + u32_from_u8(c - b'0');
+        if next > 65535u32 { return 0u32; }
+        acc = next;
+        i = i + 1usize;
+    }
+    acc
+}
+
+// Parse nameserver entries from resolv.conf buffer into `ns_out` (`[U8; 96]`, up to 4 entries).
+pub fn wg_dns_parse_resolv_buf(buf: USize, flen: USize, ns_out: USize) -> U32 {
+    returns(r => r <= WG_NS_MAX)
+    if buf == 0usize || flen == 0usize || ns_out == 0usize { return 0u32; }
+    var count = 0u32;
+    var pos = 0usize;
+    var lguard = 0u32;
+    while pos < flen && count < WG_NS_MAX && lguard < 512u32 {
+        invariant pos <= flen && count <= WG_NS_MAX && lguard <= 512u32
+        decreases 512u32 - lguard
+        lguard = lguard + 1u32;
+        let rel = wg_memchr_avx2(buf + pos, flen - pos, b'\n');
+        let line = buf + pos;
+        let llen = rel;
+        if rel < flen - pos { pos = pos + rel + 1usize; } else { pos = flen; }
+        if pos > flen { break; }
+
+        var p = 0usize;
+        while p < llen {
+            invariant p <= llen
+            decreases llen - p
+            let c = wg_rd_u8(line, p);
+            if c != b' ' && c != b'\t' { break; }
+            p = p + 1usize;
+        }
+        if p >= llen || llen - p < 12usize { continue; }
+        if !wg_memeq_ci_swar(line + p, bytes_ptr(b"nameserver"), 10usize) { continue; }
+        let sep = wg_rd_u8(line, p + 10usize);
+        if sep != b' ' && sep != b'\t' { continue; }
+        p = p + 11usize;
+        if p > llen { continue; }
+        while p < llen {
+            invariant p <= llen
+            decreases llen - p
+            let c = wg_rd_u8(line, p);
+            if c != b' ' && c != b'\t' { break; }
+            p = p + 1usize;
+        }
+        let ns_start = p;
+        if p > llen { continue; }
+        while p < llen {
+            invariant p <= llen
+            decreases llen - p
+            let c = wg_rd_u8(line, p);
+            if c == b' ' || c == b'\t' || c == b'\r' || c == b'#' { break; }
+            p = p + 1usize;
+        }
+        let tok_len = p - ns_start;
+        if tok_len == 0usize { continue; }
+
+        var ip16: [U8; 16] = zeroed;
+        let ip_p = addr_of_mut(ip16);
+        var fam = 0u32;
+        var port = 53u32;
+
+        // Check `[ipv6]:port` or `ipv4:port` or bare `ipv4` / `ipv6`
+        if wg_rd_u8(line + ns_start, 0usize) == b'[' {
+            let rb = wg_memchr_avx2(line + ns_start, tok_len, b']');
+            if rb > 1usize && rb < tok_len {
+                if wg_parse_ipv6(line + ns_start + 1usize, rb - 1usize, ip_p) {
+                    fam = 6u32;
+                    if rb + 2usize <= tok_len && wg_rd_u8(line + ns_start, rb + 1usize) == b':' {
+                        let pv = wg_parse_u16_dec(line + ns_start + rb + 2usize, tok_len - rb - 2usize);
+                        if pv > 0u32 { port = pv; } else { fam = 0u32; }
+                    }
+                }
+            }
+        } else if wg_parse_ipv4(line + ns_start, tok_len, ip_p) {
+            fam = 4u32;
+        } else if wg_parse_ipv6(line + ns_start, tok_len, ip_p) {
+            fam = 6u32;
+        } else {
+            let col = wg_memchr_avx2(line + ns_start, tok_len, b':');
+            if col >= 7usize && col + 1usize < tok_len {
+                if wg_parse_ipv4(line + ns_start, col, ip_p) {
+                    let pv = wg_parse_u16_dec(line + ns_start + col + 1usize, tok_len - col - 1usize);
+                    if pv > 0u32 { fam = 4u32; port = pv; }
+                }
+            }
+        }
+
+        if fam == 4u32 || fam == 6u32 {
+            let eoff = usize_from_u32(count) * WG_NS_ENTRY_BYTES;
+            wg_wr_u32(ns_out, eoff, fam);
+            wg_wr_u32(ns_out, eoff + 4usize, port);
+            wg_memcpy(ns_out + eoff + 8usize, ip_p, 16usize);
+            count = count + 1u32;
+        }
+    }
+    count
+}
+
+// ============================================================================
+// Pure RFC 1035 DNS Wire Query Builder & Multi-Answer Response Parser
+// ============================================================================
+
+// Build an RFC 1035 DNS query packet for `host` (qtype = 1 for A, 28 for AAAA).
+// Returns packet length (>= 17) on success, or 0 on invalid hostname / overflow.
+pub fn wg_dns_build_query(txid: U32, host: USize, host_len: USize, qtype: U32, out_buf: USize, out_cap: USize) -> USize {
+    returns(r => r <= out_cap)
+    returns(r => r == 0usize || r >= 17usize)
+    if host == 0usize || host_len == 0usize || host_len > 253usize || out_buf == 0usize || out_cap < 512usize { return 0usize; }
+    // Strip single trailing dot if FQDN
+    let eff_len = if wg_rd_u8(host, host_len - 1usize) == b'.' { host_len - 1usize } else { host_len };
+    if eff_len == 0usize { return 0usize; }
+
+    wg_wr_u8(out_buf, 0usize, u8_from_u32_trunc((txid >> 8u32) & 0xFFu32));
+    wg_wr_u8(out_buf, 1usize, u8_from_u32_trunc(txid & 0xFFu32));
+    wg_wr_u8(out_buf, 2usize, 0x01u8); // RD=1
+    wg_wr_u8(out_buf, 3usize, 0x00u8);
+    wg_wr_u8(out_buf, 4usize, 0x00u8); wg_wr_u8(out_buf, 5usize, 0x01u8); // QDCOUNT=1
+    wg_wr_u8(out_buf, 6usize, 0x00u8); wg_wr_u8(out_buf, 7usize, 0x00u8);
+    wg_wr_u8(out_buf, 8usize, 0x00u8); wg_wr_u8(out_buf, 9usize, 0x00u8);
+    wg_wr_u8(out_buf, 10usize, 0x00u8); wg_wr_u8(out_buf, 11usize, 0x00u8);
+
+    var qpos = 12usize;
+    var i = 0usize;
+    var lguard = 0u32;
+    while i < eff_len && lguard < 128u32 {
+        invariant i <= eff_len && eff_len <= 253usize && qpos <= 500usize && lguard <= 128u32
+        decreases 128u32 - lguard
+        lguard = lguard + 1u32;
+        let lstart = i;
+        while i < eff_len {
+            invariant i <= eff_len && eff_len <= 253usize
+            decreases eff_len - i
+            if wg_rd_u8(host, i) == b'.' { break; }
+            i = i + 1usize;
+        }
+        if i > eff_len || i < lstart { return 0usize; }
+        let llen = i - lstart;
+        if llen == 0usize || llen > 63usize || qpos >= 500usize || llen > 499usize - qpos { return 0usize; }
+        let next_qpos = qpos + 1usize + llen;
+        if next_qpos > 500usize { return 0usize; }
+        wg_wr_u8(out_buf, qpos, u8_from_u32_trunc(u32_from_usize_trunc(llen)));
+        wg_memcpy(out_buf + qpos + 1usize, host + lstart, llen);
+        qpos = next_qpos;
+        if i < eff_len {
+            i = i + 1usize;
+            if i >= eff_len { return 0usize; } // trailing double dot
+        }
+    }
+    if i != eff_len || qpos < 12usize || qpos + 5usize > 512usize { return 0usize; }
+    wg_wr_u8(out_buf, qpos, 0u8);
+    wg_wr_u8(out_buf, qpos + 1usize, u8_from_u32_trunc((qtype >> 8u32) & 0xFFu32));
+    wg_wr_u8(out_buf, qpos + 2usize, u8_from_u32_trunc(qtype & 0xFFu32));
+    wg_wr_u8(out_buf, qpos + 3usize, 0u8);
+    wg_wr_u8(out_buf, qpos + 4usize, 1u8); // QCLASS=IN
+    qpos + 5usize
+}
+
+// Skip an RFC 1035 domain name (supporting compression pointers with strict bounds & loop cap).
+// Returns new offset (> start) on success, or 0 on malformed name / pointer cycle / out-of-bounds.
+local fn wg_dns_skip_name(pkt: USize, pkt_len: USize, start: USize) -> USize {
+    returns(r => r <= pkt_len)
+    returns(r => r == 0usize || r > start)
+    if pkt == 0usize || start >= pkt_len { return 0usize; }
+    var off = start;
+    var steps = 0u32;
+    while off < pkt_len && steps < 128u32 {
+        invariant off >= start && off <= pkt_len && steps <= 128u32
+        decreases 128u32 - steps
+        steps = steps + 1u32;
+        let lb = u32_from_u8(wg_rd_u8(pkt, off));
+        if lb == 0u32 {
+            let res = off + 1usize;
+            if res > start && res <= pkt_len { return res; }
+            return 0usize;
+        }
+        let hi2 = lb & 0xC0u32;
+        if hi2 == 0xC0u32 {
+            if pkt_len - off < 2usize { return 0usize; }
+            let ptr_off = usize_from_u32(((lb & 0x3Fu32) << 8u32) | u32_from_u8(wg_rd_u8(pkt, off + 1usize)));
+            if ptr_off >= pkt_len { return 0usize; }
+            // Validate target chain terminates cleanly (prevents pointer loops)
+            var cur = ptr_off;
+            var jsteps = 0u32;
+            var valid = false;
+            while jsteps < 16u32 && cur < pkt_len {
+                invariant jsteps <= 16u32 && cur <= pkt_len
+                decreases 16u32 - jsteps
+                jsteps = jsteps + 1u32;
+                let tb = u32_from_u8(wg_rd_u8(pkt, cur));
+                if tb == 0u32 { valid = true; break; }
+                if (tb & 0xC0u32) == 0xC0u32 {
+                    if cur + 2usize > pkt_len { return 0usize; }
+                    let nxt = usize_from_u32(((tb & 0x3Fu32) << 8u32) | u32_from_u8(wg_rd_u8(pkt, cur + 1usize)));
+                    if nxt >= pkt_len || nxt == cur { return 0usize; }
+                    cur = nxt;
+                } else if (tb & 0xC0u32) == 0u32 {
+                    let st = 1usize + usize_from_u32(tb);
+                    if st > pkt_len - cur { return 0usize; }
+                    let nxt_cur = cur + st;
+                    if nxt_cur > pkt_len { return 0usize; }
+                    cur = nxt_cur;
+                } else {
+                    return 0usize;
+                }
+            }
+            if !valid { return 0usize; }
+            let res2 = off + 2usize;
+            if res2 > start && res2 <= pkt_len { return res2; }
+            return 0usize;
+        }
+        if hi2 != 0u32 { return 0usize; } // Reject reserved 0x40 / 0x80 label types
+        let step = 1usize + usize_from_u32(lb);
+        if step > pkt_len - off { return 0usize; }
+        let next_off = off + step;
+        if next_off < start || next_off > pkt_len { return 0usize; }
+        off = next_off;
+    }
+    0usize
+}
+
+// Return true iff DNS response has valid matching txid, QR=1, RCODE=0, and TC=1 (truncated).
+pub fn wg_dns_is_truncated(pkt: USize, pkt_len: USize, want_txid: U32) -> Bool {
+    returns(ok => !ok || (pkt != 0usize && pkt_len >= 12usize))
+    if pkt == 0usize || pkt_len < 12usize { return false; }
+    if wg_rd_be16(pkt, 0usize) != (want_txid & 0xFFFFu32) { return false; }
+    let fl0 = wg_rd_u8(pkt, 2usize);
+    let fl1 = wg_rd_u8(pkt, 3usize);
+    (fl0 & 0x80u8) != 0u8 && (fl0 & 0x02u8) != 0u8 && (fl1 & 0x0Fu8) == 0u8
+}
+
+// Parse RFC 1035 DNS response packet, collecting ALL matching A (qtype=1) or AAAA (qtype=28)
+// answer records into `out_list` (up to WG_DNS_MAX_ADDRS = 16).
+// Rejects truncated responses (TC=1, bit 9) so callers fall back to TCP DNS (RFC 1035 / RFC 2181 §9).
+// Returns number of matching records added (0..=16).
+pub fn wg_dns_parse_response(pkt: USize, pkt_len: USize, want_txid: U32, want_qtype: U32, out_list: USize) -> U32 {
+    returns(r => r <= WG_DNS_MAX_ADDRS)
+    if pkt == 0usize || pkt_len < 12usize || pkt_len > 4096usize || out_list == 0usize { return 0u32; }
+    let rx_txid = wg_rd_be16(pkt, 0usize);
+    if rx_txid != (want_txid & 0xFFFFu32) { return 0u32; }
+    let fl0 = wg_rd_u8(pkt, 2usize);
+    let fl1 = wg_rd_u8(pkt, 3usize);
+    // Require QR=1 (response), TC=0 (not truncated), and RCODE=0 (no error)
+    if (fl0 & 0x80u8) == 0u8 || (fl0 & 0x02u8) != 0u8 || (fl1 & 0x0Fu8) != 0u8 { return 0u32; }
+
+    let qd = wg_rd_be16(pkt, 4usize);
+    let an = wg_rd_be16(pkt, 6usize);
+    if an == 0u32 || qd > 16u32 { return 0u32; }
+
+    var off = 12usize;
+    var qi = 0u32;
+    while qi < qd && qi < 16u32 {
+        invariant qi <= 16u32 && off <= pkt_len
+        decreases 16u32 - qi
+        let nxt = wg_dns_skip_name(pkt, pkt_len, off);
+        if nxt == 0usize || nxt + 4usize > pkt_len { return 0u32; }
+        off = nxt + 4usize;
+        qi = qi + 1u32;
+    }
+
+    if off > pkt_len { return 0u32; }
+    let want_rdlen = if want_qtype == 28u32 { 16u32 } else { 4u32 };
+    let want_fam = if want_qtype == 28u32 { 6u32 } else { 4u32 };
+    var added = 0u32;
+    var ai = 0u32;
+    while ai < an && ai < 64u32 && off < pkt_len {
+        invariant ai <= 64u32 && off <= pkt_len && added <= WG_DNS_MAX_ADDRS
+        decreases 64u32 - ai
+        ai = ai + 1u32;
+        let nxt = wg_dns_skip_name(pkt, pkt_len, off);
+        if nxt == 0usize || nxt > pkt_len || pkt_len - nxt < 10usize { return added; }
+        let rtype = wg_rd_be16(pkt, nxt);
+        let rclass = wg_rd_be16(pkt, nxt + 2usize);
+        let rdlen = wg_rd_be16(pkt, nxt + 8usize);
+        let rdata_off = nxt + 10usize;
+        let rlen_sz = usize_from_u32(rdlen);
+        if rdata_off > pkt_len || rlen_sz > pkt_len - rdata_off { return added; }
+        off = rdata_off + rlen_sz;
+        if off > pkt_len { return added; }
+
+        if rtype == want_qtype && rclass == 1u32 && rdlen == want_rdlen {
+            if added < WG_DNS_MAX_ADDRS {
+                if wg_addrlist_push(out_list, want_fam, pkt + rdata_off) {
+                    added = added + 1u32;
+                }
+            }
+        }
+        if added > WG_DNS_MAX_ADDRS { added = WG_DNS_MAX_ADDRS; }
+    }
+    added
+}
+
+// Read exact `need` bytes from TCP DNS socket with timeout.
+local fn wg_dns_tcp_read_exact(fd: I64, dst: USize, need: USize, timeout_ms: U64) -> Bool {
+    if fd < 0i64 || dst == 0usize || need == 0usize { return false; }
+    var off = 0usize;
+    var guard_n = 0u32;
+    while off < need && guard_n < 1024u32 {
+        invariant off <= need && guard_n <= 1024u32
+        decreases 1024u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let rc = wg_read_timeout(fd, dst + off, need - off, timeout_ms);
+        if rc <= 0i64 { return false; }
+        let n = usize_from_u64(u64_from_i64_bits(rc));
+        if n == 0usize || n > need - off { return false; }
+        off = off + n;
+    }
+    off == need
+}
+
+// RFC 1035 §4.2.2 TCP DNS fallback when UDP reply has TC=1 (truncated).
+local fn wg_dns_tcp_query_one(ns_entry: USize, host: USize, host_len: USize, qtype: U32, timeout_ms: U64, out_list: USize) -> U32 {
+    returns(r => r <= WG_DNS_MAX_ADDRS)
+    if ns_entry == 0usize || host == 0usize || out_list == 0usize { return 0u32; }
+    let ns_fam = wg_rd_u32(ns_entry, 0usize);
+    let ns_port = wg_rd_u32(ns_entry, 4usize);
+    if (ns_fam != 4u32 && ns_fam != 6u32) || ns_port == 0u32 || ns_port > 65535u32 { return 0u32; }
+
+    var tx_bytes: [U8; 2] = zeroed;
+    if !wg_getrandom(addr_of_mut(tx_bytes), 2u32) { return 0u32; }
+    let txid = wg_rd_be16(addr_of(tx_bytes), 0usize);
+
+    let tbuf = addr_of_mut(WG_DNS_TCP_BUF);
+    let qlen = wg_dns_build_query(txid, host, host_len, qtype, tbuf + 2usize, 512usize);
+    if qlen == 0usize || qlen > 512usize { return 0u32; }
+    let qlen32 = u32_from_usize_trunc(qlen);
+    wg_wr_u8(tbuf, 0usize, u8_from_u32_trunc((qlen32 >> 8u32) & 0xFFu32));
+    wg_wr_u8(tbuf, 1usize, u8_from_u32_trunc(qlen32 & 0xFFu32));
+
+    let eff_to = if timeout_ms > 0u64 && timeout_ms < 3000u64 { timeout_ms } else { 3000u64 };
+    let fd = wg_tcp_connect_one(ns_fam, ns_entry + 8usize, ns_port, eff_to);
+    if fd < 0i64 { return 0u32; }
+
+    let dl = wg_monotonic_ms() + eff_to;
+    if !wg_write_all_fd(fd, tbuf, qlen + 2usize, dl) {
+        let _ = wg_close(fd);
+        return 0u32;
+    }
+
+    var len_hdr: [U8; 2] = zeroed;
+    if !wg_dns_tcp_read_exact(fd, addr_of_mut(len_hdr), 2usize, eff_to) {
+        let _ = wg_close(fd);
+        return 0u32;
+    }
+    let rlen = usize_from_u32(wg_rd_be16(addr_of(len_hdr), 0usize));
+    if rlen < 12usize || rlen > 4096usize {
+        let _ = wg_close(fd);
+        return 0u32;
+    }
+    if !wg_dns_tcp_read_exact(fd, tbuf + 2usize, rlen, eff_to) {
+        let _ = wg_close(fd);
+        return 0u32;
+    }
+    let _ = wg_close(fd);
+    wg_dns_parse_response(tbuf + 2usize, rlen, txid, qtype, out_list)
+}
+
+// Send one UDP DNS query to nameserver entry at `ns_entry` and collect all matching records into `out_list`.
+// Automatically falls back to RFC 1035 TCP DNS if the UDP reply has TC=1 (truncated).
+local fn wg_dns_udp_query_one(ns_entry: USize, host: USize, host_len: USize, qtype: U32, timeout_ms: U64, out_list: USize) -> U32 {
+    returns(r => r <= WG_DNS_MAX_ADDRS)
+    if ns_entry == 0usize || host == 0usize || out_list == 0usize { return 0u32; }
+    let ns_fam = wg_rd_u32(ns_entry, 0usize);
+    let ns_port = wg_rd_u32(ns_entry, 4usize);
+    if (ns_fam != 4u32 && ns_fam != 6u32) || ns_port == 0u32 || ns_port > 65535u32 { return 0u32; }
+
+    var tx_bytes: [U8; 2] = zeroed;
+    if !wg_getrandom(addr_of_mut(tx_bytes), 2u32) { return 0u32; }
+    let txid = wg_rd_be16(addr_of(tx_bytes), 0usize);
+
+    let dbuf = addr_of_mut(WG_DNS_IO_BUF);
+    let qlen = wg_dns_build_query(txid, host, host_len, qtype, dbuf, 1536usize);
+    if qlen == 0usize { return 0u32; }
+
+    let domain = if ns_fam == 6u32 { WG_AF_INET6 } else { WG_AF_INET };
+    let fd = wg_socket(domain, WG_SOCK_DGRAM | WG_SOCK_CLOEXEC, 0u64);
+    if fd < 0i64 { return 0u32; }
+
+    let sa = addr_of_mut(WG_SOCKADDR_BUF);
+    var sa_len = 16u64;
+    if ns_fam == 4u32 {
+        wg_memset(sa, 0u8, 16usize);
+        wg_wr_u8(sa, 0usize, 2u8);
+        wg_wr_u8(sa, 1usize, 0u8);
+        wg_wr_u8(sa, 2usize, u8_from_u32_trunc((ns_port >> 8u32) & 0xFFu32));
+        wg_wr_u8(sa, 3usize, u8_from_u32_trunc(ns_port & 0xFFu32));
+        wg_memcpy(sa + 4usize, ns_entry + 8usize, 4usize);
+        sa_len = 16u64;
+    } else {
+        wg_memset(sa, 0u8, 28usize);
+        wg_wr_u8(sa, 0usize, 10u8);
+        wg_wr_u8(sa, 1usize, 0u8);
+        wg_wr_u8(sa, 2usize, u8_from_u32_trunc((ns_port >> 8u32) & 0xFFu32));
+        wg_wr_u8(sa, 3usize, u8_from_u32_trunc(ns_port & 0xFFu32));
+        wg_memcpy(sa + 8usize, ns_entry + 8usize, 16usize);
+        sa_len = 28u64;
+    }
+
+    let sr = wg_sendto(fd, dbuf, u64_from_usize(qlen), sa, sa_len);
+    if sr < 0i64 {
+        let _ = wg_close(fd);
+        return 0u32;
+    }
+
+    let poll_ms = if timeout_ms > 0u64 && timeout_ms < 2500u64 { i64_from_u64_bits(timeout_ms) } else { 2500i64 };
+    var pfd: [U8; 8] = zeroed;
+    let pp = addr_of_mut(pfd);
+    if pp == 0usize { let _ = wg_close(fd); return 0u32; }
+    prove pp != 0usize;
+    // SAFETY:
+    // Validity/Bounds: pfd is 8 bytes (struct pollfd).
+    // Alignment: Local stack buffer.
+    // Aliasing: Exclusive local pollfd.
+    // Context: Waiting for UDP DNS reply.
+    // Proof: Offsets 0..7 < 8.
+    unsafe {
+        raw_write_unaligned::<I32>(pp, i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(fd))));
+        raw_write_unaligned::<U16>(pp + 4usize, WG_POLLIN);
+        raw_write_unaligned::<U16>(pp + 6usize, 0u16);
+    }
+    let pr = wg_poll(pp, 1u64, poll_ms);
+    if pr <= 0i64 {
+        let _ = wg_close(fd);
+        return 0u32;
+    }
+
+    let rr = wg_recvfrom(fd, dbuf, 1536u64, 0usize, 0usize);
+    let _ = wg_close(fd);
+    if rr < 12i64 { return 0u32; }
+    let rlen = usize_from_u64(u64_from_i64_bits(rr));
+    if rlen > 1536usize { return 0u32; }
+    if wg_dns_is_truncated(dbuf, rlen, txid) {
+        return wg_dns_tcp_query_one(ns_entry, host, host_len, qtype, timeout_ms, out_list);
+    }
+    wg_dns_parse_response(dbuf, rlen, txid, qtype, out_list)
+}
+
+// ============================================================================
+// High-Level Multi-Candidate Host Resolution & Non-Blocking TCP Connect
+// ============================================================================
+
+// Resolve `host` into `out_list` (up to 16 candidates), honoring `af_force` (0=any, 4=IPv4, 6=IPv6).
+// Returns number of resolved candidates (0..=16).
+pub fn wg_dns_resolve(host: USize, host_len: USize, af_force: U32, timeout_ms: U64, out_list: USize) -> U32 {
+    returns(r => r <= WG_DNS_MAX_ADDRS)
+    if host == 0usize || host_len == 0usize || out_list == 0usize { return 0u32; }
+    wg_addrlist_clear(out_list);
+
+    // 1. Direct IPv4 / IPv6 literal check
+    var ip16: [U8; 16] = zeroed;
+    let ip_p = addr_of_mut(ip16);
+    if wg_parse_ipv4(host, host_len, ip_p) {
+        if af_force == 6u32 { return 0u32; }
+        let _ = wg_addrlist_push(out_list, 4u32, ip_p);
+        return wg_addrlist_count(out_list);
+    }
+    if wg_parse_ipv6(host, host_len, ip_p) {
+        if af_force == 4u32 { return 0u32; }
+        let _ = wg_addrlist_push(out_list, 6u32, ip_p);
+        return wg_addrlist_count(out_list);
+    }
+
+    // 2. /etc/hosts (or DEWWGET_HOSTS_FILE override for isolated test suites)
+    let hbuf = addr_of_mut(WG_HOSTS_IO_BUF);
+    let epath = addr_of_mut(WG_DNS_ENV_PATH);
+    let hpath_len = wg_env_get(bytes_ptr(b"DEWWGET_HOSTS_FILE"), 18usize, epath, 512usize);
+    let hpath = if hpath_len > 0usize && hpath_len < 512usize { epath } else { bytes_ptr(b"/etc/hosts\0") };
+    let hn = wg_read_file_all_fixed(hpath, hbuf, 65536usize);
+    if hn > 0i64 {
+        let flen = usize_from_u64(u64_from_i64_bits(hn));
+        if flen <= 65536usize {
+            let _ = wg_dns_parse_hosts_buf(hbuf, flen, host, host_len, af_force, out_list);
+            if wg_addrlist_count(out_list) > 0u32 {
+                return wg_addrlist_count(out_list);
+            }
+        }
+    }
+
+    // 3. Built-in localhost fallback if not listed in hosts file
+    if host_len == 9usize && wg_memeq_ci_swar(host, bytes_ptr(b"localhost"), 9usize) {
+        if af_force != 6u32 {
+            wg_wr_u8(ip_p, 0usize, 127u8);
+            wg_wr_u8(ip_p, 1usize, 0u8);
+            wg_wr_u8(ip_p, 2usize, 0u8);
+            wg_wr_u8(ip_p, 3usize, 1u8);
+            let _ = wg_addrlist_push(out_list, 4u32, ip_p);
+        }
+        if af_force != 4u32 {
+            if wg_parse_ipv6(bytes_ptr(b"::1"), 3usize, ip_p) {
+                let _ = wg_addrlist_push(out_list, 6u32, ip_p);
+            }
+        }
+        if wg_addrlist_count(out_list) > 0u32 {
+            return wg_addrlist_count(out_list);
+        }
+    }
+
+    // 4. /etc/resolv.conf (or DEWWGET_RESOLV_CONF override for live local UDP DNS tests)
+    let rpath_len = wg_env_get(bytes_ptr(b"DEWWGET_RESOLV_CONF"), 19usize, epath, 512usize);
+    let rpath = if rpath_len > 0usize && rpath_len < 512usize { epath } else { bytes_ptr(b"/etc/resolv.conf\0") };
+    let rn = wg_read_file_all_fixed(rpath, hbuf, 65536usize);
+    if rn <= 0i64 { return 0u32; }
+    let rflen = usize_from_u64(u64_from_i64_bits(rn));
+    if rflen > 65536usize { return 0u32; }
+
+    var ns_tab: [U8; 96] = zeroed;
+    let ns_cnt = wg_dns_parse_resolv_buf(hbuf, rflen, addr_of_mut(ns_tab));
+    var ni = 0u32;
+    while ni < ns_cnt {
+        invariant ni <= ns_cnt && ns_cnt <= WG_NS_MAX
+        decreases ns_cnt - ni
+        let nse = addr_of(ns_tab) + usize_from_u32(ni) * WG_NS_ENTRY_BYTES;
+        if af_force != 6u32 {
+            let _ = wg_dns_udp_query_one(nse, host, host_len, 1u32, timeout_ms, out_list);
+        }
+        if af_force != 4u32 {
+            let _ = wg_dns_udp_query_one(nse, host, host_len, 28u32, timeout_ms, out_list);
+        }
+        if wg_addrlist_count(out_list) > 0u32 {
+            return wg_addrlist_count(out_list);
+        }
+        ni = ni + 1u32;
+    }
+    wg_addrlist_count(out_list)
+}
+
+// Connect to ONE candidate (family 4 or 6, addr at `addr_ptr`, `port`, `timeout_ms`).
+// Returns non-blocking connected fd >= 0 with TCP_NODELAY & 1 MiB buffers, or negative errno.
+local fn wg_tcp_connect_one(family: U32, addr_ptr: USize, port: U32, timeout_ms: U64) -> I64 {
+    if addr_ptr == 0usize || port == 0u32 || port > 65535u32 { return -22i64; }
+    let domain = if family == 6u32 { WG_AF_INET6 } else { WG_AF_INET };
+    let fd = wg_socket(domain, WG_SOCK_STREAM | WG_SOCK_NONBLOCK | WG_SOCK_CLOEXEC, 0u64);
+    if fd < 0i64 { return fd; }
+
+    let sa = addr_of_mut(WG_SOCKADDR_BUF);
+    var sa_len = 16u64;
+    if family == 4u32 {
+        wg_memset(sa, 0u8, 16usize);
+        wg_wr_u8(sa, 0usize, 2u8);
+        wg_wr_u8(sa, 1usize, 0u8);
+        wg_wr_u8(sa, 2usize, u8_from_u32_trunc((port >> 8u32) & 0xFFu32));
+        wg_wr_u8(sa, 3usize, u8_from_u32_trunc(port & 0xFFu32));
+        wg_memcpy(sa + 4usize, addr_ptr, 4usize);
+        sa_len = 16u64;
+    } else {
+        wg_memset(sa, 0u8, 28usize);
+        wg_wr_u8(sa, 0usize, 10u8);
+        wg_wr_u8(sa, 1usize, 0u8);
+        wg_wr_u8(sa, 2usize, u8_from_u32_trunc((port >> 8u32) & 0xFFu32));
+        wg_wr_u8(sa, 3usize, u8_from_u32_trunc(port & 0xFFu32));
+        wg_memcpy(sa + 8usize, addr_ptr, 16usize);
+        sa_len = 28u64;
+    }
+
+    let cr = wg_connect(fd, sa, sa_len);
+    if cr < 0i64 && cr != -115i64 {
+        let _ = wg_close(fd);
+        return cr;
+    }
+    if cr == -115i64 {
+        let deadline = wg_monotonic_ms() + (if timeout_ms != 0u64 { timeout_ms } else { 30000u64 });
+        var done = false;
+        var pguard = 0u32;
+        while !done && pguard < 64u32 {
+            invariant pguard <= 64u32
+            decreases 64u32 - pguard
+            pguard = pguard + 1u32;
+            let now = wg_monotonic_ms();
+            if now >= deadline {
+                let _ = wg_close(fd);
+                return -110i64;
+            }
+            let rem_ms = deadline - now;
+            var pfd: [U8; 8] = zeroed;
+            let pp = addr_of_mut(pfd);
+            if pp == 0usize { let _ = wg_close(fd); return -14i64; }
+            prove pp != 0usize;
+            // SAFETY:
+            // Validity/Bounds: pfd is 8 bytes (struct pollfd).
+            // Alignment: Local stack buffer.
+            // Aliasing: Exclusive local pollfd.
+            // Context: Waiting for non-blocking TCP connect(2) completion.
+            // Proof: Offsets 0..7 < 8.
+            unsafe {
+                raw_write_unaligned::<I32>(pp, i32_from_u32_bits(u32_from_u64_trunc(u64_from_i64_bits(fd))));
+                raw_write_unaligned::<U16>(pp + 4usize, WG_POLLOUT);
+                raw_write_unaligned::<U16>(pp + 6usize, 0u16);
+            }
+            let pr = wg_poll(pp, 1u64, i64_from_u64_bits(rem_ms));
+            if pr == -4i64 { continue; }
+            if pr <= 0i64 {
+                let _ = wg_close(fd);
+                return -110i64;
+            }
+            done = true;
+        }
+        let optp = addr_of_mut(WG_SOCKOPT_BUF);
+        wg_wr_u32(optp, 0usize, 0u32);
+        wg_wr_u32(optp, 4usize, 4u32);
+        let gr = wg_getsockopt(fd, WG_SOL_SOCKET, WG_SO_ERROR, optp, optp + 4usize);
+        if gr < 0i64 {
+            let _ = wg_close(fd);
+            return gr;
+        }
+        let so_err = wg_rd_u32(optp, 0usize);
+        if so_err != 0u32 {
+            let _ = wg_close(fd);
+            return 0i64 - i64_from_u64_bits(u64_from_u32(so_err));
+        }
+    }
+
+    let optp = addr_of_mut(WG_SOCKOPT_BUF);
+    wg_wr_u32(optp, 0usize, 1u32);
+    let _ = wg_setsockopt(fd, WG_IPPROTO_TCP, WG_TCP_NODELAY, optp, 4u64);
+    wg_wr_u32(optp, 0usize, 1048576u32);
+    let _ = wg_setsockopt(fd, WG_SOL_SOCKET, WG_SO_RCVBUF, optp, 4u64);
+    let _ = wg_setsockopt(fd, WG_SOL_SOCKET, WG_SO_SNDBUF, optp, 4u64);
+    fd
+}
+
+// Try connecting sequentially to each resolved candidate in `list`.
+// Returns connected fd >= 0, or last negative errno if all candidates failed.
+pub fn wg_tcp_connect_list(list: USize, port: U32, timeout_ms: U64) -> I64 {
+    if list == 0usize || port == 0u32 || port > 65535u32 { return -22i64; }
+    let cnt = wg_addrlist_count(list);
+    if cnt == 0u32 { return -2i64; }
+    var last_err = -111i64;
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt && cnt <= WG_DNS_MAX_ADDRS
+        decreases cnt - i
+        let fam = wg_addrlist_family(list, i);
+        if fam == 4u32 || fam == 6u32 {
+            let fd = wg_tcp_connect_one(fam, wg_addrlist_addr_ptr(list, i), port, timeout_ms);
+            if fd >= 0i64 { return fd; }
+            last_err = fd;
+        }
+        i = i + 1u32;
+    }
+    last_err
+}
