@@ -214,6 +214,60 @@ def main() -> None:
         TEST_COUNT += 1
         print("  [ok] -R follows symlinks")
 
+        # === Astra Round 2 P1/P2 Regression Tests ===
+        print("==> Running Astra Round 2 P1/P2 regression tests")
+        # P1.1: empty -e does not discard non-empty alternatives or bypass syntax checks
+        assert_same("R2 P1.1: -o -e '' -e foo", ["-o", "-e", "", "-e", "foo"], ["-o", "-e", "", "-e", "foo"], stdin_bytes=b"foo\n")
+        assert_same("R2 P1.1: -w -e '' -e foo", ["-w", "-e", "", "-e", "foo"], ["-w", "-e", "", "-e", "foo"], stdin_bytes=b"foo\n")
+        assert_same("R2 P1.1: -w -e '' -e bar", ["-w", "-e", "", "-e", "bar"], ["-w", "-e", "", "-e", "bar"], stdin_bytes=b"foo\n")
+        assert_same("R2 P1.1: -e '' -e bad(", ["-e", "", "-e", "("], ["-e", "", "-e", "("], stdin_bytes=b"foo\n")
+        # P1.2: -vw multi-literal checks shorter valid word alternatives
+        assert_same("R2 P1.2: -vw a|a-b on a-bc", ["-vw", "a|a-b"], ["-vw", "a|a-b"], stdin_bytes=b"a-bc\n")
+        assert_same("R2 P1.2: -w a|a-b on a-bc", ["-w", "a|a-b"], ["-w", "a|a-b"], stdin_bytes=b"a-bc\n")
+        # P1.3: repeated leading caret [^^] in regex prefilter
+        assert_same("R2 P1.3: x[^^]|z on z", ["x[^^]|z"], ["x[^^]|z"], stdin_bytes=b"z\n")
+        assert_same("R2 P1.3: x[^^]|z on x^", ["x[^^]|z"], ["x[^^]|z"], stdin_bytes=b"x^\n")
+        assert_same("R2 P1.3: x[^^]|z on xa", ["x[^^]|z"], ["x[^^]|z"], stdin_bytes=b"xa\n")
+        # P1.5: independent ERE validation across multiple -e patterns
+        assert_same("R2 P1.5: -e ( -e )", ["-e", "(", "-e", ")"], ["-e", "(", "-e", ")"], stdin_bytes=b"foo\n")
+        # P2.2: -cm0 and -m0 with missing file
+        assert_same("R2 P2.2: -cm0 foo", ["-cm0", "foo"], ["-cm0", "foo"], stdin_bytes=b"foo\n")
+        assert_same("R2 P2.2: -m0 nonexistent", ["-m0", "foo", str(tdir / "does_not_exist_m0")], ["-m0", "foo", str(tdir / "does_not_exist_m0")])
+        # P2.3: 4096-byte literal combined with -e foo in ERE, -F, and -Fi
+        p4096 = "a" * 4096
+        assert_same("R2 P2.3: 4096B + foo ERE", ["-e", p4096, "-e", "foo"], ["-e", p4096, "-e", "foo"], stdin_bytes=b"foo\n")
+        assert_same("R2 P2.3: 4096B + foo -Fi", ["-Fi", "-e", p4096, "-e", "foo"], ["-i", "-e", p4096, "-e", "foo"], stdin_bytes=b"FOO\n", fixed=True)
+        assert_same("R2 P2.3: 4096B match -Fi", ["-Fi", "-e", p4096, "-e", "foo"], ["-i", "-e", p4096, "-e", "foo"], stdin_bytes=(b"A" * 4096) + b"\n", fixed=True)
+
+        # P1.4: linear-time O(N*M) NFA span matching on 16 KiB adversarial input
+        import time
+        t0 = time.perf_counter()
+        d_rc, d_out, _ = run_cmd([str(DEWGREP), "-o", "a+b"], stdin_bytes=(b"a" * 16384) + b"\n")
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert d_rc == 1 and d_out == b"" and dt_ms < 250.0, f"-o a+b 16KiB failed or slow: rc={d_rc}, {dt_ms:.1f}ms"
+        TEST_COUNT += 1
+        print(f"  [ok] R2 P1.4: -o a+b 16 KiB linear O(N*M) ({dt_ms:.2f} ms)")
+
+        # P2.1: -R symlink cycle and dangling symlink
+        loop_dir = tdir / "loopdir"
+        loop_dir.mkdir()
+        (loop_dir / "hit.txt").write_bytes(b"LOOP_MATCH\n")
+        os.symlink(".", loop_dir / "self")
+        d_rc, d_out, d_err = run_cmd([str(DEWGREP), "-R", "LOOP_MATCH", str(loop_dir)])
+        g_rc, g_out, _ = run_cmd(["grep", "-ER", "LOOP_MATCH", str(loop_dir)])
+        assert d_rc == g_rc == 0 and d_out == g_out and b"loop" in d_err, f"-R loop mismatch: rc={d_rc}, out={d_out!r}, err={d_err!r}"
+        TEST_COUNT += 1
+        print("  [ok] R2 P2.1: -R recursive symlink loop detected")
+
+        dang_dir = tdir / "dangdir"
+        dang_dir.mkdir()
+        os.symlink("/nonexistent_target_dewgrep_r2", dang_dir / "broken")
+        d_rc, d_out, d_err = run_cmd([str(DEWGREP), "-R", "LOOP_MATCH", str(dang_dir)])
+        g_rc, g_out, _ = run_cmd(["grep", "-ER", "LOOP_MATCH", str(dang_dir)])
+        assert d_rc == g_rc == 2 and d_out == g_out == b"" and len(d_err) > 0, f"-R dangling mismatch: rc={d_rc}, err={d_err!r}"
+        TEST_COUNT += 1
+        print("  [ok] R2 P2.1: -R dangling symlink reports error + exit 2")
+
         # Recursive directory walk test (compare sorted output lines vs grep -rn)
         d_rc, d_out, _ = run_cmd([str(DEWGREP), "-rn", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])
         g_rc, g_out, _ = run_cmd(["grep", "-Ern", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])
@@ -222,19 +276,19 @@ def main() -> None:
         TEST_COUNT += 1
         print("  [ok] recursive -rn directory walk")
 
-        # === Randomized Differential Fuzzing (500 cases vs GNU grep LC_ALL=C) ===
-        print("==> Running 500 randomized differential fuzz cases vs GNU grep (LC_ALL=C)")
+        # === Randomized Differential Fuzzing (1,000 cases vs GNU grep LC_ALL=C) ===
+        print("==> Running 1,000 randomized differential fuzz cases vs GNU grep (LC_ALL=C)")
         rng = random.Random(20270101)
-        alphabet = [b"a", b"b", b"c", b"A", b"B", b"1", b"2", b"_", b" ", b"\t", b"\v", b"\r", b":", b"-"]
+        alphabet = [b"a", b"b", b"c", b"A", b"B", b"1", b"2", b"_", b" ", b"\t", b"\v", b"\r", b":", b"-", b"^"]
         pats_ere = [
-            "ab", "a+", "a|aa", "ab|ba|abc", "a|b|c|1|2", "a{2,3}", "[[:digit:]]+",
-            "^[a-c]+$", "ab.*12", "[]a]", "A|b", "", "(ab|ba)+", "\\ba+\\b",
+            "ab", "a+", "a|aa", "a|a-b", "ab|ba|abc", "a|b|c|1|2", "a{2,3}", "[[:digit:]]+",
+            "^[a-c]+$", "ab.*12", "[]a]", "x[^^]|z", "A|b", "", "(ab|ba)+", "\\ba+\\b", "a+b|c",
         ]
         flag_sets = [
-            [], ["-c"], ["-n"], ["-i"], ["-ic"], ["-w"], ["-wi"], ["-v"], ["-vc"],
-            ["-o"], ["-oi"], ["-ow"], ["-vo"], ["-m", "2"], ["-m", "0"], ["-q"],
+            [], ["-c"], ["-n"], ["-i"], ["-ic"], ["-w"], ["-wi"], ["-v"], ["-vc"], ["-vw"],
+            ["-o"], ["-oi"], ["-ow"], ["-vo"], ["-m", "2"], ["-m", "0"], ["-cm0"], ["-q"],
         ]
-        for idx in range(500):
+        for idx in range(1000):
             nlines = rng.randint(0, 25)
             buf_parts: list[bytes] = []
             for _ in range(nlines):
@@ -244,11 +298,11 @@ def main() -> None:
                     buf_parts.append(b"\n")
             data = b"".join(buf_parts)
             flags = rng.choice(flag_sets)
-            if rng.random() < 0.3:
-                # Fixed literal (including multi -e)
+            mode_r = rng.random()
+            if mode_r < 0.30:
                 p1 = b"".join(rng.choice(alphabet[:8]) for _ in range(rng.randint(1, 5))).decode("ascii")
-                if rng.random() < 0.4:
-                    p2 = b"".join(rng.choice(alphabet[:8]) for _ in range(rng.randint(1, 5))).decode("ascii")
+                if rng.random() < 0.45:
+                    p2 = b"".join(rng.choice(alphabet[:8]) for _ in range(rng.randint(0, 5))).decode("ascii")
                     args = ["-F", *flags, "-e", p1, "-e", p2]
                     gargs = [*flags, "-e", p1, "-e", p2]
                     assert_same(f"fuzz#{idx}", args, gargs, stdin_bytes=data, fixed=True, quiet=True)
@@ -256,11 +310,16 @@ def main() -> None:
                     args = ["-F", *flags, "--", p1]
                     gargs = [*flags, "--", p1]
                     assert_same(f"fuzz#{idx}", args, gargs, stdin_bytes=data, fixed=True, quiet=True)
+            elif mode_r < 0.45:
+                p1 = rng.choice(pats_ere)
+                p2 = rng.choice(pats_ere)
+                args = [*flags, "-e", p1, "-e", p2]
+                assert_same(f"fuzz#{idx}", args, args, stdin_bytes=data, fixed=False, quiet=True)
             else:
                 pat = rng.choice(pats_ere)
                 args = [*flags, "--", pat]
                 assert_same(f"fuzz#{idx}", args, args, stdin_bytes=data, fixed=False, quiet=True)
-        print("  [ok] 500/500 randomized differential fuzz cases matched GNU grep byte-for-byte!")
+        print("  [ok] 1,000/1,000 randomized differential fuzz cases matched GNU grep byte-for-byte!")
 
     print(f"ALL {TEST_COUNT} DIFFERENTIAL & FUZZ TESTS PASSED 100% IDENTICAL TO GNU GREP!")
 
