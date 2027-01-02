@@ -309,6 +309,48 @@ def main() -> None:
         assert_same("R3 P2.3: -Fiow -e a -e - on A-", ["-Fiow", "-e", "a", "-e", "-"], ["-iow", "-e", "a", "-e", "-"], stdin_bytes=b"A-\n", fixed=True)
         assert_same("R3 P2.3: -Eiow a|- on A-", ["-Eiow", "a|-"], ["-iow", "a|-"], stdin_bytes=b"A-\n")
 
+        # === Astra Round 4 P1/P2 Regression Tests ===
+        print("==> Running Astra Round 4 P1/P2 regression tests")
+        # R4 P1.1: mixed empty + literal on blank line
+        for lbl, r4_args, g_args, is_f in [
+            ("R4 P1.1: -F -e '' -e a on blank line", ["-F", "-e", "", "-e", "a"], ["-e", "", "-e", "a"], True),
+            ("R4 P1.1: -Fc -e '' -e a on blank line", ["-Fc", "-e", "", "-e", "a"], ["-c", "-e", "", "-e", "a"], True),
+            ("R4 P1.1: -Fv -e '' -e a on blank line", ["-Fv", "-e", "", "-e", "a"], ["-v", "-e", "", "-e", "a"], True),
+            ("R4 P1.1: -Fo -e '' -e a on blank line", ["-Fo", "-e", "", "-e", "a"], ["-o", "-e", "", "-e", "a"], True),
+            ("R4 P1.1: -Fw -e '' -e a on blank line", ["-Fw", "-e", "", "-e", "a"], ["-w", "-e", "", "-e", "a"], True),
+        ]:
+            assert_same(lbl, r4_args, g_args, stdin_bytes=b"\n", fixed=is_f)
+        # R4 P1.2: 256 KiB single-line -o 'a|a+b' strictly linear O(N*M)
+        big_a = tdir / "big_a_256k.txt"
+        big_a.write_bytes((b"a" * 262144) + b"\n")
+        t0 = time.perf_counter()
+        d_rc, d_out, d_err = run_cmd([str(DEWGREP), "-o", "a|a+b", str(big_a)])
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert d_rc == 0 and len(d_out) == 262144 * 2 and d_err == b"" and dt_ms < 500.0, f"R4 P1.2 256KiB fail: rc={d_rc} len={len(d_out)} {dt_ms:.1f}ms"
+        TEST_COUNT += 1
+        print(f"  [ok] R4 P1.2: 256 KiB -o a|a+b linear O(N*M) ({dt_ms:.2f} ms)")
+        # R4 P1.3: 14 nested sibling aliases -> 16,384 paths
+        nest_root = tdir / "nest14"
+        nest_root.mkdir()
+        cur_d = nest_root
+        for _ in range(14):
+            nxt_d = cur_d / "d"
+            nxt_d.mkdir()
+            os.symlink("d", cur_d / "s")
+            cur_d = nxt_d
+        leaf_d = cur_d / "leaf"
+        leaf_d.mkdir()
+        (leaf_d / "hit.txt").write_bytes(b"NEST14_HIT\n")
+        d_rc, d_out, d_err = run_cmd([str(DEWGREP), "-R", "NEST14_HIT", str(nest_root)])
+        assert d_rc == 0 and len(d_out.splitlines()) == 16384 and d_err == b"", f"R4 P1.3 fail: rc={d_rc} lines={len(d_out.splitlines())}"
+        TEST_COUNT += 1
+        print("  [ok] R4 P1.3: 14 nested sibling aliases found all 16,384 matching paths")
+        # R4 P2.1: 1,025 newline-separated -F literals
+        pat1025 = "\n".join(f"a{i}" for i in range(1025))
+        assert_same("R4 P2.1: 1,025 newline-separated -F literals", ["-F", pat1025], [pat1025], stdin_bytes=b"zzz a1024 yyy\nzzz b999\n", fixed=True)
+        # R4 P2.2: -Eiow -e a -e - on A-
+        assert_same("R4 P2.2: -Eiow -e a -e - on A-", ["-Eiow", "-e", "a", "-e", "-"], ["-iow", "-e", "a", "-e", "-"], stdin_bytes=b"A-\n")
+
         # Recursive directory walk test (compare sorted output lines vs grep -rn)
         d_rc, d_out, _ = run_cmd([str(DEWGREP), "-rn", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])
         g_rc, g_out, _ = run_cmd(["grep", "-Ern", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])

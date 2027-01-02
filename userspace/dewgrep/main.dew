@@ -49,41 +49,38 @@ static mut DG_DIR_Q_LEN: [U16; 16384] = zeroed
 #align(16)
 static mut DG_FILE_ARGS: [U32; 4096] = zeroed
 #align(16)
-static mut DG_DIR_Q_PARENT: [I32; 16384] = zeroed
+static mut DG_CUR_DIR_PATH: [U8; 4096] = zeroed
+#align(16)
+static mut DG_DIR_Q_DEPTH: [U32; 16384] = zeroed
 #align(16)
 static mut DG_DIR_Q_DEV: [U64; 16384] = zeroed
 #align(16)
 static mut DG_DIR_Q_INO: [U64; 16384] = zeroed
+#align(16)
+static mut DG_ANC_DEV: [U64; 4096] = zeroed
+#align(16)
+static mut DG_ANC_INO: [U64; 4096] = zeroed
 
-// True ancestor-only cycle check along the active path from `cur_idx` back to root.
-// Allows legitimate sibling directory symlink aliases (e.g. `link -> real`) while
-// catching true recursive directory loops (e.g. `self -> .`).
-local fn dg_dir_is_ancestor(cur_idx: U32, dev: U64, ino: U64) -> Bool {
+// Active DFS ancestor-chain cycle check over depths [0 .. cur_depth].
+// Allows arbitrary nested sibling aliases (reclaiming LIFO stack space on every pop!)
+// while catching true ancestor cycles (`self -> .`).
+local fn dg_anc_contains(cur_depth: U32, dev: U64, ino: U64) -> Bool {
     returns(_ => true)
-    let par_p = addr_of(DG_DIR_Q_PARENT);
-    let dev_p = addr_of(DG_DIR_Q_DEV);
-    let ino_p = addr_of(DG_DIR_Q_INO);
-    var anc = i32_from_u32_bits(cur_idx);
-    var hops = 0u32;
-    while anc >= 0i32 && hops < 16384u32 {
-        invariant hops <= 16384u32
-        decreases 16384u32 - hops
-        let au = u32_from_i32_bits(anc);
-        if au >= 16384u32 { break; }
-        let idx = usize_from_u32(au);
-        prove idx < 16384usize;
-        // SAFETY:
-        // Validity/Bounds: idx < 16384 == DG_DIR_Q_{DEV,INO,PARENT}.len.
-        // Alignment: Natural U64/I32 alignments.
-        // Aliasing: Single-threaded directory traversal.
-        // Context: Checking whether (dev, ino) is an ancestor of current directory.
-        // Proof: idx < 16384 proved above.
-        if unsafe { raw_read::<U64>(dev_p + (idx << 3usize)) } == dev &&
-           unsafe { raw_read::<U64>(ino_p + (idx << 3usize)) } == ino {
+    let lim = if cur_depth < 4095u32 { cur_depth + 1u32 } else { 4096u32 };
+    if lim > 4096u32 { return false; }
+    let dev_p = addr_of(DG_ANC_DEV);
+    let ino_p = addr_of(DG_ANC_INO);
+    var d = 0u32;
+    while d < lim && d < 4096u32 {
+        invariant d <= 4096u32
+        decreases 4096u32 - d
+        let du = usize_from_u32(d);
+        prove d < 4096u32;
+        if unsafe { raw_read::<U64>(dev_p + (du << 3usize)) } == dev &&
+           unsafe { raw_read::<U64>(ino_p + (du << 3usize)) } == ino {
             return true;
         }
-        anc = unsafe { raw_read::<I32>(par_p + (idx << 2usize)) };
-        hops = hops + 1u32;
+        d = d + 1u32;
     }
     false
 }
@@ -366,7 +363,7 @@ local fn dg_search_buffer(
                 }
             }
         } else if fl_o && mode == DG_MODE_REGEX {
-            dg_nfa_dead_reset_line();
+            dg_nfa_dead_begin_line(line_end - cur);
             var sp = cur;
             var line_matched = false;
             var ms = 0usize;
@@ -393,6 +390,7 @@ local fn dg_search_buffer(
                     }
                 }
             }
+            dg_nfa_dead_end_line();
             if line_matched {
                 matches = matches + 1u64;
                 if stop_first {
@@ -406,7 +404,7 @@ local fn dg_search_buffer(
             let r0 = dg_get_r0();
             let r1 = dg_get_r1();
             let fb = dg_get_first_byte();
-            let is_fixed_o = cfg_get(CF_FIXED) != 0u64;
+            let is_fixed_o = cfg_get(CF_FIXED) != 0u64 || dg_get_is_plain_multi() != 0u32;
             var mlen_tmp = 0usize;
             var sp = cur;
             var slice_base = cur;
@@ -737,22 +735,25 @@ local fn dg_search_file(path_cstr: USize, path_len: USize, show_fn: Bool) -> Uni
 // ============================================================================
 // Iterative Recursive Directory Walker (`getdents64`)
 // ============================================================================
-local fn dg_dirq_push(p: USize, len: USize, parent_idx: I32, dev: U64, ino: U64) -> Unit {
+local fn dg_dirq_push(p: USize, len: USize, depth: U32, dev: U64, ino: U64) -> Unit {
     returns(_ => true)
     if p == 0usize || len == 0usize || len >= 4095usize { return; }
     let tail = u32_from_u64_trunc(cfg_get(CF_DIR_TAIL));
     let used = u32_from_u64_trunc(cfg_get(CF_DIR_BYTES));
     let need = u32_from_usize_trunc(len) + 1u32;
-    if tail >= 16384u32 || used > 1048576u32 { return; }
+    if tail >= 16384u32 || used > 1048576u32 || need > 1048576u32 - used {
+        dg_err_lit(bytes_ptr(b"dewgrep: directory stack capacity exceeded\n"), 43usize);
+        cfg_set(CF_HAD_ERR, 1u64);
+        return;
+    }
     let avail = 1048576u32 - used;
-    if need > avail { return; }
     let tu = usize_from_u32(tail);
     prove tail < 16384u32 && need <= avail;
     // SAFETY:
     // Validity/Bounds: tail < 16384 and used + len + 1 <= 1048576 == DG_DIR_QUEUE.len.
     // Alignment: Byte copy + natural array alignments.
-    // Aliasing: Disjoint caller path and static queue buffer.
-    // Context: Enqueuing subdirectory with parent index and (st_dev, st_ino) for ancestor cycle detection.
+    // Aliasing: Disjoint caller path and static LIFO DFS stack buffer.
+    // Context: Pushing subdirectory onto LIFO DFS stack (reclaimed on pop!).
     // Proof: Bounds proved above.
     unsafe {
         let dst = addr_of_mut(DG_DIR_QUEUE) + usize_from_u32(used);
@@ -760,7 +761,7 @@ local fn dg_dirq_push(p: USize, len: USize, parent_idx: I32, dev: U64, ino: U64)
         raw_write::<U8>(dst + len, 0u8);
         raw_write::<U32>(addr_of_mut(DG_DIR_Q_OFF) + (tu << 2usize), used);
         raw_write::<U16>(addr_of_mut(DG_DIR_Q_LEN) + (tu << 1usize), u16_from_u32_trunc(u32_from_usize_trunc(len)));
-        raw_write::<I32>(addr_of_mut(DG_DIR_Q_PARENT) + (tu << 2usize), parent_idx);
+        raw_write::<U32>(addr_of_mut(DG_DIR_Q_DEPTH) + (tu << 2usize), depth);
         raw_write::<U64>(addr_of_mut(DG_DIR_Q_DEV) + (tu << 3usize), dev);
         raw_write::<U64>(addr_of_mut(DG_DIR_Q_INO) + (tu << 3usize), ino);
     }
@@ -768,7 +769,7 @@ local fn dg_dirq_push(p: USize, len: USize, parent_idx: I32, dev: U64, ino: U64)
     cfg_set(CF_DIR_TAIL, u64_from_u32(tail + 1u32));
 }
 
-local fn dg_walk_one_dir(dfd: I64, dpath: USize, dlen: USize, cur_idx: U32, show_fn: Bool) -> Unit {
+local fn dg_walk_one_dir(dfd: I64, dpath: USize, dlen: USize, cur_depth: U32, show_fn: Bool) -> Unit {
     returns(_ => true)
     if dfd < 0i64 || dpath == 0usize || dlen >= 4000usize { return; }
     let dents = addr_of_mut(DG_DIR_DENTS);
@@ -840,7 +841,7 @@ local fn dg_walk_one_dir(dfd: I64, dpath: USize, dlen: USize, cur_idx: U32, show
                 raw_write::<U8>(child_buf + w + nlen, 0u8);
             }
 
-            let cur_par = i32_from_u32_bits(cur_idx);
+            let next_depth = if cur_depth < 4095u32 { cur_depth + 1u32 } else { 4095u32 };
             if dtype == DG_DT_REG {
                 dg_search_file(child_buf, need_len, show_fn);
             } else if dtype == DG_DT_DIR {
@@ -849,14 +850,14 @@ local fn dg_walk_one_dir(dfd: I64, dpath: USize, dlen: USize, cur_idx: U32, show
                 if cfg_get(CF_FOLLOW_SYMLINKS) != 0u64 {
                     var tmode = 0u32;
                     let trc = dg_stat_path_info(child_buf, addr_of_mut(tmode), addr_of_mut(tdev), addr_of_mut(tino));
-                    if trc >= 0i64 && dg_dir_is_ancestor(cur_idx, tdev, tino) {
+                    if trc >= 0i64 && dg_anc_contains(cur_depth, tdev, tino) {
                         dg_err_lit(bytes_ptr(b"dewgrep: "), 9usize);
                         let _ = dg_write_all_fd(2i64, child_buf, need_len);
                         dg_err_lit(bytes_ptr(b": warning: recursive directory loop\n"), 36usize);
                         continue;
                     }
                 }
-                dg_dirq_push(child_buf, need_len, cur_par, tdev, tino);
+                dg_dirq_push(child_buf, need_len, next_depth, tdev, tino);
             } else if dtype == DG_DT_UNKNOWN || (dtype == CF_DT_LNK && cfg_get(CF_FOLLOW_SYMLINKS) != 0u64) {
                 var tmode = 0u32;
                 var tdev = 0u64;
@@ -864,12 +865,12 @@ local fn dg_walk_one_dir(dfd: I64, dpath: USize, dlen: USize, cur_idx: U32, show
                 let trc = dg_stat_path_info(child_buf, addr_of_mut(tmode), addr_of_mut(tdev), addr_of_mut(tino));
                 if trc >= 0i64 {
                     if (tmode & DG_S_IFMT) == DG_S_IFDIR {
-                        if cfg_get(CF_FOLLOW_SYMLINKS) != 0u64 && dg_dir_is_ancestor(cur_idx, tdev, tino) {
+                        if cfg_get(CF_FOLLOW_SYMLINKS) != 0u64 && dg_anc_contains(cur_depth, tdev, tino) {
                             dg_err_lit(bytes_ptr(b"dewgrep: "), 9usize);
                             let _ = dg_write_all_fd(2i64, child_buf, need_len);
                             dg_err_lit(bytes_ptr(b": warning: recursive directory loop\n"), 36usize);
                         } else {
-                            dg_dirq_push(child_buf, need_len, cur_par, tdev, tino);
+                            dg_dirq_push(child_buf, need_len, next_depth, tdev, tino);
                         }
                     } else if (tmode & DG_S_IFMT) == DG_S_IFREG {
                         dg_search_file(child_buf, need_len, show_fn);
@@ -896,35 +897,48 @@ local fn dg_walk_dir_root(root_cstr: USize, root_len: USize) -> Unit {
         var rmode = 0u32;
         let _ = dg_stat_path_info(root_cstr, addr_of_mut(rmode), addr_of_mut(rdev), addr_of_mut(rino));
     }
-    dg_dirq_push(root_cstr, root_len, -1i32, rdev, rino);
+    dg_dirq_push(root_cstr, root_len, 0u32, rdev, rino);
 
     let show_fn = cfg_get(CF_SHOW_FNAME) != 2u64;
+    let cur_p = addr_of_mut(DG_CUR_DIR_PATH);
 
-    var iters = 0u32;
-    while iters < 65536u32 {
-        invariant iters <= 65536u32
-        decreases 65536u32 - iters
-        iters = iters + 1u32;
+    // LIFO DFS traversal: pops from top of stack and rewinds DG_DIR_BYTES back to popped entry's
+    // offset immediately, so nested sibling aliases (e.g. 2^14 = 16,384 paths) use O(depth) stack!
+    var iters = 0u64;
+    while iters < 16777216u64 {
+        invariant iters <= 16777216u64
+        decreases 16777216u64 - iters
+        iters = iters + 1u64;
         if cfg_get(CF_QUIET) != 0u64 && cfg_get(CF_ANY_MATCH) != 0u64 { break; }
-        let head = u32_from_u64_trunc(cfg_get(CF_DIR_HEAD));
         let tail = u32_from_u64_trunc(cfg_get(CF_DIR_TAIL));
-        if head >= tail || head >= 16384u32 { break; }
-        let hu = usize_from_u32(head);
-        prove head < 16384u32;
-        // SAFETY:
-        // Validity/Bounds: head < 16384 inside queue metadata arrays.
-        // Alignment: Natural U32/U16 alignment.
-        // Aliasing: Queue entries immutable once pushed.
-        // Context: Popping next directory path.
-        // Proof: head < 16384 proved above.
-        let doff = usize_from_u32(unsafe { raw_read::<U32>(addr_of(DG_DIR_Q_OFF) + (hu << 2usize)) });
-        let dlen = usize_from_u32(u32_from_u16(unsafe { raw_read::<U16>(addr_of(DG_DIR_Q_LEN) + (hu << 1usize)) }));
-        cfg_set(CF_DIR_HEAD, u64_from_u32(head + 1u32));
+        if tail == 0u32 || tail > 16384u32 { break; }
+        let top = tail - 1u32;
+        let tu = usize_from_u32(top);
+        prove top < 16384u32;
+        let doff = usize_from_u32(unsafe { raw_read::<U32>(addr_of(DG_DIR_Q_OFF) + (tu << 2usize)) });
+        let dlen = usize_from_u32(u32_from_u16(unsafe { raw_read::<U16>(addr_of(DG_DIR_Q_LEN) + (tu << 1usize)) }));
+        let depth = unsafe { raw_read::<U32>(addr_of(DG_DIR_Q_DEPTH) + (tu << 2usize)) };
+        let ddev = unsafe { raw_read::<U64>(addr_of(DG_DIR_Q_DEV) + (tu << 3usize)) };
+        let dino = unsafe { raw_read::<U64>(addr_of(DG_DIR_Q_INO) + (tu << 3usize)) };
+        cfg_set(CF_DIR_TAIL, u64_from_u32(top));
+        cfg_set(CF_DIR_BYTES, u64_from_usize(doff));
         if doff < 1048576usize && dlen < 4000usize && dlen < 1048576usize - doff {
-            let dpath = addr_of(DG_DIR_QUEUE) + doff;
-            let dfd = dg_openat(dpath, DG_O_RDONLY | DG_O_DIRECTORY | DG_O_CLOEXEC);
+            prove dlen < 4000usize;
+            unsafe {
+                raw_mem_copy(cur_p, addr_of(DG_DIR_QUEUE) + doff, dlen);
+                raw_write::<U8>(cur_p + dlen, 0u8);
+            }
+            if depth < 4096u32 {
+                let du = usize_from_u32(depth);
+                prove depth < 4096u32;
+                unsafe {
+                    raw_write::<U64>(addr_of_mut(DG_ANC_DEV) + (du << 3usize), ddev);
+                    raw_write::<U64>(addr_of_mut(DG_ANC_INO) + (du << 3usize), dino);
+                }
+            }
+            let dfd = dg_openat(cur_p, DG_O_RDONLY | DG_O_DIRECTORY | DG_O_CLOEXEC);
             if dfd >= 0i64 {
-                dg_walk_one_dir(dfd, dpath, dlen, head, show_fn);
+                dg_walk_one_dir(dfd, cur_p, dlen, depth, show_fn);
                 let _ = dg_close(dfd);
             }
         }
