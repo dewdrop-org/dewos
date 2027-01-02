@@ -411,7 +411,7 @@ def main() -> None:
         TEST_COUNT += 1
         long_comp_path = ("./" * 4096) + "no_such_path"
         p_comp = subprocess.run([str(DEWGREP), "x", long_comp_path], cwd=str(tdir), capture_output=True, env=ENV_C)
-        assert p_comp.returncode == 2 and p_comp.stdout == b"" and len(p_comp.stderr) > 0, f"R7 P2.2 4096-comp fail: rc={p_comp.returncode}"
+        assert p_comp.returncode == 2 and p_comp.stdout == b"" and b"dewgrep: cannot open:" in p_comp.stderr, f"R7 P2.2 4096-comp fail: rc={p_comp.returncode}, err={p_comp.stderr!r}"
         TEST_COUNT += 1
         print("  [ok] R7 P2.2/P2.3: trailing-slash regular file & 4096-component exhaustion reject cleanly with exit 2")
 
