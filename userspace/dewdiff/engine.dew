@@ -1,0 +1,2493 @@
+// DewDiff Core Diff Pipeline & GNU 3.12 Output Formatters (`userspace/dewdiff/engine.dew`).
+// Pure Dew, zero libc, growable anonymous mmap tables (zero line/length caps),
+// fused AVX2+SWAR prefix/suffix trimming, open-addressing equivalence classes,
+// exact unique-line discard, linear-space O(ND) Myers+Hirschberg, and exact GNU diff 3.12
+// Normal, Unified (-u/-U), Context (-c/-C), Ed (-e), Brief (-q), Identical (-s), Color, & Tabs.
+// Verified under `--prove-strict` with 0 `assume`.
+
+// Output format enum
+pub const DD_FMT_NORMAL: U32 = 0u32
+pub const DD_FMT_UNIFIED: U32 = 1u32
+pub const DD_FMT_CONTEXT: U32 = 2u32
+pub const DD_FMT_ED: U32 = 3u32
+
+// Line descriptor (32 bytes = shift by 5)
+#repr(C)
+pub struct DdLine {
+    ptr: USize       // offset 0
+    len: USize       // offset 8 (excluding '\n', and '\r' if --strip-trailing-cr)
+    hash: U64        // offset 16
+    equiv_id: U32    // offset 24
+    line_flags: U32  // offset 28: bit 0 = has_nl, bit 1 = is_blank
+}
+
+// Change hunk (32 bytes = shift by 5)
+#repr(C)
+pub struct DdChange {
+    a0: USize
+    a1: USize
+    b0: USize
+    b1: USize
+}
+
+// Open-addressing hash slot (24 bytes)
+#repr(C)
+struct DdHashSlot {
+    hash: U64
+    rep_idx: USize
+    equiv_id: U32
+    rep_side: U32 // 0 = empty, 1 = A, 2 = B
+}
+
+// File input descriptor for diff engine
+#repr(C)
+pub struct DdFileView {
+    data: USize
+    len: USize
+    path_ptr: USize
+    path_len: USize
+    label_ptr: USize
+    label_len: USize
+    mtime_sec: I64
+    mtime_nsec: I64
+    nonexistent: U32
+    _pad: U32
+}
+
+// Diff options snapshot passed to engine (64 bytes)
+#repr(C)
+pub struct DdDiffOpts {
+    fmt: U32           // offset 0
+    cmp_flags: U32     // offset 4
+    ctx_lines: USize   // offset 8
+    brief: U32         // offset 16
+    report_same: U32   // offset 20
+    ignore_blank: U32  // offset 24
+    text_mode: U32     // offset 28
+    expand_tabs: U32   // offset 32
+    initial_tab: U32   // offset 36
+    use_color: U32     // offset 40
+    in_dir: U32        // offset 44
+    dir_hdr_ptr: USize // offset 48
+    dir_hdr_len: USize // offset 56
+}
+
+local const OFF_OPT_FMT: USize = 0usize
+local const OFF_OPT_CMP: USize = 4usize
+local const OFF_OPT_CTX: USize = 8usize
+local const OFF_OPT_BRIEF: USize = 16usize
+local const OFF_OPT_SAME: USize = 20usize
+local const OFF_OPT_BLANK: USize = 24usize
+local const OFF_OPT_TEXT: USize = 28usize
+local const OFF_OPT_EXPTAB: USize = 32usize
+local const OFF_OPT_INITTAB: USize = 36usize
+local const OFF_OPT_COLOR: USize = 40usize
+local const OFF_OPT_INDIR: USize = 44usize
+local const OFF_OPT_HDRPTR: USize = 48usize
+local const OFF_OPT_HDRLEN: USize = 56usize
+
+#repr(C)
+struct DdHtCtx {
+    ht_ptr: USize
+    ht_mask: USize
+    lines_a: USize
+    lines_b: USize
+    cmp_flags: U32
+    next_id: U32
+}
+
+#inline
+local fn dd_arr_get(base: USize, idx: USize) -> USize {
+    returns(_ => true)
+    if base == 0usize { return 0usize; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes fixed stack [USize; N] with idx < N.
+    // Alignment: 8-byte aligned USize array.
+    // Aliasing: Exclusive local struct/buffer descriptor.
+    // Context: Reading USize descriptor field.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_read::<USize>(base + (idx << 3usize)) }
+}
+
+#inline
+local fn dd_arr_set(base: USize, idx: USize, val: USize) -> Unit {
+    returns(_ => true)
+    if base == 0usize { return; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes fixed stack [USize; N] with idx < N.
+    // Alignment: 8-byte aligned USize array.
+    // Aliasing: Exclusive local struct/buffer descriptor.
+    // Context: Writing USize descriptor field.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_write::<USize>(base + (idx << 3usize), val); }
+}
+
+// ============================================================================
+// Low-level struct field readers/writers for dynamic mmap arrays
+// ============================================================================
+#inline
+local fn dd_line_ptr(base: USize, idx: USize) -> USize {
+    returns(_ => true)
+    if base == 0usize { return 0usize; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees idx < line count inside DdLine array base (32B stride).
+    // Alignment: 8-byte aligned DdLine field at offset 0.
+    // Aliasing: Read-only line table lookup.
+    // Context: Reading line data pointer.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_read::<USize>(base + (idx << 5usize)) }
+}
+
+#inline
+local fn dd_line_len(base: USize, idx: USize) -> USize {
+    returns(_ => true)
+    if base == 0usize { return 0usize; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < line count inside 32B-strided DdLine array base.
+    // Alignment: 8-byte aligned field at offset 8.
+    // Aliasing: Read-only line table lookup.
+    // Context: Reading line byte length.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_read::<USize>(base + (idx << 5usize) + 8usize) }
+}
+
+#inline
+local fn dd_line_hash_val(base: USize, idx: USize) -> U64 {
+    returns(_ => true)
+    if base == 0usize { return 0u64; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < line count inside 32B-strided DdLine array base.
+    // Alignment: 8-byte aligned field at offset 16.
+    // Aliasing: Read-only line table lookup.
+    // Context: Reading cached 64-bit line hash.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_read::<U64>(base + (idx << 5usize) + 16usize) }
+}
+
+#inline
+local fn dd_line_equiv(base: USize, idx: USize) -> U32 {
+    returns(_ => true)
+    if base == 0usize { return 0u32; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < line count inside 32B-strided DdLine array base.
+    // Alignment: 4-byte aligned field at offset 24.
+    // Aliasing: Read-only line table lookup.
+    // Context: Reading line equivalence class ID.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_read::<U32>(base + (idx << 5usize) + 24usize) }
+}
+
+#inline
+local fn dd_line_set_equiv(base: USize, idx: USize, id: U32) -> Unit {
+    returns(_ => true)
+    if base == 0usize { return; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < line count inside 32B-strided DdLine array base.
+    // Alignment: 4-byte aligned field at offset 24.
+    // Aliasing: Exclusive line table construction.
+    // Context: Storing line equivalence class ID.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_write::<U32>(base + (idx << 5usize) + 24usize, id); }
+}
+
+#inline
+local fn dd_line_flags(base: USize, idx: USize) -> U32 {
+    returns(_ => true)
+    if base == 0usize { return 0u32; }
+    prove base != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < line count inside 32B-strided DdLine array base.
+    // Alignment: 4-byte aligned field at offset 28.
+    // Aliasing: Read-only line table lookup.
+    // Context: Reading line has_nl / is_blank flags.
+    // Proof: base != 0usize proved above.
+    unsafe { raw_read::<U32>(base + (idx << 5usize) + 28usize) }
+}
+
+#inline
+local fn dd_line_has_nl(base: USize, idx: USize) -> Bool {
+    returns(_ => true)
+    (dd_line_flags(base, idx) & 1u32) != 0u32
+}
+
+#inline
+local fn dd_line_blank(base: USize, idx: USize) -> Bool {
+    returns(_ => true)
+    (dd_line_flags(base, idx) & 2u32) != 0u32
+}
+
+// ============================================================================
+// Line Table Builder (uses fused AVX2+SWAR `dd_memchr_avx2` + growable mmap)
+// ============================================================================
+local fn dd_build_lines(
+    slice_ptr: USize,
+    slice_len: USize,
+    cmp_flags: U32,
+    out_buf_ptr: USize,
+) -> USize {
+    returns(_ => true)
+    if slice_len == 0usize || slice_ptr == 0usize || out_buf_ptr == 0usize { return 0usize; }
+    let strip_cr = (cmp_flags & DD_FL_STRIP_CR) != 0u32;
+    let slice_end = slice_ptr + slice_len;
+    if slice_end < slice_ptr { return 0usize; }
+    // Reserve initial capacity (~slice_len / 16 + 64 lines -> typically 0 reallocs!)
+    let est_lines = (slice_len >> 4usize) + 64usize;
+    if !dd_buf_reserve(out_buf_ptr, est_lines << 5usize) { return 0usize; }
+    var cur_base = dd_arr_get(out_buf_ptr, 0usize);
+    var cur_cap = dd_arr_get(out_buf_ptr, 2usize);
+
+    var rem = slice_len;
+    var count = 0usize;
+    while rem > 0usize {
+        invariant rem <= slice_len && slice_ptr != 0usize && out_buf_ptr != 0usize
+        decreases rem
+        let off = slice_len - rem;
+        let cur = slice_ptr + off;
+        let nl = dd_memchr_avx2(cur, slice_end, b'\n');
+        var raw_len = rem;
+        var has_nl = false;
+        if nl >= cur {
+            if nl < slice_end {
+                let d = nl - cur;
+                if d < rem {
+                    raw_len = d;
+                    has_nl = true;
+                }
+            }
+        }
+        var eff_len = raw_len;
+        if strip_cr && has_nl && eff_len > 0usize {
+            prove slice_ptr != 0usize && eff_len > 0usize;
+            // SAFETY:
+            // Validity/Bounds: cur + eff_len - 1 < slice_end inside live file buffer.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only file buffer.
+            // Context: Checking trailing '\r' for --strip-trailing-cr.
+            // Proof: slice_ptr != 0usize && eff_len > 0 proved above.
+            if unsafe { raw_read::<U8>(cur + (eff_len - 1usize)) } == b'\r' {
+                eff_len = eff_len - 1usize;
+            }
+        }
+        let h = dd_line_hash(cur, eff_len, has_nl, cmp_flags);
+        let blk = dd_line_is_blank(cur, eff_len, cmp_flags);
+        var lfl = if has_nl { 1u32 } else { 0u32 };
+        if blk { lfl = lfl | 2u32; }
+
+        let need_bytes = (count + 1usize) << 5usize;
+        if need_bytes > cur_cap {
+            dd_arr_set(out_buf_ptr, 1usize, count << 5usize);
+            if !dd_buf_reserve(out_buf_ptr, need_bytes) { return 0usize; }
+            cur_base = dd_arr_get(out_buf_ptr, 0usize);
+            cur_cap = dd_arr_get(out_buf_ptr, 2usize);
+        }
+        if cur_base == 0usize || need_bytes > cur_cap { return 0usize; }
+        prove cur_base != 0usize;
+        // SAFETY:
+        // Validity/Bounds: need_bytes == (count + 1) * 32 <= cur_cap inside cur_base.
+        // Alignment: 8-byte aligned DdLine array in anonymous mmap buffer.
+        // Aliasing: Exclusive line table construction.
+        // Context: Appending parsed line descriptor without per-line reserve call.
+        // Proof: cur_base != 0usize proved above; need_bytes <= cur_cap checked above.
+        unsafe {
+            let slot = cur_base + (count << 5usize);
+            raw_write::<USize>(slot + 0usize, cur);
+            raw_write::<USize>(slot + 8usize, eff_len);
+            raw_write::<U64>(slot + 16usize, h);
+            raw_write::<U32>(slot + 24usize, 0u32);
+            raw_write::<U32>(slot + 28usize, lfl);
+        }
+        count = count + 1usize;
+        if raw_len < rem {
+            rem = (rem - raw_len) - 1usize;
+        } else {
+            break;
+        }
+    }
+    dd_arr_set(out_buf_ptr, 1usize, count << 5usize);
+    count
+}
+
+// ============================================================================
+// Open-Addressing Equivalence-Class Assignment (0 hash-collision false matches)
+// ============================================================================
+local fn dd_ht_insert_side(ht_ctx_ptr: USize, side: U32, idx: USize) -> U32 {
+    returns(_ => true)
+    if ht_ctx_ptr == 0usize { return 0u32; }
+    var ht_ptr = 0usize;
+    var ht_mask = 0usize;
+    var lines_a = 0usize;
+    var lines_b = 0usize;
+    var cmp_flags = 0u32;
+    prove ht_ctx_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: ht_ctx_ptr points to valid DdHtCtx (40 bytes).
+    // Alignment: Natural C-repr alignment.
+    // Aliasing: Exclusive hash-table context.
+    // Context: Reading hash-table pointers and comparison flags.
+    // Proof: ht_ctx_ptr != 0usize proved above.
+    unsafe {
+        ht_ptr = raw_read::<USize>(ht_ctx_ptr + 0usize);
+        ht_mask = raw_read::<USize>(ht_ctx_ptr + 8usize);
+        lines_a = raw_read::<USize>(ht_ctx_ptr + 16usize);
+        lines_b = raw_read::<USize>(ht_ctx_ptr + 24usize);
+        cmp_flags = raw_read::<U32>(ht_ctx_ptr + 32usize);
+    }
+    if ht_ptr == 0usize { return 0u32; }
+    let src_lines = if side == 1u32 { lines_a } else { lines_b };
+    let h = dd_line_hash_val(src_lines, idx);
+    let lp = dd_line_ptr(src_lines, idx);
+    let ll = dd_line_len(src_lines, idx);
+    let lnl = dd_line_has_nl(src_lines, idx);
+
+    var slot_idx = usize_from_u64(h) & ht_mask;
+    let max_probe = ht_mask + 1usize;
+    var p = 0usize;
+    while p < max_probe {
+        invariant p <= max_probe && ht_ptr != 0usize && ht_ctx_ptr != 0usize
+        decreases max_probe - p
+        p = p + 1usize;
+        let s_off = slot_idx * 24usize;
+        let sp = ht_ptr + s_off;
+        var rside = 0u32;
+        var sh = 0u64;
+        var ridx = 0usize;
+        var rid = 0u32;
+        prove ht_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: slot_idx <= ht_mask < table_cap; each slot is 24 bytes.
+        // Alignment: 8-byte aligned DdHashSlot fields (offsets 0, 8, 16, 20).
+        // Aliasing: Exclusive hash table during equivalence assignment.
+        // Context: Probing open-addressing hash slot fields.
+        // Proof: sp != 0usize proved above; slot_idx masked by ht_mask.
+        unsafe {
+            rside = raw_read::<U32>(sp + 20usize);
+            sh = raw_read::<U64>(sp + 0usize);
+            ridx = raw_read::<USize>(sp + 8usize);
+            rid = raw_read::<U32>(sp + 16usize);
+        }
+        if rside == 0u32 {
+            prove ht_ctx_ptr != 0usize && ht_ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: ht_ctx_ptr + 36 is next_id (U32) inside 40-byte DdHtCtx; sp is 24B hash slot.
+            // Alignment: Natural alignment for U32/U64/USize fields.
+            // Aliasing: Exclusive caller context and hash table.
+            // Context: Assigning next equivalence ID and populating empty slot.
+            // Proof: ht_ctx_ptr != 0usize && ht_ptr != 0usize proved above.
+            let nid = unsafe {
+                let n = raw_read::<U32>(ht_ctx_ptr + 36usize) + 1u32;
+                raw_write::<U32>(ht_ctx_ptr + 36usize, n);
+                raw_write::<U64>(sp + 0usize, h);
+                raw_write::<USize>(sp + 8usize, idx);
+                raw_write::<U32>(sp + 16usize, n);
+                raw_write::<U32>(sp + 20usize, side);
+                n
+            };
+            return nid;
+        }
+        if sh == h {
+            let rlines = if rside == 1u32 { lines_a } else { lines_b };
+            let rp = dd_line_ptr(rlines, ridx);
+            let rl = dd_line_len(rlines, ridx);
+            let rnl = dd_line_has_nl(rlines, ridx);
+            if dd_line_equal(lp, ll, rp, rl, lnl == rnl, cmp_flags) {
+                return rid;
+            }
+        }
+        slot_idx = (slot_idx + 1usize) & ht_mask;
+    }
+    0u32
+}
+
+// Read-only lookup of a line from B in A's hash table (returns 0u32 if absent from A!).
+local fn dd_ht_lookup_b(ht_ctx_ptr: USize, idx: USize) -> U32 {
+    returns(_ => true)
+    if ht_ctx_ptr == 0usize { return 0u32; }
+    var ht_ptr = 0usize;
+    var ht_mask = 0usize;
+    var lines_a = 0usize;
+    var lines_b = 0usize;
+    var cmp_flags = 0u32;
+    prove ht_ctx_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: ht_ctx_ptr points to valid DdHtCtx (40 bytes).
+    // Alignment: Natural C-repr alignment.
+    // Aliasing: Read-only lookup after A-side table construction.
+    // Context: Looking up B line in A's equivalence-class hash table.
+    // Proof: ht_ctx_ptr != 0usize proved above.
+    unsafe {
+        ht_ptr = raw_read::<USize>(ht_ctx_ptr + 0usize);
+        ht_mask = raw_read::<USize>(ht_ctx_ptr + 8usize);
+        lines_a = raw_read::<USize>(ht_ctx_ptr + 16usize);
+        lines_b = raw_read::<USize>(ht_ctx_ptr + 24usize);
+        cmp_flags = raw_read::<U32>(ht_ctx_ptr + 32usize);
+    }
+    if ht_ptr == 0usize { return 0u32; }
+
+    let h = dd_line_hash_val(lines_b, idx);
+    let lp = dd_line_ptr(lines_b, idx);
+    let ll = dd_line_len(lines_b, idx);
+    let lnl = dd_line_has_nl(lines_b, idx);
+
+    var slot_idx = usize_from_u64(h) & ht_mask;
+    let max_probe = ht_mask + 1usize;
+    var p = 0usize;
+    while p < max_probe {
+        invariant p <= max_probe && ht_ptr != 0usize
+        decreases max_probe - p
+        p = p + 1usize;
+        let sp = ht_ptr + (slot_idx * 24usize);
+        var rside = 0u32;
+        var sh = 0u64;
+        var ridx = 0usize;
+        var rid = 0u32;
+        prove ht_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: slot_idx <= ht_mask < table_cap; each slot is 24 bytes.
+        // Alignment: 8-byte aligned DdHashSlot fields.
+        // Aliasing: Read-only probe of A's hash table.
+        // Context: Probing A-side hash slot for B line.
+        // Proof: ht_ptr != 0usize proved above; slot_idx masked by ht_mask.
+        unsafe {
+            rside = raw_read::<U32>(sp + 20usize);
+            sh = raw_read::<U64>(sp + 0usize);
+            ridx = raw_read::<USize>(sp + 8usize);
+            rid = raw_read::<U32>(sp + 16usize);
+        }
+        if rside == 0u32 { return 0u32; }
+        if sh == h {
+            let rp = dd_line_ptr(lines_a, ridx);
+            let rl = dd_line_len(lines_a, ridx);
+            let rnl = dd_line_has_nl(lines_a, ridx);
+            if dd_line_equal(lp, ll, rp, rl, lnl == rnl, cmp_flags) {
+                return rid;
+            }
+        }
+        slot_idx = (slot_idx + 1usize) & ht_mask;
+    }
+    0u32
+}
+
+// ============================================================================
+// ANSI Color & Line Formatting Helpers
+// ============================================================================
+local fn dd_color_start(use_color: U32, kind: U32) -> Unit {
+    returns(_ => true)
+    if use_color == 0u32 { return; }
+    if kind == 1u32 { dd_out_str("\x1b[1m"); }
+    else if kind == 2u32 { dd_out_str("\x1b[36m"); }
+    else if kind == 3u32 { dd_out_str("\x1b[31m"); }
+    else if kind == 4u32 { dd_out_str("\x1b[32m"); }
+}
+
+local fn dd_color_end(use_color: U32) -> Unit {
+    returns(_ => true)
+    if use_color != 0u32 { dd_out_str("\x1b[0m"); }
+}
+
+local fn dd_emit_line_text_pfx(
+    ptr: USize,
+    len: USize,
+    expand_tabs: U32,
+    repeat_cr_pfx: Bool,
+    pfx: StrView,
+) -> Unit {
+    returns(_ => true)
+    if len == 0usize || ptr == 0usize { return; }
+    if expand_tabs == 0u32 {
+        dd_out_bytes(ptr, len);
+        return;
+    }
+    var i = 0usize;
+    var col = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside live line buffer ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only line emission.
+        // Context: Expanding tabs to 8-column stops for -t.
+        // Proof: i < len && ptr != 0usize proved above.
+        let ch = unsafe { raw_read::<U8>(ptr + i) };
+        if ch == b'\t' {
+            let sp = 8usize - (col & 7usize);
+            var k = 0usize;
+            while k < sp {
+                invariant k <= sp
+                decreases sp - k
+                dd_out_byte(b' ');
+                col = col + 1usize;
+                k = k + 1usize;
+            }
+        } else if ch == b'\r' {
+            dd_out_byte(b'\r');
+            if repeat_cr_pfx && i + 1usize < len {
+                dd_out_str(pfx);
+            }
+            col = 0usize;
+        } else if ch == 8u8 {
+            dd_out_byte(8u8);
+            if col > 0usize { col = col - 1usize; }
+        } else if ch < 32u8 || ch == 127u8 {
+            dd_out_byte(ch);
+        } else {
+            dd_out_byte(ch);
+            col = col + 1usize;
+        }
+        i = i + 1usize;
+    }
+}
+
+local fn dd_emit_line_text(ptr: USize, len: USize, expand_tabs: U32) -> Unit {
+    returns(_ => true)
+    dd_emit_line_text_pfx(ptr, len, expand_tabs, false, "")
+}
+
+local fn dd_emit_prefixed_line(
+    lines: USize,
+    idx: USize,
+    pfx: StrView,
+    opts_ptr: USize,
+    color_kind: U32,
+) -> Unit {
+    returns(_ => true)
+    if opts_ptr == 0usize { return; }
+    var fmt = 0u32;
+    var exp_tabs = 0u32;
+    var use_color = 0u32;
+    prove opts_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: opts_ptr points to valid DdDiffOpts.
+    // Alignment: 4-byte aligned U32 fields at OFF_OPT_FMT, OFF_OPT_EXPTAB, OFF_OPT_COLOR.
+    // Aliasing: Read-only options struct.
+    // Context: Reading output formatting flags.
+    // Proof: opts_ptr != 0usize proved above.
+    unsafe {
+        fmt = raw_read::<U32>(opts_ptr + OFF_OPT_FMT);
+        exp_tabs = raw_read::<U32>(opts_ptr + OFF_OPT_EXPTAB);
+        use_color = raw_read::<U32>(opts_ptr + OFF_OPT_COLOR);
+    }
+    let repeat_cr = fmt == DD_FMT_NORMAL || fmt == DD_FMT_CONTEXT;
+    let ptr = dd_line_ptr(lines, idx);
+    let len = dd_line_len(lines, idx);
+    let has_nl = dd_line_has_nl(lines, idx);
+
+    dd_color_start(use_color, color_kind);
+    dd_out_str(pfx);
+    dd_emit_line_text_pfx(ptr, len, exp_tabs, repeat_cr, pfx);
+    if color_kind != 0u32 {
+        dd_color_end(use_color);
+    }
+    dd_out_byte(b'\n');
+    if !has_nl {
+        dd_out_str("\\ No newline at end of file\n");
+    }
+}
+
+local fn dd_out_disp_name(fv_ptr: USize) -> Unit {
+    returns(_ => true)
+    if fv_ptr == 0usize { return; }
+    var path_p = 0usize;
+    var path_l = 0usize;
+    var lbl_p = 0usize;
+    var lbl_l = 0usize;
+    prove fv_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: fv_ptr points to valid DdFileView (72 bytes).
+    // Alignment: 8-byte aligned USize fields at 16, 24, 32, 40.
+    // Aliasing: Read-only file metadata.
+    // Context: Writing display label (-L override or shell-quoted path) in -q/-s/binary messages.
+    // Proof: fv_ptr != 0usize proved above.
+    unsafe {
+        path_p = raw_read::<USize>(fv_ptr + 16usize);
+        path_l = raw_read::<USize>(fv_ptr + 24usize);
+        lbl_p = raw_read::<USize>(fv_ptr + 32usize);
+        lbl_l = raw_read::<USize>(fv_ptr + 40usize);
+    }
+    if lbl_p != 0usize {
+        dd_out_bytes(lbl_p, lbl_l);
+    } else {
+        dd_out_shell_quoted(path_p, path_l);
+    }
+}
+
+// Emit filename in ---/+++/*** headers with GNU diffutils C-style quoting when needed.
+local fn dd_out_header_path(ptr: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if ptr == 0usize || len == 0usize { return; }
+    var need_quote = false;
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside filename buffer ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only path string.
+        // Context: Checking whether header filename requires C-style quoting.
+        // Proof: i < len && ptr != 0usize proved above.
+        let c = unsafe { raw_read::<U8>(ptr + i) };
+        if c <= 32u8 || c >= 127u8 || c == b'"' {
+            need_quote = true;
+            break;
+        }
+        i = i + 1usize;
+    }
+    if !need_quote {
+        dd_out_bytes(ptr, len);
+        return;
+    }
+    dd_out_byte(b'"');
+    var j = 0usize;
+    while j < len {
+        invariant j <= len && ptr != 0usize
+        decreases len - j
+        prove j < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: j < len inside filename buffer ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only path string.
+        // Context: Emitting C-quoted filename in diff header.
+        // Proof: j < len && ptr != 0usize proved above.
+        let c = unsafe { raw_read::<U8>(ptr + j) };
+        if c == b'"' {
+            dd_out_str("\\\"");
+        } else if c == b'\\' {
+            dd_out_str("\\\\");
+        } else if c == b'\t' {
+            dd_out_str("\\t");
+        } else if c == b'\n' {
+            dd_out_str("\\n");
+        } else if c == b'\r' {
+            dd_out_str("\\r");
+        } else if c == 7u8 {
+            dd_out_str("\\a");
+        } else if c == 8u8 {
+            dd_out_str("\\b");
+        } else if c == 11u8 {
+            dd_out_str("\\v");
+        } else if c == 12u8 {
+            dd_out_str("\\f");
+        } else if c < 32u8 || c >= 127u8 {
+            dd_out_byte(b'\\');
+            let d2 = (c >> 6u8) & 7u8;
+            let d1 = (c >> 3u8) & 7u8;
+            let d0 = c & 7u8;
+            dd_out_byte(b'0' + d2);
+            dd_out_byte(b'0' + d1);
+            dd_out_byte(b'0' + d0);
+        } else {
+            dd_out_byte(c);
+        }
+        j = j + 1usize;
+    }
+    dd_out_byte(b'"');
+}
+
+local fn dd_emit_dir_header_if_needed(opts_ptr: USize, fa_ptr: USize, fb_ptr: USize) -> Unit {
+    returns(_ => true)
+    if opts_ptr == 0usize || fa_ptr == 0usize || fb_ptr == 0usize { return; }
+    var in_dir = 0u32;
+    var hdr_p = 0usize;
+    var hdr_l = 0usize;
+    var pa = 0usize;
+    var la = 0usize;
+    var pb = 0usize;
+    var lb = 0usize;
+    prove opts_ptr != 0usize && fa_ptr != 0usize && fb_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: opts_ptr -> DdDiffOpts, fa_ptr/fb_ptr -> DdFileView.
+    // Alignment: Natural C-repr field alignment.
+    // Aliasing: Read-only metadata structs.
+    // Context: Emitting `diff <opts> A B` header in directory comparison mode.
+    // Proof: Non-null pointers proved above.
+    unsafe {
+        in_dir = raw_read::<U32>(opts_ptr + OFF_OPT_INDIR);
+        hdr_p = raw_read::<USize>(opts_ptr + OFF_OPT_HDRPTR);
+        hdr_l = raw_read::<USize>(opts_ptr + OFF_OPT_HDRLEN);
+        pa = raw_read::<USize>(fa_ptr + 16usize);
+        la = raw_read::<USize>(fa_ptr + 24usize);
+        pb = raw_read::<USize>(fb_ptr + 16usize);
+        lb = raw_read::<USize>(fb_ptr + 24usize);
+    }
+    if in_dir == 0u32 { return; }
+    dd_out_str("diff");
+    if hdr_p != 0usize && hdr_l > 0usize {
+        dd_out_bytes(hdr_p, hdr_l);
+    }
+    dd_out_byte(b' ');
+    dd_out_header_path(pa, la);
+    dd_out_byte(b' ');
+    dd_out_header_path(pb, lb);
+    dd_out_byte(b'\n');
+}
+
+// ============================================================================
+// Change Hunk Readers
+// ============================================================================
+#inline
+local fn dd_chg_a0(chgs: USize, idx: USize) -> USize {
+    returns(_ => true)
+    if chgs == 0usize { return 0usize; }
+    prove chgs != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < num_changes inside 32B-strided DdChange array.
+    // Alignment: 8-byte aligned field at offset 0.
+    // Aliasing: Read-only change script.
+    // Context: Reading hunk start in A.
+    // Proof: chgs != 0usize proved above.
+    unsafe { raw_read::<USize>(chgs + (idx << 5usize)) }
+}
+
+#inline
+local fn dd_chg_a1(chgs: USize, idx: USize) -> USize {
+    returns(_ => true)
+    if chgs == 0usize { return 0usize; }
+    prove chgs != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < num_changes inside 32B-strided DdChange array.
+    // Alignment: 8-byte aligned field at offset 8.
+    // Aliasing: Read-only change script.
+    // Context: Reading hunk end in A.
+    // Proof: chgs != 0usize proved above.
+    unsafe { raw_read::<USize>(chgs + (idx << 5usize) + 8usize) }
+}
+
+#inline
+local fn dd_chg_b0(chgs: USize, idx: USize) -> USize {
+    returns(_ => true)
+    if chgs == 0usize { return 0usize; }
+    prove chgs != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < num_changes inside 32B-strided DdChange array.
+    // Alignment: 8-byte aligned field at offset 16.
+    // Aliasing: Read-only change script.
+    // Context: Reading hunk start in B.
+    // Proof: chgs != 0usize proved above.
+    unsafe { raw_read::<USize>(chgs + (idx << 5usize) + 16usize) }
+}
+
+#inline
+local fn dd_chg_b1(chgs: USize, idx: USize) -> USize {
+    returns(_ => true)
+    if chgs == 0usize { return 0usize; }
+    prove chgs != 0usize;
+    // SAFETY:
+    // Validity/Bounds: idx < num_changes inside 32B-strided DdChange array.
+    // Alignment: 8-byte aligned field at offset 24.
+    // Aliasing: Read-only change script.
+    // Context: Reading hunk end in B.
+    // Proof: chgs != 0usize proved above.
+    unsafe { raw_read::<USize>(chgs + (idx << 5usize) + 24usize) }
+}
+
+// Check whether a single change record consists solely of blank lines (for -B).
+local fn dd_change_is_blank(lines_a: USize, lines_b: USize, chgs: USize, idx: USize) -> Bool {
+    returns(_ => true)
+    let a0 = dd_chg_a0(chgs, idx);
+    let a1 = dd_chg_a1(chgs, idx);
+    let b0 = dd_chg_b0(chgs, idx);
+    let b1 = dd_chg_b1(chgs, idx);
+    var ka = a0;
+    if ka <= a1 {
+        while ka < a1 {
+            invariant ka <= a1
+            decreases a1 - ka
+            if !dd_line_blank(lines_a, ka) { return false; }
+            ka = ka + 1usize;
+        }
+    }
+    var kb = b0;
+    if kb <= b1 {
+        while kb < b1 {
+            invariant kb <= b1
+            decreases b1 - kb
+            if !dd_line_blank(lines_b, kb) { return false; }
+            kb = kb + 1usize;
+        }
+    }
+    true
+}
+
+// Check whether every change in grouped hunk [ci..cj) is blank-only (for -Bu / -Bc).
+local fn dd_hunk_all_blank(
+    lines_a: USize,
+    lines_b: USize,
+    chgs: USize,
+    ci: USize,
+    cj: USize,
+) -> Bool {
+    returns(_ => true)
+    var k = ci;
+    if k <= cj {
+        while k < cj {
+            invariant k <= cj
+            decreases cj - k
+            if !dd_change_is_blank(lines_a, lines_b, chgs, k) { return false; }
+            k = k + 1usize;
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Output Formatter 1: Normal Diff (default)
+// ============================================================================
+local fn dd_out_normal_range(start_1based: U64, count: U64) -> Unit {
+    returns(_ => true)
+    dd_out_u64(start_1based);
+    if count > 1u64 {
+        dd_out_byte(b',');
+        dd_out_u64(start_1based + count - 1u64);
+    }
+}
+
+local fn dd_emit_normal(
+    lines_a: USize,
+    lines_b: USize,
+    chgs: USize,
+    nchgs: USize,
+    line_base: U64,
+    opts_ptr: USize,
+) -> Unit {
+    returns(_ => true)
+    if opts_ptr == 0usize { return; }
+    var ignore_blank = 0u32;
+    var init_tab = 0u32;
+    var use_color = 0u32;
+    prove opts_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: opts_ptr -> DdDiffOpts.
+    // Alignment: 4-byte aligned U32 fields at OFF_OPT_BLANK, OFF_OPT_INITTAB, OFF_OPT_COLOR.
+    // Aliasing: Read-only options.
+    // Context: Reading normal-format display flags.
+    // Proof: opts_ptr != 0usize proved above.
+    unsafe {
+        ignore_blank = raw_read::<U32>(opts_ptr + OFF_OPT_BLANK);
+        init_tab = raw_read::<U32>(opts_ptr + OFF_OPT_INITTAB);
+        use_color = raw_read::<U32>(opts_ptr + OFF_OPT_COLOR);
+    }
+    let del_pfx = if init_tab != 0u32 { "<\t" } else { "< " };
+    let add_pfx = if init_tab != 0u32 { ">\t" } else { "> " };
+
+    var ci = 0usize;
+    while ci < nchgs {
+        invariant ci <= nchgs
+        decreases nchgs - ci
+        if ignore_blank != 0u32 && dd_change_is_blank(lines_a, lines_b, chgs, ci) {
+            ci = ci + 1usize;
+            continue;
+        }
+        let a0 = dd_chg_a0(chgs, ci);
+        let a1 = dd_chg_a1(chgs, ci);
+        let b0 = dd_chg_b0(chgs, ci);
+        let b1 = dd_chg_b1(chgs, ci);
+        let da = if a1 >= a0 { a1 - a0 } else { 0usize };
+        let db = if b1 >= b0 { b1 - b0 } else { 0usize };
+
+        dd_color_start(use_color, 2u32);
+        if da == 0usize {
+            dd_out_u64(line_base + u64_from_usize(a0));
+            dd_out_byte(b'a');
+            dd_out_normal_range(line_base + u64_from_usize(b0) + 1u64, u64_from_usize(db));
+        } else if db == 0usize {
+            dd_out_normal_range(line_base + u64_from_usize(a0) + 1u64, u64_from_usize(da));
+            dd_out_byte(b'd');
+            dd_out_u64(line_base + u64_from_usize(b0));
+        } else {
+            dd_out_normal_range(line_base + u64_from_usize(a0) + 1u64, u64_from_usize(da));
+            dd_out_byte(b'c');
+            dd_out_normal_range(line_base + u64_from_usize(b0) + 1u64, u64_from_usize(db));
+        }
+        dd_color_end(use_color);
+        dd_out_byte(b'\n');
+
+        var i = a0;
+        if i <= a1 {
+            while i < a1 {
+                invariant i <= a1
+                decreases a1 - i
+                dd_emit_prefixed_line(lines_a, i, del_pfx, opts_ptr, 3u32);
+                i = i + 1usize;
+            }
+        }
+        if da > 0usize && db > 0usize {
+            dd_out_str("---\n");
+        }
+        var j = b0;
+        if j <= b1 {
+            while j < b1 {
+                invariant j <= b1
+                decreases b1 - j
+                dd_emit_prefixed_line(lines_b, j, add_pfx, opts_ptr, 4u32);
+                j = j + 1usize;
+            }
+        }
+        ci = ci + 1usize;
+    }
+}
+
+// ============================================================================
+// Output Formatter 2: Unified Diff (-u / -U NUM)
+// ============================================================================
+local fn dd_emit_file_hdr_line(pfx: StrView, fv_ptr: USize, is_context: Bool, use_color: U32) -> Unit {
+    returns(_ => true)
+    if fv_ptr == 0usize { return; }
+    var path_p = 0usize;
+    var path_l = 0usize;
+    var lbl_p = 0usize;
+    var lbl_l = 0usize;
+    var m_sec = 0i64;
+    var m_nsec = 0i64;
+    prove fv_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: fv_ptr points to valid DdFileView (72 bytes).
+    // Alignment: Natural C-repr alignment.
+    // Aliasing: Read-only file metadata.
+    // Context: Formatting ---/+++ or ***/--- header line.
+    // Proof: fv_ptr != 0usize proved above.
+    unsafe {
+        path_p = raw_read::<USize>(fv_ptr + 16usize);
+        path_l = raw_read::<USize>(fv_ptr + 24usize);
+        lbl_p = raw_read::<USize>(fv_ptr + 32usize);
+        lbl_l = raw_read::<USize>(fv_ptr + 40usize);
+        m_sec = raw_read::<I64>(fv_ptr + 48usize);
+        m_nsec = raw_read::<I64>(fv_ptr + 56usize);
+    }
+
+    dd_color_start(use_color, 1u32);
+    dd_out_str(pfx);
+    if lbl_p != 0usize {
+        dd_out_bytes(lbl_p, lbl_l);
+    } else {
+        dd_out_header_path(path_p, path_l);
+        dd_out_byte(b'\t');
+        if is_context {
+            dd_out_time_context(m_sec);
+        } else {
+            dd_out_time_unified(m_sec, m_nsec);
+        }
+    }
+    dd_color_end(use_color);
+    dd_out_byte(b'\n');
+}
+
+local fn dd_out_unified_range(start_0based: U64, len: U64) -> Unit {
+    returns(_ => true)
+    if len == 0u64 {
+        dd_out_u64(start_0based);
+        dd_out_str(",0");
+    } else if len == 1u64 {
+        dd_out_u64(start_0based + 1u64);
+    } else {
+        dd_out_u64(start_0based + 1u64);
+        dd_out_byte(b',');
+        dd_out_u64(len);
+    }
+}
+
+// Helper: find end of hunk group starting at `ci` (inclusive -> returns `cj`, exclusive).
+local fn dd_group_hunk_end(chgs: USize, nchgs: USize, ci: USize, ctx: USize) -> USize {
+    requires(ci < nchgs)
+    returns(r => r <= nchgs)
+    returns(r => r > ci)
+    let max_gap = if ctx < 0x3FFF_FFFF_FFFF_FFFFusize { ctx << 1usize } else { 0x7FFF_FFFF_FFFF_FFFFusize };
+    var cj = ci + 1usize;
+    while cj < nchgs {
+        invariant cj > ci && cj <= nchgs
+        decreases nchgs - cj
+        let prev_a1 = dd_chg_a1(chgs, cj - 1usize);
+        let next_a0 = dd_chg_a0(chgs, cj);
+        let gap = if next_a0 >= prev_a1 { next_a0 - prev_a1 } else { 0usize };
+        if gap > max_gap { return cj; }
+        cj = cj + 1usize;
+    }
+    nchgs
+}
+
+// Packed hunk emission params (keeps function params <= 6!)
+#repr(C)
+struct DdEmitState {
+    lines_a: USize
+    lines_b: USize
+    na: USize
+    nb: USize
+    chgs: USize
+    nchgs: USize
+    line_base: U64
+    fa_ptr: USize
+    fb_ptr: USize
+    opts_ptr: USize
+}
+
+local fn dd_emit_unified(st_ptr: USize) -> Unit {
+    returns(_ => true)
+    if st_ptr == 0usize { return; }
+    var lines_a = 0usize;
+    var lines_b = 0usize;
+    var na = 0usize;
+    var nb = 0usize;
+    var chgs = 0usize;
+    var nchgs = 0usize;
+    var line_base = 0u64;
+    var fa_ptr = 0usize;
+    var fb_ptr = 0usize;
+    var opts_ptr = 0usize;
+    prove st_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: st_ptr points to valid DdEmitState (80 bytes).
+    // Alignment: 8-byte aligned fields.
+    // Aliasing: Read-only emission state.
+    // Context: Reading unified diff state.
+    // Proof: st_ptr != 0usize proved above.
+    unsafe {
+        lines_a = raw_read::<USize>(st_ptr + 0usize);
+        lines_b = raw_read::<USize>(st_ptr + 8usize);
+        na = raw_read::<USize>(st_ptr + 16usize);
+        nb = raw_read::<USize>(st_ptr + 24usize);
+        chgs = raw_read::<USize>(st_ptr + 32usize);
+        nchgs = raw_read::<USize>(st_ptr + 40usize);
+        line_base = raw_read::<U64>(st_ptr + 48usize);
+        fa_ptr = raw_read::<USize>(st_ptr + 56usize);
+        fb_ptr = raw_read::<USize>(st_ptr + 64usize);
+        opts_ptr = raw_read::<USize>(st_ptr + 72usize);
+    }
+    if opts_ptr == 0usize { return; }
+
+    var ctx = 0usize;
+    var ignore_blank = 0u32;
+    var init_tab = 0u32;
+    var use_color = 0u32;
+    prove opts_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: opts_ptr points to valid DdDiffOpts.
+    // Alignment: Natural C-repr alignment (ctx_lines@8, initial_tab@32, use_color@36).
+    // Aliasing: Read-only options.
+    // Context: Reading unified diff context and display options.
+    // Proof: opts_ptr != 0usize proved above.
+    unsafe {
+        ctx = raw_read::<USize>(opts_ptr + OFF_OPT_CTX);
+        ignore_blank = raw_read::<U32>(opts_ptr + OFF_OPT_BLANK);
+        init_tab = raw_read::<U32>(opts_ptr + OFF_OPT_INITTAB);
+        use_color = raw_read::<U32>(opts_ptr + OFF_OPT_COLOR);
+    }
+
+    dd_emit_file_hdr_line("--- ", fa_ptr, false, use_color);
+    dd_emit_file_hdr_line("+++ ", fb_ptr, false, use_color);
+
+    let ctx_pfx = if init_tab != 0u32 { "\t" } else { " " };
+    let del_pfx = if init_tab != 0u32 { "-\t" } else { "-" };
+    let add_pfx = if init_tab != 0u32 { "+\t" } else { "+" };
+
+    var ci = 0usize;
+    while ci < nchgs {
+        invariant ci <= nchgs
+        decreases nchgs - ci
+        let cj = dd_group_hunk_end(chgs, nchgs, ci, ctx);
+        if cj <= ci { break; }
+        if cj > nchgs { break; }
+        if ignore_blank != 0u32 && dd_hunk_all_blank(lines_a, lines_b, chgs, ci, cj) {
+            ci = cj;
+            continue;
+        }
+
+        let first_a0 = dd_chg_a0(chgs, ci);
+        let first_b0 = dd_chg_b0(chgs, ci);
+        let last_a1 = dd_chg_a1(chgs, cj - 1usize);
+        let last_b1 = dd_chg_b1(chgs, cj - 1usize);
+
+        let ha0 = if first_a0 > ctx { first_a0 - ctx } else { 0usize };
+        let ha1_raw = if na > last_a1 && na - last_a1 > ctx { last_a1 + ctx } else { na };
+        let ha1 = if ha1_raw <= na { ha1_raw } else { na };
+        let hb0 = if first_b0 > ctx { first_b0 - ctx } else { 0usize };
+        let hb1_raw = if nb > last_b1 && nb - last_b1 > ctx { last_b1 + ctx } else { nb };
+        let hb1 = if hb1_raw <= nb { hb1_raw } else { nb };
+
+        let len_a = if ha1 >= ha0 { ha1 - ha0 } else { 0usize };
+        let len_b = if hb1 >= hb0 { hb1 - hb0 } else { 0usize };
+
+        dd_color_start(use_color, 2u32);
+        dd_out_str("@@ -");
+        dd_out_unified_range(line_base + u64_from_usize(ha0), u64_from_usize(len_a));
+        dd_out_str(" +");
+        dd_out_unified_range(line_base + u64_from_usize(hb0), u64_from_usize(len_b));
+        dd_out_str(" @@");
+        dd_color_end(use_color);
+        dd_out_byte(b'\n');
+
+        let end_a = if ha1 <= na { ha1 } else { na };
+        var cur_a = if ha0 <= end_a { ha0 } else { end_a };
+        var k = ci;
+        while k < cj {
+            invariant k <= cj && cur_a <= end_a
+            decreases cj - k
+            let ca0 = dd_chg_a0(chgs, k);
+            let ca1 = dd_chg_a1(chgs, k);
+            let cb0 = dd_chg_b0(chgs, k);
+            let cb1 = dd_chg_b1(chgs, k);
+
+            let lim_c = if ca0 < end_a { ca0 } else { end_a };
+            if cur_a < lim_c {
+                while cur_a < lim_c {
+                    invariant cur_a <= lim_c
+                    decreases lim_c - cur_a
+                    dd_emit_prefixed_line(lines_a, cur_a, ctx_pfx, opts_ptr, 0u32);
+                    cur_a = cur_a + 1usize;
+                }
+            }
+            let lim_da = if ca1 < na { ca1 } else { na };
+            var da_i = if ca0 <= lim_da { ca0 } else { lim_da };
+            while da_i < lim_da {
+                invariant da_i <= lim_da
+                decreases lim_da - da_i
+                dd_emit_prefixed_line(lines_a, da_i, del_pfx, opts_ptr, 3u32);
+                da_i = da_i + 1usize;
+            }
+            let lim_db = if cb1 < nb { cb1 } else { nb };
+            var db_j = if cb0 <= lim_db { cb0 } else { lim_db };
+            while db_j < lim_db {
+                invariant db_j <= lim_db
+                decreases lim_db - db_j
+                dd_emit_prefixed_line(lines_b, db_j, add_pfx, opts_ptr, 4u32);
+                db_j = db_j + 1usize;
+            }
+            cur_a = if ca1 <= end_a { ca1 } else { end_a };
+            k = k + 1usize;
+        }
+        if cur_a < end_a {
+            while cur_a < end_a {
+                invariant cur_a <= end_a
+                decreases end_a - cur_a
+                dd_emit_prefixed_line(lines_a, cur_a, ctx_pfx, opts_ptr, 0u32);
+                cur_a = cur_a + 1usize;
+            }
+        }
+        if cj > ci {
+            if cj <= nchgs { ci = cj; } else { break; }
+        } else {
+            break;
+        }
+    }
+}
+
+// ============================================================================
+// Output Formatter 3: Context Diff (-c / -C NUM)
+// ============================================================================
+local fn dd_out_context_range(start_0based: U64, len: U64) -> Unit {
+    returns(_ => true)
+    if len == 0u64 {
+        dd_out_u64(start_0based);
+    } else if len == 1u64 {
+        dd_out_u64(start_0based + 1u64);
+    } else {
+        dd_out_u64(start_0based + 1u64);
+        dd_out_byte(b',');
+        dd_out_u64(start_0based + len);
+    }
+}
+
+local fn dd_emit_ctx_half_a(
+    st_ptr: USize,
+    ci: USize,
+    cj: USize,
+    ha0: USize,
+    ha1: USize,
+) -> Unit {
+    returns(_ => true)
+    if st_ptr == 0usize { return; }
+    var lines_a = 0usize;
+    var na = 0usize;
+    var chgs = 0usize;
+    var opts_ptr = 0usize;
+    prove st_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: st_ptr points to valid DdEmitState (80 bytes).
+    // Alignment: 8-byte aligned fields.
+    // Aliasing: Read-only emission state.
+    // Context: Emitting old-file half of context diff hunk.
+    // Proof: st_ptr != 0usize proved above.
+    unsafe {
+        lines_a = raw_read::<USize>(st_ptr + 0usize);
+        na = raw_read::<USize>(st_ptr + 16usize);
+        chgs = raw_read::<USize>(st_ptr + 32usize);
+        opts_ptr = raw_read::<USize>(st_ptr + 72usize);
+    }
+    if opts_ptr == 0usize { return; }
+    prove opts_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: opts_ptr points to valid DdDiffOpts.
+    // Alignment: 4-byte aligned U32 at OFF_OPT_INITTAB.
+    // Aliasing: Read-only options.
+    // Context: Reading initial-tab flag.
+    // Proof: opts_ptr != 0usize proved above.
+    let init_tab = unsafe { raw_read::<U32>(opts_ptr + OFF_OPT_INITTAB) };
+    let ctx_pfx = if init_tab != 0u32 { " \t" } else { "  " };
+    let del_pfx = if init_tab != 0u32 { "-\t" } else { "- " };
+    let chg_pfx = if init_tab != 0u32 { "!\t" } else { "! " };
+
+    let end_a = if ha1 <= na { ha1 } else { na };
+    var cur_a = if ha0 <= end_a { ha0 } else { end_a };
+    var k = ci;
+    if k <= cj {
+        while k < cj {
+            invariant k <= cj && cur_a <= end_a
+            decreases cj - k
+            let ca0 = dd_chg_a0(chgs, k);
+            let ca1 = dd_chg_a1(chgs, k);
+            let cb0 = dd_chg_b0(chgs, k);
+            let cb1 = dd_chg_b1(chgs, k);
+            let lim_c = if ca0 < end_a { ca0 } else { end_a };
+            if cur_a < lim_c {
+                while cur_a < lim_c {
+                    invariant cur_a <= lim_c
+                    decreases lim_c - cur_a
+                    dd_emit_prefixed_line(lines_a, cur_a, ctx_pfx, opts_ptr, 3u32);
+                    cur_a = cur_a + 1usize;
+                }
+            }
+            let pfx = if cb1 > cb0 { chg_pfx } else { del_pfx };
+            let lim_di = if ca1 < na { ca1 } else { na };
+            var di = if ca0 <= lim_di { ca0 } else { lim_di };
+            while di < lim_di {
+                invariant di <= lim_di
+                decreases lim_di - di
+                dd_emit_prefixed_line(lines_a, di, pfx, opts_ptr, 3u32);
+                di = di + 1usize;
+            }
+            cur_a = if ca1 <= end_a { ca1 } else { end_a };
+            k = k + 1usize;
+        }
+    }
+    if cur_a < end_a {
+        while cur_a < end_a {
+            invariant cur_a <= end_a
+            decreases end_a - cur_a
+            dd_emit_prefixed_line(lines_a, cur_a, ctx_pfx, opts_ptr, 3u32);
+            cur_a = cur_a + 1usize;
+        }
+    }
+}
+
+local fn dd_emit_ctx_half_b(
+    st_ptr: USize,
+    ci: USize,
+    cj: USize,
+    hb0: USize,
+    hb1: USize,
+) -> Unit {
+    returns(_ => true)
+    if st_ptr == 0usize { return; }
+    var lines_b = 0usize;
+    var nb = 0usize;
+    var chgs = 0usize;
+    var opts_ptr = 0usize;
+    prove st_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: st_ptr points to valid DdEmitState (80 bytes).
+    // Alignment: 8-byte aligned fields.
+    // Aliasing: Read-only emission state.
+    // Context: Emitting new-file half of context diff hunk.
+    // Proof: st_ptr != 0usize proved above.
+    unsafe {
+        lines_b = raw_read::<USize>(st_ptr + 8usize);
+        nb = raw_read::<USize>(st_ptr + 24usize);
+        chgs = raw_read::<USize>(st_ptr + 32usize);
+        opts_ptr = raw_read::<USize>(st_ptr + 72usize);
+    }
+    if opts_ptr == 0usize { return; }
+    prove opts_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: opts_ptr points to valid DdDiffOpts.
+    // Alignment: 4-byte aligned U32 at OFF_OPT_INITTAB.
+    // Aliasing: Read-only options.
+    // Context: Reading initial-tab flag.
+    // Proof: opts_ptr != 0usize proved above.
+    let init_tab = unsafe { raw_read::<U32>(opts_ptr + OFF_OPT_INITTAB) };
+    let ctx_pfx = if init_tab != 0u32 { " \t" } else { "  " };
+    let add_pfx = if init_tab != 0u32 { "+\t" } else { "+ " };
+    let chg_pfx = if init_tab != 0u32 { "!\t" } else { "! " };
+
+    let end_b = if hb1 <= nb { hb1 } else { nb };
+    var cur_b = if hb0 <= end_b { hb0 } else { end_b };
+    var k = ci;
+    if k <= cj {
+        while k < cj {
+            invariant k <= cj && cur_b <= end_b
+            decreases cj - k
+            let ca0 = dd_chg_a0(chgs, k);
+            let ca1 = dd_chg_a1(chgs, k);
+            let cb0 = dd_chg_b0(chgs, k);
+            let cb1 = dd_chg_b1(chgs, k);
+            let lim_c = if cb0 < end_b { cb0 } else { end_b };
+            if cur_b < lim_c {
+                while cur_b < lim_c {
+                    invariant cur_b <= lim_c
+                    decreases lim_c - cur_b
+                    dd_emit_prefixed_line(lines_b, cur_b, ctx_pfx, opts_ptr, 4u32);
+                    cur_b = cur_b + 1usize;
+                }
+            }
+            let pfx = if ca1 > ca0 { chg_pfx } else { add_pfx };
+            let lim_bj = if cb1 < nb { cb1 } else { nb };
+            var bj = if cb0 <= lim_bj { cb0 } else { lim_bj };
+            while bj < lim_bj {
+                invariant bj <= lim_bj
+                decreases lim_bj - bj
+                dd_emit_prefixed_line(lines_b, bj, pfx, opts_ptr, 4u32);
+                bj = bj + 1usize;
+            }
+            cur_b = if cb1 <= end_b { cb1 } else { end_b };
+            k = k + 1usize;
+        }
+    }
+    if cur_b < end_b {
+        while cur_b < end_b {
+            invariant cur_b <= end_b
+            decreases end_b - cur_b
+            dd_emit_prefixed_line(lines_b, cur_b, ctx_pfx, opts_ptr, 4u32);
+            cur_b = cur_b + 1usize;
+        }
+    }
+}
+
+local fn dd_emit_context(st_ptr: USize) -> Unit {
+    returns(_ => true)
+    if st_ptr == 0usize { return; }
+    var lines_a = 0usize;
+    var lines_b = 0usize;
+    var na = 0usize;
+    var nb = 0usize;
+    var chgs = 0usize;
+    var nchgs = 0usize;
+    var line_base = 0u64;
+    var fa_ptr = 0usize;
+    var fb_ptr = 0usize;
+    var opts_ptr = 0usize;
+    prove st_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: st_ptr points to valid DdEmitState (80 bytes).
+    // Alignment: 8-byte aligned fields.
+    // Aliasing: Read-only emission state.
+    // Context: Reading context diff state.
+    // Proof: st_ptr != 0usize proved above.
+    unsafe {
+        lines_a = raw_read::<USize>(st_ptr + 0usize);
+        lines_b = raw_read::<USize>(st_ptr + 8usize);
+        na = raw_read::<USize>(st_ptr + 16usize);
+        nb = raw_read::<USize>(st_ptr + 24usize);
+        chgs = raw_read::<USize>(st_ptr + 32usize);
+        nchgs = raw_read::<USize>(st_ptr + 40usize);
+        line_base = raw_read::<U64>(st_ptr + 48usize);
+        fa_ptr = raw_read::<USize>(st_ptr + 56usize);
+        fb_ptr = raw_read::<USize>(st_ptr + 64usize);
+        opts_ptr = raw_read::<USize>(st_ptr + 72usize);
+    }
+    if opts_ptr == 0usize { return; }
+
+    var ctx = 0usize;
+    var ignore_blank = 0u32;
+    var use_color = 0u32;
+    prove opts_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: opts_ptr points to valid DdDiffOpts.
+    // Alignment: Natural C-repr alignment.
+    // Aliasing: Read-only options.
+    // Context: Reading context diff options.
+    // Proof: opts_ptr != 0usize proved above.
+    unsafe {
+        ctx = raw_read::<USize>(opts_ptr + OFF_OPT_CTX);
+        ignore_blank = raw_read::<U32>(opts_ptr + OFF_OPT_BLANK);
+        use_color = raw_read::<U32>(opts_ptr + OFF_OPT_COLOR);
+    }
+
+    dd_emit_file_hdr_line("*** ", fa_ptr, true, use_color);
+    dd_emit_file_hdr_line("--- ", fb_ptr, true, use_color);
+
+    var ci = 0usize;
+    while ci < nchgs {
+        invariant ci <= nchgs
+        decreases nchgs - ci
+        let cj = dd_group_hunk_end(chgs, nchgs, ci, ctx);
+        if cj <= ci { break; }
+        if cj > nchgs { break; }
+        if ignore_blank != 0u32 && dd_hunk_all_blank(lines_a, lines_b, chgs, ci, cj) {
+            ci = cj;
+            continue;
+        }
+
+        let first_a0 = dd_chg_a0(chgs, ci);
+        let first_b0 = dd_chg_b0(chgs, ci);
+        let last_a1 = dd_chg_a1(chgs, cj - 1usize);
+        let last_b1 = dd_chg_b1(chgs, cj - 1usize);
+
+        let ha0 = if first_a0 > ctx { first_a0 - ctx } else { 0usize };
+        let ha1_raw = if na > last_a1 && na - last_a1 > ctx { last_a1 + ctx } else { na };
+        let ha1 = if ha1_raw <= na { ha1_raw } else { na };
+        let hb0 = if first_b0 > ctx { first_b0 - ctx } else { 0usize };
+        let hb1_raw = if nb > last_b1 && nb - last_b1 > ctx { last_b1 + ctx } else { nb };
+        let hb1 = if hb1_raw <= nb { hb1_raw } else { nb };
+
+        let len_a = if ha1 >= ha0 { ha1 - ha0 } else { 0usize };
+        let len_b = if hb1 >= hb0 { hb1 - hb0 } else { 0usize };
+
+        var has_del = false;
+        var has_ins = false;
+        var scan_k = ci;
+        while scan_k < cj {
+            invariant scan_k <= cj
+            decreases cj - scan_k
+            if dd_chg_a1(chgs, scan_k) > dd_chg_a0(chgs, scan_k) { has_del = true; }
+            if dd_chg_b1(chgs, scan_k) > dd_chg_b0(chgs, scan_k) { has_ins = true; }
+            scan_k = scan_k + 1usize;
+        }
+
+        dd_out_str("***************\n");
+
+        dd_color_start(use_color, 2u32);
+        dd_out_str("*** ");
+        dd_out_context_range(line_base + u64_from_usize(ha0), u64_from_usize(len_a));
+        dd_out_str(" ****");
+        dd_color_end(use_color);
+        dd_out_byte(b'\n');
+        if has_del { dd_emit_ctx_half_a(st_ptr, ci, cj, ha0, ha1); }
+
+        dd_color_start(use_color, 2u32);
+        dd_out_str("--- ");
+        dd_out_context_range(line_base + u64_from_usize(hb0), u64_from_usize(len_b));
+        dd_out_str(" ----");
+        dd_color_end(use_color);
+        dd_out_byte(b'\n');
+        if has_ins { dd_emit_ctx_half_b(st_ptr, ci, cj, hb0, hb1); }
+
+        if cj > ci {
+            if cj <= nchgs { ci = cj; } else { break; }
+        } else {
+            break;
+        }
+    }
+}
+
+// ============================================================================
+// Output Formatter 4: Ed Script (-e / --ed)
+// Returns true if missing-newline trouble occurred (GNU diff exits 2!).
+// ============================================================================
+local fn dd_emit_ed(st_ptr: USize) -> Bool {
+    returns(_ => true)
+    if st_ptr == 0usize { return false; }
+    var lines_a = 0usize;
+    var lines_b = 0usize;
+    var na = 0usize;
+    var nb = 0usize;
+    var chgs = 0usize;
+    var nchgs = 0usize;
+    var line_base = 0u64;
+    var fa_ptr = 0usize;
+    var fb_ptr = 0usize;
+    var opts_ptr = 0usize;
+    prove st_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: st_ptr points to valid DdEmitState (80 bytes).
+    // Alignment: 8-byte aligned fields.
+    // Aliasing: Read-only emission state.
+    // Context: Reading ed script state.
+    // Proof: st_ptr != 0usize proved above.
+    unsafe {
+        lines_a = raw_read::<USize>(st_ptr + 0usize);
+        lines_b = raw_read::<USize>(st_ptr + 8usize);
+        na = raw_read::<USize>(st_ptr + 16usize);
+        nb = raw_read::<USize>(st_ptr + 24usize);
+        chgs = raw_read::<USize>(st_ptr + 32usize);
+        nchgs = raw_read::<USize>(st_ptr + 40usize);
+        line_base = raw_read::<U64>(st_ptr + 48usize);
+        fa_ptr = raw_read::<USize>(st_ptr + 56usize);
+        fb_ptr = raw_read::<USize>(st_ptr + 64usize);
+        opts_ptr = raw_read::<USize>(st_ptr + 72usize);
+    }
+    var ignore_blank = 0u32;
+    var exp_tabs = 0u32;
+    if opts_ptr != 0usize {
+        prove opts_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: opts_ptr -> DdDiffOpts.
+        // Alignment: 4-byte aligned U32 fields.
+        // Aliasing: Read-only options.
+        // Context: Reading -B and -t flags for ed output.
+        // Proof: opts_ptr != 0usize proved above.
+        unsafe {
+            ignore_blank = raw_read::<U32>(opts_ptr + OFF_OPT_BLANK);
+            exp_tabs = raw_read::<U32>(opts_ptr + OFF_OPT_EXPTAB);
+        }
+    }
+
+    var had_trouble = false;
+    if na > 0usize && !dd_line_has_nl(lines_a, na - 1usize) && fa_ptr != 0usize {
+        var pa = 0usize;
+        var la = 0usize;
+        prove fa_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: fa_ptr -> DdFileView (path_ptr@16, path_len@24).
+        // Alignment: 8-byte aligned USize fields.
+        // Aliasing: Read-only file path.
+        // Context: Emitting GNU diff -e missing-newline stderr diagnostic.
+        // Proof: fa_ptr != 0usize proved above.
+        unsafe {
+            pa = raw_read::<USize>(fa_ptr + 16usize);
+            la = raw_read::<USize>(fa_ptr + 24usize);
+        }
+        dd_err_str("diff: ");
+        dd_err_bytes(pa, la);
+        dd_err_str(": No newline at end of file\n\n");
+        had_trouble = true;
+    }
+    if nb > 0usize && !dd_line_has_nl(lines_b, nb - 1usize) && fb_ptr != 0usize {
+        var pb = 0usize;
+        var lb = 0usize;
+        prove fb_ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: fb_ptr -> DdFileView (path_ptr@16, path_len@24).
+        // Alignment: 8-byte aligned USize fields.
+        // Aliasing: Read-only file path.
+        // Context: Emitting GNU diff -e missing-newline stderr diagnostic.
+        // Proof: fb_ptr != 0usize proved above.
+        unsafe {
+            pb = raw_read::<USize>(fb_ptr + 16usize);
+            lb = raw_read::<USize>(fb_ptr + 24usize);
+        }
+        dd_err_str("diff: ");
+        dd_err_bytes(pb, lb);
+        dd_err_str(": No newline at end of file\n\n");
+        had_trouble = true;
+    }
+
+    var rem = nchgs;
+    while rem > 0usize {
+        invariant rem <= nchgs
+        decreases rem
+        rem = rem - 1usize;
+        if ignore_blank != 0u32 && dd_change_is_blank(lines_a, lines_b, chgs, rem) {
+            continue;
+        }
+        let a0 = dd_chg_a0(chgs, rem);
+        let a1 = dd_chg_a1(chgs, rem);
+        let b0 = dd_chg_b0(chgs, rem);
+        let b1 = dd_chg_b1(chgs, rem);
+        let da = if a1 >= a0 { a1 - a0 } else { 0usize };
+        let db = if b1 >= b0 { b1 - b0 } else { 0usize };
+
+        if da == 0usize {
+            dd_out_u64(line_base + u64_from_usize(a0));
+            dd_out_str("a\n");
+        } else if db == 0usize {
+            dd_out_normal_range(line_base + u64_from_usize(a0) + 1u64, u64_from_usize(da));
+            dd_out_str("d\n");
+            continue;
+        } else {
+            dd_out_normal_range(line_base + u64_from_usize(a0) + 1u64, u64_from_usize(da));
+            dd_out_str("c\n");
+        }
+
+        let lim_j = if b1 < nb { b1 } else { nb };
+        var j = if b0 <= lim_j { b0 } else { lim_j };
+        while j < lim_j {
+            invariant j <= lim_j
+            decreases lim_j - j
+            let lp = dd_line_ptr(lines_b, j);
+            let ll = dd_line_len(lines_b, j);
+            var is_dot = false;
+            if ll == 1usize && lp != 0usize {
+                prove lp != 0usize;
+                // SAFETY:
+                // Validity/Bounds: ll == 1 guarantees lp[0] is valid.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only line content.
+                // Context: Checking for single '.' line in ed script.
+                // Proof: lp != 0usize proved above.
+                if unsafe { raw_read::<U8>(lp) } == b'.' { is_dot = true; }
+            }
+            if is_dot {
+                dd_out_str("..\n.\ns/.//\n");
+                if j + 1usize < b1 && j + 1usize < nb {
+                    dd_out_str("a\n");
+                }
+            } else {
+                dd_emit_line_text(lp, ll, exp_tabs);
+                dd_out_byte(b'\n');
+            }
+            j = j + 1usize;
+        }
+        // Only emit terminating ".\n" if last emitted line wasn't a dot (which already terminated!)
+        var last_was_dot = false;
+        if b1 > b0 && b1 <= nb {
+            let lp_last = dd_line_ptr(lines_b, b1 - 1usize);
+            let ll_last = dd_line_len(lines_b, b1 - 1usize);
+            if ll_last == 1usize && lp_last != 0usize {
+                prove lp_last != 0usize;
+                // SAFETY:
+                // Validity/Bounds: ll_last == 1 guarantees lp_last[0] is valid.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only line content.
+                // Context: Checking whether last ed line was escaped dot.
+                // Proof: lp_last != 0usize proved above.
+                if unsafe { raw_read::<U8>(lp_last) } == b'.' { last_was_dot = true; }
+            }
+        }
+        if !last_was_dot {
+            dd_out_str(".\n");
+        }
+    }
+    had_trouble
+}
+
+#repr(C)
+struct DdCollectCtx {
+    lines_a: USize
+    lines_b: USize
+    chg_a_p: USize
+    chg_b_p: USize
+    na: USize
+    nb: USize
+    ignore_blank: U32
+    _pad: U32
+}
+
+local fn dd_collect_changes(cctx_ptr: USize, p_chgs: USize) -> USize {
+    returns(_ => true)
+    if cctx_ptr == 0usize || p_chgs == 0usize { return 0usize; }
+    var lines_a = 0usize;
+    var lines_b = 0usize;
+    var chg_a_p = 0usize;
+    var chg_b_p = 0usize;
+    var na = 0usize;
+    var nb = 0usize;
+    var ignore_blank = 0usize;
+    prove cctx_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: cctx_ptr points to caller [USize; 7] DdCollectCtx layout.
+    // Alignment: 8-byte aligned fields.
+    // Aliasing: Read-only input pointers.
+    // Context: Collecting change hunks from chg_a/chg_b arrays.
+    // Proof: cctx_ptr != 0usize proved above.
+    unsafe {
+        lines_a = raw_read::<USize>(cctx_ptr + 0usize);
+        lines_b = raw_read::<USize>(cctx_ptr + 8usize);
+        chg_a_p = raw_read::<USize>(cctx_ptr + 16usize);
+        chg_b_p = raw_read::<USize>(cctx_ptr + 24usize);
+        na = raw_read::<USize>(cctx_ptr + 32usize);
+        nb = raw_read::<USize>(cctx_ptr + 40usize);
+        ignore_blank = raw_read::<USize>(cctx_ptr + 48usize);
+    }
+
+    var nchgs = 0usize;
+    var ci_a = 0usize;
+    var ci_b = 0usize;
+    let walk_lim = na + nb + 4usize;
+    var wg = 0usize;
+    while wg < walk_lim {
+        invariant ci_a <= na && ci_b <= nb && wg <= walk_lim
+        decreases walk_lim - wg
+        wg = wg + 1usize;
+
+        if chg_a_p != 0usize && chg_b_p != 0usize {
+            let rem_a = na - ci_a;
+            let rem_b = nb - ci_b;
+            let lim_m = if rem_a < rem_b { rem_a } else { rem_b };
+            var km = 0usize;
+            while km < lim_m {
+                invariant km <= lim_m && chg_a_p != 0usize && chg_b_p != 0usize
+                decreases lim_m - km
+                prove km < lim_m && chg_a_p != 0usize && chg_b_p != 0usize;
+                // SAFETY:
+                // Validity/Bounds: ci_a + km < na inside chg_a_p, ci_b + km < nb inside chg_b_p.
+                // Alignment: 1-byte U8 loads.
+                // Aliasing: Read-only change flags.
+                // Context: Skipping matched lines between change hunks.
+                // Proof: Bounds proved above.
+                let any_chg = unsafe {
+                    raw_read::<U8>(chg_a_p + ci_a + km) != 0u8 || raw_read::<U8>(chg_b_p + ci_b + km) != 0u8
+                };
+                if any_chg { break; }
+                km = km + 1usize;
+            }
+            if km <= lim_m {
+                ci_a = ci_a + km;
+                ci_b = ci_b + km;
+            }
+        }
+        if ci_a > na { ci_a = na; }
+        if ci_b > nb { ci_b = nb; }
+        if ci_a >= na && ci_b >= nb { break; }
+
+        let a0 = ci_a;
+        while ci_a < na {
+            invariant ci_a <= na
+            decreases na - ci_a
+            if chg_a_p == 0usize { break; }
+            prove ci_a < na && chg_a_p != 0usize;
+            // SAFETY:
+            // Validity/Bounds: ci_a < na inside chg_a_p.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only change flags.
+            // Context: Scanning deleted run in A.
+            // Proof: Bounds proved above.
+            if unsafe { raw_read::<U8>(chg_a_p + ci_a) } == 0u8 { break; }
+            ci_a = ci_a + 1usize;
+        }
+        if ci_a > na { ci_a = na; }
+        let a1 = ci_a;
+
+        let b0 = ci_b;
+        while ci_b < nb {
+            invariant ci_b <= nb
+            decreases nb - ci_b
+            if chg_b_p == 0usize { break; }
+            prove ci_b < nb && chg_b_p != 0usize;
+            // SAFETY:
+            // Validity/Bounds: ci_b < nb inside chg_b_p.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only change flags.
+            // Context: Scanning inserted run in B.
+            // Proof: Bounds proved above.
+            if unsafe { raw_read::<U8>(chg_b_p + ci_b) } == 0u8 { break; }
+            ci_b = ci_b + 1usize;
+        }
+        if ci_b > nb { ci_b = nb; }
+        let b1 = ci_b;
+
+        if a1 == a0 && b1 == b0 { break; }
+
+        // Retain ALL changes (including blank-only ones) so context/unified hunk grouping
+        // preserves exact line offsets for -Bu / -Bc; -B suppresses only all-blank hunks!
+        let need_c = (nchgs + 1usize) << 5usize;
+        if !dd_buf_reserve(p_chgs, need_c) { return 0xFFFF_FFFF_FFFF_FFFFusize; }
+        let cp = dd_arr_get(p_chgs, 0usize);
+        let ccap = dd_arr_get(p_chgs, 2usize);
+        if cp != 0usize && need_c <= ccap {
+            prove cp != 0usize;
+            // SAFETY:
+            // Validity/Bounds: need_c == (nchgs + 1) * 32 <= ccap.
+            // Alignment: 8-byte aligned DdChange array.
+            // Aliasing: Exclusive change-script construction.
+            // Context: Appending change hunk descriptor.
+            // Proof: cp != 0usize proved above; capacity verified.
+            unsafe {
+                let s = cp + (nchgs << 5usize);
+                raw_write::<USize>(s + 0usize, a0);
+                raw_write::<USize>(s + 8usize, a1);
+                raw_write::<USize>(s + 16usize, b0);
+                raw_write::<USize>(s + 24usize, b1);
+            }
+            dd_arr_set(p_chgs, 1usize, need_c);
+            nchgs = nchgs + 1usize;
+        }
+    }
+    nchgs
+}
+
+// ============================================================================
+// Main File-Pair Diff Orchestrator
+// Returns: 0 = identical, 1 = differences found, 2 = error/trouble
+// ============================================================================
+pub fn dd_diff_files(fa_ptr: USize, fb_ptr: USize, opts_ptr: USize) -> U32 {
+    returns(r => r <= 2u32)
+    if fa_ptr == 0usize || fb_ptr == 0usize || opts_ptr == 0usize { return 2u32; }
+    var ptr_a = 0usize;
+    var len_a = 0usize;
+    var path_a = 0usize;
+    var path_a_len = 0usize;
+    var ptr_b = 0usize;
+    var len_b = 0usize;
+    var path_b = 0usize;
+    var path_b_len = 0usize;
+    var fmt = 0u32;
+    var cmp_flags = 0u32;
+    var ctx_lines = 0usize;
+    var brief = 0u32;
+    var report_same = 0u32;
+    var ignore_blank = 0u32;
+    var is_text = 0u32;
+    prove fa_ptr != 0usize && fb_ptr != 0usize && opts_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides valid DdFileView and DdDiffOpts structs.
+    // Alignment: Natural C-repr alignment.
+    // Aliasing: Read-only inputs.
+    // Context: Reading file buffer views and diff options.
+    // Proof: Non-null pointers proved above.
+    unsafe {
+        ptr_a = raw_read::<USize>(fa_ptr + 0usize);
+        len_a = raw_read::<USize>(fa_ptr + 8usize);
+        path_a = raw_read::<USize>(fa_ptr + 16usize);
+        path_a_len = raw_read::<USize>(fa_ptr + 24usize);
+
+        ptr_b = raw_read::<USize>(fb_ptr + 0usize);
+        len_b = raw_read::<USize>(fb_ptr + 8usize);
+        path_b = raw_read::<USize>(fb_ptr + 16usize);
+        path_b_len = raw_read::<USize>(fb_ptr + 24usize);
+
+        fmt = raw_read::<U32>(opts_ptr + OFF_OPT_FMT);
+        cmp_flags = raw_read::<U32>(opts_ptr + OFF_OPT_CMP);
+        ctx_lines = raw_read::<USize>(opts_ptr + OFF_OPT_CTX);
+        brief = raw_read::<U32>(opts_ptr + OFF_OPT_BRIEF);
+        report_same = raw_read::<U32>(opts_ptr + OFF_OPT_SAME);
+        ignore_blank = raw_read::<U32>(opts_ptr + OFF_OPT_BLANK);
+        is_text = raw_read::<U32>(opts_ptr + OFF_OPT_TEXT);
+    }
+
+    // 1. Ultra-fast byte-exact identical check (AVX2+SWAR 144 B/iter, 0 allocations!)
+    let min_ab = if len_a < len_b { len_a } else { len_b };
+    let exact_pref = dd_common_prefix_avx2(ptr_a, ptr_b, min_ab);
+    let bytes_identical = len_a == len_b && exact_pref == len_a;
+
+    if bytes_identical {
+        if fmt == DD_FMT_ED && brief == 0u32 && len_a > 0usize && ptr_a != 0usize {
+            let probe_id = if len_a < 4096usize { len_a } else { 4096usize };
+            let is_bin_id = is_text == 0u32 && dd_has_nul_avx2(ptr_a, probe_id);
+            if !is_bin_id {
+                prove ptr_a != 0usize && len_a > 0usize;
+                // SAFETY:
+                // Validity/Bounds: len_a > 0 => ptr_a + len_a - 1 is in bounds.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only file buffer.
+                // Context: GNU diff -e checks trailing newline on identical non-binary text files.
+                // Proof: ptr_a != 0usize && len_a > 0 proved above.
+                if unsafe { raw_read::<U8>(ptr_a + (len_a - 1usize)) } != b'\n' {
+                    dd_err_str("diff: ");
+                    dd_err_bytes(path_a, path_a_len);
+                    dd_err_str(": No newline at end of file\n\n");
+                    dd_err_str("diff: ");
+                    dd_err_bytes(path_b, path_b_len);
+                    dd_err_str(": No newline at end of file\n\n");
+                    return 2u32;
+                }
+            }
+        }
+        if report_same != 0u32 {
+            dd_out_str("Files ");
+            dd_out_disp_name(fa_ptr);
+            dd_out_str(" and ");
+            dd_out_disp_name(fb_ptr);
+            dd_out_str(" are identical\n");
+        }
+        return 0u32;
+    }
+
+    // 2. Binary file check (first 4096 bytes for NUL byte, matching GNU diff 3.12!)
+    if is_text == 0u32 {
+        let probe_a = if len_a < 4096usize { len_a } else { 4096usize };
+        let probe_b = if len_b < 4096usize { len_b } else { 4096usize };
+        if dd_has_nul_avx2(ptr_a, probe_a) || dd_has_nul_avx2(ptr_b, probe_b) {
+            if brief != 0u32 {
+                dd_out_str("Files ");
+                dd_out_disp_name(fa_ptr);
+                dd_out_str(" and ");
+                dd_out_disp_name(fb_ptr);
+                dd_out_str(" differ\n");
+            } else {
+                dd_out_str("Binary files ");
+                dd_out_disp_name(fa_ptr);
+                dd_out_str(" and ");
+                dd_out_disp_name(fb_ptr);
+                dd_out_str(" differ\n");
+            }
+            return 1u32;
+        }
+    }
+
+    // 3. Fast -q (brief) when no ignore flags & no -B: already proved bytes differ!
+    if brief != 0u32 && cmp_flags == 0u32 && ignore_blank == 0u32 {
+        dd_out_str("Files ");
+        dd_out_disp_name(fa_ptr);
+        dd_out_str(" and ");
+        dd_out_disp_name(fb_ptr);
+        dd_out_str(" differ\n");
+        return 1u32;
+    }
+
+    // 4. Byte-level common prefix & suffix trimming (when exact comparison & not -B & not -e!)
+    //    Locks `lead_ctx` leading and `trail_ctx` trailing context lines as unchanged so Myers and
+    //    hunk-shifting NEVER consume the context buffer guarding a trimmed prefix/suffix!
+    var trim_pref = 0usize;
+    var trim_suff = 0usize;
+    var line_base = 0u64;
+    var lead_ctx = 0usize;
+    var trail_ctx = 0usize;
+
+    if cmp_flags == 0u32 && ignore_blank == 0u32 && fmt != DD_FMT_ED && ptr_a != 0usize && ptr_b != 0usize {
+        let max_lines_bound = (if len_a > len_b { len_a } else { len_b }) + 1usize;
+        let ctx_keep = if fmt == DD_FMT_UNIFIED || fmt == DD_FMT_CONTEXT {
+            if ctx_lines < max_lines_bound { ctx_lines } else { max_lines_bound }
+        } else {
+            0usize
+        };
+        // p0 = start of the line containing the first differing byte
+        var p0 = exact_pref;
+        if p0 > 0usize {
+            prove p0 > 0usize && ptr_a != 0usize;
+            // SAFETY:
+            // Validity/Bounds: p0 <= min_ab <= len_a, so ptr_a + p0 - 1 is in bounds.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only file buffer.
+            // Context: Checking whether exact_pref landed cleanly on a line start.
+            // Proof: p0 > 0 && ptr_a != 0usize proved above.
+            if unsafe { raw_read::<U8>(ptr_a + (p0 - 1usize)) } != b'\n' {
+                let ls = dd_find_line_start_avx2(ptr_a, ptr_a + p0);
+                p0 = if ls >= ptr_a && ls <= ptr_a + p0 { ls - ptr_a } else { 0usize };
+            }
+        }
+        // Back up up to ctx_keep full lines before p0 for leading context
+        var p = p0;
+        var bk = 0usize;
+        while bk < ctx_keep && p > 0usize {
+            invariant bk <= ctx_keep && ptr_a != 0usize
+            decreases ctx_keep - bk
+            let ls = dd_find_line_start_avx2(ptr_a, ptr_a + (p - 1usize));
+            p = if ls >= ptr_a && ls <= ptr_a + p { ls - ptr_a } else { 0usize };
+            bk = bk + 1usize;
+        }
+        if p > p0 { p = 0usize; }
+        trim_pref = p;
+        lead_ctx = bk;
+        if trim_pref > 0usize {
+            line_base = dd_count_byte_avx2(ptr_a, ptr_a + trim_pref, b'\n');
+        }
+
+        // Common suffix trimming strictly AFTER p0 so suffix never overlaps leading context!
+        let rem_a = len_a - p0;
+        let rem_b = len_b - p0;
+        let min_rem = if rem_a < rem_b { rem_a } else { rem_b };
+        if min_rem > 0usize {
+            let suff_raw = dd_common_suffix_avx2(ptr_a + len_a, ptr_b + len_b, min_rem);
+            if suff_raw > 0usize && suff_raw <= min_rem {
+                let sa_end = ptr_a + len_a;
+                var sa = sa_end - suff_raw;
+                // First advance past the partial line containing the last differing byte
+                let nl0 = dd_memchr_avx2(sa, sa_end, b'\n');
+                if nl0 < sa_end && nl0 >= sa {
+                    sa = nl0 + 1usize;
+                    // Now advance ctx_keep full unchanged lines for trailing context
+                    var adv = 0usize;
+                    while adv < ctx_keep && sa < sa_end {
+                        invariant adv <= ctx_keep
+                        decreases ctx_keep - adv
+                        let nl = dd_memchr_avx2(sa, sa_end, b'\n');
+                        if nl < sa_end && nl >= sa {
+                            sa = nl + 1usize;
+                            adv = adv + 1usize;
+                        } else {
+                            sa = sa_end;
+                            break;
+                        }
+                    }
+                    if sa < sa_end && sa >= ptr_a + p0 {
+                        let ts = sa_end - sa;
+                        if ts <= rem_a && ts <= rem_b {
+                            trim_suff = ts;
+                            trail_ctx = adv;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let slice_a_ptr = if len_a > trim_pref + trim_suff { ptr_a + trim_pref } else { ptr_a };
+    let slice_a_len = if len_a > trim_pref + trim_suff { len_a - trim_pref - trim_suff } else { 0usize };
+    let slice_b_ptr = if len_b > trim_pref + trim_suff { ptr_b + trim_pref } else { ptr_b };
+    let slice_b_len = if len_b > trim_pref + trim_suff { len_b - trim_pref - trim_suff } else { 0usize };
+
+    // 5. Build line tables in growable anonymous mmap buffers
+    let eff_cmp_flags = if fmt == DD_FMT_ED { cmp_flags | DD_FL_IGNORE_NL } else { cmp_flags };
+    var buf_la: [USize; 3] = zeroed;
+    var buf_lb: [USize; 3] = zeroed;
+    let p_la = addr_of_mut(buf_la);
+    let p_lb = addr_of_mut(buf_lb);
+    let na = dd_build_lines(slice_a_ptr, slice_a_len, eff_cmp_flags, p_la);
+    if slice_a_len > 0usize && na == 0usize {
+        dd_buf_free(p_la);
+        return 2u32;
+    }
+    let nb = dd_build_lines(slice_b_ptr, slice_b_len, eff_cmp_flags, p_lb);
+    if slice_b_len > 0usize && nb == 0usize {
+        dd_buf_free(p_la);
+        dd_buf_free(p_lb);
+        return 2u32;
+    }
+    let lines_a = dd_arr_get(p_la, 0usize);
+    let lines_b = dd_arr_get(p_lb, 0usize);
+
+    // Active middle range excluding locked leading/trailing context lines
+    if lead_ctx + trail_ctx > na || lead_ctx + trail_ctx > nb {
+        lead_ctx = 0usize;
+        trail_ctx = 0usize;
+    }
+    let mid_a_end = na - trail_ctx;
+    let mid_b_end = nb - trail_ctx;
+
+    // 6. A-only Open-Addressing Equivalence Table + Single-Pass B Lookup & Exact Discard!
+    //    Only inserts A's middle lines into HT (2x smaller HT, fits L3 cache!), then probes B read-only:
+    //    any B line absent from A is immediately marked chg_b[j]=1 without ever allocating an ID!
+    let mid_na_cnt = if mid_a_end >= lead_ctx { mid_a_end - lead_ctx } else { 0usize };
+    var ht_cap = 16usize;
+    var g_ht = 0u32;
+    while ht_cap < (mid_na_cnt << 1usize) + 16usize && g_ht < 60u32 {
+        invariant g_ht <= 60u32
+        decreases 60u32 - g_ht
+        g_ht = g_ht + 1u32;
+        ht_cap = ht_cap << 1usize;
+    }
+    let ht_mask = ht_cap - 1usize;
+    var buf_ht: [USize; 3] = zeroed;
+    var buf_seen_b: [USize; 3] = zeroed;
+    var buf_ids_a: [USize; 3] = zeroed;
+    var buf_ids_b: [USize; 3] = zeroed;
+    var buf_chg_a: [USize; 3] = zeroed;
+    var buf_chg_b: [USize; 3] = zeroed;
+    var buf_act_a: [USize; 3] = zeroed;
+    var buf_act_b: [USize; 3] = zeroed;
+    var buf_map_a: [USize; 3] = zeroed;
+    var buf_map_b: [USize; 3] = zeroed;
+    var buf_ac_a: [USize; 3] = zeroed;
+    var buf_ac_b: [USize; 3] = zeroed;
+    let p_ht = addr_of_mut(buf_ht);
+    let p_seen_b = addr_of_mut(buf_seen_b);
+    let p_ids_a = addr_of_mut(buf_ids_a);
+    let p_ids_b = addr_of_mut(buf_ids_b);
+    let p_chg_a = addr_of_mut(buf_chg_a);
+    let p_chg_b = addr_of_mut(buf_chg_b);
+    let p_act_a = addr_of_mut(buf_act_a);
+    let p_act_b = addr_of_mut(buf_act_b);
+    let p_map_a = addr_of_mut(buf_map_a);
+    let p_map_b = addr_of_mut(buf_map_b);
+    let p_ac_a = addr_of_mut(buf_ac_a);
+    let p_ac_b = addr_of_mut(buf_ac_b);
+
+    var ok_alloc = dd_buf_reserve(p_ht, ht_cap * 24usize);
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_seen_b, mid_na_cnt + 8usize); }
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_ids_a, (na + 4usize) << 2usize); }
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_ids_b, (nb + 4usize) << 2usize); }
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_chg_a, na + 4usize); }
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_chg_b, nb + 4usize); }
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_act_a, (na + 4usize) << 2usize); }
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_act_b, (nb + 4usize) << 2usize); }
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_map_a, (na + 4usize) << 3usize); }
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_map_b, (nb + 4usize) << 3usize); }
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_ac_a, na + 4usize); }
+    if ok_alloc { ok_alloc = dd_buf_reserve(p_ac_b, nb + 4usize); }
+
+    if !ok_alloc {
+        dd_buf_free(p_la);
+        dd_buf_free(p_lb);
+        dd_buf_free(p_ht);
+        dd_buf_free(p_seen_b);
+        dd_buf_free(p_ids_a);
+        dd_buf_free(p_ids_b);
+        dd_buf_free(p_chg_a);
+        dd_buf_free(p_chg_b);
+        dd_buf_free(p_act_a);
+        dd_buf_free(p_act_b);
+        dd_buf_free(p_map_a);
+        dd_buf_free(p_map_b);
+        dd_buf_free(p_ac_a);
+        dd_buf_free(p_ac_b);
+        return 2u32;
+    }
+
+    var ht_ctx: [USize; 5] = zeroed;
+    let ht_ctx_p = addr_of_mut(ht_ctx);
+    dd_arr_set(ht_ctx_p, 0usize, dd_arr_get(p_ht, 0usize));
+    dd_arr_set(ht_ctx_p, 1usize, ht_mask);
+    dd_arr_set(ht_ctx_p, 2usize, lines_a);
+    dd_arr_set(ht_ctx_p, 3usize, lines_b);
+    prove ht_ctx_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: ht_ctx is [USize; 5] (40 bytes); offsets 32 and 36 are within bounds.
+    // Alignment: 4-byte aligned U32 fields at offsets 32 and 36.
+    // Aliasing: Exclusive local hash-table context.
+    // Context: Initializing cmp_flags and next_id inside DdHtCtx layout.
+    // Proof: ht_ctx_p != 0usize proved above; offsets 32, 36 < 40.
+    unsafe {
+        raw_write::<U32>(ht_ctx_p + 32usize, eff_cmp_flags);
+        raw_write::<U32>(ht_ctx_p + 36usize, 0u32);
+    }
+    let seen_b_p = dd_arr_get(p_seen_b, 0usize);
+    let ids_a_p = dd_arr_get(p_ids_a, 0usize);
+    let ids_b_p = dd_arr_get(p_ids_b, 0usize);
+    let chg_a_p = dd_arr_get(p_chg_a, 0usize);
+    let chg_b_p = dd_arr_get(p_chg_b, 0usize);
+    let act_a_p = dd_arr_get(p_act_a, 0usize);
+    let act_b_p = dd_arr_get(p_act_b, 0usize);
+    let map_a_p = dd_arr_get(p_map_a, 0usize);
+    let map_b_p = dd_arr_get(p_map_b, 0usize);
+
+    // Insert A's middle lines into HT
+    var ia = lead_ctx;
+    if ia <= mid_a_end {
+        while ia < mid_a_end {
+            invariant ia <= mid_a_end
+            decreases mid_a_end - ia
+            let id = dd_ht_insert_side(ht_ctx_p, 1u32, ia);
+            dd_line_set_equiv(lines_a, ia, id);
+            if ids_a_p != 0usize {
+                prove ids_a_p != 0usize;
+                // SAFETY:
+                // Validity/Bounds: ia < mid_a_end <= na inside ids_a_p.
+                // Alignment: 4-byte aligned U32 array.
+                // Aliasing: Exclusive equivalence-class construction.
+                // Context: Recording line equivalence ID in A.
+                // Proof: ids_a_p != 0usize proved above.
+                unsafe { raw_write::<U32>(ids_a_p + (ia << 2usize), id); }
+            }
+            ia = ia + 1usize;
+        }
+    }
+
+    // Single read-only probe pass over B: immediately mark B-only lines as inserted,
+    // and compact shared B lines directly into act_b / map_b!
+    var nb_act = 0usize;
+    var ib = lead_ctx;
+    if ib <= mid_b_end {
+        while ib < mid_b_end {
+            invariant ib <= mid_b_end && nb_act <= ib
+            decreases mid_b_end - ib
+            let id = dd_ht_lookup_b(ht_ctx_p, ib);
+            let uid = usize_from_u32(id);
+            if id == 0u32 {
+                // Absent from A -> assign unique sentinel ID 0 (won't match any A id >= 1) and mark inserted!
+                if chg_b_p != 0usize {
+                    prove chg_b_p != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: ib < mid_b_end <= nb inside chg_b_p.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Exclusive change array.
+                    // Context: Marking B-only line as inserted in O(1).
+                    // Proof: chg_b_p != 0usize proved above.
+                    unsafe { raw_write::<U8>(chg_b_p + ib, 1u8); }
+                }
+            } else {
+                if ids_b_p != 0usize {
+                    prove ids_b_p != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: ib < mid_b_end <= nb inside ids_b_p.
+                    // Alignment: 4-byte aligned U32 store.
+                    // Aliasing: Exclusive ID array.
+                    // Context: Recording matched B line equivalence ID.
+                    // Proof: ids_b_p != 0usize proved above.
+                    unsafe { raw_write::<U32>(ids_b_p + (ib << 2usize), id); }
+                }
+                if seen_b_p != 0usize && uid <= mid_na_cnt + 4usize {
+                    prove seen_b_p != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: uid <= mid_na_cnt + 4 inside seen_b_p.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Exclusive seen-in-B bitmap.
+                    // Context: Marking A equivalence ID as present in B.
+                    // Proof: seen_b_p != 0usize proved above.
+                    unsafe { raw_write::<U8>(seen_b_p + uid, 1u8); }
+                }
+                if act_b_p != 0usize && map_b_p != 0usize {
+                    prove act_b_p != 0usize && map_b_p != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: nb_act <= ib < nb inside act_b_p and map_b_p.
+                    // Alignment: 4-byte U32 / 8-byte USize stores.
+                    // Aliasing: Exclusive compacted active B arrays.
+                    // Context: Compacting shared lines in B on the fly.
+                    // Proof: Non-null pointers proved above.
+                    unsafe {
+                        raw_write::<U32>(act_b_p + (nb_act << 2usize), id);
+                        raw_write::<USize>(map_b_p + (nb_act << 3usize), ib);
+                    }
+                }
+                nb_act = nb_act + 1usize;
+            }
+            ib = ib + 1usize;
+        }
+    }
+    dd_buf_free(p_ht);
+
+    // 7. Compact shared A lines & immediately mark A-only lines as deleted!
+    var na_act = 0usize;
+    var i_a = lead_ctx;
+    if i_a <= mid_a_end {
+        while i_a < mid_a_end {
+            invariant i_a <= mid_a_end && na_act <= i_a
+            decreases mid_a_end - i_a
+            let id = dd_line_equiv(lines_a, i_a);
+            let uid = usize_from_u32(id);
+            var sb = 0u8;
+            if seen_b_p != 0usize && uid <= mid_na_cnt + 4usize {
+                prove seen_b_p != 0usize;
+                // SAFETY:
+                // Validity/Bounds: uid <= mid_na_cnt + 4 inside seen_b_p.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only seen-in-B bitmap.
+                // Context: Checking whether line from A occurs in B.
+                // Proof: seen_b_p != 0usize proved above.
+                sb = unsafe { raw_read::<U8>(seen_b_p + uid) };
+            }
+            if sb == 0u8 {
+                if chg_a_p != 0usize {
+                    prove chg_a_p != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: i_a < mid_a_end <= na inside chg_a_p.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Exclusive change array.
+                    // Context: Marking A-only line as deleted.
+                    // Proof: chg_a_p != 0usize proved above.
+                    unsafe { raw_write::<U8>(chg_a_p + i_a, 1u8); }
+                }
+            } else {
+                if act_a_p != 0usize && map_a_p != 0usize {
+                    prove act_a_p != 0usize && map_a_p != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: na_act <= i_a < na inside act_a_p and map_a_p.
+                    // Alignment: 4-byte U32 / 8-byte USize stores.
+                    // Aliasing: Exclusive compacted active A arrays.
+                    // Context: Compacting shared lines in A.
+                    // Proof: Non-null pointers proved above.
+                    unsafe {
+                        raw_write::<U32>(act_a_p + (na_act << 2usize), id);
+                        raw_write::<USize>(map_a_p + (na_act << 3usize), i_a);
+                    }
+                }
+                na_act = na_act + 1usize;
+            }
+            i_a = i_a + 1usize;
+        }
+    }
+    dd_buf_free(p_seen_b);
+
+    // 8. Run linear-space O(ND) Myers + Hirschberg on compacted shared lines
+    var myers_ok = true;
+    if myers_ok && (na_act > 0usize || nb_act > 0usize) {
+        let v_cap = na_act + nb_act + 8usize;
+        var buf_vf: [USize; 3] = zeroed;
+        var buf_vb: [USize; 3] = zeroed;
+        let p_vf = addr_of_mut(buf_vf);
+        let p_vb = addr_of_mut(buf_vb);
+        var ok_v = dd_buf_reserve(p_vf, v_cap << 3usize);
+        if ok_v { ok_v = dd_buf_reserve(p_vb, v_cap << 3usize); }
+        if ok_v {
+            var mctx: [USize; 9] = zeroed;
+            let p_mctx = addr_of_mut(mctx);
+            dd_arr_set(p_mctx, 0usize, dd_arr_get(p_act_a, 0usize));
+            dd_arr_set(p_mctx, 1usize, dd_arr_get(p_act_b, 0usize));
+            dd_arr_set(p_mctx, 2usize, na_act);
+            dd_arr_set(p_mctx, 3usize, nb_act);
+            dd_arr_set(p_mctx, 4usize, dd_arr_get(p_ac_a, 0usize));
+            dd_arr_set(p_mctx, 5usize, dd_arr_get(p_ac_b, 0usize));
+            dd_arr_set(p_mctx, 6usize, dd_arr_get(p_vf, 0usize));
+            dd_arr_set(p_mctx, 7usize, dd_arr_get(p_vb, 0usize));
+            dd_arr_set(p_mctx, 8usize, v_cap);
+            myers_ok = dd_myers_solve(p_mctx);
+        } else {
+            myers_ok = false;
+        }
+        dd_buf_free(p_vf);
+        dd_buf_free(p_vb);
+    }
+
+    // Scatter compacted changes back into full chg_a / chg_b
+    if myers_ok {
+        let ac_a_p = dd_arr_get(p_ac_a, 0usize);
+        let map_a_p = dd_arr_get(p_map_a, 0usize);
+        var k = 0usize;
+        while k < na_act {
+            invariant k <= na_act
+            decreases na_act - k
+            if ac_a_p != 0usize && map_a_p != 0usize && chg_a_p != 0usize {
+                prove ac_a_p != 0usize && map_a_p != 0usize && chg_a_p != 0usize;
+                // SAFETY:
+                // Validity/Bounds: k < na_act; orig < na inside chg_a_p.
+                // Alignment: 1-byte U8 / 8-byte USize.
+                // Aliasing: Exclusive scatter into chg_a_p.
+                // Context: Mapping Myers deletions back to slice A indices.
+                // Proof: Non-null pointers proved above; orig < na checked before write.
+                unsafe {
+                    if raw_read::<U8>(ac_a_p + k) != 0u8 {
+                        let orig = raw_read::<USize>(map_a_p + (k << 3usize));
+                        if orig < na { raw_write::<U8>(chg_a_p + orig, 1u8); }
+                    }
+                }
+            }
+            k = k + 1usize;
+        }
+
+        let ac_b_p = dd_arr_get(p_ac_b, 0usize);
+        let map_b_p = dd_arr_get(p_map_b, 0usize);
+        var l = 0usize;
+        while l < nb_act {
+            invariant l <= nb_act
+            decreases nb_act - l
+            if ac_b_p != 0usize && map_b_p != 0usize && chg_b_p != 0usize {
+                prove ac_b_p != 0usize && map_b_p != 0usize && chg_b_p != 0usize;
+                // SAFETY:
+                // Validity/Bounds: l < nb_act; orig < nb inside chg_b_p.
+                // Alignment: 1-byte U8 / 8-byte USize.
+                // Aliasing: Exclusive scatter into chg_b_p.
+                // Context: Mapping Myers insertions back to slice B indices.
+                // Proof: Non-null pointers proved above; orig < nb checked before write.
+                unsafe {
+                    if raw_read::<U8>(ac_b_p + l) != 0u8 {
+                        let orig = raw_read::<USize>(map_b_p + (l << 3usize));
+                        if orig < nb { raw_write::<U8>(chg_b_p + orig, 1u8); }
+                    }
+                }
+            }
+            l = l + 1usize;
+        }
+    }
+
+    dd_buf_free(p_act_a);
+    dd_buf_free(p_act_b);
+    dd_buf_free(p_map_a);
+    dd_buf_free(p_map_b);
+    dd_buf_free(p_ac_a);
+    dd_buf_free(p_ac_b);
+
+    if !myers_ok {
+        dd_buf_free(p_la);
+        dd_buf_free(p_lb);
+        dd_buf_free(p_ids_a);
+        dd_buf_free(p_ids_b);
+        dd_buf_free(p_chg_a);
+        dd_buf_free(p_chg_b);
+        return 2u32;
+    }
+
+    // 9. GNU-style boundary shifting strictly within [lead_ctx .. mid_end)
+    let mid_na = if mid_a_end >= lead_ctx { mid_a_end - lead_ctx } else { 0usize };
+    let mid_nb = if mid_b_end >= lead_ctx { mid_b_end - lead_ctx } else { 0usize };
+    if mid_na > 0usize || mid_nb > 0usize {
+        dd_shift_boundaries(
+            ids_a_p + (lead_ctx << 2usize),
+            chg_a_p + lead_ctx,
+            mid_na,
+            ids_b_p + (lead_ctx << 2usize),
+            chg_b_p + lead_ctx,
+            mid_nb,
+        );
+    }
+    dd_buf_free(p_ids_a);
+    dd_buf_free(p_ids_b);
+
+    // 10. Collect change hunks (applying -B blank-line filtering if enabled)
+    var buf_chgs: [USize; 3] = zeroed;
+    let p_chgs = addr_of_mut(buf_chgs);
+    var cctx: [USize; 7] = zeroed;
+    let p_cctx = addr_of_mut(cctx);
+    dd_arr_set(p_cctx, 0usize, lines_a);
+    dd_arr_set(p_cctx, 1usize, lines_b);
+    dd_arr_set(p_cctx, 2usize, chg_a_p);
+    dd_arr_set(p_cctx, 3usize, chg_b_p);
+    dd_arr_set(p_cctx, 4usize, na);
+    dd_arr_set(p_cctx, 5usize, nb);
+    dd_arr_set(p_cctx, 6usize, usize_from_u32(ignore_blank));
+    let nchgs = dd_collect_changes(p_cctx, p_chgs);
+
+    dd_buf_free(p_chg_a);
+    dd_buf_free(p_chg_b);
+
+    if nchgs == 0xFFFF_FFFF_FFFF_FFFFusize {
+        dd_buf_free(p_la);
+        dd_buf_free(p_lb);
+        dd_buf_free(p_chgs);
+        return 2u32;
+    }
+
+    // 11. Emit output
+    var exit_rc = 0u32;
+    let chgs_p = dd_arr_get(p_chgs, 0usize);
+    let has_visible = if nchgs == 0usize {
+        false
+    } else if ignore_blank == 0u32 {
+        true
+    } else {
+        !dd_hunk_all_blank(lines_a, lines_b, chgs_p, 0usize, nchgs)
+    };
+
+    if !has_visible {
+        if fmt == DD_FMT_ED && brief == 0u32 {
+            var st_empty: [USize; 10] = zeroed;
+            let p_ste = addr_of_mut(st_empty);
+            dd_arr_set(p_ste, 0usize, lines_a);
+            dd_arr_set(p_ste, 1usize, lines_b);
+            dd_arr_set(p_ste, 2usize, na);
+            dd_arr_set(p_ste, 3usize, nb);
+            dd_arr_set(p_ste, 4usize, chgs_p);
+            dd_arr_set(p_ste, 5usize, 0usize);
+            dd_arr_set(p_ste, 6usize, usize_from_u64(line_base));
+            dd_arr_set(p_ste, 7usize, fa_ptr);
+            dd_arr_set(p_ste, 8usize, fb_ptr);
+            dd_arr_set(p_ste, 9usize, opts_ptr);
+            let trouble = dd_emit_ed(p_ste);
+            if trouble {
+                exit_rc = 2u32;
+            } else {
+                if report_same != 0u32 {
+                    dd_out_str("Files ");
+                    dd_out_disp_name(fa_ptr);
+                    dd_out_str(" and ");
+                    dd_out_disp_name(fb_ptr);
+                    dd_out_str(" are identical\n");
+                }
+                exit_rc = 0u32;
+            }
+        } else {
+            if report_same != 0u32 {
+                dd_out_str("Files ");
+                dd_out_disp_name(fa_ptr);
+                dd_out_str(" and ");
+                dd_out_disp_name(fb_ptr);
+                dd_out_str(" are identical\n");
+            }
+            exit_rc = 0u32;
+        }
+    } else if brief != 0u32 {
+        dd_out_str("Files ");
+        dd_out_disp_name(fa_ptr);
+        dd_out_str(" and ");
+        dd_out_disp_name(fb_ptr);
+        dd_out_str(" differ\n");
+        exit_rc = 1u32;
+    } else {
+        var st: [USize; 10] = zeroed;
+        let p_st = addr_of_mut(st);
+        dd_arr_set(p_st, 0usize, lines_a);
+        dd_arr_set(p_st, 1usize, lines_b);
+        dd_arr_set(p_st, 2usize, na);
+        dd_arr_set(p_st, 3usize, nb);
+        dd_arr_set(p_st, 4usize, chgs_p);
+        dd_arr_set(p_st, 5usize, nchgs);
+        dd_arr_set(p_st, 6usize, usize_from_u64(line_base));
+        dd_arr_set(p_st, 7usize, fa_ptr);
+        dd_arr_set(p_st, 8usize, fb_ptr);
+        dd_arr_set(p_st, 9usize, opts_ptr);
+        dd_emit_dir_header_if_needed(opts_ptr, fa_ptr, fb_ptr);
+        if fmt == DD_FMT_ED {
+            let trouble = dd_emit_ed(p_st);
+            exit_rc = if trouble { 2u32 } else { 1u32 };
+        } else if fmt == DD_FMT_UNIFIED {
+            dd_emit_unified(p_st);
+            exit_rc = 1u32;
+        } else if fmt == DD_FMT_CONTEXT {
+            dd_emit_context(p_st);
+            exit_rc = 1u32;
+        } else {
+            dd_emit_normal(lines_a, lines_b, chgs_p, nchgs, line_base, opts_ptr);
+            exit_rc = 1u32;
+        }
+    }
+
+    dd_buf_free(p_la);
+    dd_buf_free(p_lb);
+    dd_buf_free(p_chgs);
+    exit_rc
+}
