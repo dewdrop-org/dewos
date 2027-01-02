@@ -351,6 +351,24 @@ def main() -> None:
         # R4 P2.2: -Eiow -e a -e - on A-
         assert_same("R4 P2.2: -Eiow -e a -e - on A-", ["-Eiow", "-e", "a", "-e", "-"], ["-iow", "-e", "a", "-e", "-"], stdin_bytes=b"A-\n")
 
+        # === Astra Round 5 P1/P2 Regression Tests ===
+        print("==> Running Astra Round 5 P1/P2 regression tests")
+        # R5 P1: alternating short/long (>16 KiB) lines must not reuse stale static dead-cache gen!
+        alt_lines = b"x\nx\n" + (b"x" * 16385) + b"\na\n" + (b"y" * 20000) + b"\naa\n"
+        assert_same("R5 P1: alternating short/long -Eno a+", ["-Eno", "a+"], ["-no", "a+"], stdin_bytes=alt_lines)
+        # R5 P2.2: 4,000+ byte directory path under -r
+        long_root = tdir / "long_dir_root"
+        cur_ld = long_root
+        while len(str(cur_ld)) < 4020:
+            cur_ld = cur_ld / ("d" * 200)
+        cur_ld.mkdir(parents=True)
+        (cur_ld / "hit.txt").write_bytes(b"LONG_DIR_MATCH_4020\n")
+        d_rc, d_out, d_err = run_cmd([str(DEWGREP), "-r", "LONG_DIR_MATCH_4020", str(long_root)])
+        g_rc, g_out, _ = run_cmd(["grep", "-Er", "LONG_DIR_MATCH_4020", str(long_root)])
+        assert d_rc == g_rc == 0 and d_out == g_out and d_err == b"", f"R5 P2.2 long dir mismatch: rc={d_rc}/{g_rc}, err={d_err!r}"
+        TEST_COUNT += 1
+        print("  [ok] R5 P2.2: 4,020+ byte directory path searched cleanly under -r")
+
         # Recursive directory walk test (compare sorted output lines vs grep -rn)
         d_rc, d_out, _ = run_cmd([str(DEWGREP), "-rn", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])
         g_rc, g_out, _ = run_cmd(["grep", "-Ern", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])
