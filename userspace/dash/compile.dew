@@ -1,0 +1,2192 @@
+// DewOS Bash (`dash`) — Zero-Recursion Iterative Single-Pass Scheduled-Tape Compiler.
+// Data-oriented architecture: ZERO AST nodes, ZERO tree-walking, ZERO recursion!
+// Compiles tokens directly to a flat linear U32 Scheduled Tape with in-place jump backpatching
+// and in-tape singly-linked jump chains (unlimited elif/case arms, <4 KiB fixed stack!).
+// Compiles identically under `--target=x86_64 --os=none --prove-strict` and host `dewtest`, 0 `assume`.
+
+local const COMP_MAX_DEPTH: U32 = 48u32
+local const COMP_FRAME_WORDS: U32 = 16u32
+local const COMP_STACK_WORDS: U32 = 768u32   // 48 * 16 U32s
+local const COMP_PIPE_STK_CAP: U32 = 256u32  // flat stage stack across nested pipelines (2 U32s each = 512 U32s)
+local const COMP_MAX_STEPS: U32 = 65536u32
+local const COMP_JMP_NIL: U32 = 0xFFFF_FFFFu32
+
+// Explicit compiler frame kinds
+local const FR_LIST: U32 = 1u32
+local const FR_PIPE: U32 = 2u32
+local const FR_BRACE: U32 = 3u32
+local const FR_SUBSHELL: U32 = 4u32
+local const FR_IF: U32 = 5u32
+local const FR_WHILE: U32 = 6u32
+local const FR_FOR: U32 = 7u32
+local const FR_FOR_ARITH: U32 = 8u32
+local const FR_CASE: U32 = 9u32
+local const FR_FUNC: U32 = 10u32
+
+// List stop contexts (for FR_LIST)
+local const STOP_EOF: U32 = 0u32
+local const STOP_RPAREN: U32 = 1u32
+local const STOP_RBRACE: U32 = 2u32
+local const STOP_THEN: U32 = 3u32
+local const STOP_IF_BODY: U32 = 4u32   // stops on elif, else, fi
+local const STOP_ELSE: U32 = 5u32      // stops on fi
+local const STOP_DO: U32 = 6u32
+local const STOP_DONE: U32 = 7u32
+local const STOP_CASE_ARM: U32 = 8u32  // stops on ;;, ;&, ;;&, esac
+
+// Compiler state packed in `[U64; 10]`:
+//   [0] src_ptr
+//   [1] src_len (lo) | tcnt (hi)
+//   [2] toks_ptr
+//   [3] tape_ptr
+//   [4] pos (lo) | top (hi: frame stack depth)
+//   [5] pending_bits: bit 0 = pending_rparen, bit 1 = pending_lparen
+//   [6] frames_ptr (`[U32; 768]`)
+//   [7] pipe_stk_ptr (`[U32; 512]`)
+//   [8] pipe_stk_top (lo) | reserved (hi)
+//   [9] reserved
+
+local fn cs_src(cs: USize) -> USize {
+    requires cs != 0usize
+    returns(_ => true)
+    usize_from_u64(dsh_u64_at(cs, 0u32, 10u32))
+}
+
+local fn cs_src_len(cs: USize) -> U32 {
+    requires cs != 0usize
+    returns(_ => true)
+    u32_from_u64_trunc(dsh_u64_at(cs, 1u32, 10u32))
+}
+
+local fn cs_tcnt(cs: USize) -> U32 {
+    requires cs != 0usize
+    returns(r => r <= DSH_MAX_TOKENS)
+    let t = u32_from_u64_trunc(dsh_u64_at(cs, 1u32, 10u32) >> 32u64);
+    if t > DSH_MAX_TOKENS { DSH_MAX_TOKENS } else { t }
+}
+
+local fn cs_toks(cs: USize) -> USize {
+    requires cs != 0usize
+    returns(_ => true)
+    usize_from_u64(dsh_u64_at(cs, 2u32, 10u32))
+}
+
+local fn cs_tape(cs: USize) -> USize {
+    requires cs != 0usize
+    returns(_ => true)
+    usize_from_u64(dsh_u64_at(cs, 3u32, 10u32))
+}
+
+local fn cs_pos(cs: USize) -> U32 {
+    requires cs != 0usize
+    returns(r => r <= DSH_MAX_TOKENS)
+    let p = u32_from_u64_trunc(dsh_u64_at(cs, 4u32, 10u32));
+    if p > DSH_MAX_TOKENS { DSH_MAX_TOKENS } else { p }
+}
+
+local fn cs_top(cs: USize) -> U32 {
+    requires cs != 0usize
+    returns(r => r <= COMP_MAX_DEPTH)
+    let t = u32_from_u64_trunc(dsh_u64_at(cs, 4u32, 10u32) >> 32u64);
+    if t > COMP_MAX_DEPTH { COMP_MAX_DEPTH } else { t }
+}
+
+local fn cs_set_pos(cs: USize, p: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let t = cs_top(cs);
+    dsh_u64_set(cs, 4u32, 10u32, u64_from_u32(p) | (u64_from_u32(t) << 32u64));
+}
+
+local fn cs_set_top(cs: USize, t: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let p = cs_pos(cs);
+    dsh_u64_set(cs, 4u32, 10u32, u64_from_u32(p) | (u64_from_u32(t) << 32u64));
+}
+
+local fn cs_pend(cs: USize) -> U32 {
+    requires cs != 0usize
+    returns(_ => true)
+    u32_from_u64_trunc(dsh_u64_at(cs, 5u32, 10u32))
+}
+
+local fn cs_set_pend(cs: USize, bits: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    dsh_u64_set(cs, 5u32, 10u32, u64_from_u32(bits));
+}
+
+local fn cs_frames(cs: USize) -> USize {
+    requires cs != 0usize
+    returns(_ => true)
+    usize_from_u64(dsh_u64_at(cs, 6u32, 10u32))
+}
+
+local fn cs_pstk(cs: USize) -> USize {
+    requires cs != 0usize
+    returns(_ => true)
+    usize_from_u64(dsh_u64_at(cs, 7u32, 10u32))
+}
+
+local fn cs_ptop(cs: USize) -> U32 {
+    requires cs != 0usize
+    returns(r => r <= COMP_PIPE_STK_CAP)
+    let v = u32_from_u64_trunc(dsh_u64_at(cs, 8u32, 10u32));
+    if v > COMP_PIPE_STK_CAP { COMP_PIPE_STK_CAP } else { v }
+}
+
+local fn cs_set_ptop(cs: USize, v: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    dsh_u64_set(cs, 8u32, 10u32, u64_from_u32(v));
+}
+
+local fn cs_fget(cs: USize, frame: U32, field: U32) -> U32 {
+    requires cs != 0usize
+    returns(_ => true)
+    let fp = cs_frames(cs);
+    if fp == 0usize || frame >= COMP_MAX_DEPTH || field >= COMP_FRAME_WORDS { return 0u32; }
+    dsh_u32_at(fp, frame * COMP_FRAME_WORDS + field, COMP_STACK_WORDS)
+}
+
+local fn cs_fset(cs: USize, frame: U32, field: U32, val: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let fp = cs_frames(cs);
+    if fp == 0usize || frame >= COMP_MAX_DEPTH || field >= COMP_FRAME_WORDS { return; }
+    dsh_u32_set(fp, frame * COMP_FRAME_WORDS + field, COMP_STACK_WORDS, val);
+}
+
+local fn cs_err(cs: USize) -> U32 {
+    requires cs != 0usize
+    returns(_ => true)
+    let tp = cs_tape(cs);
+    if tp == 0usize { return DSH_ERR_SYNTAX; }
+    dsh_tape_hdr_get(tp, TAPE_HDR_ERR)
+}
+
+local fn cs_fail(cs: USize, code: U32) -> Bool {
+    requires cs != 0usize
+    returns(r => r == false)
+    let tp = cs_tape(cs);
+    if tp != 0usize && dsh_tape_hdr_get(tp, TAPE_HDR_ERR) == DSH_OK {
+        dsh_tape_hdr_set(tp, TAPE_HDR_ERR, code);
+        let p = cs_pos(cs);
+        let toks = cs_toks(cs);
+        let tcnt = cs_tcnt(cs);
+        dsh_tape_hdr_set(tp, TAPE_HDR_ERR_TOK, p);
+        if toks != 0usize && p < tcnt && p < DSH_MAX_TOKENS {
+            dsh_tape_hdr_set(tp, TAPE_HDR_ERR_LINE, dsh_tok_line(toks, p));
+        }
+    }
+    false
+}
+
+local fn cs_push_frame(cs: USize, kind: U32) -> U32 {
+    requires cs != 0usize
+    returns(r => r <= COMP_MAX_DEPTH)
+    let t = cs_top(cs);
+    if t >= COMP_MAX_DEPTH {
+        let _ = cs_fail(cs, DSH_ERR_DEPTH);
+        return COMP_MAX_DEPTH;
+    }
+    var i = 0u32;
+    while i < COMP_FRAME_WORDS {
+        invariant i <= COMP_FRAME_WORDS
+        decreases COMP_FRAME_WORDS - i
+        cs_fset(cs, t, i, 0u32);
+        i = i + 1u32;
+    }
+    cs_fset(cs, t, 0u32, kind);
+    cs_set_top(cs, t + 1u32);
+    t
+}
+
+local fn cs_pop_frame(cs: USize) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let t = cs_top(cs);
+    if t > 0u32 { cs_set_top(cs, t - 1u32); }
+}
+
+// ============================================================================
+// Tape Emission & Checked 24-bit Length Packing (Astra P1 #18!)
+// ============================================================================
+
+local fn cs_pc(cs: USize) -> U32 {
+    requires cs != 0usize
+    returns(r => r <= DSH_MAX_CODE_WORDS)
+    let tp = cs_tape(cs);
+    if tp == 0usize { return 0u32; }
+    let c = dsh_tape_hdr_get(tp, TAPE_HDR_CODE);
+    if c > DSH_MAX_CODE_WORDS { DSH_MAX_CODE_WORDS } else { c }
+}
+
+local fn cs_pack_lf(cs: USize, len: U32, flags: U32) -> U32 {
+    requires cs != 0usize
+    returns(_ => true)
+    if len > 0x00FF_FFFFu32 {
+        let _ = cs_fail(cs, DSH_ERR_OVERFLOW);
+        return 0u32;
+    }
+    len | ((flags & 255u32) << 24u32)
+}
+
+local fn cs_emit1(cs: USize, w0: U32) -> U32 {
+    requires cs != 0usize
+    returns(pc => pc <= DSH_MAX_CODE_WORDS)
+    let tp = cs_tape(cs);
+    if tp == 0usize { return 0u32; }
+    let pc = dsh_tape_hdr_get(tp, TAPE_HDR_CODE);
+    if pc >= DSH_MAX_CODE_WORDS {
+        let _ = cs_fail(cs, DSH_ERR_OVERFLOW);
+        return DSH_MAX_CODE_WORDS;
+    }
+    dsh_tape_code_set(tp, pc, w0);
+    dsh_tape_hdr_set(tp, TAPE_HDR_CODE, pc + 1u32);
+    pc
+}
+
+local fn cs_emit2(cs: USize, w0: U32, w1: U32) -> U32 {
+    requires cs != 0usize
+    returns(pc => pc <= DSH_MAX_CODE_WORDS)
+    let pc = cs_emit1(cs, w0);
+    let _ = cs_emit1(cs, w1);
+    pc
+}
+
+local fn cs_emit3(cs: USize, w0: U32, w1: U32, w2: U32) -> U32 {
+    requires cs != 0usize
+    returns(pc => pc <= DSH_MAX_CODE_WORDS)
+    let pc = cs_emit1(cs, w0);
+    let _ = cs_emit1(cs, w1);
+    let _ = cs_emit1(cs, w2);
+    pc
+}
+
+local fn cs_emit4(cs: USize, w0: U32, w1: U32, w2: U32, w3: U32) -> U32 {
+    requires cs != 0usize
+    returns(pc => pc <= DSH_MAX_CODE_WORDS)
+    let pc = cs_emit1(cs, w0);
+    let _ = cs_emit1(cs, w1);
+    let _ = cs_emit1(cs, w2);
+    let _ = cs_emit1(cs, w3);
+    pc
+}
+
+local fn cs_patch(cs: USize, pc: U32, val: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let tp = cs_tape(cs);
+    if tp != 0usize && pc < DSH_MAX_CODE_WORDS {
+        dsh_tape_code_set(tp, pc, val);
+    }
+}
+
+// Patch in-tape singly-linked chain of jump operand slots to `target_pc` (zero stack arrays!)
+local fn cs_patch_chain(cs: USize, head: U32, target_pc: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let tp = cs_tape(cs);
+    if tp == 0usize { return; }
+    var cur = head;
+    var guard_n = 0u32;
+    while cur < DSH_MAX_CODE_WORDS && guard_n < 1024u32 {
+        invariant guard_n <= 1024u32
+        decreases 1024u32 - guard_n
+        let nxt = dsh_tape_code_get(tp, cur);
+        dsh_tape_code_set(tp, cur, target_pc);
+        cur = nxt;
+        guard_n = guard_n + 1u32;
+    }
+}
+
+local fn cs_push_word(cs: USize, off: U32, len: U32, flags: U32) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    let tp = cs_tape(cs);
+    if tp == 0usize { return false; }
+    let wc = dsh_tape_hdr_get(tp, TAPE_HDR_WORDS);
+    if wc >= DSH_MAX_TAPE_WORDS { return cs_fail(cs, DSH_ERR_OVERFLOW); }
+    let lf = cs_pack_lf(cs, len, flags);
+    if cs_err(cs) != DSH_OK { return false; }
+    dsh_tape_word_set(tp, wc, off, lf);
+    dsh_tape_hdr_set(tp, TAPE_HDR_WORDS, wc + 1u32);
+    true
+}
+
+local fn cs_push_redir(cs: USize, kind: U32, fd: U32, toff: U32, tlf: U32) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    let tp = cs_tape(cs);
+    if tp == 0usize { return false; }
+    let rc = dsh_tape_hdr_get(tp, TAPE_HDR_REDIRS);
+    if rc >= DSH_MAX_TAPE_REDIRS { return cs_fail(cs, DSH_ERR_OVERFLOW); }
+    dsh_tape_redir_set(tp, rc, 0u32, kind);
+    dsh_tape_redir_set(tp, rc, 1u32, fd);
+    dsh_tape_redir_set(tp, rc, 2u32, toff);
+    dsh_tape_redir_set(tp, rc, 3u32, tlf);
+    dsh_tape_hdr_set(tp, TAPE_HDR_REDIRS, rc + 1u32);
+    true
+}
+
+// ============================================================================
+// Token Cursor with Virtual `(` / `)` Splitting & `\<LF>` Keyword Matching
+// ============================================================================
+
+local fn cs_kind(cs: USize) -> U32 {
+    requires cs != 0usize
+    returns(_ => true)
+    let pb = cs_pend(cs);
+    if (pb & 2u32) != 0u32 { return TOK_LPAREN; }
+    if (pb & 1u32) != 0u32 { return TOK_RPAREN; }
+    let toks = cs_toks(cs);
+    let p = cs_pos(cs);
+    let tcnt = cs_tcnt(cs);
+    if toks == 0usize || p >= tcnt || p >= DSH_MAX_TOKENS { return TOK_EOF; }
+    dsh_tok_kind(toks, p)
+}
+
+local fn cs_kind_at(cs: USize, idx: U32) -> U32 {
+    requires cs != 0usize
+    returns(_ => true)
+    let toks = cs_toks(cs);
+    let tcnt = cs_tcnt(cs);
+    if toks == 0usize || idx >= tcnt || idx >= DSH_MAX_TOKENS { return TOK_EOF; }
+    dsh_tok_kind(toks, idx)
+}
+
+local fn cs_consume_lparen(cs: USize) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    let pb = cs_pend(cs);
+    if (pb & 2u32) != 0u32 {
+        cs_set_pend(cs, pb & (0xFFFF_FFFFu32 ^ 2u32));
+        return true;
+    }
+    if (pb & 1u32) != 0u32 { return false; }
+    let k = cs_kind(cs);
+    if k == TOK_LPAREN {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        return true;
+    }
+    if k == TOK_DLPAREN {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_set_pend(cs, pb | 2u32);
+        return true;
+    }
+    false
+}
+
+local fn cs_consume_rparen(cs: USize) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    let pb = cs_pend(cs);
+    if (pb & 2u32) != 0u32 { return false; }
+    if (pb & 1u32) != 0u32 {
+        cs_set_pend(cs, pb & (0xFFFF_FFFFu32 ^ 1u32));
+        return true;
+    }
+    let k = cs_kind(cs);
+    if k == TOK_RPAREN {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        return true;
+    }
+    if k == TOK_DRPAREN {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_set_pend(cs, pb | 1u32);
+        return true;
+    }
+    false
+}
+
+// Keyword comparison stripping `\<LF>` continuations (so `i\<LF>f` matches `if`, Astra P2!)
+local fn cs_tok_eq(cs: USize, idx: U32, lit: USize, llen: U32) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    let toks = cs_toks(cs);
+    let src = cs_src(cs);
+    let slen = cs_src_len(cs);
+    let tcnt = cs_tcnt(cs);
+    if toks == 0usize || src == 0usize || lit == 0usize || idx >= tcnt || idx >= DSH_MAX_TOKENS { return false; }
+    if dsh_tok_kind(toks, idx) != TOK_WORD { return false; }
+    let fl = dsh_tok_flags(toks, idx);
+    if (fl & TOKF_QUOTED) != 0u32 || (fl & TOKF_PROC_SUB) != 0u32 { return false; }
+    let off = dsh_tok_off(toks, idx);
+    let len = dsh_tok_len(toks, idx);
+    if off > slen || len > slen - off { return false; }
+    if (fl & TOKF_HAS_CONT) == 0u32 {
+        if len != llen { return false; }
+        return dsh_bytes_eq(src + usize_from_u32(off), len, lit, llen);
+    }
+    // Compare stripping `\<LF>`
+    let end = off + len;
+    var p = off;
+    var li = 0u32;
+    while p < end {
+        invariant p <= end
+        decreases end - p
+        let c = dsh_u8_at(src, p, slen);
+        if c == 92u8 && end - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 10u8 {
+            p = p + 2u32;
+            continue;
+        }
+        if li >= llen || dsh_u8_at(lit, li, llen) != c { return false; }
+        li = li + 1u32;
+        p = p + 1u32;
+    }
+    li == llen
+}
+
+local fn cs_is_kw(cs: USize, lit: USize, llen: U32) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    if cs_pend(cs) != 0u32 { return false; }
+    cs_tok_eq(cs, cs_pos(cs), lit, llen)
+}
+
+local fn cs_skip_nl(cs: USize) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    if cs_pend(cs) != 0u32 { return; }
+    var p = cs_pos(cs);
+    let tcnt = cs_tcnt(cs);
+    if p > tcnt { p = tcnt; }
+    while p < tcnt && cs_kind_at(cs, p) == TOK_NEWLINE {
+        invariant p <= tcnt
+        decreases tcnt - p
+        p = p + 1u32;
+    }
+    cs_set_pos(cs, p);
+}
+
+// Advance cursor to `target_off`, preserving trailing `)` fragment if a `TOK_DRPAREN` straddles `target_off`!
+// Fixes `( ((1 + (2))))` (Astra P2!).
+local fn cs_advance_to_src_off(cs: USize, target_off: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let toks = cs_toks(cs);
+    let tcnt = cs_tcnt(cs);
+    var p = cs_pos(cs);
+    if toks == 0usize { return; }
+    if p > tcnt { p = tcnt; }
+    var split_rp = false;
+    while p < tcnt && p < DSH_MAX_TOKENS {
+        invariant p <= tcnt && tcnt <= DSH_MAX_TOKENS
+        decreases tcnt - p
+        let k = dsh_tok_kind(toks, p);
+        if k == TOK_EOF { break; }
+        let toff = dsh_tok_off(toks, p);
+        let tlen = dsh_tok_len(toks, p);
+        if toff >= target_off { break; }
+        // If `TOK_DRPAREN` starts at `target_off - 1`, its second `)` is AFTER `target_off`!
+        if k == TOK_DRPAREN && tlen == 2u32 && toff + 1u32 == target_off {
+            split_rp = true;
+            p = p + 1u32;
+            break;
+        }
+        p = p + 1u32;
+    }
+    cs_set_pos(cs, p);
+    if split_rp {
+        cs_set_pend(cs, cs_pend(cs) | 1u32);
+    }
+}
+
+// ============================================================================
+// Redirection Parsing & Compound-Stop Predicates
+// ============================================================================
+
+local fn cs_is_redir_op(k: U32) -> Bool {
+    returns(_ => true)
+    k == TOK_LT || k == TOK_GT || k == TOK_DGT || k == TOK_DLT || k == TOK_DLT_DASH ||
+    k == TOK_TLT || k == TOK_LT_AND || k == TOK_GT_AND || k == TOK_LT_GT ||
+    k == TOK_CLOBBER || k == TOK_AMP_GT || k == TOK_AMP_DGT
+}
+
+local fn cs_redir_kind(op: U32) -> U32 {
+    returns(r => r <= REDIR_HERESTR)
+    match op {
+        TOK_LT => REDIR_IN
+        TOK_GT => REDIR_OUT
+        TOK_DGT => REDIR_APPEND
+        TOK_CLOBBER => REDIR_CLOBBER
+        TOK_LT_GT => REDIR_RDWR
+        TOK_LT_AND => REDIR_DUP_IN
+        TOK_GT_AND => REDIR_DUP_OUT
+        TOK_AMP_GT => REDIR_AMP_OUT
+        TOK_AMP_DGT => REDIR_AMP_APP
+        TOK_DLT => REDIR_HEREDOC
+        TOK_DLT_DASH => REDIR_HEREDOC
+        TOK_TLT => REDIR_HERESTR
+        _ => 0u32
+    }
+}
+
+local fn cs_parse_one_redir(cs: USize, out4: USize) -> Bool {
+    requires cs != 0usize && out4 != 0usize
+    returns(_ => true)
+    if cs_pend(cs) != 0u32 { return false; }
+    let k0 = cs_kind(cs);
+    let toks = cs_toks(cs);
+    let src = cs_src(cs);
+    let slen = cs_src_len(cs);
+    let p = cs_pos(cs);
+    let tcnt = cs_tcnt(cs);
+    if toks == 0usize || src == 0usize || p >= tcnt || p >= DSH_MAX_TOKENS { return false; }
+
+    var has_fd = false;
+    var fd = 0u32;
+    var op_pos = p;
+    if k0 == TOK_IO_NUM && p + 1u32 < tcnt && cs_is_redir_op(cs_kind_at(cs, p + 1u32)) {
+        let io_off = dsh_tok_off(toks, p);
+        let io_len = dsh_tok_len(toks, p);
+        var acc = 0u32;
+        var ii = 0u32;
+        while ii < io_len && io_off + ii < slen {
+            invariant ii <= io_len
+            decreases io_len - ii
+            let ch = dsh_u8_at(src, io_off + ii, slen);
+            if ch >= 48u8 && ch <= 57u8 {
+                let d = u32_from_u8(ch - 48u8);
+                if acc < 10000u32 { acc = acc * 10u32 + d; }
+            }
+            ii = ii + 1u32;
+        }
+        fd = acc;
+        has_fd = true;
+        op_pos = p + 1u32;
+    } else if !cs_is_redir_op(k0) {
+        return false;
+    }
+
+    let op = cs_kind_at(cs, op_pos);
+    let rk = cs_redir_kind(op);
+    if !has_fd {
+        if rk == REDIR_IN || rk == REDIR_RDWR || rk == REDIR_DUP_IN || rk == REDIR_HEREDOC || rk == REDIR_HERESTR {
+            fd = 0u32;
+        } else {
+            fd = 1u32;
+        }
+    }
+    let targ_pos = op_pos + 1u32;
+    if targ_pos >= tcnt || targ_pos >= DSH_MAX_TOKENS {
+        return cs_fail(cs, DSH_ERR_SYNTAX);
+    }
+    let tk = dsh_tok_kind(toks, targ_pos);
+    if rk == REDIR_HEREDOC {
+        if tk != TOK_HEREDOC_BODY { return cs_fail(cs, DSH_ERR_SYNTAX); }
+    } else {
+        if tk != TOK_WORD && tk != TOK_ASSIGN && tk != TOK_IO_NUM {
+            return cs_fail(cs, DSH_ERR_SYNTAX);
+        }
+    }
+    let toff = dsh_tok_off(toks, targ_pos);
+    let tlen = dsh_tok_len(toks, targ_pos);
+    let tfl = dsh_tok_flags(toks, targ_pos);
+    let tlf = cs_pack_lf(cs, tlen, tfl);
+    if cs_err(cs) != DSH_OK { return false; }
+
+    dsh_u32_set(out4, 0u32, 4u32, rk);
+    dsh_u32_set(out4, 1u32, 4u32, fd);
+    dsh_u32_set(out4, 2u32, 4u32, toff);
+    dsh_u32_set(out4, 3u32, 4u32, tlf);
+    cs_set_pos(cs, targ_pos + 1u32);
+    true
+}
+
+// Collect zero or more trailing redirections onto tape's redir pool; returns `(r_cnt << 32) | r_start`.
+local fn cs_collect_redirs(cs: USize) -> U64 {
+    requires cs != 0usize
+    returns(_ => true)
+    let tp = cs_tape(cs);
+    if tp == 0usize { return 0u64; }
+    let r_start = dsh_tape_hdr_get(tp, TAPE_HDR_REDIRS);
+    var r_cnt = 0u32;
+    var r4: [U32; 4] = zeroed;
+    let rp = addr_of_mut(r4);
+    while cs_err(cs) == DSH_OK && r_cnt < 64u32 {
+        invariant r_cnt <= 64u32
+        decreases 64u32 - r_cnt
+        if !cs_parse_one_redir(cs, rp) { break; }
+        let ok = cs_push_redir(cs, dsh_u32_at(rp, 0u32, 4u32), dsh_u32_at(rp, 1u32, 4u32),
+                               dsh_u32_at(rp, 2u32, 4u32), dsh_u32_at(rp, 3u32, 4u32));
+        if !ok { break; }
+        r_cnt = r_cnt + 1u32;
+    }
+    u64_from_u32(r_start) | (u64_from_u32(r_cnt) << 32u64)
+}
+
+local fn cs_is_list_term(cs: USize, stop_kind: U32) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    let k = cs_kind(cs);
+    if k == TOK_EOF || k == TOK_RPAREN || k == TOK_DRPAREN || k == TOK_DSEMI ||
+       k == TOK_SEMI_AND || k == TOK_DSEMI_AND {
+        return true;
+    }
+    if stop_kind == STOP_RBRACE && cs_is_kw(cs, bytes_ptr(b"}"), 1u32) { return true; }
+    if stop_kind == STOP_THEN && cs_is_kw(cs, bytes_ptr(b"then"), 4u32) { return true; }
+    if stop_kind == STOP_IF_BODY && (cs_is_kw(cs, bytes_ptr(b"elif"), 4u32) ||
+       cs_is_kw(cs, bytes_ptr(b"else"), 4u32) || cs_is_kw(cs, bytes_ptr(b"fi"), 2u32)) { return true; }
+    if stop_kind == STOP_ELSE && cs_is_kw(cs, bytes_ptr(b"fi"), 2u32) { return true; }
+    if stop_kind == STOP_DO && cs_is_kw(cs, bytes_ptr(b"do"), 2u32) { return true; }
+    if stop_kind == STOP_DONE && cs_is_kw(cs, bytes_ptr(b"done"), 4u32) { return true; }
+    if stop_kind == STOP_CASE_ARM && cs_is_kw(cs, bytes_ptr(b"esac"), 4u32) { return true; }
+    // General reserved-word stop guard so malformed closing keywords surface as syntax errors in caller
+    if cs_is_kw(cs, bytes_ptr(b"then"), 4u32) || cs_is_kw(cs, bytes_ptr(b"else"), 4u32) ||
+       cs_is_kw(cs, bytes_ptr(b"elif"), 4u32) || cs_is_kw(cs, bytes_ptr(b"fi"), 2u32) ||
+       cs_is_kw(cs, bytes_ptr(b"do"), 2u32) || cs_is_kw(cs, bytes_ptr(b"done"), 4u32) ||
+       cs_is_kw(cs, bytes_ptr(b"esac"), 4u32) || cs_is_kw(cs, bytes_ptr(b"}"), 1u32) {
+        return true;
+    }
+    false
+}
+
+// ============================================================================
+// Zero-Recursion Iterative `[[ ... ]]` Short-Circuit Conditional Compiler
+// ============================================================================
+
+local fn cs_cond_unary_op(cs: USize, idx: U32) -> U32 {
+    requires cs != 0usize
+    returns(op => op <= COND_OP_CAP_G)
+    let toks = cs_toks(cs);
+    let src = cs_src(cs);
+    let slen = cs_src_len(cs);
+    let tcnt = cs_tcnt(cs);
+    if toks == 0usize || src == 0usize || idx >= tcnt || idx >= DSH_MAX_TOKENS { return 0u32; }
+    if dsh_tok_kind(toks, idx) != TOK_WORD || (dsh_tok_flags(toks, idx) & TOKF_QUOTED) != 0u32 { return 0u32; }
+    let off = dsh_tok_off(toks, idx);
+    let len = dsh_tok_len(toks, idx);
+    if len != 2u32 || off > slen || slen - off < 2u32 { return 0u32; }
+    if dsh_u8_at(src, off, slen) != 45u8 { return 0u32; }
+    let c = dsh_u8_at(src, off + 1u32, slen);
+    if c == 122u8 { return COND_OP_Z; }
+    if c == 110u8 { return COND_OP_N; }
+    if c == 101u8 || c == 97u8 { return COND_OP_E; }
+    if c == 102u8 { return COND_OP_F; }
+    if c == 100u8 { return COND_OP_D; }
+    if c == 114u8 { return COND_OP_R; }
+    if c == 119u8 { return COND_OP_W; }
+    if c == 120u8 { return COND_OP_X; }
+    if c == 115u8 { return COND_OP_S; }
+    if c == 76u8 || c == 104u8 { return COND_OP_L; }
+    if c == 112u8 { return COND_OP_P; }
+    if c == 99u8 { return COND_OP_C; }
+    if c == 98u8 { return COND_OP_B; }
+    if c == 116u8 { return COND_OP_T; }
+    if c == 118u8 { return COND_OP_V; }
+    if c == 83u8 { return COND_OP_S_SOCK; }
+    if c == 117u8 { return COND_OP_U_SUID; }
+    if c == 103u8 { return COND_OP_G_SGID; }
+    if c == 107u8 { return COND_OP_K_STICKY; }
+    if c == 79u8 { return COND_OP_CAP_O; }
+    if c == 71u8 { return COND_OP_CAP_G; }
+    0u32
+}
+
+local fn cs_cond_binary_op(cs: USize, idx: U32) -> U32 {
+    requires cs != 0usize
+    returns(op => op <= COND_OP_EF)
+    let toks = cs_toks(cs);
+    let src = cs_src(cs);
+    let slen = cs_src_len(cs);
+    let tcnt = cs_tcnt(cs);
+    if toks == 0usize || src == 0usize || idx >= tcnt || idx >= DSH_MAX_TOKENS { return 0u32; }
+    let k = dsh_tok_kind(toks, idx);
+    if k == TOK_LT { return COND_OP_LT_STR; }
+    if k == TOK_GT { return COND_OP_GT_STR; }
+    if k != TOK_WORD || (dsh_tok_flags(toks, idx) & TOKF_QUOTED) != 0u32 { return 0u32; }
+    let off = dsh_tok_off(toks, idx);
+    let len = dsh_tok_len(toks, idx);
+    if off > slen || len > slen - off { return 0u32; }
+    let p = src + usize_from_u32(off);
+    if dsh_bytes_eq(p, len, bytes_ptr(b"=="), 2u32) || dsh_bytes_eq(p, len, bytes_ptr(b"="), 1u32) { return COND_OP_EQ_STR; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"!="), 2u32) { return COND_OP_NE_STR; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"=~"), 2u32) { return COND_OP_REGEX; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"-eq"), 3u32) { return COND_OP_EQ_NUM; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"-ne"), 3u32) { return COND_OP_NE_NUM; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"-lt"), 3u32) { return COND_OP_LT_NUM; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"-le"), 3u32) { return COND_OP_LE_NUM; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"-gt"), 3u32) { return COND_OP_GT_NUM; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"-ge"), 3u32) { return COND_OP_GE_NUM; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"-nt"), 3u32) { return COND_OP_NT; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"-ot"), 3u32) { return COND_OP_OT; }
+    if dsh_bytes_eq(p, len, bytes_ptr(b"-ef"), 3u32) { return COND_OP_EF; }
+    0u32
+}
+
+local fn cs_cond_is_word(cs: USize, idx: U32) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    let k = cs_kind_at(cs, idx);
+    if k == TOK_ASSIGN || k == TOK_IO_NUM { return true; }
+    if k == TOK_WORD && !cs_tok_eq(cs, idx, bytes_ptr(b"]]"), 2u32) { return true; }
+    false
+}
+
+// Compile one leaf primary inside `[[ ... ]]`: unary `-op arg`, binary `l op r` (incl. `=~` regex span!), or nonempty `word`.
+local fn cs_compile_cond_atom(cs: USize) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    let toks = cs_toks(cs);
+    let src = cs_src(cs);
+    let slen = cs_src_len(cs);
+    let p = cs_pos(cs);
+    let tcnt = cs_tcnt(cs);
+    if toks == 0usize || src == 0usize || p >= tcnt || p >= DSH_MAX_TOKENS { return cs_fail(cs, DSH_ERR_SYNTAX); }
+
+    let uop = cs_cond_unary_op(cs, p);
+    if uop != 0u32 && p + 1u32 < tcnt && cs_cond_is_word(cs, p + 1u32) && cs_cond_binary_op(cs, p + 1u32) == 0u32 {
+        let a_idx = p + 1u32;
+        let aoff = dsh_tok_off(toks, a_idx);
+        let alf = cs_pack_lf(cs, dsh_tok_len(toks, a_idx), dsh_tok_flags(toks, a_idx));
+        if cs_err(cs) != DSH_OK { return false; }
+        let _ = cs_emit4(cs, OP_COND_UNARY, uop, aoff, alf);
+        cs_set_pos(cs, a_idx + 1u32);
+        return cs_err(cs) == DSH_OK;
+    }
+
+    if !cs_cond_is_word(cs, p) { return cs_fail(cs, DSH_ERR_SYNTAX); }
+    let loff = dsh_tok_off(toks, p);
+    let llf = cs_pack_lf(cs, dsh_tok_len(toks, p), dsh_tok_flags(toks, p));
+    if cs_err(cs) != DSH_OK { return false; }
+
+    if p + 1u32 < tcnt {
+        let bop = cs_cond_binary_op(cs, p + 1u32);
+        if bop != 0u32 {
+            let r_idx = p + 2u32;
+            if r_idx >= tcnt || r_idx >= DSH_MAX_TOKENS { return cs_fail(cs, DSH_ERR_SYNTAX); }
+            var roff = dsh_tok_off(toks, r_idx);
+            var rlen = dsh_tok_len(toks, r_idx);
+            var rfl = dsh_tok_flags(toks, r_idx);
+            var next_p = r_idx + 1u32;
+            var split_rp = false;
+            if bop == COND_OP_REGEX {
+                // Collect raw regex RHS tokens across parens/pipes up to `]]`, `&&`, `||`, or unbalanced `)`/`))`
+                var pdepth = 0u32;
+                var rp = r_idx;
+                var rend = roff;
+                while rp < tcnt && rp < DSH_MAX_TOKENS {
+                    invariant rp <= tcnt && tcnt <= DSH_MAX_TOKENS
+                    decreases tcnt - rp
+                    let rk = dsh_tok_kind(toks, rp);
+                    if rk == TOK_EOF || rk == TOK_NEWLINE { break; }
+                    if pdepth == 0u32 && (rk == TOK_AND_IF || rk == TOK_OR_IF || rk == TOK_RPAREN || cs_tok_eq(cs, rp, bytes_ptr(b"]]"), 2u32)) {
+                        break;
+                    }
+                    if rk == TOK_DRPAREN {
+                        if pdepth == 0u32 { break; }
+                        if pdepth == 1u32 {
+                            // First `)` closes regex group; second `)` closes enclosing `[[ ( ... ) ]]`! (Astra P2!)
+                            rend = dsh_tok_off(toks, rp) + 1u32;
+                            rp = rp + 1u32;
+                            split_rp = true;
+                            break;
+                        }
+                        pdepth = pdepth - 2u32;
+                        rend = dsh_tok_off(toks, rp) + 2u32;
+                        rp = rp + 1u32;
+                        continue;
+                    }
+                    if rk == TOK_LPAREN { pdepth = pdepth + 1u32; }
+                    else if rk == TOK_DLPAREN { pdepth = pdepth + 2u32; }
+                    else if rk == TOK_RPAREN && pdepth > 0u32 { pdepth = pdepth - 1u32; }
+                    rend = dsh_tok_off(toks, rp) + dsh_tok_len(toks, rp);
+                    rp = rp + 1u32;
+                }
+                if rp == r_idx || rend < roff || rend > slen { return cs_fail(cs, DSH_ERR_SYNTAX); }
+                rlen = rend - roff;
+                next_p = rp;
+            } else if !cs_cond_is_word(cs, r_idx) {
+                return cs_fail(cs, DSH_ERR_SYNTAX);
+            }
+            let rlf = cs_pack_lf(cs, rlen, rfl);
+            if cs_err(cs) != DSH_OK { return false; }
+            let _ = cs_emit4(cs, OP_COND_BINARY, bop, loff, llf);
+            let _ = cs_emit2(cs, roff, rlf);
+            cs_set_pos(cs, next_p);
+            if split_rp { cs_set_pend(cs, cs_pend(cs) | 1u32); }
+            return cs_err(cs) == DSH_OK;
+        }
+    }
+
+    let _ = cs_emit4(cs, OP_COND_UNARY, COND_OP_NONEMPTY, loff, llf);
+    cs_set_pos(cs, p + 1u32);
+    cs_err(cs) == DSH_OK
+}
+
+// 100% iterative `[[ ... ]]` compiler (0 recursion, handles `[[ (( a )) ]]` and `[[ ( x =~ (x)) ]]`!)
+local fn cs_compile_cond_expr(cs: USize) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    // Explicit stack frames (max depth 32): each frame = (and_chain, or_chain, neg_cnt)
+    var and_ch: [U32; 32] = zeroed;
+    var or_ch: [U32; 32] = zeroed;
+    var neg_c: [U32; 32] = zeroed;
+    let ap = addr_of_mut(and_ch);
+    let op = addr_of_mut(or_ch);
+    let np = addr_of_mut(neg_c);
+    dsh_u32_set(ap, 0u32, 32u32, COMP_JMP_NIL);
+    dsh_u32_set(op, 0u32, 32u32, COMP_JMP_NIL);
+    dsh_u32_set(np, 0u32, 32u32, 0u32);
+    var depth = 0u32;
+    var expect_op = false;
+    var steps = 0u32;
+
+    while cs_err(cs) == DSH_OK && steps < 4096u32 {
+        invariant depth < 32u32 && steps <= 4096u32
+        decreases 4096u32 - steps
+        steps = steps + 1u32;
+        cs_skip_nl(cs);
+
+        if !expect_op {
+            if cs_is_kw(cs, bytes_ptr(b"!"), 1u32) {
+                cs_set_pos(cs, cs_pos(cs) + 1u32);
+                dsh_u32_set(np, depth, 32u32, dsh_u32_at(np, depth, 32u32) + 1u32);
+                continue;
+            }
+            let k = cs_kind(cs);
+            if k == TOK_LPAREN || k == TOK_DLPAREN {
+                if depth + 1u32 >= 32u32 { return cs_fail(cs, DSH_ERR_DEPTH); }
+                let _ = cs_consume_lparen(cs);
+                depth = depth + 1u32;
+                dsh_u32_set(ap, depth, 32u32, COMP_JMP_NIL);
+                dsh_u32_set(op, depth, 32u32, COMP_JMP_NIL);
+                dsh_u32_set(np, depth, 32u32, 0u32);
+                continue;
+            }
+            if !cs_compile_cond_atom(cs) { return false; }
+            // Apply any pending `!` negations on this atom
+            var nc = dsh_u32_at(np, depth, 32u32);
+            if (nc & 1u32) != 0u32 { let _ = cs_emit1(cs, OP_NEGATE); }
+            dsh_u32_set(np, depth, 32u32, 0u32);
+            expect_op = true;
+            continue;
+        }
+
+        // Expecting `&&`, `||`, `)`/`))`, or `]]`
+        let k = cs_kind(cs);
+        if k == TOK_AND_IF {
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            let prev = dsh_u32_at(ap, depth, 32u32);
+            let jp = cs_emit2(cs, OP_JNZ, prev);
+            dsh_u32_set(ap, depth, 32u32, jp + 1u32);
+            expect_op = false;
+            continue;
+        }
+        if k == TOK_OR_IF {
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            // Close active `&&` chain before emitting `||` short-circuit jump
+            let ac = dsh_u32_at(ap, depth, 32u32);
+            if ac != COMP_JMP_NIL {
+                cs_patch_chain(cs, ac, cs_pc(cs));
+                dsh_u32_set(ap, depth, 32u32, COMP_JMP_NIL);
+            }
+            let prev = dsh_u32_at(op, depth, 32u32);
+            let jp = cs_emit2(cs, OP_JZ, prev);
+            dsh_u32_set(op, depth, 32u32, jp + 1u32);
+            expect_op = false;
+            continue;
+        }
+        if k == TOK_RPAREN || k == TOK_DRPAREN {
+            if depth == 0u32 { return cs_fail(cs, DSH_ERR_SYNTAX); }
+            let _ = cs_consume_rparen(cs);
+            let ac = dsh_u32_at(ap, depth, 32u32);
+            if ac != COMP_JMP_NIL { cs_patch_chain(cs, ac, cs_pc(cs)); }
+            let oc = dsh_u32_at(op, depth, 32u32);
+            if oc != COMP_JMP_NIL { cs_patch_chain(cs, oc, cs_pc(cs)); }
+            depth = depth - 1u32;
+            // Apply outer `!` negations on this parenthesized group
+            let nc = dsh_u32_at(np, depth, 32u32);
+            if (nc & 1u32) != 0u32 { let _ = cs_emit1(cs, OP_NEGATE); }
+            dsh_u32_set(np, depth, 32u32, 0u32);
+            continue;
+        }
+        if cs_is_kw(cs, bytes_ptr(b"]]"), 2u32) {
+            if depth != 0u32 { return cs_fail(cs, DSH_ERR_SYNTAX); }
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            let ac = dsh_u32_at(ap, 0u32, 32u32);
+            if ac != COMP_JMP_NIL { cs_patch_chain(cs, ac, cs_pc(cs)); }
+            let oc = dsh_u32_at(op, 0u32, 32u32);
+            if oc != COMP_JMP_NIL { cs_patch_chain(cs, oc, cs_pc(cs)); }
+            return cs_err(cs) == DSH_OK;
+        }
+        return cs_fail(cs, DSH_ERR_SYNTAX);
+    }
+    cs_fail(cs, DSH_ERR_SYNTAX)
+}
+
+// ============================================================================
+// Trimmed C-Style `for (( init; cond; step ))` Clause Splitter (Astra P1 #7!)
+// ============================================================================
+
+local fn cs_trim_span(src: USize, slen: U32, a: U32, b: U32) -> U64 {
+    returns(_ => true)
+    if src == 0usize { return u64_from_u32(a); }
+    if a >= b { return u64_from_u32(a); }
+    if b > slen { return u64_from_u32(a); }
+    var s = a;
+    while s < b && dsh_is_ws(dsh_u8_at(src, s, slen)) {
+        invariant s <= b
+        decreases b - s
+        s = s + 1u32;
+    }
+    if s > b { s = b; }
+    var e = b;
+    while e > s && dsh_is_ws(dsh_u8_at(src, e - 1u32, slen)) {
+        invariant e >= s && e <= b
+        decreases e - s
+        e = e - 1u32;
+    }
+    u64_from_u32(s) | (u64_from_u32(e - s) << 32u64)
+}
+
+// Split `src[start..end)` at two top-level `;` into 3 trimmed `(off, len)` pairs in `out6[0..6]`.
+local fn cs_split_for_arith(src: USize, slen: U32, start: U32, end: U32, out6: USize) -> Bool {
+    returns(_ => true)
+    if src == 0usize || out6 == 0usize || start > end || end > slen { return false; }
+    var semi1 = 0xFFFF_FFFFu32;
+    var semi2 = 0xFFFF_FFFFu32;
+    var p = start;
+    var pdep = 0u32;
+    while p < end {
+        invariant p <= end
+        decreases end - p
+        let c = dsh_u8_at(src, p, slen);
+        if c == 40u8 { pdep = pdep + 1u32; }
+        else if c == 41u8 && pdep > 0u32 { pdep = pdep - 1u32; }
+        else if c == 59u8 && pdep == 0u32 {
+            if semi1 == 0xFFFF_FFFFu32 { semi1 = p; }
+            else if semi2 == 0xFFFF_FFFFu32 { semi2 = p; }
+            else { return false; }
+        }
+        p = p + 1u32;
+    }
+    if semi1 == 0xFFFF_FFFFu32 || semi2 == 0xFFFF_FFFFu32 { return false; }
+    let t0 = cs_trim_span(src, slen, start, semi1);
+    let t1 = cs_trim_span(src, slen, semi1 + 1u32, semi2);
+    let t2 = cs_trim_span(src, slen, semi2 + 1u32, end);
+    dsh_u32_set(out6, 0u32, 6u32, u32_from_u64_trunc(t0));
+    dsh_u32_set(out6, 1u32, 6u32, u32_from_u64_trunc(t0 >> 32u64));
+    dsh_u32_set(out6, 2u32, 6u32, u32_from_u64_trunc(t1));
+    dsh_u32_set(out6, 3u32, 6u32, u32_from_u64_trunc(t1 >> 32u64));
+    dsh_u32_set(out6, 4u32, 6u32, u32_from_u64_trunc(t2));
+    dsh_u32_set(out6, 5u32, 6u32, u32_from_u64_trunc(t2 >> 32u64));
+    true
+}
+
+// ============================================================================
+// Leaf Simple Command Compiler (Compact 8-Word Emission!)
+// ============================================================================
+
+local fn cs_compile_simple(cs: USize) -> Bool {
+    requires cs != 0usize
+    returns(_ => true)
+    let tp = cs_tape(cs);
+    let toks = cs_toks(cs);
+    let tcnt = cs_tcnt(cs);
+    if tp == 0usize || toks == 0usize { return false; }
+
+    let a_start = dsh_tape_hdr_get(tp, TAPE_HDR_WORDS);
+    var a_cnt = 0u32;
+    let r_start = dsh_tape_hdr_get(tp, TAPE_HDR_REDIRS);
+    var r_cnt = 0u32;
+    var w_start = a_start;
+    var w_cnt = 0u32;
+    var seen_word = false;
+    var line = 1u32;
+    let p0 = cs_pos(cs);
+    if p0 < tcnt && p0 < DSH_MAX_TOKENS { line = dsh_tok_line(toks, p0); }
+
+    var r4: [U32; 4] = zeroed;
+    let rp = addr_of_mut(r4);
+    var guard_n = 0u32;
+    while cs_err(cs) == DSH_OK && guard_n < 4096u32 {
+        invariant guard_n <= 4096u32
+        decreases 4096u32 - guard_n
+        guard_n = guard_n + 1u32;
+        if cs_pend(cs) != 0u32 { break; }
+        let k = cs_kind(cs);
+        if k == TOK_IO_NUM || cs_is_redir_op(k) {
+            if !cs_parse_one_redir(cs, rp) { break; }
+            if !cs_push_redir(cs, dsh_u32_at(rp, 0u32, 4u32), dsh_u32_at(rp, 1u32, 4u32),
+                              dsh_u32_at(rp, 2u32, 4u32), dsh_u32_at(rp, 3u32, 4u32)) { return false; }
+            r_cnt = r_cnt + 1u32;
+            continue;
+        }
+        if k == TOK_ASSIGN && !seen_word {
+            let cp = cs_pos(cs);
+            if cp >= DSH_MAX_TOKENS { break; }
+            if !cs_push_word(cs, dsh_tok_off(toks, cp), dsh_tok_len(toks, cp), dsh_tok_flags(toks, cp)) { return false; }
+            a_cnt = a_cnt + 1u32;
+            cs_set_pos(cs, cp + 1u32);
+            continue;
+        }
+        if k == TOK_WORD || k == TOK_ASSIGN {
+            if !seen_word {
+                w_start = dsh_tape_hdr_get(tp, TAPE_HDR_WORDS);
+                seen_word = true;
+            }
+            let cp = cs_pos(cs);
+            if cp >= DSH_MAX_TOKENS { break; }
+            if !cs_push_word(cs, dsh_tok_off(toks, cp), dsh_tok_len(toks, cp), dsh_tok_flags(toks, cp)) { return false; }
+            w_cnt = w_cnt + 1u32;
+            cs_set_pos(cs, cp + 1u32);
+            continue;
+        }
+        break;
+    }
+
+    if cs_err(cs) != DSH_OK { return false; }
+    if w_cnt == 0u32 && a_cnt == 0u32 && r_cnt == 0u32 {
+        return cs_fail(cs, DSH_ERR_SYNTAX);
+    }
+    let _ = cs_emit4(cs, OP_SIMPLE, w_start, w_cnt, a_start);
+    let _ = cs_emit4(cs, a_cnt, r_start, r_cnt, line);
+    cs_err(cs) == DSH_OK
+}
+
+// ============================================================================
+// Lookahead Helpers for Compact Zero-NOP Tape Emission (Astra P2!)
+// ============================================================================
+
+// Quick lookahead: does the next command end with `|`/`|&`, `&&`/`||`, or `&`?
+// Scans balanced delimiters at depth 0 in O(cmd tokens) with ZERO allocations.
+// Conservative on complex/nested constructs so `&` / `|` / `&&` are NEVER missed,
+// while plain simple commands (`echo hi`) return 0 for the compact 8-word fast path!
+// Returns bitmask: bit 0 = has_pipe, bit 1 = has_and_or, bit 2 = has_async_end.
+local fn cs_peek_cmd_shape(cs: USize) -> U32 {
+    requires cs != 0usize
+    returns(_ => true)
+    let tcnt = cs_tcnt(cs);
+    var p = cs_pos(cs);
+    if p > tcnt { p = tcnt; }
+    if cs_pend(cs) != 0u32 {
+        return 7u32;
+    }
+    var pdep = 0u32;
+    var bdep = 0u32;
+    var cdep = 0u32;
+    var cond_dep = 0u32;
+    var case_dep = 0u32;
+    var in_case_pat = false;
+    var bits = 0u32;
+    var at_cmd = true;
+    var cont_nl = false;
+    var guard_n = 0u32;
+    while p < tcnt && guard_n < 1024u32 {
+        invariant p <= tcnt && guard_n <= 1024u32
+        decreases 1024u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let k = cs_kind_at(cs, p);
+        if k == TOK_EOF { break; }
+        // Track `[[ ... ]]` so internal `&&`/`||` NEVER set `has_and_or` (preserves `set -e`!)
+        if cond_dep > 0u32 {
+            if cs_tok_eq(cs, p, bytes_ptr(b"]]"), 2u32) {
+                cond_dep = cond_dep - 1u32;
+                at_cmd = false;
+            }
+            p = p + 1u32;
+            continue;
+        }
+        if at_cmd && cs_tok_eq(cs, p, bytes_ptr(b"[["), 2u32) {
+            cond_dep = cond_dep + 1u32;
+            at_cmd = false;
+            p = p + 1u32;
+            continue;
+        }
+        // Inside `case ... in pat1|pat2) ...`, ignore pattern tokens until `)` or `esac`!
+        if in_case_pat {
+            if k == TOK_RPAREN {
+                in_case_pat = false;
+                at_cmd = true;
+            } else if cs_tok_eq(cs, p, bytes_ptr(b"esac"), 4u32) {
+                in_case_pat = false;
+                if case_dep > 0u32 { case_dep = case_dep - 1u32; }
+                if cdep > 0u32 { cdep = cdep - 1u32; }
+                at_cmd = false;
+            }
+            p = p + 1u32;
+            continue;
+        }
+        // Always record `TOK_AMP` conservatively (even inside nested constructs -> harmless 2-word NOP if inner-only, NEVER drops outer `&`!)
+        if k == TOK_AMP {
+            bits = bits | 4u32;
+            if pdep == 0u32 && bdep == 0u32 && cdep == 0u32 { break; }
+            at_cmd = true;
+            cont_nl = false;
+            p = p + 1u32;
+            continue;
+        }
+        if k == TOK_NEWLINE && cont_nl {
+            p = p + 1u32;
+            continue;
+        }
+        cont_nl = false;
+        if pdep == 0u32 && bdep == 0u32 && cdep == 0u32 {
+            if k == TOK_SEMI || k == TOK_NEWLINE || k == TOK_DSEMI || k == TOK_SEMI_AND || k == TOK_DSEMI_AND || k == TOK_RPAREN || k == TOK_DRPAREN {
+                break;
+            }
+            if k == TOK_AND_IF || k == TOK_OR_IF {
+                bits = bits | 2u32;
+                at_cmd = true;
+                cont_nl = true;
+                p = p + 1u32;
+                continue;
+            }
+            if k == TOK_PIPE || k == TOK_PIPE_AMP {
+                bits = bits | 1u32;
+                at_cmd = true;
+                cont_nl = true;
+                p = p + 1u32;
+                continue;
+            }
+            if at_cmd && (cs_tok_eq(cs, p, bytes_ptr(b"then"), 4u32) || cs_tok_eq(cs, p, bytes_ptr(b"else"), 4u32) ||
+               cs_tok_eq(cs, p, bytes_ptr(b"elif"), 4u32) || cs_tok_eq(cs, p, bytes_ptr(b"fi"), 2u32) ||
+               cs_tok_eq(cs, p, bytes_ptr(b"do"), 2u32) || cs_tok_eq(cs, p, bytes_ptr(b"done"), 4u32) ||
+               cs_tok_eq(cs, p, bytes_ptr(b"esac"), 4u32) || cs_tok_eq(cs, p, bytes_ptr(b"}"), 1u32)) {
+                break;
+            }
+        }
+        if k == TOK_LPAREN { pdep = pdep + 1u32; at_cmd = true; }
+        else if k == TOK_DLPAREN { pdep = pdep + 2u32; at_cmd = true; }
+        else if k == TOK_RPAREN {
+            if pdep > 0u32 { pdep = pdep - 1u32; }
+            at_cmd = false;
+        } else if k == TOK_DRPAREN {
+            if pdep >= 2u32 { pdep = pdep - 2u32; } else { pdep = 0u32; }
+            at_cmd = false;
+        } else if at_cmd && cs_tok_eq(cs, p, bytes_ptr(b"{"), 1u32) {
+            bdep = bdep + 1u32;
+            at_cmd = true;
+        } else if at_cmd && cs_tok_eq(cs, p, bytes_ptr(b"}"), 1u32) && bdep > 0u32 {
+            bdep = bdep - 1u32;
+            at_cmd = false;
+        } else if at_cmd && cs_tok_eq(cs, p, bytes_ptr(b"case"), 4u32) {
+            cdep = cdep + 1u32;
+            case_dep = case_dep + 1u32;
+            at_cmd = false;
+        } else if case_dep > 0u32 && cs_tok_eq(cs, p, bytes_ptr(b"in"), 2u32) && !at_cmd {
+            in_case_pat = true;
+            at_cmd = false;
+        } else if case_dep > 0u32 && (k == TOK_DSEMI || k == TOK_SEMI_AND || k == TOK_DSEMI_AND) {
+            in_case_pat = true;
+            at_cmd = false;
+        } else if case_dep > 0u32 && cs_tok_eq(cs, p, bytes_ptr(b"esac"), 4u32) && cdep > 0u32 {
+            case_dep = case_dep - 1u32;
+            cdep = cdep - 1u32;
+            at_cmd = false;
+        } else if at_cmd && (cs_tok_eq(cs, p, bytes_ptr(b"if"), 2u32) || cs_tok_eq(cs, p, bytes_ptr(b"while"), 5u32) ||
+                  cs_tok_eq(cs, p, bytes_ptr(b"until"), 5u32) || cs_tok_eq(cs, p, bytes_ptr(b"for"), 3u32)) {
+            cdep = cdep + 1u32;
+            at_cmd = true;
+        } else if at_cmd && (cs_tok_eq(cs, p, bytes_ptr(b"fi"), 2u32) || cs_tok_eq(cs, p, bytes_ptr(b"done"), 4u32)) && cdep > 0u32 {
+            cdep = cdep - 1u32;
+            at_cmd = false;
+        } else if k == TOK_SEMI || k == TOK_NEWLINE || k == TOK_DSEMI || k == TOK_SEMI_AND || k == TOK_DSEMI_AND ||
+                  k == TOK_AND_IF || k == TOK_OR_IF || k == TOK_PIPE || k == TOK_PIPE_AMP {
+            at_cmd = true;
+        } else if at_cmd && (cs_tok_eq(cs, p, bytes_ptr(b"then"), 4u32) || cs_tok_eq(cs, p, bytes_ptr(b"do"), 2u32) ||
+                  cs_tok_eq(cs, p, bytes_ptr(b"else"), 4u32) || cs_tok_eq(cs, p, bytes_ptr(b"elif"), 4u32) ||
+                  cs_tok_eq(cs, p, bytes_ptr(b"!"), 1u32)) {
+            at_cmd = true;
+        } else if k != TOK_ASSIGN {
+            at_cmd = false;
+        }
+        p = p + 1u32;
+    }
+    if guard_n >= 1024u32 { return 7u32; }
+    bits
+}
+
+// ============================================================================
+// Compound Command Entry Dispatcher (Pushes Frame onto Explicit Stack!)
+// ============================================================================
+
+// Inspect current token and either compile a leaf command (`((...))`, `[[...]]`, simple cmd)
+// OR push a compound command frame onto `frames` (returning immediately to the iterative driver!).
+local fn cs_start_command(cs: USize) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let toks = cs_toks(cs);
+    let src = cs_src(cs);
+    let slen = cs_src_len(cs);
+    let tcnt = cs_tcnt(cs);
+    if toks == 0usize || src == 0usize { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+
+    let k = cs_kind(cs);
+
+    // 1. `(( expr ))` or nested subshell fallback `((echo hi) | cat)` / `((echo a)& echo b)`!
+    if k == TOK_DLPAREN {
+        let p = cs_pos(cs);
+        if p < DSH_MAX_TOKENS {
+            let start_off = dsh_tok_off(toks, p) + 2u32;
+            if start_off <= slen {
+                let scan = dsh_scan_dparen_body(src, slen, start_off);
+                if (scan >> 32u64) != 0u64 {
+                    let end_off = u32_from_u64_trunc(scan);
+                    if end_off >= start_off && end_off <= slen && slen - end_off >= 2u32 {
+                        let ln = dsh_tok_line(toks, p);
+                        cs_advance_to_src_off(cs, end_off + 2u32);
+                        let rc_pack = cs_collect_redirs(cs);
+                        let _ = cs_emit4(cs, OP_ARITH_CMD, start_off, end_off - start_off, u32_from_u64_trunc(rc_pack));
+                        let _ = cs_emit2(cs, u32_from_u64_trunc(rc_pack >> 32u64), ln);
+                        return;
+                    }
+                }
+            }
+        }
+        // Fallback: split `((` into outer subshell + pending `(` (handles `((echo hi) | cat)` & `((a)& b)`!)
+        let _ = cs_consume_lparen(cs);
+        let sub_pc = cs_emit4(cs, OP_SUBSHELL, 0u32, 0u32, 0u32);
+        let fr = cs_push_frame(cs, FR_SUBSHELL);
+        if fr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, fr, 2u32, sub_pc);
+        cs_skip_nl(cs);
+        let lfr = cs_push_frame(cs, FR_LIST);
+        if lfr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, lfr, 2u32, STOP_RPAREN);
+        cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+        return;
+    }
+
+    // 2. Subshell `( list )`
+    if k == TOK_LPAREN {
+        let _ = cs_consume_lparen(cs);
+        let sub_pc = cs_emit4(cs, OP_SUBSHELL, 0u32, 0u32, 0u32);
+        let fr = cs_push_frame(cs, FR_SUBSHELL);
+        if fr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, fr, 2u32, sub_pc);
+        cs_skip_nl(cs);
+        let lfr = cs_push_frame(cs, FR_LIST);
+        if lfr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, lfr, 2u32, STOP_RPAREN);
+        cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+        return;
+    }
+
+    // 3. Contextual `[[ expr ]]` (leaf iterative compiler!)
+    if cs_is_kw(cs, bytes_ptr(b"[["), 2u32) {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        let rpush_pc = cs_emit4(cs, OP_NOP, OP_NOP, OP_NOP, OP_NOP);
+        if !cs_compile_cond_expr(cs) { return; }
+        let rc_pack = cs_collect_redirs(cs);
+        let r_cnt = u32_from_u64_trunc(rc_pack >> 32u64);
+        if r_cnt > 0u32 {
+            let _ = cs_emit1(cs, OP_REDIR_POP);
+        }
+        // Check set -e / ERR trap ONCE for the final result of the whole `[[ ... ]]` expression!
+        let _ = cs_emit1(cs, OP_CHECK_ERREXIT);
+        if r_cnt > 0u32 {
+            // Patch OP_REDIR_PUSH fail_pc AFTER OP_CHECK_ERREXIT so redir failure doesn't fire ERR trap twice!
+            let fail_pc = cs_pc(cs);
+            cs_patch(cs, rpush_pc + 0u32, OP_REDIR_PUSH);
+            cs_patch(cs, rpush_pc + 1u32, u32_from_u64_trunc(rc_pack));
+            cs_patch(cs, rpush_pc + 2u32, r_cnt);
+            cs_patch(cs, rpush_pc + 3u32, fail_pc);
+        }
+        return;
+    }
+
+    // 4. Brace group `{ list; }`
+    if cs_is_kw(cs, bytes_ptr(b"{"), 1u32) {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_skip_nl(cs);
+        let rpush_pc = cs_emit4(cs, OP_NOP, OP_NOP, OP_NOP, OP_NOP);
+        let fr = cs_push_frame(cs, FR_BRACE);
+        if fr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, fr, 2u32, rpush_pc);
+        let lfr = cs_push_frame(cs, FR_LIST);
+        if lfr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, lfr, 2u32, STOP_RBRACE);
+        cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+        return;
+    }
+
+    // 5. `if cond; then body [elif cond; then body]* [else body] fi`
+    if cs_is_kw(cs, bytes_ptr(b"if"), 2u32) {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_skip_nl(cs);
+        let rpush_pc = cs_emit4(cs, OP_NOP, OP_NOP, OP_NOP, OP_NOP);
+        let _ = cs_emit1(cs, OP_ERREXIT_PUSH);
+        let fr = cs_push_frame(cs, FR_IF);
+        if fr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, fr, 1u32, 0u32);          // phase 0 = after cond, expect `then`
+        cs_fset(cs, fr, 2u32, rpush_pc);
+        cs_fset(cs, fr, 3u32, COMP_JMP_NIL);  // end_jmp_chain
+        cs_fset(cs, fr, 4u32, COMP_JMP_NIL);  // false_jmp_slot
+        let lfr = cs_push_frame(cs, FR_LIST);
+        if lfr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, lfr, 2u32, STOP_THEN);
+        cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+        return;
+    }
+
+    // 6. `while` / `until`
+    if cs_is_kw(cs, bytes_ptr(b"while"), 5u32) || cs_is_kw(cs, bytes_ptr(b"until"), 5u32) {
+        let is_until = if cs_is_kw(cs, bytes_ptr(b"until"), 5u32) { 1u32 } else { 0u32 };
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_skip_nl(cs);
+        let rpush_pc = cs_emit4(cs, OP_NOP, OP_NOP, OP_NOP, OP_NOP);
+        let loop_pc = cs_emit3(cs, OP_LOOP_ENTER, 0u32, 0u32);
+        let cond_pc = cs_pc(cs);
+        let _ = cs_emit1(cs, OP_ERREXIT_PUSH);
+        let fr = cs_push_frame(cs, FR_WHILE);
+        if fr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, fr, 1u32, 0u32);      // phase 0 = after cond
+        cs_fset(cs, fr, 2u32, rpush_pc);
+        cs_fset(cs, fr, 3u32, loop_pc);
+        cs_fset(cs, fr, 4u32, cond_pc);
+        cs_fset(cs, fr, 5u32, is_until);
+        let lfr = cs_push_frame(cs, FR_LIST);
+        if lfr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, lfr, 2u32, STOP_DO);
+        cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+        return;
+    }
+
+    // 7. `for ((init; cond; step))` OR `for var [in words...]`
+    if cs_is_kw(cs, bytes_ptr(b"for"), 3u32) {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_skip_nl(cs);
+        // C-style `for (( init; cond; step ))`
+        if cs_kind(cs) == TOK_DLPAREN {
+            let p = cs_pos(cs);
+            let start_off = if p < DSH_MAX_TOKENS { dsh_tok_off(toks, p) + 2u32 } else { slen };
+            let scan = dsh_scan_dparen_body(src, slen, start_off);
+            if (scan >> 32u64) == 0u64 { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+            let end_off = u32_from_u64_trunc(scan);
+            var clauses: [U32; 6] = zeroed;
+            if !cs_split_for_arith(src, slen, start_off, end_off, addr_of_mut(clauses)) {
+                let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+                return;
+            }
+            cs_advance_to_src_off(cs, end_off + 2u32);
+            if cs_kind(cs) == TOK_SEMI { cs_set_pos(cs, cs_pos(cs) + 1u32); }
+            cs_skip_nl(cs);
+            if !cs_is_kw(cs, bytes_ptr(b"do"), 2u32) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            cs_skip_nl(cs);
+
+            let rpush_pc = cs_emit4(cs, OP_NOP, OP_NOP, OP_NOP, OP_NOP);
+            let init_off = dsh_u32_at(addr_of(clauses), 0u32, 6u32);
+            let init_len = dsh_u32_at(addr_of(clauses), 1u32, 6u32);
+            let cond_off = dsh_u32_at(addr_of(clauses), 2u32, 6u32);
+            let cond_len = dsh_u32_at(addr_of(clauses), 3u32, 6u32);
+            let step_off = dsh_u32_at(addr_of(clauses), 4u32, 6u32);
+            let step_len = dsh_u32_at(addr_of(clauses), 5u32, 6u32);
+
+            if init_len > 0u32 { let _ = cs_emit4(cs, OP_ARITH_EVAL, init_off, init_len, 0u32); }
+            let loop_pc = cs_emit3(cs, OP_LOOP_ENTER, 0u32, 0u32);
+            let cond_pc = cs_pc(cs);
+            var exit_jmp = COMP_JMP_NIL;
+            // Only emit condition test if trimmed cond is non-empty (fixes `for (( ; ; ))` Astra P1 #7!)
+            if cond_len > 0u32 {
+                let _ = cs_emit4(cs, OP_ARITH_EVAL, cond_off, cond_len, 1u32);
+                exit_jmp = cs_emit2(cs, OP_JNZ, 0u32) + 1u32;
+            }
+            let fr = cs_push_frame(cs, FR_FOR_ARITH);
+            if fr >= COMP_MAX_DEPTH { return; }
+            cs_fset(cs, fr, 2u32, rpush_pc);
+            cs_fset(cs, fr, 3u32, loop_pc);
+            cs_fset(cs, fr, 4u32, cond_pc);
+            cs_fset(cs, fr, 5u32, exit_jmp);
+            cs_fset(cs, fr, 6u32, step_off);
+            cs_fset(cs, fr, 7u32, step_len);
+            let lfr = cs_push_frame(cs, FR_LIST);
+            if lfr >= COMP_MAX_DEPTH { return; }
+            cs_fset(cs, lfr, 2u32, STOP_DONE);
+            cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+            return;
+        }
+        // Standard `for var [in words...]; do body; done`
+        let vp = cs_pos(cs);
+        if cs_kind(cs) != TOK_WORD || vp >= DSH_MAX_TOKENS { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+        let voff = dsh_tok_off(toks, vp);
+        let vlen = dsh_tok_len(toks, vp);
+        if voff > slen || vlen > slen - voff || !dsh_is_valid_name(src + usize_from_u32(voff), vlen) {
+            let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+            return;
+        }
+        cs_set_pos(cs, vp + 1u32);
+        cs_skip_nl(cs);
+        let tp = cs_tape(cs);
+        let w_start = if tp != 0usize { dsh_tape_hdr_get(tp, TAPE_HDR_WORDS) } else { 0u32 };
+        var w_cnt = 0u32;
+        var has_in = 0u32;
+        if cs_is_kw(cs, bytes_ptr(b"in"), 2u32) {
+            has_in = 1u32;
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            var wg = 0u32;
+            while cs_err(cs) == DSH_OK && wg < 2048u32 {
+                invariant wg <= 2048u32
+                decreases 2048u32 - wg
+                wg = wg + 1u32;
+                let wk = cs_kind(cs);
+                if wk != TOK_WORD && wk != TOK_ASSIGN && wk != TOK_IO_NUM { break; }
+                let wp = cs_pos(cs);
+                if wp >= DSH_MAX_TOKENS { break; }
+                if !cs_push_word(cs, dsh_tok_off(toks, wp), dsh_tok_len(toks, wp), dsh_tok_flags(toks, wp)) { return; }
+                w_cnt = w_cnt + 1u32;
+                cs_set_pos(cs, wp + 1u32);
+            }
+            if cs_kind(cs) == TOK_SEMI || cs_kind(cs) == TOK_NEWLINE {
+                cs_set_pos(cs, cs_pos(cs) + 1u32);
+            } else {
+                let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+                return;
+            }
+        } else if cs_kind(cs) == TOK_SEMI {
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+        }
+        cs_skip_nl(cs);
+        if !cs_is_kw(cs, bytes_ptr(b"do"), 2u32) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_skip_nl(cs);
+        let vlf = cs_pack_lf(cs, vlen, has_in);
+        if cs_err(cs) != DSH_OK { return; }
+        let rpush_pc = cs_emit4(cs, OP_NOP, OP_NOP, OP_NOP, OP_NOP);
+        let fi_pc = cs_emit4(cs, OP_FOR_INIT, voff, vlf, w_start);
+        let _ = cs_emit2(cs, w_cnt, 0u32);
+        let loop_pc = cs_emit3(cs, OP_LOOP_ENTER, 0u32, 0u32);
+        let next_pc = cs_emit2(cs, OP_FOR_NEXT, 0u32);
+        let fr = cs_push_frame(cs, FR_FOR);
+        if fr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, fr, 2u32, rpush_pc);
+        cs_fset(cs, fr, 3u32, fi_pc);
+        cs_fset(cs, fr, 4u32, loop_pc);
+        cs_fset(cs, fr, 5u32, next_pc);
+        let lfr = cs_push_frame(cs, FR_LIST);
+        if lfr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, lfr, 2u32, STOP_DONE);
+        cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+        return;
+    }
+
+    // 8. `case word in [ [(] pat [| pat]* ) [list] (;;|;&|;;&) ]* esac`
+    if cs_is_kw(cs, bytes_ptr(b"case"), 4u32) {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        let wp = cs_pos(cs);
+        let wk = cs_kind(cs);
+        if (wk != TOK_WORD && wk != TOK_ASSIGN && wk != TOK_IO_NUM) || wp >= DSH_MAX_TOKENS {
+            let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+            return;
+        }
+        let woff = dsh_tok_off(toks, wp);
+        let wlf = cs_pack_lf(cs, dsh_tok_len(toks, wp), dsh_tok_flags(toks, wp));
+        if cs_err(cs) != DSH_OK { return; }
+        cs_set_pos(cs, wp + 1u32);
+        cs_skip_nl(cs);
+        if !cs_is_kw(cs, bytes_ptr(b"in"), 2u32) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_skip_nl(cs);
+        let rpush_pc = cs_emit4(cs, OP_NOP, OP_NOP, OP_NOP, OP_NOP);
+        // NOTE: Do NOT emit OP_SET_STATUS 0 here (preserves `$?` inside matched arm, Astra P2!)
+        let _ = cs_emit3(cs, OP_CASE_PUSH, woff, wlf);
+        let fr = cs_push_frame(cs, FR_CASE);
+        if fr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, fr, 1u32, 0u32);          // phase 0 = parse next arm or esac
+        cs_fset(cs, fr, 2u32, rpush_pc);
+        cs_fset(cs, fr, 3u32, COMP_JMP_NIL);  // end_jmp_chain
+        cs_fset(cs, fr, 4u32, COMP_JMP_NIL);  // pending fallthrough_jmp (;&)
+        cs_fset(cs, fr, 5u32, COMP_JMP_NIL);  // last test miss_pc slot
+        return;
+    }
+
+    // 9. `function name [()] compound`
+    if cs_is_kw(cs, bytes_ptr(b"function"), 8u32) {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        let np = cs_pos(cs);
+        if cs_kind(cs) != TOK_WORD || np >= DSH_MAX_TOKENS { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+        let noff = dsh_tok_off(toks, np);
+        let nlen = dsh_tok_len(toks, np);
+        cs_set_pos(cs, np + 1u32);
+        // Consume optional `()` ONLY when BOTH `(` and `)` are present (fixes `function f ( echo hi )` Astra P2!)
+        if cs_pend(cs) == 0u32 && cs_kind(cs) == TOK_LPAREN && cs_pos(cs) + 1u32 < tcnt &&
+           cs_kind_at(cs, cs_pos(cs) + 1u32) == TOK_RPAREN {
+            cs_set_pos(cs, cs_pos(cs) + 2u32);
+        }
+        cs_skip_nl(cs);
+        let fdef_pc = cs_emit4(cs, OP_FUNC_DEF, noff, nlen, 0u32);
+        let _ = cs_emit1(cs, 0u32);
+        let body_start = cs_pc(cs);
+        cs_patch(cs, fdef_pc + 3u32, body_start);
+        let fr = cs_push_frame(cs, FR_FUNC);
+        if fr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, fr, 1u32, 0u32);
+        cs_fset(cs, fr, 2u32, fdef_pc);
+        return;
+    }
+
+    // 10. POSIX `name() compound`
+    let p0 = cs_pos(cs);
+    if cs_pend(cs) == 0u32 && cs_kind(cs) == TOK_WORD && p0 + 2u32 < tcnt &&
+       cs_kind_at(cs, p0 + 1u32) == TOK_LPAREN && cs_kind_at(cs, p0 + 2u32) == TOK_RPAREN {
+        let noff = dsh_tok_off(toks, p0);
+        let nlen = dsh_tok_len(toks, p0);
+        cs_set_pos(cs, p0 + 3u32);
+        cs_skip_nl(cs);
+        let fdef_pc = cs_emit4(cs, OP_FUNC_DEF, noff, nlen, 0u32);
+        let _ = cs_emit1(cs, 0u32);
+        let body_start = cs_pc(cs);
+        cs_patch(cs, fdef_pc + 3u32, body_start);
+        let fr = cs_push_frame(cs, FR_FUNC);
+        if fr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, fr, 1u32, 0u32);
+        cs_fset(cs, fr, 2u32, fdef_pc);
+        return;
+    }
+
+    // 11. Simple command (leaf — 8 compact words!)
+    let _ = cs_compile_simple(cs);
+}
+
+// ============================================================================
+// Iterative Frame Stepper Helpers (Each Compound / Pipeline / List Phase!)
+// ============================================================================
+
+// Patch compound redirections `OP_REDIR_PUSH` / `OP_REDIR_POP` at `rpush_pc`
+local fn cs_finish_compound_redirs(cs: USize, rpush_pc: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let rc_pack = cs_collect_redirs(cs);
+    let r_cnt = u32_from_u64_trunc(rc_pack >> 32u64);
+    if r_cnt > 0u32 {
+        let _ = cs_emit1(cs, OP_REDIR_POP);
+        let fail_pc = cs_pc(cs);
+        cs_patch(cs, rpush_pc + 0u32, OP_REDIR_PUSH);
+        cs_patch(cs, rpush_pc + 1u32, u32_from_u64_trunc(rc_pack));
+        cs_patch(cs, rpush_pc + 2u32, r_cnt);
+        cs_patch(cs, rpush_pc + 3u32, fail_pc);
+    }
+}
+
+// Start a pipeline frame (compact: ONLY reserves `OP_PIPELINE` if lookahead sees `|`/`|&`!)
+local fn cs_start_pipeline(cs: USize, shape: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    var timed = 0u32;
+    var time_posix = 0u32;
+    if cs_is_kw(cs, bytes_ptr(b"time"), 4u32) {
+        timed = 1u32;
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        if cs_is_kw(cs, bytes_ptr(b"-p"), 2u32) {
+            time_posix = 1u32;
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+        }
+    }
+    var negated = 0u32;
+    var ng = 0u32;
+    while cs_is_kw(cs, bytes_ptr(b"!"), 1u32) && ng < 32u32 {
+        invariant ng <= 32u32
+        decreases 32u32 - ng
+        negated = negated ^ 1u32;
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        ng = ng + 1u32;
+    }
+
+    // Fast path: non-piped, non-negated, non-timed simple command -> compile directly (8 words, 0 NOPs!)
+    if (shape & 1u32) == 0u32 && timed == 0u32 && negated == 0u32 {
+        cs_start_command(cs);
+        return;
+    }
+
+    if timed != 0u32 { let _ = cs_emit2(cs, OP_TIME_BEGIN, time_posix); }
+    if negated != 0u32 { let _ = cs_emit1(cs, OP_ERREXIT_PUSH); }
+    var pipe_pc = COMP_JMP_NIL;
+    let pbase = cs_ptop(cs);
+    if (shape & 1u32) != 0u32 {
+        pipe_pc = cs_emit4(cs, OP_NOP, OP_NOP, OP_NOP, OP_NOP);
+        let _ = cs_emit2(cs, OP_NOP, OP_NOP);
+    }
+    let fr = cs_push_frame(cs, FR_PIPE);
+    if fr >= COMP_MAX_DEPTH { return; }
+    cs_fset(cs, fr, 1u32, 0u32);           // phase 0 = after current stage
+    cs_fset(cs, fr, 2u32, pipe_pc);
+    cs_fset(cs, fr, 3u32, pbase);          // stage base in pipe_stk
+    cs_fset(cs, fr, 4u32, cs_pc(cs));      // current stage start_pc
+    cs_fset(cs, fr, 5u32, 0u32);           // stage count
+    cs_fset(cs, fr, 6u32, negated);
+    cs_fset(cs, fr, 7u32, timed);
+    cs_start_command(cs);
+}
+
+local fn cs_step_pipe(cs: USize, fr: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let pipe_pc = cs_fget(cs, fr, 2u32);
+    let pbase = cs_fget(cs, fr, 3u32);
+    let st_start = cs_fget(cs, fr, 4u32);
+    let scnt = cs_fget(cs, fr, 5u32);
+    let negated = cs_fget(cs, fr, 6u32);
+    let timed = cs_fget(cs, fr, 7u32);
+    let k = cs_kind(cs);
+
+    if k == TOK_PIPE || k == TOK_PIPE_AMP {
+        if pipe_pc == COMP_JMP_NIL { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+        let is_amp = if k == TOK_PIPE_AMP { 1u32 } else { 0u32 };
+        let _ = cs_emit1(cs, OP_HALT);
+        let st_end = cs_pc(cs);
+        let ptop = cs_ptop(cs);
+        if scnt >= 64u32 || ptop >= COMP_PIPE_STK_CAP {
+            let _ = cs_fail(cs, DSH_ERR_OVERFLOW);
+            return;
+        }
+        // Encode per-stage `|&` stderr flag in bit 31 of `st_end` (all 64 stages supported, Astra P2!)
+        let pst = cs_pstk(cs);
+        dsh_u32_set(pst, ptop * 2u32, 512u32, st_start);
+        dsh_u32_set(pst, ptop * 2u32 + 1u32, 512u32, st_end | (is_amp << 31u32));
+        cs_set_ptop(cs, ptop + 1u32);
+        cs_fset(cs, fr, 5u32, scnt + 1u32);
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_skip_nl(cs);
+        if cs_kind(cs) == TOK_EOF { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+        cs_fset(cs, fr, 4u32, cs_pc(cs));
+        cs_start_command(cs);
+        return;
+    }
+
+    // Pipeline finished!
+    if scnt > 0u32 && pipe_pc != COMP_JMP_NIL {
+        let _ = cs_emit1(cs, OP_HALT);
+        let last_end = cs_pc(cs);
+        let ptop = cs_ptop(cs);
+        if scnt >= 64u32 || ptop >= COMP_PIPE_STK_CAP { let _ = cs_fail(cs, DSH_ERR_OVERFLOW); return; }
+        let pst = cs_pstk(cs);
+        dsh_u32_set(pst, ptop * 2u32, 512u32, st_start);
+        dsh_u32_set(pst, ptop * 2u32 + 1u32, 512u32, last_end);
+        let total = scnt + 1u32;
+        let tp = cs_tape(cs);
+        if tp == 0usize { return; }
+        let p_start = dsh_tape_hdr_get(tp, TAPE_HDR_PIPES);
+        if p_start + total > DSH_MAX_TAPE_PIPES { let _ = cs_fail(cs, DSH_ERR_OVERFLOW); return; }
+        var si = 0u32;
+        while si < total {
+            invariant si <= total
+            decreases total - si
+            let s_pc = dsh_u32_at(pst, (pbase + si) * 2u32, 512u32);
+            let e_pc = dsh_u32_at(pst, (pbase + si) * 2u32 + 1u32, 512u32);
+            dsh_tape_pipe_set(tp, p_start + si, s_pc, e_pc);
+            si = si + 1u32;
+        }
+        dsh_tape_hdr_set(tp, TAPE_HDR_PIPES, p_start + total);
+        cs_set_ptop(cs, pbase);
+        let end_pc = cs_pc(cs);
+        cs_patch(cs, pipe_pc + 0u32, OP_PIPELINE);
+        cs_patch(cs, pipe_pc + 1u32, p_start);
+        cs_patch(cs, pipe_pc + 2u32, total);
+        cs_patch(cs, pipe_pc + 3u32, 0u32); // per-stage |& flag is in bit 31 of pipes[i].end_pc!
+        cs_patch(cs, pipe_pc + 4u32, 0u32);
+        cs_patch(cs, pipe_pc + 5u32, end_pc);
+    } else {
+        cs_set_ptop(cs, pbase);
+    }
+    if negated != 0u32 {
+        let _ = cs_emit1(cs, OP_ERREXIT_POP);
+        let _ = cs_emit1(cs, OP_NEGATE);
+    }
+    if timed != 0u32 {
+        let _ = cs_emit1(cs, OP_TIME_END);
+    }
+    cs_pop_frame(cs);
+}
+
+// FR_LIST fields:
+//   [1] phase: 0 = start new command in list, 1 = after a pipeline (check &&/|| or ;/&/\n)
+//   [2] stop_kind
+//   [3] pending_ao_skip_slot (COMP_JMP_NIL if none — patched AFTER OP_ERREXIT_POP!)
+//   [4] has_errexit_push (1 if current pipeline was preceded by OP_ERREXIT_PUSH!)
+//   [5] async_pc (COMP_JMP_NIL if no OP_ASYNC reservation for current and-or list)
+//   [6] compiled_any (0/1)
+local fn cs_step_list(cs: USize, fr: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let phase = cs_fget(cs, fr, 1u32);
+    let stop_kind = cs_fget(cs, fr, 2u32);
+
+    if phase == 0u32 {
+        cs_skip_nl(cs);
+        if cs_is_list_term(cs, stop_kind) {
+            cs_pop_frame(cs);
+            return;
+        }
+        let shape = cs_peek_cmd_shape(cs);
+        var async_pc = COMP_JMP_NIL;
+        if (shape & 4u32) != 0u32 {
+            async_pc = cs_emit2(cs, OP_NOP, OP_NOP);
+        }
+        var has_ep = 0u32;
+        if (shape & 2u32) != 0u32 {
+            // Non-final element of an `&&`/`||` chain: wrap in balanced PUSH..POP (Astra P0 #4!)
+            let _ = cs_emit1(cs, OP_ERREXIT_PUSH);
+            has_ep = 1u32;
+        }
+        cs_fset(cs, fr, 1u32, 1u32);
+        cs_fset(cs, fr, 3u32, COMP_JMP_NIL);
+        cs_fset(cs, fr, 4u32, has_ep);
+        cs_fset(cs, fr, 5u32, async_pc);
+        cs_fset(cs, fr, 6u32, 1u32);
+        cs_start_pipeline(cs, shape);
+        return;
+    }
+
+    // Phase 1: just finished compiling a pipeline!
+    let skip_slot = cs_fget(cs, fr, 3u32);
+    let has_ep = cs_fget(cs, fr, 4u32);
+    let async_pc = cs_fget(cs, fr, 5u32);
+
+    // 1. Pop errexit FIRST (inside the branch), THEN patch any skip_slot AFTER the pop!
+    // Guarantees errexit suppression stack delta == 0 on EVERY taken & fallthrough edge (Astra P0 #4)!
+    if has_ep != 0u32 {
+        let _ = cs_emit1(cs, OP_ERREXIT_POP);
+        cs_fset(cs, fr, 4u32, 0u32);
+    }
+    if skip_slot != COMP_JMP_NIL {
+        cs_patch(cs, skip_slot, cs_pc(cs));
+        cs_fset(cs, fr, 3u32, COMP_JMP_NIL);
+    }
+
+    let k = cs_kind(cs);
+    // Continue `&&` / `||` chain!
+    if k == TOK_AND_IF || k == TOK_OR_IF {
+        let is_and = k == TOK_AND_IF;
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_skip_nl(cs);
+        if cs_is_list_term(cs, stop_kind) {
+            let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+            return;
+        }
+        let jpc = cs_emit2(cs, if is_and { OP_JNZ } else { OP_JZ }, 0u32);
+        let rhs_shape = cs_peek_cmd_shape(cs);
+        var rhs_ep = 0u32;
+        if (rhs_shape & 2u32) != 0u32 {
+            // Another `&&`/`||` follows RHS -> RHS is NOT last element -> wrap in PUSH..POP inside branch!
+            let _ = cs_emit1(cs, OP_ERREXIT_PUSH);
+            rhs_ep = 1u32;
+        }
+        cs_fset(cs, fr, 3u32, jpc + 1u32);
+        cs_fset(cs, fr, 4u32, rhs_ep);
+        cs_start_pipeline(cs, rhs_shape);
+        return;
+    }
+
+    // End of and-or list: check `&`, `;`, `\n`
+    if k == TOK_AMP {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        if async_pc != COMP_JMP_NIL {
+            let _ = cs_emit1(cs, OP_HALT);
+            let end_pc = cs_pc(cs);
+            cs_patch(cs, async_pc + 0u32, OP_ASYNC);
+            cs_patch(cs, async_pc + 1u32, end_pc);
+        }
+        cs_fset(cs, fr, 1u32, 0u32);
+        return;
+    }
+    if k == TOK_SEMI || k == TOK_NEWLINE {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_fset(cs, fr, 1u32, 0u32);
+        return;
+    }
+
+    // Otherwise list ends here (caller checks expected closing token/keyword!)
+    cs_pop_frame(cs);
+}
+
+local fn cs_step_if(cs: USize, fr: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let phase = cs_fget(cs, fr, 1u32);
+    let rpush_pc = cs_fget(cs, fr, 2u32);
+    let end_chain = cs_fget(cs, fr, 3u32);
+    let false_slot = cs_fget(cs, fr, 4u32);
+    cs_skip_nl(cs);
+
+    if phase == 0u32 {
+        // Finished compiling `if` / `elif` condition
+        let _ = cs_emit1(cs, OP_ERREXIT_POP);
+        if !cs_is_kw(cs, bytes_ptr(b"then"), 4u32) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_skip_nl(cs);
+        let fjp = cs_emit2(cs, OP_JNZ, 0u32);
+        cs_fset(cs, fr, 1u32, 1u32);
+        cs_fset(cs, fr, 4u32, fjp + 1u32);
+        let lfr = cs_push_frame(cs, FR_LIST);
+        if lfr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, lfr, 2u32, STOP_IF_BODY);
+        cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+        return;
+    }
+
+    if phase == 1u32 {
+        // Finished compiling `then` body: expect `elif`, `else`, or `fi`
+        let ej = cs_emit2(cs, OP_JMP, end_chain);
+        let new_chain = ej + 1u32;
+        if false_slot != COMP_JMP_NIL { cs_patch(cs, false_slot, cs_pc(cs)); }
+        cs_fset(cs, fr, 3u32, new_chain);
+        cs_fset(cs, fr, 4u32, COMP_JMP_NIL);
+
+        if cs_is_kw(cs, bytes_ptr(b"elif"), 4u32) {
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            cs_skip_nl(cs);
+            let _ = cs_emit1(cs, OP_ERREXIT_PUSH);
+            cs_fset(cs, fr, 1u32, 0u32);
+            let lfr = cs_push_frame(cs, FR_LIST);
+            if lfr >= COMP_MAX_DEPTH { return; }
+            cs_fset(cs, lfr, 2u32, STOP_THEN);
+            cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+            return;
+        }
+        if cs_is_kw(cs, bytes_ptr(b"else"), 4u32) {
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            cs_skip_nl(cs);
+            cs_fset(cs, fr, 1u32, 2u32);
+            let lfr = cs_push_frame(cs, FR_LIST);
+            if lfr >= COMP_MAX_DEPTH { return; }
+            cs_fset(cs, lfr, 2u32, STOP_ELSE);
+            cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+            return;
+        }
+        if cs_is_kw(cs, bytes_ptr(b"fi"), 2u32) {
+            // No `else` branch: if condition was false, Bash returns status 0!
+            let _ = cs_emit2(cs, OP_SET_STATUS, 0u32);
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            cs_patch_chain(cs, new_chain, cs_pc(cs));
+            cs_finish_compound_redirs(cs, rpush_pc);
+            cs_pop_frame(cs);
+            return;
+        }
+        let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+        return;
+    }
+
+    // Phase 2: after `else` body -> expect `fi`
+    if !cs_is_kw(cs, bytes_ptr(b"fi"), 2u32) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+    cs_set_pos(cs, cs_pos(cs) + 1u32);
+    cs_patch_chain(cs, end_chain, cs_pc(cs));
+    cs_finish_compound_redirs(cs, rpush_pc);
+    cs_pop_frame(cs);
+}
+
+local fn cs_step_while(cs: USize, fr: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let phase = cs_fget(cs, fr, 1u32);
+    let rpush_pc = cs_fget(cs, fr, 2u32);
+    let loop_pc = cs_fget(cs, fr, 3u32);
+    let cond_pc = cs_fget(cs, fr, 4u32);
+    let is_until = cs_fget(cs, fr, 5u32);
+    cs_skip_nl(cs);
+
+    if phase == 0u32 {
+        let _ = cs_emit1(cs, OP_ERREXIT_POP);
+        if !cs_is_kw(cs, bytes_ptr(b"do"), 2u32) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        cs_skip_nl(cs);
+        let ej = cs_emit2(cs, if is_until != 0u32 { OP_JZ } else { OP_JNZ }, 0u32);
+        cs_fset(cs, fr, 1u32, 1u32);
+        cs_fset(cs, fr, 6u32, ej + 1u32);
+        let lfr = cs_push_frame(cs, FR_LIST);
+        if lfr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, lfr, 2u32, STOP_DONE);
+        cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+        return;
+    }
+
+    // Phase 1: after loop body -> expect `done`
+    if !cs_is_kw(cs, bytes_ptr(b"done"), 4u32) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+    cs_set_pos(cs, cs_pos(cs) + 1u32);
+    let _ = cs_emit1(cs, OP_LOOP_BODY_OK); // Save last body status in loop frame (Astra P1 #6!)
+    let _ = cs_emit2(cs, OP_JMP, cond_pc);
+    let leave_pc = cs_pc(cs);
+    let _ = cs_emit1(cs, OP_LOOP_LEAVE);   // Restore saved body status (0 if 0 iters!)
+    let exit_slot = cs_fget(cs, fr, 6u32);
+    cs_patch(cs, exit_slot, leave_pc);
+    cs_patch(cs, loop_pc + 1u32, leave_pc);
+    cs_patch(cs, loop_pc + 2u32, cond_pc);
+    cs_finish_compound_redirs(cs, rpush_pc);
+    cs_pop_frame(cs);
+}
+
+local fn cs_step_case(cs: USize, fr: U32) -> Unit {
+    requires cs != 0usize
+    returns(_ => true)
+    let toks = cs_toks(cs);
+    let tp = cs_tape(cs);
+    if toks == 0usize || tp == 0usize { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+
+    let phase = cs_fget(cs, fr, 1u32);
+    let rpush_pc = cs_fget(cs, fr, 2u32);
+    var end_chain = cs_fget(cs, fr, 3u32);
+    var fall_slot = cs_fget(cs, fr, 4u32);
+    let miss_slot = cs_fget(cs, fr, 5u32);
+    cs_skip_nl(cs);
+
+    if phase == 1u32 {
+        // Finished compiling arm body: MUST see `;;`, `;&`, `;;&`, or `esac` (Astra P2!)
+        let tk = cs_kind(cs);
+        if tk == TOK_DSEMI {
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            let ej = cs_emit2(cs, OP_JMP, end_chain);
+            end_chain = ej + 1u32;
+            cs_fset(cs, fr, 3u32, end_chain);
+        } else if tk == TOK_SEMI_AND {
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            let fj = cs_emit2(cs, OP_JMP, 0u32);
+            fall_slot = fj + 1u32;
+            cs_fset(cs, fr, 4u32, fall_slot);
+        } else if tk == TOK_DSEMI_AND {
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+        } else if cs_is_kw(cs, bytes_ptr(b"esac"), 4u32) {
+            // Last arm omitting `;;`: jump directly to done_pc so `$?` is NOT clobbered!
+            let ej = cs_emit2(cs, OP_JMP, end_chain);
+            end_chain = ej + 1u32;
+            cs_fset(cs, fr, 3u32, end_chain);
+        } else {
+            let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+            return;
+        }
+        if miss_slot != COMP_JMP_NIL {
+            cs_patch(cs, miss_slot, cs_pc(cs));
+            cs_fset(cs, fr, 5u32, COMP_JMP_NIL);
+        }
+        cs_fset(cs, fr, 1u32, 0u32);
+        cs_skip_nl(cs);
+    }
+
+    // Phase 0: either `esac` or next `[(] pat [| pat]* ) [list]` arm
+    if cs_is_kw(cs, bytes_ptr(b"esac"), 4u32) {
+        cs_set_pos(cs, cs_pos(cs) + 1u32);
+        // No-match path sets status 0 ONLY if no prior arm matched (preserves `$?` across `;;&`!)
+        let no_match_pc = cs_pc(cs);
+        if fall_slot != COMP_JMP_NIL { cs_patch(cs, fall_slot, no_match_pc); }
+        let _ = cs_emit1(cs, OP_CASE_NOMATCH);
+        let done_pc = cs_pc(cs);
+        cs_patch_chain(cs, end_chain, done_pc);
+        let _ = cs_emit1(cs, OP_CASE_POP);
+        cs_finish_compound_redirs(cs, rpush_pc);
+        cs_pop_frame(cs);
+        return;
+    }
+
+    if cs_kind(cs) == TOK_EOF { let _ = cs_fail(cs, DSH_ERR_SYNTAX); return; }
+    if cs_kind(cs) == TOK_LPAREN { let _ = cs_consume_lparen(cs); }
+    let p_start = dsh_tape_hdr_get(tp, TAPE_HDR_WORDS);
+    var p_cnt = 0u32;
+    var pg = 0u32;
+    while cs_err(cs) == DSH_OK && pg < 64u32 {
+        invariant pg <= 64u32
+        decreases 64u32 - pg
+        pg = pg + 1u32;
+        let pk = cs_kind(cs);
+        let pp = cs_pos(cs);
+        if (pk != TOK_WORD && pk != TOK_ASSIGN && pk != TOK_IO_NUM) || pp >= DSH_MAX_TOKENS {
+            let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+            return;
+        }
+        if !cs_push_word(cs, dsh_tok_off(toks, pp), dsh_tok_len(toks, pp), dsh_tok_flags(toks, pp)) { return; }
+        p_cnt = p_cnt + 1u32;
+        cs_set_pos(cs, pp + 1u32);
+        if cs_kind(cs) == TOK_PIPE {
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            continue;
+        }
+        break;
+    }
+    if p_cnt == 0u32 || !cs_consume_rparen(cs) {
+        let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+        return;
+    }
+    cs_skip_nl(cs);
+    let test_pc = cs_emit4(cs, OP_CASE_TEST, p_start, p_cnt, 0u32);
+    let body_pc = cs_pc(cs);
+    if fall_slot != COMP_JMP_NIL {
+        cs_patch(cs, fall_slot, body_pc);
+        cs_fset(cs, fr, 4u32, COMP_JMP_NIL);
+    }
+    cs_fset(cs, fr, 5u32, test_pc + 3u32);
+    cs_fset(cs, fr, 1u32, 1u32);
+    let tk = cs_kind(cs);
+    if tk != TOK_DSEMI && tk != TOK_SEMI_AND && tk != TOK_DSEMI_AND && !cs_is_kw(cs, bytes_ptr(b"esac"), 4u32) {
+        let lfr = cs_push_frame(cs, FR_LIST);
+        if lfr >= COMP_MAX_DEPTH { return; }
+        cs_fset(cs, lfr, 2u32, STOP_CASE_ARM);
+        cs_fset(cs, lfr, 3u32, COMP_JMP_NIL);
+    }
+}
+
+// ============================================================================
+// Public Compiler Entry Point (`dsh_compile`) — 100% Iterative Driver Loop!
+// ============================================================================
+
+// Static non-reentrant compiler frame/pipeline workspaces (saves 5 KiB of Ring-3 stack!)
+#align(16)
+static mut COMP_FRAMES_BUF: [U32; 768] = zeroed
+#align(16)
+static mut COMP_PSTK_BUF: [U32; 512] = zeroed
+
+pub fn dsh_compile(src: USize, src_len: U32, toks: USize, tape: USize) -> U32 {
+    returns(_ => true)
+    if toks == 0usize || tape == 0usize { return DSH_ERR_SYNTAX; }
+    var hi = 0u32;
+    while hi < 8u32 {
+        invariant hi <= 8u32
+        decreases 8u32 - hi
+        dsh_tape_hdr_set(tape, hi, 0u32);
+        hi = hi + 1u32;
+    }
+    var lex_err: U32 = 0u32;
+    let tcnt = dsh_lex(src, src_len, toks, addr_of_mut(lex_err));
+    if lex_err != DSH_OK {
+        dsh_tape_hdr_set(tape, TAPE_HDR_ERR, lex_err);
+        dsh_tape_hdr_set(tape, TAPE_HDR_ERR_TOK, 0xFFFF_FFFFu32);
+        return lex_err;
+    }
+
+    var cs_buf: [U64; 10] = zeroed;
+    let cs = addr_of_mut(cs_buf);
+    dsh_u64_set(cs, 0u32, 10u32, u64_from_usize(src));
+    dsh_u64_set(cs, 1u32, 10u32, u64_from_u32(src_len) | (u64_from_u32(tcnt) << 32u64));
+    dsh_u64_set(cs, 2u32, 10u32, u64_from_usize(toks));
+    dsh_u64_set(cs, 3u32, 10u32, u64_from_usize(tape));
+    dsh_u64_set(cs, 4u32, 10u32, 0u64);
+    dsh_u64_set(cs, 5u32, 10u32, 0u64);
+    dsh_u64_set(cs, 6u32, 10u32, u64_from_usize(addr_of_mut(COMP_FRAMES_BUF)));
+    dsh_u64_set(cs, 7u32, 10u32, u64_from_usize(addr_of_mut(COMP_PSTK_BUF)));
+    dsh_u64_set(cs, 8u32, 10u32, 0u64);
+
+    // Push root FR_LIST(STOP_EOF)
+    let rfr = cs_push_frame(cs, FR_LIST);
+    if rfr >= COMP_MAX_DEPTH { return cs_err(cs); }
+    cs_fset(cs, rfr, 2u32, STOP_EOF);
+    cs_fset(cs, rfr, 3u32, COMP_JMP_NIL);
+
+    var steps = 0u32;
+    while cs_top(cs) > 0u32 && cs_err(cs) == DSH_OK && steps < COMP_MAX_STEPS {
+        invariant steps <= COMP_MAX_STEPS
+        decreases COMP_MAX_STEPS - steps
+        steps = steps + 1u32;
+        let fr = cs_top(cs) - 1u32;
+        let fk = cs_fget(cs, fr, 0u32);
+
+        if fk == FR_LIST {
+            cs_step_list(cs, fr);
+            continue;
+        }
+        if fk == FR_PIPE {
+            cs_step_pipe(cs, fr);
+            continue;
+        }
+        if fk == FR_SUBSHELL {
+            cs_skip_nl(cs);
+            if !cs_consume_rparen(cs) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); break; }
+            let _ = cs_emit1(cs, OP_HALT);
+            let end_pc = cs_pc(cs);
+            let rc_pack = cs_collect_redirs(cs);
+            let sub_pc = cs_fget(cs, fr, 2u32);
+            cs_patch(cs, sub_pc + 1u32, end_pc);
+            cs_patch(cs, sub_pc + 2u32, u32_from_u64_trunc(rc_pack));
+            cs_patch(cs, sub_pc + 3u32, u32_from_u64_trunc(rc_pack >> 32u64));
+            cs_pop_frame(cs);
+            continue;
+        }
+        if fk == FR_BRACE {
+            cs_skip_nl(cs);
+            if !cs_is_kw(cs, bytes_ptr(b"}"), 1u32) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); break; }
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            cs_finish_compound_redirs(cs, cs_fget(cs, fr, 2u32));
+            cs_pop_frame(cs);
+            continue;
+        }
+        if fk == FR_IF {
+            cs_step_if(cs, fr);
+            continue;
+        }
+        if fk == FR_WHILE {
+            cs_step_while(cs, fr);
+            continue;
+        }
+        if fk == FR_FOR {
+            cs_skip_nl(cs);
+            if !cs_is_kw(cs, bytes_ptr(b"done"), 4u32) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); break; }
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            let rpush_pc = cs_fget(cs, fr, 2u32);
+            let fi_pc = cs_fget(cs, fr, 3u32);
+            let loop_pc = cs_fget(cs, fr, 4u32);
+            let next_pc = cs_fget(cs, fr, 5u32);
+            let _ = cs_emit1(cs, OP_LOOP_BODY_OK);
+            let _ = cs_emit2(cs, OP_JMP, next_pc);
+            let leave_pc = cs_pc(cs);
+            let _ = cs_emit1(cs, OP_LOOP_LEAVE);
+            let _ = cs_emit1(cs, OP_FOR_POP);
+            let after_leave_pc = cs_pc(cs);
+            // OP_FOR_INIT runs BEFORE OP_LOOP_ENTER, so on error/empty it MUST skip OP_LOOP_LEAVE + OP_FOR_POP!
+            cs_patch(cs, fi_pc + 5u32, after_leave_pc);
+            cs_patch(cs, next_pc + 1u32, leave_pc);
+            cs_patch(cs, loop_pc + 1u32, leave_pc);
+            cs_patch(cs, loop_pc + 2u32, next_pc);
+            cs_finish_compound_redirs(cs, rpush_pc);
+            cs_pop_frame(cs);
+            continue;
+        }
+        if fk == FR_FOR_ARITH {
+            cs_skip_nl(cs);
+            if !cs_is_kw(cs, bytes_ptr(b"done"), 4u32) { let _ = cs_fail(cs, DSH_ERR_SYNTAX); break; }
+            cs_set_pos(cs, cs_pos(cs) + 1u32);
+            let rpush_pc = cs_fget(cs, fr, 2u32);
+            let loop_pc = cs_fget(cs, fr, 3u32);
+            let cond_pc = cs_fget(cs, fr, 4u32);
+            let exit_slot = cs_fget(cs, fr, 5u32);
+            let step_off = cs_fget(cs, fr, 6u32);
+            let step_len = cs_fget(cs, fr, 7u32);
+            let _ = cs_emit1(cs, OP_LOOP_BODY_OK);
+            let cont_pc = cs_pc(cs);
+            if step_len > 0u32 { let _ = cs_emit4(cs, OP_ARITH_EVAL, step_off, step_len, 0u32); }
+            let _ = cs_emit2(cs, OP_JMP, cond_pc);
+            let leave_pc = cs_pc(cs);
+            let _ = cs_emit1(cs, OP_LOOP_LEAVE);
+            if exit_slot != COMP_JMP_NIL { cs_patch(cs, exit_slot, leave_pc); }
+            cs_patch(cs, loop_pc + 1u32, leave_pc);
+            cs_patch(cs, loop_pc + 2u32, cont_pc);
+            cs_finish_compound_redirs(cs, rpush_pc);
+            cs_pop_frame(cs);
+            continue;
+        }
+        if fk == FR_CASE {
+            cs_step_case(cs, fr);
+            continue;
+        }
+        if fk == FR_FUNC {
+            if cs_fget(cs, fr, 1u32) == 0u32 {
+                cs_fset(cs, fr, 1u32, 1u32);
+                cs_start_command(cs);
+                continue;
+            }
+            let _ = cs_emit1(cs, OP_HALT);
+            let body_end = cs_pc(cs);
+            cs_patch(cs, cs_fget(cs, fr, 2u32) + 4u32, body_end);
+            cs_pop_frame(cs);
+            continue;
+        }
+        let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+        break;
+    }
+
+    if steps >= COMP_MAX_STEPS && cs_err(cs) == DSH_OK {
+        let _ = cs_fail(cs, DSH_ERR_OVERFLOW);
+    }
+    cs_skip_nl(cs);
+    if cs_err(cs) == DSH_OK && (cs_pend(cs) != 0u32 || cs_kind(cs) != TOK_EOF) {
+        let _ = cs_fail(cs, DSH_ERR_SYNTAX);
+    }
+    let _ = cs_emit1(cs, OP_HALT);
+    cs_err(cs)
+}
+
+// Exported C-ABI fuzz target for high-speed native multi-core lexer + tape-compiler fuzzing
+export fn dash_fuzz_compile(src: USize, src_len: U32, toks: USize, tape: USize) -> U32 {
+    returns(_ => true)
+    if toks == 0usize || tape == 0usize { return DSH_ERR_SYNTAX; }
+    dsh_compile(src, src_len, toks, tape)
+}

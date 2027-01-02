@@ -1,0 +1,2684 @@
+// DewOS Bash (`dash`) — Data-Oriented Flat Shell State Engine.
+// O(1) FNV-1a variable hash table with in-place overwrite + compacting string heap,
+// dynamic local scope stack, indexed & associative arrays, pinned tape-slice function table,
+// aliases, traps, jobs, PATH hash cache, and watermark-scoped expansion scratch arenas.
+// 0 unsafe in this module (uses verified bounds-checked accessors from types.dew), 0 assume, --prove-strict.
+
+// ============================================================================
+// Variable Attribute Flags & Option Bits
+// ============================================================================
+
+pub const VAR_FL_USED: U32 = 1u32
+pub const VAR_FL_TOMB: U32 = 2u32
+pub const VAR_FL_EXPORT: U32 = 4u32
+pub const VAR_FL_READONLY: U32 = 8u32
+pub const VAR_FL_INT: U32 = 16u32
+pub const VAR_FL_LOWER: U32 = 32u32
+pub const VAR_FL_UPPER: U32 = 64u32
+pub const VAR_FL_ARRAY: U32 = 128u32
+pub const VAR_FL_ASSOC: U32 = 256u32
+pub const VAR_FL_NAMEREF: U32 = 512u32
+pub const VAR_FL_UNSET: U32 = 1024u32
+
+// `set` option bits
+pub const OPT_ERREXIT: U32 = 1u32       // -e
+pub const OPT_NOUNSET: U32 = 2u32       // -u
+pub const OPT_XTRACE: U32 = 4u32        // -x
+pub const OPT_NOGLOB: U32 = 8u32        // -f
+pub const OPT_ALLEXPORT: U32 = 16u32    // -a
+pub const OPT_NOEXEC: U32 = 32u32       // -n
+pub const OPT_VERBOSE: U32 = 64u32      // -v
+pub const OPT_NOCLOBBER: U32 = 128u32   // -C
+pub const OPT_PIPEFAIL: U32 = 256u32    // -o pipefail
+pub const OPT_BRACEEXPAND: U32 = 512u32 // -B (default on)
+pub const OPT_INTERACTIVE: U32 = 1024u32
+pub const OPT_POSIX: U32 = 2048u32
+pub const OPT_HASHALL: U32 = 4096u32    // -h (default on)
+
+// `shopt` option bits
+pub const SHOPT_NULLGLOB: U32 = 1u32
+pub const SHOPT_DOTGLOB: U32 = 2u32
+pub const SHOPT_FAILGLOB: U32 = 4u32
+pub const SHOPT_EXTGLOB: U32 = 8u32
+pub const SHOPT_NOCASEMATCH: U32 = 16u32
+pub const SHOPT_NOCASEGLOB: U32 = 32u32
+pub const SHOPT_EXPAND_ALIASES: U32 = 64u32
+pub const SHOPT_LASTPIPE: U32 = 128u32
+pub const SHOPT_GLOBSTAR: U32 = 256u32
+
+// Trap slot indices
+pub const TRAP_EXIT: U32 = 0u32
+pub const TRAP_ERR: U32 = 32u32
+pub const TRAP_DEBUG: U32 = 33u32
+pub const TRAP_RETURN: U32 = 34u32
+pub const TRAP_MAX: U32 = 36u32
+
+// Table capacities
+pub const ST_VAR_CAP: U32 = 2048u32         // must be power of 2
+pub const ST_VAR_MASK: U32 = 2047u32
+pub const ST_VAR_HEAP_CAP: U32 = 524288u32  // 512 KiB compacting heap
+pub const ST_ARR_CAP: U32 = 8192u32         // must be power of 2
+pub const ST_ARR_MASK: U32 = 8191u32
+pub const ST_LOCAL_CAP: U32 = 2048u32
+pub const ST_FRAME_CAP: U32 = 64u32
+pub const ST_POS_CAP: U32 = 1024u32
+pub const ST_FUNC_CAP: U32 = 128u32
+pub const ST_UNIT_CAP: U32 = 64u32
+pub const ST_UNIT_ARENA_CAP: U32 = 524288u32 // 512 KiB pinned bytecode+source pool
+pub const ST_ALIAS_CAP: U32 = 128u32
+pub const ST_JOB_CAP: U32 = 64u32
+pub const ST_DIR_CAP: U32 = 32u32
+pub const ST_HASH_CAP: U32 = 256u32         // power of 2
+pub const ST_HASH_MASK: U32 = 255u32
+pub const ST_SCRATCH_CAP: U32 = 262144u32   // 256 KiB expansion scratch arena
+pub const ST_WORD_CAP: U32 = 4096u32        // expanded word slices (off, len)
+pub const ST_REMATCH_BUF_CAP: U32 = 8192u32
+pub const ST_FD_SAVE_CAP: U32 = 256u32
+pub const ST_LOOP_CAP: U32 = 64u32
+
+// Control-flow unwind kinds
+pub const FLOW_NONE: U32 = 0u32
+pub const FLOW_BREAK: U32 = 1u32
+pub const FLOW_CONTINUE: U32 = 2u32
+pub const FLOW_RETURN: U32 = 3u32
+pub const FLOW_EXIT: U32 = 4u32
+
+// ============================================================================
+// Static Flat Data-Oriented Shell State Buffers
+// ============================================================================
+
+// Variable hash table: 8 U32s per slot:
+//   [0] hash_lo, [1] hash_hi, [2] name_off, [3] name_len,
+//   [4] val_off, [5] val_len, [6] val_cap, [7] flags
+#align(64)
+static mut ST_VARS: [U32; 16384] = zeroed
+#align(16)
+static mut ST_VAR_ARR_ID: [U32; 2048] = zeroed
+#align(64)
+static mut ST_VAR_HEAP: [U8; 524288] = zeroed
+#align(64)
+static mut ST_VAR_HEAP_TMP: [U8; 524288] = zeroed
+
+// Array element table: 8 U32s per slot:
+//   [0] var_slot, [1] flags (1=used,2=tomb,4=assoc),
+//   [2] key_or_idx_lo, [3] key_len_or_idx_hi,
+//   [4] val_off, [5] val_len, [6] val_cap, [7] hash_lo
+#align(64)
+static mut ST_ARRS: [U32; 65536] = zeroed
+
+// Dynamic local variable save stack: 8 U32s per entry:
+//   [0] frame_depth, [1] var_slot, [2] prev_existed (0/1), [3] prev_flags,
+//   [4] prev_val_off, [5] prev_val_len, [6] prev_val_cap, [7] reserved
+#align(64)
+static mut ST_LOCALS: [U32; 16384] = zeroed
+
+// Function call frame metadata: 8 U32s per frame:
+//   [0] pos_base, [1] pos_cnt, [2] local_base, [3] func_name_off,
+//   [4] func_name_len, [5] call_line, [6] prev_loop_depth, [7] reserved
+#align(64)
+static mut ST_FRAMES: [U32; 512] = zeroed
+
+// Positional parameter stack (all frames share flat array): 2 U32s per param (off, len in VAR_HEAP)
+#align(64)
+static mut ST_POS_ARGS: [U32; 2048] = zeroed
+
+// Pinned compiled bytecode units for functions:
+//   Each unit entry (12 U32s):
+//     [0] src_off (in UNIT_ARENA), [1] src_len,
+//     [2] code_off (U32 offset in UNIT_ARENA), [3] code_len,
+//     [4] words_off, [5] words_cnt,
+//     [6] redirs_off, [7] redirs_cnt,
+//     [8] pipes_off, [9] pipes_cnt,
+//     [10] active, [11] reserved
+#align(64)
+static mut ST_UNITS: [U32; 768] = zeroed
+#align(64)
+static mut ST_UNIT_ARENA: [U8; 524288] = zeroed
+
+// Function table: 8 U32s per slot:
+//   [0] active, [1] name_off (VAR_HEAP), [2] name_len, [3] unit_id,
+//   [4] start_pc, [5] end_pc, [6] redir_start, [7] redir_cnt
+#align(64)
+static mut ST_FUNCS: [U32; 1024] = zeroed
+
+// Alias table: 4 U32s per slot: [0] active, [1] name_off, [2] name_len, [3] val_off_pack?
+// Actually 6 U32s per slot (768 U32s): [0] active, [1] name_off, [2] name_len, [3] val_off, [4] val_len, [5] reserved
+#align(64)
+static mut ST_ALIASES: [U32; 768] = zeroed
+
+// Trap table: 4 U32s per slot: [0] state (0=dfl,1=cmd,2=ign), [1] cmd_off, [2] cmd_len, [3] pending
+#align(64)
+static mut ST_TRAPS: [U32; 144] = zeroed
+
+// Background jobs: 6 U32s per slot: [0] active, [1] pid, [2] pgid, [3] status, [4] cmd_off, [5] cmd_len
+#align(64)
+static mut ST_JOBS: [U32; 384] = zeroed
+
+// Directory stack: 2 U32s per entry: [0] off, [1] len (in VAR_HEAP)
+#align(64)
+static mut ST_DIRS: [U32; 64] = zeroed
+
+// PATH command hash cache: 6 U32s per slot: [0] used, [1] hash_lo, [2] name_off, [3] name_len, [4] path_off, [5] path_len
+#align(64)
+static mut ST_CMD_HASH: [U32; 1536] = zeroed
+
+// Watermark-scoped expansion scratch arena + expanded word slices
+#align(64)
+static mut ST_SCRATCH: [U8; 262144] = zeroed
+#align(64)
+static mut ST_WORDS: [U32; 8192] = zeroed  // 4096 pairs of (off, len) in ST_SCRATCH
+
+// BASH_REMATCH buffer & capture slices
+#align(64)
+static mut ST_REMATCH_BUF: [U8; 8192] = zeroed
+#align(64)
+static mut ST_REMATCH_OFF: [U32; 16] = zeroed
+#align(64)
+static mut ST_REMATCH_LEN: [U32; 16] = zeroed
+
+// PIPESTATUS array
+#align(64)
+static mut ST_PIPESTATUS: [U32; 64] = zeroed
+
+// Scalar shell state vector `[U64; 48]`
+#align(64)
+static mut ST_META: [U64; 48] = zeroed
+
+pub const STM_VAR_HEAP_USED: U32 = 0u32
+pub const STM_VAR_COUNT: U32 = 1u32
+pub const STM_LOCAL_TOP: U32 = 2u32
+pub const STM_FRAME_DEPTH: U32 = 3u32
+pub const STM_POS_TOP: U32 = 4u32
+pub const STM_UNIT_COUNT: U32 = 5u32
+pub const STM_UNIT_ARENA_USED: U32 = 6u32
+pub const STM_DIR_COUNT: U32 = 7u32
+pub const STM_SCRATCH_TOP: U32 = 8u32
+pub const STM_WORD_TOP: U32 = 9u32
+pub const STM_LAST_STATUS: U32 = 10u32
+pub const STM_LAST_BG_PID: U32 = 11u32
+pub const STM_SHELL_PID: U32 = 12u32
+pub const STM_SHELL_PPID: U32 = 13u32
+pub const STM_SHELL_UID: U32 = 14u32
+pub const STM_SHELL_EUID: U32 = 15u32
+pub const STM_SHELL_GID: U32 = 16u32
+pub const STM_SHELL_EGID: U32 = 17u32
+pub const STM_OPTS: U32 = 18u32
+pub const STM_SHOPTS: U32 = 19u32
+pub const STM_LINENO: U32 = 20u32
+pub const STM_START_SEC: U32 = 21u32
+pub const STM_RAND_STATE: U32 = 22u32
+pub const STM_ERREXIT_SUPPRESS: U32 = 23u32
+pub const STM_SUBSHELL_DEPTH: U32 = 24u32
+pub const STM_PIPESTATUS_CNT: U32 = 25u32
+pub const STM_REMATCH_CNT: U32 = 26u32
+pub const STM_FLOW_KIND: U32 = 27u32
+pub const STM_FLOW_VAL: U32 = 28u32
+pub const STM_LOOP_DEPTH: U32 = 29u32
+pub const STM_ARG0_OFF: U32 = 30u32
+pub const STM_ARG0_LEN: U32 = 31u32
+pub const STM_GETOPTS_CHAR: U32 = 32u32
+pub const STM_EXIT_TRAP_RAN: U32 = 33u32
+pub const STM_PENDING_TRAPS: U32 = 34u32
+pub const STM_CUR_UNIT_PINNED: U32 = 35u32
+pub const STM_ARITH_ERR: U32 = 36u32
+pub const STM_IN_TRAP: U32 = 37u32
+pub const STM_ARITH_DEPTH: U32 = 38u32
+pub const STM_NEXT_ARR_ID: U32 = 39u32
+pub const STM_SOURCE_DEPTH: U32 = 40u32
+pub const STM_CMDSUB_RAN: U32 = 41u32
+pub const STM_FUNC_COUNT: U32 = 42u32
+pub const STM_IN_ERR_TRAP: U32 = 43u32
+
+// ============================================================================
+// Scalar Meta Accessors
+// ============================================================================
+
+pub fn st_meta_get(idx: U32) -> U64 {
+    returns(_ => true)
+    if idx >= 48u32 { return 0u64; }
+    dsh_u64_at(addr_of(ST_META), idx, 48u32)
+}
+
+pub fn st_meta_get32(idx: U32) -> U32 {
+    returns(_ => true)
+    u32_from_u64_trunc(st_meta_get(idx))
+}
+
+pub fn st_meta_set(idx: U32, v: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 48u32 { return; }
+    dsh_u64_set(addr_of_mut(ST_META), idx, 48u32, v);
+}
+
+pub fn st_meta_set32(idx: U32, v: U32) -> Unit {
+    returns(_ => true)
+    st_meta_set(idx, u64_from_u32(v));
+}
+
+pub fn st_opt_is(bit: U32) -> Bool {
+    returns(_ => true)
+    (st_meta_get32(STM_OPTS) & bit) != 0u32
+}
+
+pub fn st_opt_set(bit: U32, on: Bool) -> Unit {
+    returns(_ => true)
+    let cur = st_meta_get32(STM_OPTS);
+    let next = if on { cur | bit } else { cur & (0xFFFF_FFFFu32 ^ bit) };
+    st_meta_set32(STM_OPTS, next);
+}
+
+pub fn st_shopt_is(bit: U32) -> Bool {
+    returns(_ => true)
+    (st_meta_get32(STM_SHOPTS) & bit) != 0u32
+}
+
+pub fn st_shopt_set(bit: U32, on: Bool) -> Unit {
+    returns(_ => true)
+    let cur = st_meta_get32(STM_SHOPTS);
+    let next = if on { cur | bit } else { cur & (0xFFFF_FFFFu32 ^ bit) };
+    st_meta_set32(STM_SHOPTS, next);
+}
+
+pub fn st_status() -> U32 {
+    returns(r => r <= 255u32)
+    st_meta_get32(STM_LAST_STATUS) & 255u32
+}
+
+pub fn st_set_status(code: U32) -> Unit {
+    returns(_ => true)
+    st_meta_set32(STM_LAST_STATUS, code & 255u32);
+}
+
+pub fn st_var_heap_ptr() -> USize {
+    returns(_ => true)
+    addr_of_mut(ST_VAR_HEAP)
+}
+
+pub fn st_scratch_ptr() -> USize {
+    returns(_ => true)
+    addr_of_mut(ST_SCRATCH)
+}
+
+pub fn st_unit_arena_ptr() -> USize {
+    returns(_ => true)
+    addr_of_mut(ST_UNIT_ARENA)
+}
+
+// ============================================================================
+// Watermark-Scoped Expansion Scratch Arena (O(1) Alloc & Bulk Reset)
+// ============================================================================
+
+pub fn st_scratch_mark() -> U32 {
+    returns(r => r <= ST_SCRATCH_CAP)
+    let t = st_meta_get32(STM_SCRATCH_TOP);
+    if t > ST_SCRATCH_CAP { ST_SCRATCH_CAP } else { t }
+}
+
+pub fn st_scratch_reset(mark: U32) -> Unit {
+    returns(_ => true)
+    let m = if mark > ST_SCRATCH_CAP { ST_SCRATCH_CAP } else { mark };
+    st_meta_set32(STM_SCRATCH_TOP, m);
+}
+
+// Allocates `n` bytes (+1 NUL terminator) from ST_SCRATCH, returns offset (or ST_SCRATCH_CAP on overflow)
+pub fn st_scratch_alloc(n: U32) -> U32 {
+    returns(r => r <= ST_SCRATCH_CAP)
+    let top = st_scratch_mark();
+    if n >= ST_SCRATCH_CAP || top >= ST_SCRATCH_CAP { return ST_SCRATCH_CAP; }
+    let need = n + 1u32;
+    if need > ST_SCRATCH_CAP - top { return ST_SCRATCH_CAP; }
+    st_meta_set32(STM_SCRATCH_TOP, top + need);
+    dsh_u8_set(addr_of_mut(ST_SCRATCH), top + n, ST_SCRATCH_CAP, 0u8);
+    top
+}
+
+// Copies bytes into ST_SCRATCH with NUL terminator, returns offset (or ST_SCRATCH_CAP on overflow)
+pub fn st_scratch_push(src: USize, len: U32) -> U32 {
+    returns(r => r <= ST_SCRATCH_CAP)
+    let off = st_scratch_alloc(len);
+    if off >= ST_SCRATCH_CAP { return ST_SCRATCH_CAP; }
+    if len > 0u32 && src != 0usize && off + len <= ST_SCRATCH_CAP {
+        dsh_memcpy(addr_of_mut(ST_SCRATCH) + usize_from_u32(off), src, len);
+    }
+    off
+}
+
+pub fn st_word_mark() -> U32 {
+    returns(r => r <= ST_WORD_CAP)
+    let t = st_meta_get32(STM_WORD_TOP);
+    if t > ST_WORD_CAP { ST_WORD_CAP } else { t }
+}
+
+pub fn st_word_reset(mark: U32) -> Unit {
+    returns(_ => true)
+    let m = if mark > ST_WORD_CAP { ST_WORD_CAP } else { mark };
+    st_meta_set32(STM_WORD_TOP, m);
+}
+
+pub fn st_word_push(off: U32, len: U32) -> Bool {
+    returns(_ => true)
+    let t = st_word_mark();
+    if t >= ST_WORD_CAP { return false; }
+    dsh_u32_set(addr_of_mut(ST_WORDS), t * 2u32, 8192u32, off);
+    dsh_u32_set(addr_of_mut(ST_WORDS), t * 2u32 + 1u32, 8192u32, len);
+    st_meta_set32(STM_WORD_TOP, t + 1u32);
+    true
+}
+
+pub fn st_word_off(idx: U32) -> U32 {
+    returns(_ => true)
+    if idx >= ST_WORD_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_WORDS), idx * 2u32, 8192u32)
+}
+
+pub fn st_word_len(idx: U32) -> U32 {
+    returns(_ => true)
+    if idx >= ST_WORD_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_WORDS), idx * 2u32 + 1u32, 8192u32)
+}
+
+pub fn st_word_set(idx: U32, off: U32, len: U32) -> Unit {
+    returns(_ => true)
+    if idx >= ST_WORD_CAP { return; }
+    dsh_u32_set(addr_of_mut(ST_WORDS), idx * 2u32, 8192u32, off);
+    dsh_u32_set(addr_of_mut(ST_WORDS), idx * 2u32 + 1u32, 8192u32, len);
+}
+
+// ============================================================================
+// Variable Heap Allocator + In-Place Overwrite + Compaction GC
+// ============================================================================
+
+local fn st_heap_align_cap(len: U32) -> U32 {
+    returns(c => c >= 32u32 && c <= ST_VAR_HEAP_CAP)
+    if len >= ST_VAR_HEAP_CAP - 16u32 { return ST_VAR_HEAP_CAP; }
+    let need = len + 1u32;
+    if need <= 32u32 { return 32u32; }
+    let rounded = (need + 15u32) & 0xFFFF_FFF0u32;
+    if rounded < 32u32 { 32u32 } else if rounded > ST_VAR_HEAP_CAP { ST_VAR_HEAP_CAP } else { rounded }
+}
+
+local fn st_heap_copy_live(tmp: USize, top_ptr: USize, old_off: U32, len: U32, cap_req: U32) -> U32 {
+    returns(r => r <= ST_VAR_HEAP_CAP)
+    if tmp == 0usize || top_ptr == 0usize { return 0u32; }
+    let top = dsh_u32_at(top_ptr, 0u32, 1u32);
+    let cap = if cap_req < len + 1u32 { st_heap_align_cap(len) } else if cap_req > ST_VAR_HEAP_CAP { ST_VAR_HEAP_CAP } else { cap_req };
+    if top >= ST_VAR_HEAP_CAP || cap > ST_VAR_HEAP_CAP - top { return 0u32; }
+    if len > 0u32 && old_off < ST_VAR_HEAP_CAP && len <= ST_VAR_HEAP_CAP - old_off {
+        dsh_memcpy(tmp + usize_from_u32(top), addr_of(ST_VAR_HEAP) + usize_from_u32(old_off), len);
+    }
+    if top + len < ST_VAR_HEAP_CAP {
+        dsh_u8_set(tmp, top + len, ST_VAR_HEAP_CAP, 0u8);
+    }
+    dsh_u32_set(top_ptr, 0u32, 1u32, top + cap);
+    top
+}
+
+// Compacting GC over ST_VAR_HEAP: preserves every live string across vars, arrays,
+// local save stack, positional params, funcs, aliases, traps, jobs, dirs, cmd_hash, arg0.
+pub fn st_var_heap_compact() -> Unit {
+    returns(_ => true)
+    let tmp = addr_of_mut(ST_VAR_HEAP_TMP);
+    var top_arr: [U32; 1] = zeroed;
+    let tp = addr_of_mut(top_arr);
+    dsh_u32_set(tp, 0u32, 1u32, 16u32); // reserve offset 0 as empty/null sentinel
+
+    // 1. arg0
+    let a0_off = st_meta_get32(STM_ARG0_OFF);
+    let a0_len = st_meta_get32(STM_ARG0_LEN);
+    if a0_len > 0u32 {
+        let noff = st_heap_copy_live(tmp, tp, a0_off, a0_len, st_heap_align_cap(a0_len));
+        st_meta_set32(STM_ARG0_OFF, noff);
+    }
+
+    // 2. Variable hash table
+    var i = 0u32;
+    while i < ST_VAR_CAP {
+        invariant i <= ST_VAR_CAP
+        decreases ST_VAR_CAP - i
+        let base = i * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_VARS), base + 7u32, 16384u32);
+        if (fl & VAR_FL_USED) != 0u32 && (fl & VAR_FL_TOMB) == 0u32 {
+            let no = dsh_u32_at(addr_of(ST_VARS), base + 2u32, 16384u32);
+            let nl = dsh_u32_at(addr_of(ST_VARS), base + 3u32, 16384u32);
+            let ncap = st_heap_align_cap(nl);
+            let new_no = st_heap_copy_live(tmp, tp, no, nl, ncap);
+            dsh_u32_set(addr_of_mut(ST_VARS), base + 2u32, 16384u32, new_no);
+            if (fl & VAR_FL_UNSET) == 0u32 {
+                let vo = dsh_u32_at(addr_of(ST_VARS), base + 4u32, 16384u32);
+                let vl = dsh_u32_at(addr_of(ST_VARS), base + 5u32, 16384u32);
+                let vcap = st_heap_align_cap(vl);
+                let new_vo = st_heap_copy_live(tmp, tp, vo, vl, vcap);
+                dsh_u32_set(addr_of_mut(ST_VARS), base + 4u32, 16384u32, new_vo);
+                dsh_u32_set(addr_of_mut(ST_VARS), base + 6u32, 16384u32, vcap);
+            }
+        }
+        i = i + 1u32;
+    }
+
+    // 3. Array elements
+    i = 0u32;
+    while i < ST_ARR_CAP {
+        invariant i <= ST_ARR_CAP
+        decreases ST_ARR_CAP - i
+        let base = i * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) != 0u32 && (fl & 2u32) == 0u32 {
+            if (fl & 4u32) != 0u32 {
+                let ko = dsh_u32_at(addr_of(ST_ARRS), base + 2u32, 65536u32);
+                let kl = dsh_u32_at(addr_of(ST_ARRS), base + 3u32, 65536u32);
+                let new_ko = st_heap_copy_live(tmp, tp, ko, kl, st_heap_align_cap(kl));
+                dsh_u32_set(addr_of_mut(ST_ARRS), base + 2u32, 65536u32, new_ko);
+            }
+            let vo = dsh_u32_at(addr_of(ST_ARRS), base + 4u32, 65536u32);
+            let vl = dsh_u32_at(addr_of(ST_ARRS), base + 5u32, 65536u32);
+            let vcap = st_heap_align_cap(vl);
+            let new_vo = st_heap_copy_live(tmp, tp, vo, vl, vcap);
+            dsh_u32_set(addr_of_mut(ST_ARRS), base + 4u32, 65536u32, new_vo);
+            dsh_u32_set(addr_of_mut(ST_ARRS), base + 6u32, 65536u32, vcap);
+        }
+        i = i + 1u32;
+    }
+
+    // 4. Local save stack
+    let ltop = st_meta_get32(STM_LOCAL_TOP);
+    let llim = if ltop > ST_LOCAL_CAP { ST_LOCAL_CAP } else { ltop };
+    i = 0u32;
+    while i < llim {
+        invariant i <= llim && llim <= ST_LOCAL_CAP
+        decreases llim - i
+        let base = i * 8u32;
+        if dsh_u32_at(addr_of(ST_LOCALS), base + 2u32, 16384u32) != 0u32 {
+            let vo = dsh_u32_at(addr_of(ST_LOCALS), base + 4u32, 16384u32);
+            let vl = dsh_u32_at(addr_of(ST_LOCALS), base + 5u32, 16384u32);
+            let vcap = st_heap_align_cap(vl);
+            let new_vo = st_heap_copy_live(tmp, tp, vo, vl, vcap);
+            dsh_u32_set(addr_of_mut(ST_LOCALS), base + 4u32, 16384u32, new_vo);
+            dsh_u32_set(addr_of_mut(ST_LOCALS), base + 6u32, 16384u32, vcap);
+        }
+        i = i + 1u32;
+    }
+
+    // 5. Positional params
+    let ptop = st_meta_get32(STM_POS_TOP);
+    let plim = if ptop > ST_POS_CAP { ST_POS_CAP } else { ptop };
+    i = 0u32;
+    while i < plim {
+        invariant i <= plim && plim <= ST_POS_CAP
+        decreases plim - i
+        let vo = dsh_u32_at(addr_of(ST_POS_ARGS), i * 2u32, 2048u32);
+        let vl = dsh_u32_at(addr_of(ST_POS_ARGS), i * 2u32 + 1u32, 2048u32);
+        let new_vo = st_heap_copy_live(tmp, tp, vo, vl, st_heap_align_cap(vl));
+        dsh_u32_set(addr_of_mut(ST_POS_ARGS), i * 2u32, 2048u32, new_vo);
+        i = i + 1u32;
+    }
+
+    // 6. Call frame FUNCNAMEs
+    let fdep = st_meta_get32(STM_FRAME_DEPTH);
+    let flim = if fdep > ST_FRAME_CAP { ST_FRAME_CAP } else { fdep };
+    i = 0u32;
+    while i < flim {
+        invariant i <= flim && flim <= ST_FRAME_CAP
+        decreases flim - i
+        let base = i * 8u32;
+        let nl = dsh_u32_at(addr_of(ST_FRAMES), base + 4u32, 512u32);
+        if nl > 0u32 {
+            let no = dsh_u32_at(addr_of(ST_FRAMES), base + 3u32, 512u32);
+            let new_no = st_heap_copy_live(tmp, tp, no, nl, st_heap_align_cap(nl));
+            dsh_u32_set(addr_of_mut(ST_FRAMES), base + 3u32, 512u32, new_no);
+        }
+        i = i + 1u32;
+    }
+
+    // 7. Functions, Aliases, Traps, Jobs, Dirs, Cmd Hash
+    i = 0u32;
+    while i < ST_FUNC_CAP {
+        invariant i <= ST_FUNC_CAP
+        decreases ST_FUNC_CAP - i
+        let base = i * 8u32;
+        if dsh_u32_at(addr_of(ST_FUNCS), base, 1024u32) != 0u32 {
+            let no = dsh_u32_at(addr_of(ST_FUNCS), base + 1u32, 1024u32);
+            let nl = dsh_u32_at(addr_of(ST_FUNCS), base + 2u32, 1024u32);
+            let new_no = st_heap_copy_live(tmp, tp, no, nl, st_heap_align_cap(nl));
+            dsh_u32_set(addr_of_mut(ST_FUNCS), base + 1u32, 1024u32, new_no);
+        }
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < ST_ALIAS_CAP {
+        invariant i <= ST_ALIAS_CAP
+        decreases ST_ALIAS_CAP - i
+        let base = i * 6u32;
+        if dsh_u32_at(addr_of(ST_ALIASES), base, 768u32) != 0u32 {
+            let no = dsh_u32_at(addr_of(ST_ALIASES), base + 1u32, 768u32);
+            let nl = dsh_u32_at(addr_of(ST_ALIASES), base + 2u32, 768u32);
+            let vo = dsh_u32_at(addr_of(ST_ALIASES), base + 3u32, 768u32);
+            let vl = dsh_u32_at(addr_of(ST_ALIASES), base + 4u32, 768u32);
+            dsh_u32_set(addr_of_mut(ST_ALIASES), base + 1u32, 768u32, st_heap_copy_live(tmp, tp, no, nl, st_heap_align_cap(nl)));
+            dsh_u32_set(addr_of_mut(ST_ALIASES), base + 3u32, 768u32, st_heap_copy_live(tmp, tp, vo, vl, st_heap_align_cap(vl)));
+        }
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < TRAP_MAX {
+        invariant i <= TRAP_MAX
+        decreases TRAP_MAX - i
+        let base = i * 4u32;
+        if dsh_u32_at(addr_of(ST_TRAPS), base, 144u32) == 1u32 {
+            let co = dsh_u32_at(addr_of(ST_TRAPS), base + 1u32, 144u32);
+            let cl = dsh_u32_at(addr_of(ST_TRAPS), base + 2u32, 144u32);
+            dsh_u32_set(addr_of_mut(ST_TRAPS), base + 1u32, 144u32, st_heap_copy_live(tmp, tp, co, cl, st_heap_align_cap(cl)));
+        }
+        i = i + 1u32;
+    }
+    let dcnt = st_meta_get32(STM_DIR_COUNT);
+    let dlim = if dcnt > ST_DIR_CAP { ST_DIR_CAP } else { dcnt };
+    i = 0u32;
+    while i < dlim {
+        invariant i <= dlim && dlim <= ST_DIR_CAP
+        decreases dlim - i
+        let o = dsh_u32_at(addr_of(ST_DIRS), i * 2u32, 64u32);
+        let l = dsh_u32_at(addr_of(ST_DIRS), i * 2u32 + 1u32, 64u32);
+        dsh_u32_set(addr_of_mut(ST_DIRS), i * 2u32, 64u32, st_heap_copy_live(tmp, tp, o, l, st_heap_align_cap(l)));
+        i = i + 1u32;
+    }
+    // Clear command PATH hash cache on compaction (cheap to rebuild lazily)
+    i = 0u32;
+    while i < ST_HASH_CAP {
+        invariant i <= ST_HASH_CAP
+        decreases ST_HASH_CAP - i
+        dsh_u32_set(addr_of_mut(ST_CMD_HASH), i * 6u32, 1536u32, 0u32);
+        i = i + 1u32;
+    }
+
+    let new_top = dsh_u32_at(tp, 0u32, 1u32);
+    let copy_len = if new_top > ST_VAR_HEAP_CAP { ST_VAR_HEAP_CAP } else { new_top };
+    dsh_memcpy(addr_of_mut(ST_VAR_HEAP), tmp, copy_len);
+    st_meta_set32(STM_VAR_HEAP_USED, copy_len);
+}
+
+// Ensure at least `need` bytes are free in ST_VAR_HEAP (triggering GC upfront before multi-allocs!).
+pub fn st_heap_ensure_free(need: U32) -> Bool {
+    returns(_ => true)
+    var used = st_meta_get32(STM_VAR_HEAP_USED);
+    if used < 16u32 { used = 16u32; }
+    if used <= ST_VAR_HEAP_CAP && need <= ST_VAR_HEAP_CAP - used { return true; }
+    st_var_heap_compact();
+    used = st_meta_get32(STM_VAR_HEAP_USED);
+    if used < 16u32 { used = 16u32; }
+    used <= ST_VAR_HEAP_CAP && need <= ST_VAR_HEAP_CAP - used
+}
+
+// Allocate a NUL-terminated copy in ST_VAR_HEAP with capacity `cap` (returns `(off << 32) | cap`, or 0 on OOM)
+pub fn st_heap_alloc_copy(src: USize, len: U32) -> U64 {
+    returns(_ => true)
+    let cap = st_heap_align_cap(len);
+    var used = st_meta_get32(STM_VAR_HEAP_USED);
+    if used < 16u32 { used = 16u32; }
+    if used > ST_VAR_HEAP_CAP || cap > ST_VAR_HEAP_CAP - used {
+        let hbase = addr_of(ST_VAR_HEAP);
+        let hend = hbase + usize_from_u32(ST_VAR_HEAP_CAP);
+        var actual_src = src;
+        var smark = 0u32;
+        var used_scratch = false;
+        if len > 0u32 && src >= hbase && src < hend {
+            smark = st_scratch_mark();
+            let soff = st_scratch_push(src, len);
+            if soff >= ST_SCRATCH_CAP {
+                st_scratch_reset(smark);
+                return 0u64;
+            }
+            actual_src = addr_of(ST_SCRATCH) + usize_from_u32(soff);
+            used_scratch = true;
+        }
+        st_var_heap_compact();
+        used = st_meta_get32(STM_VAR_HEAP_USED);
+        if used < 16u32 { used = 16u32; }
+        if used > ST_VAR_HEAP_CAP || cap > ST_VAR_HEAP_CAP - used {
+            if used_scratch { st_scratch_reset(smark); }
+            return 0u64;
+        }
+        if len > 0u32 && actual_src != 0usize && used + len <= ST_VAR_HEAP_CAP {
+            dsh_memcpy(addr_of_mut(ST_VAR_HEAP) + usize_from_u32(used), actual_src, len);
+        }
+        if used_scratch { st_scratch_reset(smark); }
+        if used + len < ST_VAR_HEAP_CAP {
+            dsh_u8_set(addr_of_mut(ST_VAR_HEAP), used + len, ST_VAR_HEAP_CAP, 0u8);
+        }
+        st_meta_set32(STM_VAR_HEAP_USED, used + cap);
+        return (u64_from_u32(used) << 32u64) | u64_from_u32(cap);
+    }
+    if len > 0u32 && src != 0usize && used + len <= ST_VAR_HEAP_CAP {
+        dsh_memcpy(addr_of_mut(ST_VAR_HEAP) + usize_from_u32(used), src, len);
+    }
+    if used + len < ST_VAR_HEAP_CAP {
+        dsh_u8_set(addr_of_mut(ST_VAR_HEAP), used + len, ST_VAR_HEAP_CAP, 0u8);
+    }
+    st_meta_set32(STM_VAR_HEAP_USED, used + cap);
+    (u64_from_u32(used) << 32u64) | u64_from_u32(cap)
+}
+
+// ============================================================================
+// Variable Hash Table (O(1) Lookup, Set, In-Place Update, Unset, Attributes)
+// ============================================================================
+
+pub fn st_var_find(name: USize, nlen: U32) -> U32 {
+    returns(r => r <= ST_VAR_CAP)
+    if name == 0usize || nlen == 0u32 { return ST_VAR_CAP; }
+    let h = dsh_fnv1a(name, nlen);
+    let hlo = u32_from_u64_trunc(h);
+    let hhi = u32_from_u64_trunc(h >> 32u64);
+    var idx = hlo & ST_VAR_MASK;
+    var step = 0u32;
+    while step < ST_VAR_CAP {
+        invariant step <= ST_VAR_CAP && idx < ST_VAR_CAP
+        decreases ST_VAR_CAP - step
+        let base = idx * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_VARS), base + 7u32, 16384u32);
+        if (fl & VAR_FL_USED) == 0u32 { return ST_VAR_CAP; }
+        if (fl & VAR_FL_TOMB) == 0u32 {
+            if dsh_u32_at(addr_of(ST_VARS), base, 16384u32) == hlo &&
+               dsh_u32_at(addr_of(ST_VARS), base + 1u32, 16384u32) == hhi &&
+               dsh_u32_at(addr_of(ST_VARS), base + 3u32, 16384u32) == nlen {
+                let noff = dsh_u32_at(addr_of(ST_VARS), base + 2u32, 16384u32);
+                if noff < ST_VAR_HEAP_CAP && nlen <= ST_VAR_HEAP_CAP - noff {
+                    if dsh_bytes_eq(addr_of(ST_VAR_HEAP) + usize_from_u32(noff), nlen, name, nlen) {
+                        return idx;
+                    }
+                }
+            }
+        }
+        idx = (idx + 1u32) & ST_VAR_MASK;
+        step = step + 1u32;
+    }
+    ST_VAR_CAP
+}
+
+// Find or create a variable slot (returns ST_VAR_CAP on table full or invalid name)
+pub fn st_var_intern(name: USize, nlen: U32) -> U32 {
+    returns(r => r <= ST_VAR_CAP)
+    if name == 0usize || nlen == 0u32 { return ST_VAR_CAP; }
+    let h = dsh_fnv1a(name, nlen);
+    let hlo = u32_from_u64_trunc(h);
+    let hhi = u32_from_u64_trunc(h >> 32u64);
+    var idx = hlo & ST_VAR_MASK;
+    var first_tomb = ST_VAR_CAP;
+    var step = 0u32;
+    while step < ST_VAR_CAP {
+        invariant step <= ST_VAR_CAP && idx < ST_VAR_CAP && first_tomb <= ST_VAR_CAP
+        decreases ST_VAR_CAP - step
+        let base = idx * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_VARS), base + 7u32, 16384u32);
+        if (fl & VAR_FL_USED) == 0u32 {
+            let slot = if first_tomb < ST_VAR_CAP { first_tomb } else { idx };
+            let sbase = slot * 8u32;
+            let pack = st_heap_alloc_copy(name, nlen);
+            if pack == 0u64 { return ST_VAR_CAP; }
+            let noff = u32_from_u64_trunc(pack >> 32u64);
+            dsh_u32_set(addr_of_mut(ST_VARS), sbase + 0u32, 16384u32, hlo);
+            dsh_u32_set(addr_of_mut(ST_VARS), sbase + 1u32, 16384u32, hhi);
+            dsh_u32_set(addr_of_mut(ST_VARS), sbase + 2u32, 16384u32, noff);
+            dsh_u32_set(addr_of_mut(ST_VARS), sbase + 3u32, 16384u32, nlen);
+            dsh_u32_set(addr_of_mut(ST_VARS), sbase + 4u32, 16384u32, 0u32);
+            dsh_u32_set(addr_of_mut(ST_VARS), sbase + 5u32, 16384u32, 0u32);
+            dsh_u32_set(addr_of_mut(ST_VARS), sbase + 6u32, 16384u32, 0u32);
+            dsh_u32_set(addr_of_mut(ST_VARS), sbase + 7u32, 16384u32, VAR_FL_USED | VAR_FL_UNSET);
+            dsh_u32_set(addr_of_mut(ST_VAR_ARR_ID), slot, ST_VAR_CAP, 0u32);
+            st_meta_set32(STM_VAR_COUNT, st_meta_get32(STM_VAR_COUNT) + 1u32);
+            return slot;
+        }
+        if (fl & VAR_FL_TOMB) != 0u32 {
+            if first_tomb == ST_VAR_CAP { first_tomb = idx; }
+        } else if dsh_u32_at(addr_of(ST_VARS), base, 16384u32) == hlo &&
+                  dsh_u32_at(addr_of(ST_VARS), base + 1u32, 16384u32) == hhi &&
+                  dsh_u32_at(addr_of(ST_VARS), base + 3u32, 16384u32) == nlen {
+            let noff = dsh_u32_at(addr_of(ST_VARS), base + 2u32, 16384u32);
+            if noff < ST_VAR_HEAP_CAP && nlen <= ST_VAR_HEAP_CAP - noff {
+                if dsh_bytes_eq(addr_of(ST_VAR_HEAP) + usize_from_u32(noff), nlen, name, nlen) {
+                    return idx;
+                }
+            }
+        }
+        idx = (idx + 1u32) & ST_VAR_MASK;
+        step = step + 1u32;
+    }
+    if first_tomb < ST_VAR_CAP {
+        let sbase = first_tomb * 8u32;
+        let pack = st_heap_alloc_copy(name, nlen);
+        if pack == 0u64 { return ST_VAR_CAP; }
+        let noff = u32_from_u64_trunc(pack >> 32u64);
+        dsh_u32_set(addr_of_mut(ST_VARS), sbase + 0u32, 16384u32, hlo);
+        dsh_u32_set(addr_of_mut(ST_VARS), sbase + 1u32, 16384u32, hhi);
+        dsh_u32_set(addr_of_mut(ST_VARS), sbase + 2u32, 16384u32, noff);
+        dsh_u32_set(addr_of_mut(ST_VARS), sbase + 3u32, 16384u32, nlen);
+        dsh_u32_set(addr_of_mut(ST_VARS), sbase + 4u32, 16384u32, 0u32);
+        dsh_u32_set(addr_of_mut(ST_VARS), sbase + 5u32, 16384u32, 0u32);
+        dsh_u32_set(addr_of_mut(ST_VARS), sbase + 6u32, 16384u32, 0u32);
+        dsh_u32_set(addr_of_mut(ST_VARS), sbase + 7u32, 16384u32, VAR_FL_USED | VAR_FL_UNSET);
+        dsh_u32_set(addr_of_mut(ST_VAR_ARR_ID), first_tomb, ST_VAR_CAP, 0u32);
+        st_meta_set32(STM_VAR_COUNT, st_meta_get32(STM_VAR_COUNT) + 1u32);
+        return first_tomb;
+    }
+    ST_VAR_CAP
+}
+
+pub fn st_var_flags(slot: U32) -> U32 {
+    returns(_ => true)
+    if slot >= ST_VAR_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_VARS), slot * 8u32 + 7u32, 16384u32)
+}
+
+pub fn st_var_set_flags(slot: U32, fl: U32) -> Unit {
+    returns(_ => true)
+    if slot >= ST_VAR_CAP { return; }
+    dsh_u32_set(addr_of_mut(ST_VARS), slot * 8u32 + 7u32, 16384u32, fl);
+}
+
+pub fn st_var_name_off(slot: U32) -> U32 {
+    returns(_ => true)
+    if slot >= ST_VAR_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_VARS), slot * 8u32 + 2u32, 16384u32)
+}
+
+pub fn st_var_name_len(slot: U32) -> U32 {
+    returns(_ => true)
+    if slot >= ST_VAR_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_VARS), slot * 8u32 + 3u32, 16384u32)
+}
+
+pub fn st_var_val_off(slot: U32) -> U32 {
+    returns(_ => true)
+    if slot >= ST_VAR_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_VARS), slot * 8u32 + 4u32, 16384u32)
+}
+
+pub fn st_var_val_len(slot: U32) -> U32 {
+    returns(_ => true)
+    if slot >= ST_VAR_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_VARS), slot * 8u32 + 5u32, 16384u32)
+}
+
+pub fn st_var_is_set(slot: U32) -> Bool {
+    returns(_ => true)
+    if slot >= ST_VAR_CAP { return false; }
+    let fl = st_var_flags(slot);
+    (fl & VAR_FL_USED) != 0u32 && (fl & VAR_FL_TOMB) == 0u32 && (fl & VAR_FL_UNSET) == 0u32
+}
+
+// Clear PATH command hash cache (called when PATH changes or `hash -r`)
+pub fn st_cmd_hash_clear() -> Unit {
+    returns(_ => true)
+    var i = 0u32;
+    while i < ST_HASH_CAP {
+        invariant i <= ST_HASH_CAP
+        decreases ST_HASH_CAP - i
+        dsh_u32_set(addr_of_mut(ST_CMD_HASH), i * 6u32, 1536u32, 0u32);
+        i = i + 1u32;
+    }
+}
+
+// Resolve nameref chains (up to 8 hops)
+pub fn st_var_resolve_ref(slot: U32) -> U32 {
+    returns(r => r <= ST_VAR_CAP)
+    if slot >= ST_VAR_CAP { return ST_VAR_CAP; }
+    var cur = slot;
+    var hop = 0u32;
+    while hop < 8u32 && cur < ST_VAR_CAP {
+        invariant hop <= 8u32 && cur <= ST_VAR_CAP
+        decreases 8u32 - hop
+        let fl = st_var_flags(cur);
+        if (fl & VAR_FL_NAMEREF) == 0u32 || (fl & VAR_FL_UNSET) != 0u32 { return cur; }
+        let vo = st_var_val_off(cur);
+        let vl = st_var_val_len(cur);
+        if vl == 0u32 || vo >= ST_VAR_HEAP_CAP || vl > ST_VAR_HEAP_CAP - vo { return cur; }
+        let next = st_var_find(addr_of(ST_VAR_HEAP) + usize_from_u32(vo), vl);
+        if next >= ST_VAR_CAP { return cur; }
+        cur = next;
+        hop = hop + 1u32;
+    }
+    cur
+}
+
+// Write raw value into existing slot (in-place if capacity suffices — ZERO alloc in tight loops!)
+// Respects VAR_FL_LOWER / VAR_FL_UPPER; caller checks VAR_FL_READONLY.
+pub fn st_var_store_slot(slot: U32, val: USize, vlen: U32) -> Bool {
+    returns(_ => true)
+    if slot >= ST_VAR_CAP { return false; }
+    let base = slot * 8u32;
+    let fl = dsh_u32_at(addr_of(ST_VARS), base + 7u32, 16384u32);
+    let cur_off = dsh_u32_at(addr_of(ST_VARS), base + 4u32, 16384u32);
+    let cur_cap = dsh_u32_at(addr_of(ST_VARS), base + 6u32, 16384u32);
+
+    var dst_off = cur_off;
+    var dst_cap = cur_cap;
+    if cur_off == 0u32 || vlen + 1u32 > cur_cap || cur_off >= ST_VAR_HEAP_CAP || cur_cap > ST_VAR_HEAP_CAP - cur_off {
+        let pack = st_heap_alloc_copy(val, vlen);
+        if pack == 0u64 { return false; }
+        dst_off = u32_from_u64_trunc(pack >> 32u64);
+        dst_cap = u32_from_u64_trunc(pack);
+    } else {
+        if vlen > 0u32 && val != 0usize {
+            dsh_memcpy(addr_of_mut(ST_VAR_HEAP) + usize_from_u32(dst_off), val, vlen);
+        }
+        if dst_off + vlen < ST_VAR_HEAP_CAP {
+            dsh_u8_set(addr_of_mut(ST_VAR_HEAP), dst_off + vlen, ST_VAR_HEAP_CAP, 0u8);
+        }
+    }
+
+    // Apply -l / -u case attributes in place
+    if (fl & (VAR_FL_LOWER | VAR_FL_UPPER)) != 0u32 && dst_off < ST_VAR_HEAP_CAP {
+        let to_lo = (fl & VAR_FL_LOWER) != 0u32;
+        var k = 0u32;
+        while k < vlen && dst_off + k < ST_VAR_HEAP_CAP {
+            invariant k <= vlen
+            decreases vlen - k
+            let c = dsh_u8_at(addr_of(ST_VAR_HEAP), dst_off + k, ST_VAR_HEAP_CAP);
+            if to_lo && c >= 65u8 && c <= 90u8 {
+                dsh_u8_set(addr_of_mut(ST_VAR_HEAP), dst_off + k, ST_VAR_HEAP_CAP, c + 32u8);
+            } else if !to_lo && c >= 97u8 && c <= 122u8 {
+                dsh_u8_set(addr_of_mut(ST_VAR_HEAP), dst_off + k, ST_VAR_HEAP_CAP, c - 32u8);
+            }
+            k = k + 1u32;
+        }
+    }
+
+    dsh_u32_set(addr_of_mut(ST_VARS), base + 4u32, 16384u32, dst_off);
+    dsh_u32_set(addr_of_mut(ST_VARS), base + 5u32, 16384u32, vlen);
+    dsh_u32_set(addr_of_mut(ST_VARS), base + 6u32, 16384u32, dst_cap);
+    let new_fl = (fl & (0xFFFF_FFFFu32 ^ VAR_FL_UNSET)) | (if st_opt_is(OPT_ALLEXPORT) { VAR_FL_EXPORT } else { 0u32 });
+    dsh_u32_set(addr_of_mut(ST_VARS), base + 7u32, 16384u32, new_fl);
+    true
+}
+
+// Side-effects for special dynamic vars (PATH, SECONDS, RANDOM, OPTIND) — never calls st_eval_arith
+local fn st_var_side_effects(name: USize, nlen: U32, val: USize, vlen: U32) -> Unit {
+    returns(_ => true)
+    if name == 0usize || nlen < 4u32 || nlen > 7u32 { return; }
+    let c0 = dsh_u8_at(name, 0u32, nlen);
+    if c0 != 80u8 && c0 != 83u8 && c0 != 82u8 && c0 != 79u8 { return; }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"PATH"), 4u32) {
+        st_cmd_hash_clear();
+    } else if dsh_bytes_eq(name, nlen, bytes_ptr(b"SECONDS"), 7u32) {
+        var ok_s: U32 = 0u32;
+        var iv = 0i64;
+        if vlen > 0u32 && val != 0usize {
+            iv = dsh_parse_i64_strict(val, vlen, addr_of_mut(ok_s));
+            if ok_s == 0u32 { iv = 0i64; }
+        }
+        let now = dsys_clock_sec();
+        let target = if iv < 0i64 { 0u64 } else { u64_from_i64_bits(iv) };
+        let base_s = if now >= target { now - target } else { 0u64 };
+        st_meta_set(STM_START_SEC, base_s);
+    } else if dsh_bytes_eq(name, nlen, bytes_ptr(b"RANDOM"), 6u32) {
+        var ok_r: U32 = 0u32;
+        var seed = 0i64;
+        if vlen > 0u32 && val != 0usize {
+            seed = dsh_parse_i64_strict(val, vlen, addr_of_mut(ok_r));
+            if ok_r == 0u32 { seed = 0i64; }
+        }
+        st_meta_set(STM_RAND_STATE, u64_from_i64_bits(seed) ^ 0x9E37_79B9_7F4A_7C15u64);
+    } else if dsh_bytes_eq(name, nlen, bytes_ptr(b"OPTIND"), 6u32) {
+        st_meta_set32(STM_GETOPTS_CHAR, 0u32);
+    }
+}
+
+// High-level variable set: resolves nameref & checks readonly BEFORE side-effects!
+pub fn st_var_set(name: USize, nlen: U32, val: USize, vlen: U32) -> U32 {
+    returns(_ => true)
+    if name == 0usize || nlen == 0u32 { return DSH_ERR_SYNTAX; }
+
+    var slot = st_var_intern(name, nlen);
+    if slot >= ST_VAR_CAP { return DSH_ERR_OVERFLOW; }
+    slot = st_var_resolve_ref(slot);
+    if slot >= ST_VAR_CAP { return DSH_ERR_OVERFLOW; }
+    let fl = st_var_flags(slot);
+    if (fl & VAR_FL_READONLY) != 0u32 { return DSH_ERR_READONLY; }
+
+    // If VAR_FL_INT is set, evaluate arithmetic expression per Bash `declare -i`
+    if (fl & VAR_FL_INT) != 0u32 {
+        var aerr: U32 = DSH_OK;
+        let iv = if vlen > 0u32 && val != 0usize { st_eval_arith(val, vlen, addr_of_mut(aerr)) } else { 0i64 };
+        if aerr != DSH_OK { return aerr; }
+        var ibuf: [U8; 32] = zeroed;
+        let in_ = dsh_fmt_i64(iv, addr_of_mut(ibuf), 32u32);
+        if !st_var_store_slot(slot, addr_of(ibuf), in_) { return DSH_ERR_OVERFLOW; }
+        let rno = st_var_name_off(slot);
+        let rnl = st_var_name_len(slot);
+        if rno < ST_VAR_HEAP_CAP && rnl <= ST_VAR_HEAP_CAP - rno {
+            st_var_side_effects(addr_of(ST_VAR_HEAP) + usize_from_u32(rno), rnl, addr_of(ibuf), in_);
+        }
+        return DSH_OK;
+    }
+
+    if !st_var_store_slot(slot, val, vlen) { return DSH_ERR_OVERFLOW; }
+    let rno = st_var_name_off(slot);
+    let rnl = st_var_name_len(slot);
+    if rno < ST_VAR_HEAP_CAP && rnl <= ST_VAR_HEAP_CAP - rno && rnl >= 3u32 {
+        let rc0 = dsh_u8_at(addr_of(ST_VAR_HEAP), rno, ST_VAR_HEAP_CAP);
+        if rc0 >= 65u8 && rc0 <= 90u8 {
+            st_var_side_effects(addr_of(ST_VAR_HEAP) + usize_from_u32(rno), rnl, val, vlen);
+        }
+    }
+    DSH_OK
+}
+
+// Fast integer variable store (formats i64 directly into slot, zero alloc on overwrite!)
+pub fn st_var_set_i64(name: USize, nlen: U32, v: I64) -> U32 {
+    returns(_ => true)
+    if name == 0usize || nlen == 0u32 { return DSH_ERR_SYNTAX; }
+    var buf: [U8; 32] = zeroed;
+    let n = dsh_fmt_i64(v, addr_of_mut(buf), 32u32);
+    var slot = st_var_intern(name, nlen);
+    if slot >= ST_VAR_CAP { return DSH_ERR_OVERFLOW; }
+    if (st_var_flags(slot) & VAR_FL_NAMEREF) != 0u32 {
+        slot = st_var_resolve_ref(slot);
+        if slot >= ST_VAR_CAP { return DSH_ERR_OVERFLOW; }
+    }
+    if (st_var_flags(slot) & VAR_FL_READONLY) != 0u32 { return DSH_ERR_READONLY; }
+    if !st_var_store_slot(slot, addr_of(buf), n) { return DSH_ERR_OVERFLOW; }
+    let rno = st_var_name_off(slot);
+    let rnl = st_var_name_len(slot);
+    if rno < ST_VAR_HEAP_CAP && rnl <= ST_VAR_HEAP_CAP - rno && rnl >= 3u32 {
+        let rc0 = dsh_u8_at(addr_of(ST_VAR_HEAP), rno, ST_VAR_HEAP_CAP);
+        if rc0 >= 65u8 && rc0 <= 90u8 {
+            st_var_side_effects(addr_of(ST_VAR_HEAP) + usize_from_u32(rno), rnl, addr_of(buf), n);
+        }
+    }
+    DSH_OK
+}
+
+// Append value (`a+=b`)
+pub fn st_var_append(name: USize, nlen: U32, val: USize, vlen: U32) -> U32 {
+    returns(_ => true)
+    let slot = st_var_intern(name, nlen);
+    if slot >= ST_VAR_CAP { return DSH_ERR_OVERFLOW; }
+    let rslot = st_var_resolve_ref(slot);
+    if rslot >= ST_VAR_CAP { return DSH_ERR_OVERFLOW; }
+    let rfl = st_var_flags(rslot);
+    if (rfl & VAR_FL_READONLY) != 0u32 { return DSH_ERR_READONLY; }
+    if (rfl & VAR_FL_INT) != 0u32 {
+        var cur_v = 0i64;
+        if st_var_is_set(rslot) {
+            let oo = st_var_val_off(rslot);
+            let ol = st_var_val_len(rslot);
+            if ol > 0u32 && oo < ST_VAR_HEAP_CAP && ol <= ST_VAR_HEAP_CAP - oo {
+                var e1: U32 = DSH_OK;
+                cur_v = st_eval_arith(addr_of(ST_VAR_HEAP) + usize_from_u32(oo), ol, addr_of_mut(e1));
+            }
+        }
+        var e2: U32 = DSH_OK;
+        let add_v = if vlen > 0u32 && val != 0usize { st_eval_arith(val, vlen, addr_of_mut(e2)) } else { 0i64 };
+        if e2 != DSH_OK { return e2; }
+        return st_var_set_i64(name, nlen, cur_v + add_v);
+    }
+    if !st_var_is_set(rslot) {
+        return st_var_set(name, nlen, val, vlen);
+    }
+    let old_off = st_var_val_off(rslot);
+    let old_len = st_var_val_len(rslot);
+    let mark = st_scratch_mark();
+    if old_len >= ST_SCRATCH_CAP || vlen >= ST_SCRATCH_CAP - old_len { return DSH_ERR_OVERFLOW; }
+    let tot = old_len + vlen;
+    let dst = st_scratch_alloc(tot);
+    if dst >= ST_SCRATCH_CAP { st_scratch_reset(mark); return DSH_ERR_OVERFLOW; }
+    if old_len > 0u32 && old_off < ST_VAR_HEAP_CAP && old_len <= ST_VAR_HEAP_CAP - old_off {
+        dsh_memcpy(addr_of_mut(ST_SCRATCH) + usize_from_u32(dst), addr_of(ST_VAR_HEAP) + usize_from_u32(old_off), old_len);
+    }
+    if vlen > 0u32 && val != 0usize {
+        dsh_memcpy(addr_of_mut(ST_SCRATCH) + usize_from_u32(dst + old_len), val, vlen);
+    }
+    let rc = st_var_set(name, nlen, addr_of(ST_SCRATCH) + usize_from_u32(dst), tot);
+    st_scratch_reset(mark);
+    rc
+}
+
+// Lookup variable value into caller's scratch/pointer:
+// Returns `(ptr_found << 32) | len` — actually writes ptr into `out_ptr_len[0]` (U64 ptr) and `out_ptr_len[1]` (U64 len).
+// Returns true if variable is set (even if empty string), false if unset.
+pub fn st_var_get(name: USize, nlen: U32, out_pl: USize) -> Bool {
+    requires out_pl != 0usize
+    returns(_ => true)
+    dsh_u64_set(out_pl, 0u32, 2u32, 0u64);
+    dsh_u64_set(out_pl, 1u32, 2u32, 0u64);
+    if name == 0usize || nlen == 0u32 { return false; }
+
+    // Dynamic special variables (fast length + uppercase guard skips all 7 checks for normal vars!)
+    let c0 = dsh_u8_at(name, 0u32, nlen);
+    if nlen >= 3u32 && nlen <= 13u32 && c0 >= 66u8 && c0 <= 85u8 {
+        if dsh_bytes_eq(name, nlen, bytes_ptr(b"RANDOM"), 6u32) {
+            var r = st_meta_get(STM_RAND_STATE);
+            if r == 0u64 { r = dsys_getrandom_u64() | 1u64; }
+            r = r * 6364136223846793005u64 + 1442695040888963407u64;
+            st_meta_set(STM_RAND_STATE, r);
+            let rv = (r >> 33u64) & 32767u64;
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(rv), addr_of_mut(ST_SCRATCH) + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_SCRATCH) + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if dsh_bytes_eq(name, nlen, bytes_ptr(b"SECONDS"), 7u32) {
+            let now = dsys_clock_sec();
+            let st = st_meta_get(STM_START_SEC);
+            let diff = if now >= st { now - st } else { 0u64 };
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(diff), addr_of_mut(ST_SCRATCH) + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_SCRATCH) + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if dsh_bytes_eq(name, nlen, bytes_ptr(b"LINENO"), 6u32) {
+            let ln = st_meta_get32(STM_LINENO);
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(ln)), addr_of_mut(ST_SCRATCH) + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_SCRATCH) + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if dsh_bytes_eq(name, nlen, bytes_ptr(b"BASH_SUBSHELL"), 13u32) {
+            let sd = st_meta_get32(STM_SUBSHELL_DEPTH);
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(sd)), addr_of_mut(ST_SCRATCH) + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_SCRATCH) + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if dsh_bytes_eq(name, nlen, bytes_ptr(b"PPID"), 4u32) {
+            let pp = st_meta_get(STM_SHELL_PPID);
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(pp), addr_of_mut(ST_SCRATCH) + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_SCRATCH) + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if dsh_bytes_eq(name, nlen, bytes_ptr(b"UID"), 3u32) {
+            let u = st_meta_get(STM_SHELL_UID);
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(u), addr_of_mut(ST_SCRATCH) + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_SCRATCH) + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if dsh_bytes_eq(name, nlen, bytes_ptr(b"EUID"), 4u32) {
+            let u = st_meta_get(STM_SHELL_EUID);
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(u), addr_of_mut(ST_SCRATCH) + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_SCRATCH) + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+    }
+
+    var slot = st_var_find(name, nlen);
+    if slot >= ST_VAR_CAP { return false; }
+    slot = st_var_resolve_ref(slot);
+    if slot >= ST_VAR_CAP { return false; }
+    let fl = st_var_flags(slot);
+    // For indexed array read as `$a`, Bash returns `${a[0]}`
+    if (fl & VAR_FL_ARRAY) != 0u32 && (fl & VAR_FL_ASSOC) == 0u32 {
+        return st_arr_get_idx(slot, 0i64, out_pl);
+    }
+    if !st_var_is_set(slot) { return false; }
+    let vo = st_var_val_off(slot);
+    let vl = st_var_val_len(slot);
+    if vo >= ST_VAR_HEAP_CAP || vl > ST_VAR_HEAP_CAP - vo { return false; }
+    dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_VAR_HEAP) + usize_from_u32(vo)));
+    dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(vl));
+    true
+}
+
+pub fn st_var_unset(name: USize, nlen: U32) -> U32 {
+    returns(_ => true)
+    let slot = st_var_find(name, nlen);
+    if slot >= ST_VAR_CAP { return DSH_OK; }
+    let rslot = st_var_resolve_ref(slot);
+    if rslot >= ST_VAR_CAP { return DSH_OK; }
+    let fl = st_var_flags(rslot);
+    if (fl & VAR_FL_READONLY) != 0u32 { return DSH_ERR_READONLY; }
+    if (fl & (VAR_FL_ARRAY | VAR_FL_ASSOC)) != 0u32 {
+        st_arr_clear(rslot);
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"PATH"), 4u32) {
+        st_cmd_hash_clear();
+    }
+    let base = rslot * 8u32;
+    dsh_u32_set(addr_of_mut(ST_VARS), base + 5u32, 16384u32, 0u32);
+    dsh_u32_set(addr_of_mut(ST_VARS), base + 7u32, 16384u32, VAR_FL_USED | VAR_FL_TOMB);
+    DSH_OK
+}
+
+// ============================================================================
+// Indexed & Associative Arrays (keyed by per-scope `arr_id` for `local` isolation!)
+// ============================================================================
+
+local fn st_arr_id_peek(var_slot: U32) -> U32 {
+    returns(_ => true)
+    if var_slot >= ST_VAR_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_VAR_ARR_ID), var_slot, ST_VAR_CAP)
+}
+
+local fn st_arr_id_ensure(var_slot: U32) -> U32 {
+    returns(_ => true)
+    if var_slot >= ST_VAR_CAP { return 0u32; }
+    let cur = dsh_u32_at(addr_of(ST_VAR_ARR_ID), var_slot, ST_VAR_CAP);
+    if cur != 0u32 { return cur; }
+    var nxt = st_meta_get32(STM_NEXT_ARR_ID);
+    if nxt == 0u32 { nxt = 1u32; }
+    st_meta_set32(STM_NEXT_ARR_ID, nxt + 1u32);
+    dsh_u32_set(addr_of_mut(ST_VAR_ARR_ID), var_slot, ST_VAR_CAP, nxt);
+    nxt
+}
+
+local fn st_arr_hash_idx(aid: U32, idx: I64) -> U32 {
+    returns(_ => true)
+    let x = (u64_from_u32(aid) * 0x9E37_79B9_7F4A_7C15u64) ^ (u64_from_i64_bits(idx) * 0xBF58_476D_1CE4_E5B9u64);
+    u32_from_u64_trunc(x ^ (x >> 32u64))
+}
+
+local fn st_arr_hash_key(aid: U32, key: USize, klen: U32) -> U32 {
+    returns(_ => true)
+    let kh = dsh_fnv1a(key, klen);
+    let x = (u64_from_u32(aid) * 0x9E37_79B9_7F4A_7C15u64) ^ kh;
+    u32_from_u64_trunc(x ^ (x >> 32u64))
+}
+
+local fn st_arr_clear_aid(aid: U32) -> Unit {
+    returns(_ => true)
+    if aid == 0u32 { return; }
+    var i = 0u32;
+    while i < ST_ARR_CAP {
+        invariant i <= ST_ARR_CAP
+        decreases ST_ARR_CAP - i
+        let base = i * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) != 0u32 && (fl & 2u32) == 0u32 && dsh_u32_at(addr_of(ST_ARRS), base, 65536u32) == aid {
+            dsh_u32_set(addr_of_mut(ST_ARRS), base + 1u32, 65536u32, 3u32); // USED | TOMB
+        }
+        i = i + 1u32;
+    }
+}
+
+pub fn st_arr_clear(var_slot: U32) -> Unit {
+    returns(_ => true)
+    st_arr_clear_aid(st_arr_id_peek(var_slot));
+}
+
+pub fn st_arr_max_idx(var_slot: U32) -> I64 {
+    returns(_ => true)
+    let aid = st_arr_id_peek(var_slot);
+    if aid == 0u32 { return -1i64; }
+    var found = false;
+    var best = -1i64;
+    var i = 0u32;
+    while i < ST_ARR_CAP {
+        invariant i <= ST_ARR_CAP
+        decreases ST_ARR_CAP - i
+        let base = i * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) != 0u32 && (fl & 2u32) == 0u32 && (fl & 4u32) == 0u32 &&
+           dsh_u32_at(addr_of(ST_ARRS), base, 65536u32) == aid {
+            let lo = u64_from_u32(dsh_u32_at(addr_of(ST_ARRS), base + 2u32, 65536u32));
+            let hi = u64_from_u32(dsh_u32_at(addr_of(ST_ARRS), base + 3u32, 65536u32));
+            let v = i64_from_u64_bits(lo | (hi << 32u64));
+            if !found || v > best { best = v; found = true; }
+        }
+        i = i + 1u32;
+    }
+    best
+}
+
+local fn st_arr_insert_idx_raw(aid: U32, idx: I64, val: USize, vlen: U32) -> U32 {
+    returns(_ => true)
+    if aid == 0u32 { return DSH_ERR_OVERFLOW; }
+    let h = st_arr_hash_idx(aid, idx);
+    let ilo = u32_from_u64_trunc(u64_from_i64_bits(idx));
+    let ihi = u32_from_u64_trunc(u64_from_i64_bits(idx) >> 32u64);
+    var pos = h & ST_ARR_MASK;
+    var tomb = ST_ARR_CAP;
+    var step = 0u32;
+    while step < ST_ARR_CAP {
+        invariant step <= ST_ARR_CAP && pos < ST_ARR_CAP && tomb <= ST_ARR_CAP
+        decreases ST_ARR_CAP - step
+        let base = pos * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) == 0u32 {
+            let dst = if tomb < ST_ARR_CAP { tomb } else { pos };
+            let db = dst * 8u32;
+            let pack = st_heap_alloc_copy(val, vlen);
+            if pack == 0u64 { return DSH_ERR_OVERFLOW; }
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 0u32, 65536u32, aid);
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 1u32, 65536u32, 1u32);
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 2u32, 65536u32, ilo);
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 3u32, 65536u32, ihi);
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 4u32, 65536u32, u32_from_u64_trunc(pack >> 32u64));
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 5u32, 65536u32, vlen);
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 6u32, 65536u32, u32_from_u64_trunc(pack));
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 7u32, 65536u32, h);
+            return DSH_OK;
+        }
+        if (fl & 2u32) != 0u32 {
+            if tomb == ST_ARR_CAP { tomb = pos; }
+        } else if (fl & 4u32) == 0u32 &&
+                  dsh_u32_at(addr_of(ST_ARRS), base, 65536u32) == aid &&
+                  dsh_u32_at(addr_of(ST_ARRS), base + 2u32, 65536u32) == ilo &&
+                  dsh_u32_at(addr_of(ST_ARRS), base + 3u32, 65536u32) == ihi {
+            let cur_o = dsh_u32_at(addr_of(ST_ARRS), base + 4u32, 65536u32);
+            let cur_c = dsh_u32_at(addr_of(ST_ARRS), base + 6u32, 65536u32);
+            if cur_o != 0u32 && vlen + 1u32 <= cur_c && cur_o < ST_VAR_HEAP_CAP && cur_c <= ST_VAR_HEAP_CAP - cur_o {
+                if vlen > 0u32 && val != 0usize {
+                    dsh_memcpy(addr_of_mut(ST_VAR_HEAP) + usize_from_u32(cur_o), val, vlen);
+                }
+                dsh_u8_set(addr_of_mut(ST_VAR_HEAP), cur_o + vlen, ST_VAR_HEAP_CAP, 0u8);
+                dsh_u32_set(addr_of_mut(ST_ARRS), base + 5u32, 65536u32, vlen);
+            } else {
+                let pack = st_heap_alloc_copy(val, vlen);
+                if pack == 0u64 { return DSH_ERR_OVERFLOW; }
+                dsh_u32_set(addr_of_mut(ST_ARRS), base + 4u32, 65536u32, u32_from_u64_trunc(pack >> 32u64));
+                dsh_u32_set(addr_of_mut(ST_ARRS), base + 5u32, 65536u32, vlen);
+                dsh_u32_set(addr_of_mut(ST_ARRS), base + 6u32, 65536u32, u32_from_u64_trunc(pack));
+            }
+            return DSH_OK;
+        }
+        pos = (pos + 1u32) & ST_ARR_MASK;
+        step = step + 1u32;
+    }
+    if tomb < ST_ARR_CAP {
+        let db = tomb * 8u32;
+        let pack = st_heap_alloc_copy(val, vlen);
+        if pack == 0u64 { return DSH_ERR_OVERFLOW; }
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 0u32, 65536u32, aid);
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 1u32, 65536u32, 1u32);
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 2u32, 65536u32, ilo);
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 3u32, 65536u32, ihi);
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 4u32, 65536u32, u32_from_u64_trunc(pack >> 32u64));
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 5u32, 65536u32, vlen);
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 6u32, 65536u32, u32_from_u64_trunc(pack));
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 7u32, 65536u32, h);
+        return DSH_OK;
+    }
+    DSH_ERR_OVERFLOW
+}
+
+pub fn st_arr_set_idx(var_slot: U32, raw_idx: I64, val: USize, vlen: U32) -> U32 {
+    returns(_ => true)
+    if var_slot >= ST_VAR_CAP { return DSH_ERR_OVERFLOW; }
+    let vfl = st_var_flags(var_slot);
+    if (vfl & VAR_FL_READONLY) != 0u32 { return DSH_ERR_READONLY; }
+    let aid = st_arr_id_ensure(var_slot);
+    // Bash scalar->array promotion: `a=hello; a[1]=world` preserves `a[0]="hello"`!
+    if (vfl & VAR_FL_ARRAY) == 0u32 && (vfl & VAR_FL_ASSOC) == 0u32 && (vfl & VAR_FL_UNSET) == 0u32 {
+        let old_o = st_var_val_off(var_slot);
+        let old_l = st_var_val_len(var_slot);
+        if old_o < ST_VAR_HEAP_CAP && old_l <= ST_VAR_HEAP_CAP - old_o {
+            let _ = st_arr_insert_idx_raw(aid, 0i64, addr_of(ST_VAR_HEAP) + usize_from_u32(old_o), old_l);
+        }
+    }
+    var idx = raw_idx;
+    if idx < 0i64 {
+        let mx = st_arr_max_idx(var_slot);
+        idx = mx + 1i64 + idx;
+        if idx < 0i64 { return DSH_ERR_SYNTAX; }
+    }
+    st_var_set_flags(var_slot, (vfl & (0xFFFF_FFFFu32 ^ VAR_FL_UNSET)) | VAR_FL_ARRAY);
+    st_arr_insert_idx_raw(aid, idx, val, vlen)
+}
+
+pub fn st_arr_get_idx(var_slot: U32, raw_idx: I64, out_pl: USize) -> Bool {
+    requires out_pl != 0usize
+    returns(_ => true)
+    dsh_u64_set(out_pl, 0u32, 2u32, 0u64);
+    dsh_u64_set(out_pl, 1u32, 2u32, 0u64);
+    if var_slot >= ST_VAR_CAP { return false; }
+    let aid = st_arr_id_peek(var_slot);
+    if aid == 0u32 { return false; }
+    var idx = raw_idx;
+    if idx < 0i64 {
+        let mx = st_arr_max_idx(var_slot);
+        idx = mx + 1i64 + idx;
+        if idx < 0i64 { return false; }
+    }
+    let h = st_arr_hash_idx(aid, idx);
+    let ilo = u32_from_u64_trunc(u64_from_i64_bits(idx));
+    let ihi = u32_from_u64_trunc(u64_from_i64_bits(idx) >> 32u64);
+    var pos = h & ST_ARR_MASK;
+    var step = 0u32;
+    while step < ST_ARR_CAP {
+        invariant step <= ST_ARR_CAP && pos < ST_ARR_CAP
+        decreases ST_ARR_CAP - step
+        let base = pos * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) == 0u32 { return false; }
+        if (fl & 2u32) == 0u32 && (fl & 4u32) == 0u32 &&
+           dsh_u32_at(addr_of(ST_ARRS), base, 65536u32) == aid &&
+           dsh_u32_at(addr_of(ST_ARRS), base + 2u32, 65536u32) == ilo &&
+           dsh_u32_at(addr_of(ST_ARRS), base + 3u32, 65536u32) == ihi {
+            let vo = dsh_u32_at(addr_of(ST_ARRS), base + 4u32, 65536u32);
+            let vl = dsh_u32_at(addr_of(ST_ARRS), base + 5u32, 65536u32);
+            if vo >= ST_VAR_HEAP_CAP || vl > ST_VAR_HEAP_CAP - vo { return false; }
+            dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_VAR_HEAP) + usize_from_u32(vo)));
+            dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(vl));
+            return true;
+        }
+        pos = (pos + 1u32) & ST_ARR_MASK;
+        step = step + 1u32;
+    }
+    false
+}
+
+pub fn st_arr_set_assoc(var_slot: U32, key: USize, klen: U32, val: USize, vlen: U32) -> U32 {
+    returns(_ => true)
+    if var_slot >= ST_VAR_CAP || key == 0usize { return DSH_ERR_OVERFLOW; }
+    let vfl = st_var_flags(var_slot);
+    if (vfl & VAR_FL_READONLY) != 0u32 { return DSH_ERR_READONLY; }
+    let aid = st_arr_id_ensure(var_slot);
+    st_var_set_flags(var_slot, (vfl & (0xFFFF_FFFFu32 ^ VAR_FL_UNSET)) | VAR_FL_ASSOC);
+
+    let h = st_arr_hash_key(aid, key, klen);
+    var pos = h & ST_ARR_MASK;
+    var tomb = ST_ARR_CAP;
+    var step = 0u32;
+    while step < ST_ARR_CAP {
+        invariant step <= ST_ARR_CAP && pos < ST_ARR_CAP && tomb <= ST_ARR_CAP
+        decreases ST_ARR_CAP - step
+        let base = pos * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) == 0u32 {
+            let dst = if tomb < ST_ARR_CAP { tomb } else { pos };
+            let db = dst * 8u32;
+            let need = st_heap_align_cap(klen) + st_heap_align_cap(vlen);
+            if !st_heap_ensure_free(need) { return DSH_ERR_OVERFLOW; }
+            let kpack = st_heap_alloc_copy(key, klen);
+            let vpack = st_heap_alloc_copy(val, vlen);
+            if kpack == 0u64 || vpack == 0u64 { return DSH_ERR_OVERFLOW; }
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 0u32, 65536u32, aid);
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 1u32, 65536u32, 5u32); // USED | ASSOC
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 2u32, 65536u32, u32_from_u64_trunc(kpack >> 32u64));
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 3u32, 65536u32, klen);
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 4u32, 65536u32, u32_from_u64_trunc(vpack >> 32u64));
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 5u32, 65536u32, vlen);
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 6u32, 65536u32, u32_from_u64_trunc(vpack));
+            dsh_u32_set(addr_of_mut(ST_ARRS), db + 7u32, 65536u32, h);
+            return DSH_OK;
+        }
+        if (fl & 2u32) != 0u32 {
+            if tomb == ST_ARR_CAP { tomb = pos; }
+        } else if (fl & 4u32) != 0u32 &&
+                  dsh_u32_at(addr_of(ST_ARRS), base, 65536u32) == aid &&
+                  dsh_u32_at(addr_of(ST_ARRS), base + 7u32, 65536u32) == h &&
+                  dsh_u32_at(addr_of(ST_ARRS), base + 3u32, 65536u32) == klen {
+            let ko = dsh_u32_at(addr_of(ST_ARRS), base + 2u32, 65536u32);
+            if ko < ST_VAR_HEAP_CAP && klen <= ST_VAR_HEAP_CAP - ko &&
+               dsh_bytes_eq(addr_of(ST_VAR_HEAP) + usize_from_u32(ko), klen, key, klen) {
+                let cur_o = dsh_u32_at(addr_of(ST_ARRS), base + 4u32, 65536u32);
+                let cur_c = dsh_u32_at(addr_of(ST_ARRS), base + 6u32, 65536u32);
+                if cur_o != 0u32 && vlen + 1u32 <= cur_c && cur_o < ST_VAR_HEAP_CAP && cur_c <= ST_VAR_HEAP_CAP - cur_o {
+                    if vlen > 0u32 && val != 0usize {
+                        dsh_memcpy(addr_of_mut(ST_VAR_HEAP) + usize_from_u32(cur_o), val, vlen);
+                    }
+                    dsh_u8_set(addr_of_mut(ST_VAR_HEAP), cur_o + vlen, ST_VAR_HEAP_CAP, 0u8);
+                    dsh_u32_set(addr_of_mut(ST_ARRS), base + 5u32, 65536u32, vlen);
+                } else {
+                    let vpack = st_heap_alloc_copy(val, vlen);
+                    if vpack == 0u64 { return DSH_ERR_OVERFLOW; }
+                    dsh_u32_set(addr_of_mut(ST_ARRS), base + 4u32, 65536u32, u32_from_u64_trunc(vpack >> 32u64));
+                    dsh_u32_set(addr_of_mut(ST_ARRS), base + 5u32, 65536u32, vlen);
+                    dsh_u32_set(addr_of_mut(ST_ARRS), base + 6u32, 65536u32, u32_from_u64_trunc(vpack));
+                }
+                return DSH_OK;
+            }
+        }
+        pos = (pos + 1u32) & ST_ARR_MASK;
+        step = step + 1u32;
+    }
+    if tomb < ST_ARR_CAP {
+        let db = tomb * 8u32;
+        let need = st_heap_align_cap(klen) + st_heap_align_cap(vlen);
+        if !st_heap_ensure_free(need) { return DSH_ERR_OVERFLOW; }
+        let kpack = st_heap_alloc_copy(key, klen);
+        let vpack = st_heap_alloc_copy(val, vlen);
+        if kpack == 0u64 || vpack == 0u64 { return DSH_ERR_OVERFLOW; }
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 0u32, 65536u32, aid);
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 1u32, 65536u32, 5u32);
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 2u32, 65536u32, u32_from_u64_trunc(kpack >> 32u64));
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 3u32, 65536u32, klen);
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 4u32, 65536u32, u32_from_u64_trunc(vpack >> 32u64));
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 5u32, 65536u32, vlen);
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 6u32, 65536u32, u32_from_u64_trunc(vpack));
+        dsh_u32_set(addr_of_mut(ST_ARRS), db + 7u32, 65536u32, h);
+        return DSH_OK;
+    }
+    DSH_ERR_OVERFLOW
+}
+
+pub fn st_arr_get_assoc(var_slot: U32, key: USize, klen: U32, out_pl: USize) -> Bool {
+    requires out_pl != 0usize
+    returns(_ => true)
+    dsh_u64_set(out_pl, 0u32, 2u32, 0u64);
+    dsh_u64_set(out_pl, 1u32, 2u32, 0u64);
+    if var_slot >= ST_VAR_CAP || key == 0usize { return false; }
+    let aid = st_arr_id_peek(var_slot);
+    if aid == 0u32 { return false; }
+    let h = st_arr_hash_key(aid, key, klen);
+    var pos = h & ST_ARR_MASK;
+    var step = 0u32;
+    while step < ST_ARR_CAP {
+        invariant step <= ST_ARR_CAP && pos < ST_ARR_CAP
+        decreases ST_ARR_CAP - step
+        let base = pos * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) == 0u32 { return false; }
+        if (fl & 2u32) == 0u32 && (fl & 4u32) != 0u32 &&
+           dsh_u32_at(addr_of(ST_ARRS), base, 65536u32) == aid &&
+           dsh_u32_at(addr_of(ST_ARRS), base + 7u32, 65536u32) == h &&
+           dsh_u32_at(addr_of(ST_ARRS), base + 3u32, 65536u32) == klen {
+            let ko = dsh_u32_at(addr_of(ST_ARRS), base + 2u32, 65536u32);
+            if ko < ST_VAR_HEAP_CAP && klen <= ST_VAR_HEAP_CAP - ko &&
+               dsh_bytes_eq(addr_of(ST_VAR_HEAP) + usize_from_u32(ko), klen, key, klen) {
+                let vo = dsh_u32_at(addr_of(ST_ARRS), base + 4u32, 65536u32);
+                let vl = dsh_u32_at(addr_of(ST_ARRS), base + 5u32, 65536u32);
+                if vo >= ST_VAR_HEAP_CAP || vl > ST_VAR_HEAP_CAP - vo { return false; }
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_VAR_HEAP) + usize_from_u32(vo)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(vl));
+                return true;
+            }
+        }
+        pos = (pos + 1u32) & ST_ARR_MASK;
+        step = step + 1u32;
+    }
+    false
+}
+
+pub fn st_arr_unset_idx(var_slot: U32, raw_idx: I64) -> Unit {
+    returns(_ => true)
+    if var_slot >= ST_VAR_CAP { return; }
+    if (st_var_flags(var_slot) & VAR_FL_READONLY) != 0u32 { return; }
+    let aid = st_arr_id_peek(var_slot);
+    if aid == 0u32 { return; }
+    var idx = raw_idx;
+    if idx < 0i64 {
+        let mx = st_arr_max_idx(var_slot);
+        idx = mx + 1i64 + idx;
+        if idx < 0i64 { return; }
+    }
+    let h = st_arr_hash_idx(aid, idx);
+    let ilo = u32_from_u64_trunc(u64_from_i64_bits(idx));
+    let ihi = u32_from_u64_trunc(u64_from_i64_bits(idx) >> 32u64);
+    var pos = h & ST_ARR_MASK;
+    var step = 0u32;
+    while step < ST_ARR_CAP {
+        invariant step <= ST_ARR_CAP && pos < ST_ARR_CAP
+        decreases ST_ARR_CAP - step
+        let base = pos * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) == 0u32 { return; }
+        if (fl & 2u32) == 0u32 && (fl & 4u32) == 0u32 &&
+           dsh_u32_at(addr_of(ST_ARRS), base, 65536u32) == aid &&
+           dsh_u32_at(addr_of(ST_ARRS), base + 2u32, 65536u32) == ilo &&
+           dsh_u32_at(addr_of(ST_ARRS), base + 3u32, 65536u32) == ihi {
+            dsh_u32_set(addr_of_mut(ST_ARRS), base + 1u32, 65536u32, 3u32);
+            return;
+        }
+        pos = (pos + 1u32) & ST_ARR_MASK;
+        step = step + 1u32;
+    }
+}
+
+pub fn st_arr_unset_assoc(var_slot: U32, key: USize, klen: U32) -> Unit {
+    returns(_ => true)
+    if var_slot >= ST_VAR_CAP || key == 0usize { return; }
+    if (st_var_flags(var_slot) & VAR_FL_READONLY) != 0u32 { return; }
+    let aid = st_arr_id_peek(var_slot);
+    if aid == 0u32 { return; }
+    let h = st_arr_hash_key(aid, key, klen);
+    var pos = h & ST_ARR_MASK;
+    var step = 0u32;
+    while step < ST_ARR_CAP {
+        invariant step <= ST_ARR_CAP && pos < ST_ARR_CAP
+        decreases ST_ARR_CAP - step
+        let base = pos * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) == 0u32 { return; }
+        if (fl & 2u32) == 0u32 && (fl & 4u32) != 0u32 &&
+           dsh_u32_at(addr_of(ST_ARRS), base, 65536u32) == aid &&
+           dsh_u32_at(addr_of(ST_ARRS), base + 7u32, 65536u32) == h &&
+           dsh_u32_at(addr_of(ST_ARRS), base + 3u32, 65536u32) == klen {
+            let ko = dsh_u32_at(addr_of(ST_ARRS), base + 2u32, 65536u32);
+            if ko < ST_VAR_HEAP_CAP && klen <= ST_VAR_HEAP_CAP - ko &&
+               dsh_bytes_eq(addr_of(ST_VAR_HEAP) + usize_from_u32(ko), klen, key, klen) {
+                dsh_u32_set(addr_of_mut(ST_ARRS), base + 1u32, 65536u32, 3u32);
+                return;
+            }
+        }
+        pos = (pos + 1u32) & ST_ARR_MASK;
+        step = step + 1u32;
+    }
+}
+
+// Collect array element slots for `var_slot` into `out_slots` (sorted by numeric idx for indexed arrays)
+pub fn st_arr_collect(var_slot: U32, out_slots: USize, max_out: U32) -> U32 {
+    returns(c => c <= max_out)
+    if var_slot >= ST_VAR_CAP || out_slots == 0usize || max_out == 0u32 { return 0u32; }
+    let aid = st_arr_id_peek(var_slot);
+    if aid == 0u32 { return 0u32; }
+    let is_assoc = (st_var_flags(var_slot) & VAR_FL_ASSOC) != 0u32;
+    var cnt = 0u32;
+    var i = 0u32;
+    while i < ST_ARR_CAP && cnt < max_out {
+        invariant i <= ST_ARR_CAP && cnt <= max_out
+        decreases ST_ARR_CAP - i
+        let base = i * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) != 0u32 && (fl & 2u32) == 0u32 &&
+           dsh_u32_at(addr_of(ST_ARRS), base, 65536u32) == aid {
+            let ea = (fl & 4u32) != 0u32;
+            if ea == is_assoc {
+                dsh_u32_set(out_slots, cnt, max_out, i);
+                cnt = cnt + 1u32;
+            }
+        }
+        i = i + 1u32;
+    }
+    // Insertion sort by numeric index for indexed arrays (guaranteed ascending Bash order)
+    if !is_assoc && cnt > 1u32 {
+        var a = 1u32;
+        while a < cnt {
+            invariant a <= cnt
+            decreases cnt - a
+            let cur_s = dsh_u32_at(out_slots, a, max_out);
+            let cb = cur_s * 8u32;
+            let cur_k = i64_from_u64_bits(u64_from_u32(dsh_u32_at(addr_of(ST_ARRS), cb + 2u32, 65536u32)) |
+                                          (u64_from_u32(dsh_u32_at(addr_of(ST_ARRS), cb + 3u32, 65536u32)) << 32u64));
+            var j = a;
+            while j > 0u32 {
+                invariant j <= a
+                decreases j
+                let prev_s = dsh_u32_at(out_slots, j - 1u32, max_out);
+                let pb = prev_s * 8u32;
+                let prev_k = i64_from_u64_bits(u64_from_u32(dsh_u32_at(addr_of(ST_ARRS), pb + 2u32, 65536u32)) |
+                                               (u64_from_u32(dsh_u32_at(addr_of(ST_ARRS), pb + 3u32, 65536u32)) << 32u64));
+                if prev_k <= cur_k { break; }
+                dsh_u32_set(out_slots, j, max_out, prev_s);
+                j = j - 1u32;
+            }
+            dsh_u32_set(out_slots, j, max_out, cur_s);
+            a = a + 1u32;
+        }
+    }
+    cnt
+}
+
+// Count ALL active elements of array variable `var_slot` (up to full ST_ARR_CAP = 4096, no 512 cap!)
+pub fn st_arr_count(var_slot: U32) -> U32 {
+    returns(r => r <= ST_ARR_CAP)
+    if var_slot >= ST_VAR_CAP { return 0u32; }
+    let aid = st_arr_id_peek(var_slot);
+    if aid == 0u32 { return 0u32; }
+    let is_assoc = (st_var_flags(var_slot) & VAR_FL_ASSOC) != 0u32;
+    var cnt = 0u32;
+    var i = 0u32;
+    while i < ST_ARR_CAP {
+        invariant cnt <= i && i <= ST_ARR_CAP
+        decreases ST_ARR_CAP - i
+        let base = i * 8u32;
+        let fl = dsh_u32_at(addr_of(ST_ARRS), base + 1u32, 65536u32);
+        if (fl & 1u32) != 0u32 && (fl & 2u32) == 0u32 &&
+           dsh_u32_at(addr_of(ST_ARRS), base, 65536u32) == aid {
+            let ea = (fl & 4u32) != 0u32;
+            if ea == is_assoc { cnt = cnt + 1u32; }
+        }
+        i = i + 1u32;
+    }
+    cnt
+}
+
+pub fn st_arr_slot_idx(arr_slot: U32) -> I64 {
+    returns(_ => true)
+    if arr_slot >= ST_ARR_CAP { return 0i64; }
+    let b = arr_slot * 8u32;
+    i64_from_u64_bits(u64_from_u32(dsh_u32_at(addr_of(ST_ARRS), b + 2u32, 65536u32)) |
+                      (u64_from_u32(dsh_u32_at(addr_of(ST_ARRS), b + 3u32, 65536u32)) << 32u64))
+}
+
+pub fn st_arr_slot_key_off(arr_slot: U32) -> U32 {
+    returns(_ => true)
+    if arr_slot >= ST_ARR_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_ARRS), arr_slot * 8u32 + 2u32, 65536u32)
+}
+
+pub fn st_arr_slot_key_len(arr_slot: U32) -> U32 {
+    returns(_ => true)
+    if arr_slot >= ST_ARR_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_ARRS), arr_slot * 8u32 + 3u32, 65536u32)
+}
+
+pub fn st_arr_slot_val_off(arr_slot: U32) -> U32 {
+    returns(_ => true)
+    if arr_slot >= ST_ARR_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_ARRS), arr_slot * 8u32 + 4u32, 65536u32)
+}
+
+pub fn st_arr_slot_val_len(arr_slot: U32) -> U32 {
+    returns(_ => true)
+    if arr_slot >= ST_ARR_CAP { return 0u32; }
+    dsh_u32_at(addr_of(ST_ARRS), arr_slot * 8u32 + 5u32, 65536u32)
+}
+
+// ============================================================================
+// Dynamic Local Scope Stack & Positional Parameters (`$1..$N`, `$#`, `$0`)
+// ============================================================================
+
+pub fn st_frame_depth() -> U32 {
+    returns(d => d <= ST_FRAME_CAP)
+    let d = st_meta_get32(STM_FRAME_DEPTH);
+    if d > ST_FRAME_CAP { ST_FRAME_CAP } else { d }
+}
+
+// Push a new function/script call frame with positional args from ST_SCRATCH/ST_WORDS[w_start..w_start+w_cnt]
+pub fn st_frame_push(fname: USize, fnlen: U32, w_start: U32, w_cnt: U32) -> Bool {
+    returns(_ => true)
+    let dep = st_frame_depth();
+    if dep >= ST_FRAME_CAP { return false; }
+    let ptop = st_meta_get32(STM_POS_TOP);
+    if ptop > ST_POS_CAP || w_cnt > ST_POS_CAP - ptop { return false; }
+    let ltop = st_meta_get32(STM_LOCAL_TOP);
+
+    let fb = dep * 8u32;
+    dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 0u32, 512u32, ptop);
+    dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 1u32, 512u32, 0u32);
+    dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 2u32, 512u32, ltop);
+    dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 3u32, 512u32, 0u32);
+    dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 4u32, 512u32, 0u32);
+    dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 5u32, 512u32, st_meta_get32(STM_LINENO));
+    dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 6u32, 512u32, st_meta_get32(STM_LOOP_DEPTH));
+    // Root the new frame IMMEDIATELY so any GC triggered while copying args preserves funcname & prior args!
+    st_meta_set32(STM_FRAME_DEPTH, dep + 1u32);
+
+    if fname != 0usize && fnlen > 0u32 {
+        let pack = st_heap_alloc_copy(fname, fnlen);
+        if pack != 0u64 {
+            dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 3u32, 512u32, u32_from_u64_trunc(pack >> 32u64));
+            dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 4u32, 512u32, fnlen);
+        }
+    }
+
+    var i = 0u32;
+    while i < w_cnt && w_start + i < ST_WORD_CAP {
+        invariant i <= w_cnt
+        decreases w_cnt - i
+        let wo = st_word_off(w_start + i);
+        let wl = st_word_len(w_start + i);
+        var ho = 0u32;
+        if wo < ST_SCRATCH_CAP && wl <= ST_SCRATCH_CAP - wo {
+            let pack = st_heap_alloc_copy(addr_of(ST_SCRATCH) + usize_from_u32(wo), wl);
+            if pack != 0u64 { ho = u32_from_u64_trunc(pack >> 32u64); }
+        }
+        dsh_u32_set(addr_of_mut(ST_POS_ARGS), (ptop + i) * 2u32, 2048u32, ho);
+        dsh_u32_set(addr_of_mut(ST_POS_ARGS), (ptop + i) * 2u32 + 1u32, 2048u32, wl);
+        i = i + 1u32;
+        // Increment STM_POS_TOP + frame pos_cnt per arg so every allocated arg is GC-rooted immediately!
+        dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 1u32, 512u32, i);
+        st_meta_set32(STM_POS_TOP, ptop + i);
+    }
+    true
+}
+
+// Save a variable's previous state before modifying it as `local` in the current frame
+pub fn st_local_save(name: USize, nlen: U32) -> U32 {
+    returns(_ => true)
+    let dep = st_frame_depth();
+    if dep <= 1u32 { return DSH_ERR_SYNTAX; } // `local` only valid inside functions (frame >= 2)
+    let slot = st_var_intern(name, nlen);
+    if slot >= ST_VAR_CAP { return DSH_ERR_OVERFLOW; }
+
+    let fb = (dep - 1u32) * 8u32;
+    let lbase = dsh_u32_at(addr_of(ST_FRAMES), fb + 2u32, 512u32);
+    let ltop = st_meta_get32(STM_LOCAL_TOP);
+    let llim = if ltop > ST_LOCAL_CAP { ST_LOCAL_CAP } else { ltop };
+    // Avoid duplicate save in same frame
+    var k = if lbase > llim { llim } else { lbase };
+    while k < llim {
+        invariant k <= llim
+        decreases llim - k
+        if dsh_u32_at(addr_of(ST_LOCALS), k * 8u32 + 1u32, 16384u32) == slot {
+            return DSH_OK;
+        }
+        k = k + 1u32;
+    }
+    if llim >= ST_LOCAL_CAP { return DSH_ERR_OVERFLOW; }
+
+    let fl = st_var_flags(slot);
+    let existed = if (fl & VAR_FL_UNSET) == 0u32 && (fl & VAR_FL_TOMB) == 0u32 { 1u32 } else { 0u32 };
+    let vl = st_var_val_len(slot);
+    let vc = dsh_u32_at(addr_of(ST_VARS), slot * 8u32 + 6u32, 16384u32);
+    let prev_aid = st_arr_id_peek(slot);
+
+    var saved_off = 0u32;
+    var saved_cap = 0u32;
+    if existed != 0u32 {
+        // Ensure free space BEFORE reading `vo` so compaction never invalidates `vo`!
+        let _ = st_heap_ensure_free(st_heap_align_cap(vl));
+        let vo = st_var_val_off(slot);
+        if vo < ST_VAR_HEAP_CAP && vl <= ST_VAR_HEAP_CAP - vo {
+            let pack = st_heap_alloc_copy(addr_of(ST_VAR_HEAP) + usize_from_u32(vo), vl);
+            if pack != 0u64 {
+                saved_off = u32_from_u64_trunc(pack >> 32u64);
+                saved_cap = u32_from_u64_trunc(pack);
+            }
+        }
+    }
+
+    let lb = llim * 8u32;
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 0u32, 16384u32, dep);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 1u32, 16384u32, slot);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 2u32, 16384u32, existed);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 3u32, 16384u32, fl);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 4u32, 16384u32, saved_off);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 5u32, 16384u32, vl);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 6u32, 16384u32, if saved_cap > 0u32 { saved_cap } else { vc });
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 7u32, 16384u32, prev_aid);
+    st_meta_set32(STM_LOCAL_TOP, llim + 1u32);
+
+    // Isolate local scalar & array storage completely from enclosing scope!
+    dsh_u32_set(addr_of_mut(ST_VAR_ARR_ID), slot, ST_VAR_CAP, 0u32);
+    st_var_set_flags(slot, VAR_FL_USED | VAR_FL_UNSET);
+    DSH_OK
+}
+
+pub fn st_local_mark() -> U32 {
+    returns(_ => true)
+    st_meta_get32(STM_LOCAL_TOP)
+}
+
+// Save one variable onto ST_LOCALS at any frame depth (for temp prefix assignments on builtins/eval!)
+pub fn st_temp_save(name: USize, nlen: U32) -> U32 {
+    returns(_ => true)
+    let slot = st_var_intern(name, nlen);
+    if slot >= ST_VAR_CAP { return DSH_ERR_OVERFLOW; }
+    let ltop = st_meta_get32(STM_LOCAL_TOP);
+    if ltop >= ST_LOCAL_CAP { return DSH_ERR_OVERFLOW; }
+    let fl = st_var_flags(slot);
+    let existed = if (fl & VAR_FL_UNSET) == 0u32 && (fl & VAR_FL_TOMB) == 0u32 { 1u32 } else { 0u32 };
+    let vl = st_var_val_len(slot);
+    let vc = dsh_u32_at(addr_of(ST_VARS), slot * 8u32 + 6u32, 16384u32);
+    let vo = st_var_val_off(slot);
+    let prev_aid = st_arr_id_peek(slot);
+    let lb = ltop * 8u32;
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 0u32, 16384u32, st_frame_depth());
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 1u32, 16384u32, slot);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 2u32, 16384u32, existed);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 3u32, 16384u32, fl);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 4u32, 16384u32, vo);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 5u32, 16384u32, vl);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 6u32, 16384u32, vc);
+    dsh_u32_set(addr_of_mut(ST_LOCALS), lb + 7u32, 16384u32, prev_aid);
+    // Clear active `val_cap` (keeping `val_off`/`val_len` readable for `+=` append!) and clear
+    // array/assoc attributes so temporary scalar overrides never overwrite parent buffers in-place
+    // and never leak `VAR_FL_ARRAY` into scalar lookups.
+    let vb = slot * 8u32;
+    dsh_u32_set(addr_of_mut(ST_VARS), vb + 6u32, 16384u32, 0u32);
+    if (fl & (VAR_FL_ARRAY | VAR_FL_ASSOC)) != 0u32 {
+        dsh_u32_set(addr_of_mut(ST_VARS), vb + 4u32, 16384u32, 0u32);
+        dsh_u32_set(addr_of_mut(ST_VARS), vb + 5u32, 16384u32, 0u32);
+        dsh_u32_set(addr_of_mut(ST_VARS), vb + 7u32, 16384u32, (fl & (0xFFFF_FFFFu32 ^ (VAR_FL_ARRAY | VAR_FL_ASSOC))) | VAR_FL_UNSET);
+        dsh_u32_set(addr_of_mut(ST_VAR_ARR_ID), slot, ST_VAR_CAP, 0u32);
+    }
+    st_meta_set32(STM_LOCAL_TOP, ltop + 1u32);
+    DSH_OK
+}
+
+pub fn st_local_restore_to(lbase: U32) -> Unit {
+    returns(_ => true)
+    var ltop = st_meta_get32(STM_LOCAL_TOP);
+    if ltop > ST_LOCAL_CAP { ltop = ST_LOCAL_CAP; }
+    while ltop > lbase {
+        invariant ltop <= ST_LOCAL_CAP
+        decreases ltop
+        ltop = ltop - 1u32;
+        let lb = ltop * 8u32;
+        let slot = dsh_u32_at(addr_of(ST_LOCALS), lb + 1u32, 16384u32);
+        let existed = dsh_u32_at(addr_of(ST_LOCALS), lb + 2u32, 16384u32);
+        let pfl = dsh_u32_at(addr_of(ST_LOCALS), lb + 3u32, 16384u32);
+        let pvo = dsh_u32_at(addr_of(ST_LOCALS), lb + 4u32, 16384u32);
+        let pvl = dsh_u32_at(addr_of(ST_LOCALS), lb + 5u32, 16384u32);
+        let pvc = dsh_u32_at(addr_of(ST_LOCALS), lb + 6u32, 16384u32);
+        let paid = dsh_u32_at(addr_of(ST_LOCALS), lb + 7u32, 16384u32);
+        if slot < ST_VAR_CAP {
+            let local_aid = st_arr_id_peek(slot);
+            if local_aid != 0u32 && local_aid != paid {
+                st_arr_clear_aid(local_aid);
+            }
+            dsh_u32_set(addr_of_mut(ST_VAR_ARR_ID), slot, ST_VAR_CAP, paid);
+            let vb = slot * 8u32;
+            if existed != 0u32 {
+                dsh_u32_set(addr_of_mut(ST_VARS), vb + 4u32, 16384u32, pvo);
+                dsh_u32_set(addr_of_mut(ST_VARS), vb + 5u32, 16384u32, pvl);
+                dsh_u32_set(addr_of_mut(ST_VARS), vb + 6u32, 16384u32, pvc);
+                dsh_u32_set(addr_of_mut(ST_VARS), vb + 7u32, 16384u32, pfl);
+            } else {
+                dsh_u32_set(addr_of_mut(ST_VARS), vb + 5u32, 16384u32, 0u32);
+                dsh_u32_set(addr_of_mut(ST_VARS), vb + 7u32, 16384u32, VAR_FL_USED | VAR_FL_UNSET);
+            }
+        }
+    }
+    st_meta_set32(STM_LOCAL_TOP, lbase);
+}
+
+pub fn st_frame_pop() -> Unit {
+    returns(_ => true)
+    let dep = st_frame_depth();
+    if dep <= 1u32 { return; }
+    let fb = (dep - 1u32) * 8u32;
+    let pbase = dsh_u32_at(addr_of(ST_FRAMES), fb + 0u32, 512u32);
+    let lbase = dsh_u32_at(addr_of(ST_FRAMES), fb + 2u32, 512u32);
+    let prev_loop = dsh_u32_at(addr_of(ST_FRAMES), fb + 6u32, 512u32);
+
+    st_local_restore_to(lbase);
+    st_meta_set32(STM_POS_TOP, pbase);
+    st_meta_set32(STM_FRAME_DEPTH, dep - 1u32);
+    st_meta_set32(STM_LOOP_DEPTH, prev_loop);
+}
+
+pub fn st_pos_count() -> U32 {
+    returns(c => c <= ST_POS_CAP)
+    let dep = st_frame_depth();
+    if dep == 0u32 { return 0u32; }
+    let c = dsh_u32_at(addr_of(ST_FRAMES), (dep - 1u32) * 8u32 + 1u32, 512u32);
+    if c > ST_POS_CAP { ST_POS_CAP } else { c }
+}
+
+// Get 1-based positional param `$idx` (`idx == 0` -> `$0`)
+pub fn st_pos_get(idx: U32, out_pl: USize) -> Bool {
+    requires out_pl != 0usize
+    returns(_ => true)
+    dsh_u64_set(out_pl, 0u32, 2u32, 0u64);
+    dsh_u64_set(out_pl, 1u32, 2u32, 0u64);
+    if idx == 0u32 {
+        let o = st_meta_get32(STM_ARG0_OFF);
+        let l = st_meta_get32(STM_ARG0_LEN);
+        if o < ST_VAR_HEAP_CAP && l <= ST_VAR_HEAP_CAP - o {
+            dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_VAR_HEAP) + usize_from_u32(o)));
+            dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(l));
+            return true;
+        }
+        return false;
+    }
+    let dep = st_frame_depth();
+    if dep == 0u32 { return false; }
+    let fb = (dep - 1u32) * 8u32;
+    let pbase = dsh_u32_at(addr_of(ST_FRAMES), fb + 0u32, 512u32);
+    let pcnt = dsh_u32_at(addr_of(ST_FRAMES), fb + 1u32, 512u32);
+    if idx > pcnt { return false; }
+    let slot = pbase + (idx - 1u32);
+    if slot >= ST_POS_CAP { return false; }
+    let o = dsh_u32_at(addr_of(ST_POS_ARGS), slot * 2u32, 2048u32);
+    let l = dsh_u32_at(addr_of(ST_POS_ARGS), slot * 2u32 + 1u32, 2048u32);
+    if o >= ST_VAR_HEAP_CAP || l > ST_VAR_HEAP_CAP - o { return false; }
+    dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_VAR_HEAP) + usize_from_u32(o)));
+    dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(l));
+    true
+}
+
+// Replace positional params of current frame (`set -- a b c`)
+pub fn st_pos_replace(w_start: U32, w_cnt: U32) -> Bool {
+    returns(_ => true)
+    let dep = st_frame_depth();
+    if dep == 0u32 { return false; }
+    let fb = (dep - 1u32) * 8u32;
+    let pbase = dsh_u32_at(addr_of(ST_FRAMES), fb + 0u32, 512u32);
+    if pbase > ST_POS_CAP || w_cnt > ST_POS_CAP - pbase { return false; }
+    dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 1u32, 512u32, 0u32);
+    st_meta_set32(STM_POS_TOP, pbase);
+    var i = 0u32;
+    while i < w_cnt && w_start + i < ST_WORD_CAP {
+        invariant i <= w_cnt
+        decreases w_cnt - i
+        let wo = st_word_off(w_start + i);
+        let wl = st_word_len(w_start + i);
+        var ho = 0u32;
+        if wo < ST_SCRATCH_CAP && wl <= ST_SCRATCH_CAP - wo {
+            let pack = st_heap_alloc_copy(addr_of(ST_SCRATCH) + usize_from_u32(wo), wl);
+            if pack != 0u64 { ho = u32_from_u64_trunc(pack >> 32u64); }
+        }
+        dsh_u32_set(addr_of_mut(ST_POS_ARGS), (pbase + i) * 2u32, 2048u32, ho);
+        dsh_u32_set(addr_of_mut(ST_POS_ARGS), (pbase + i) * 2u32 + 1u32, 2048u32, wl);
+        i = i + 1u32;
+        // Root each newly-copied positional arg immediately so GC preserves it!
+        dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 1u32, 512u32, i);
+        st_meta_set32(STM_POS_TOP, pbase + i);
+    }
+    true
+}
+
+// Shift positional params by `n` (returns false if n > $#)
+pub fn st_pos_shift(n: U32) -> Bool {
+    returns(_ => true)
+    let dep = st_frame_depth();
+    if dep == 0u32 { return false; }
+    let fb = (dep - 1u32) * 8u32;
+    let pbase = dsh_u32_at(addr_of(ST_FRAMES), fb + 0u32, 512u32);
+    let pcnt = dsh_u32_at(addr_of(ST_FRAMES), fb + 1u32, 512u32);
+    if n > pcnt { return false; }
+    if n == 0u32 { return true; }
+    let rem = pcnt - n;
+    var i = 0u32;
+    while i < rem && pbase + i + n < ST_POS_CAP {
+        invariant i <= rem
+        decreases rem - i
+        let src_s = pbase + i + n;
+        let dst_s = pbase + i;
+        let o = dsh_u32_at(addr_of(ST_POS_ARGS), src_s * 2u32, 2048u32);
+        let l = dsh_u32_at(addr_of(ST_POS_ARGS), src_s * 2u32 + 1u32, 2048u32);
+        dsh_u32_set(addr_of_mut(ST_POS_ARGS), dst_s * 2u32, 2048u32, o);
+        dsh_u32_set(addr_of_mut(ST_POS_ARGS), dst_s * 2u32 + 1u32, 2048u32, l);
+        i = i + 1u32;
+    }
+    dsh_u32_set(addr_of_mut(ST_FRAMES), fb + 1u32, 512u32, rem);
+    st_meta_set32(STM_POS_TOP, pbase + rem);
+    true
+}
+
+// ============================================================================
+// Pinned Scheduled-Tape Units & Function Table (Zero Re-Parsing!)
+// ============================================================================
+
+local fn st_unit_alloc_bytes(n: U32) -> U32 {
+    returns(r => r <= ST_UNIT_ARENA_CAP)
+    let used = st_meta_get32(STM_UNIT_ARENA_USED);
+    let aligned = (used + 3u32) & 0xFFFF_FFFCu32;
+    if aligned >= ST_UNIT_ARENA_CAP || n > ST_UNIT_ARENA_CAP - aligned { return ST_UNIT_ARENA_CAP; }
+    st_meta_set32(STM_UNIT_ARENA_USED, aligned + n);
+    aligned
+}
+
+// Pin an active compiled tape + source into ST_UNIT_ARENA once so any functions defined in it
+// can execute their compiled tape slices directly in O(1) without ever re-parsing!
+pub fn st_unit_pin(src: USize, src_len: U32, tape: USize) -> U32 {
+    returns(uid => uid <= ST_UNIT_CAP)
+    if src == 0usize || tape == 0usize { return ST_UNIT_CAP; }
+    let uid = st_meta_get32(STM_UNIT_COUNT);
+    if uid >= ST_UNIT_CAP { return ST_UNIT_CAP; }
+
+    let code_len = dsh_tape_hdr_get(tape, TAPE_HDR_CODE);
+    let word_cnt = dsh_tape_hdr_get(tape, TAPE_HDR_WORDS);
+    let redir_cnt = dsh_tape_hdr_get(tape, TAPE_HDR_REDIRS);
+    let pipe_cnt = dsh_tape_hdr_get(tape, TAPE_HDR_PIPES);
+    if code_len > DSH_MAX_CODE_WORDS || word_cnt > DSH_MAX_TAPE_WORDS ||
+       redir_cnt > DSH_MAX_TAPE_REDIRS || pipe_cnt > DSH_MAX_TAPE_PIPES {
+        return ST_UNIT_CAP;
+    }
+
+    let saved_arena_used = st_meta_get32(STM_UNIT_ARENA_USED);
+    let src_off = st_unit_alloc_bytes(src_len + 1u32);
+    let code_off = st_unit_alloc_bytes(code_len * 4u32);
+    let words_off = st_unit_alloc_bytes(word_cnt * 8u32);
+    let redirs_off = st_unit_alloc_bytes(redir_cnt * 16u32);
+    let pipes_off = st_unit_alloc_bytes(pipe_cnt * 8u32);
+    if src_off >= ST_UNIT_ARENA_CAP || code_off >= ST_UNIT_ARENA_CAP ||
+       words_off >= ST_UNIT_ARENA_CAP || redirs_off >= ST_UNIT_ARENA_CAP || pipes_off >= ST_UNIT_ARENA_CAP {
+        st_meta_set32(STM_UNIT_ARENA_USED, saved_arena_used);
+        return ST_UNIT_CAP;
+    }
+
+    let arena = addr_of_mut(ST_UNIT_ARENA);
+    if src_len > 0u32 && src_off + src_len <= ST_UNIT_ARENA_CAP {
+        dsh_memcpy(arena + usize_from_u32(src_off), src, src_len);
+        dsh_u8_set(arena, src_off + src_len, ST_UNIT_ARENA_CAP, 0u8);
+    }
+    if code_len > 0u32 && code_off + code_len * 4u32 <= ST_UNIT_ARENA_CAP {
+        dsh_memcpy(arena + usize_from_u32(code_off), tape + usize_from_u32(TAPE_OFF_CODE * 4u32), code_len * 4u32);
+    }
+    if word_cnt > 0u32 && words_off + word_cnt * 8u32 <= ST_UNIT_ARENA_CAP {
+        dsh_memcpy(arena + usize_from_u32(words_off), tape + usize_from_u32(TAPE_OFF_WORDS * 4u32), word_cnt * 8u32);
+    }
+    if redir_cnt > 0u32 && redirs_off + redir_cnt * 16u32 <= ST_UNIT_ARENA_CAP {
+        dsh_memcpy(arena + usize_from_u32(redirs_off), tape + usize_from_u32(TAPE_OFF_REDIRS * 4u32), redir_cnt * 16u32);
+    }
+    if pipe_cnt > 0u32 && pipes_off + pipe_cnt * 8u32 <= ST_UNIT_ARENA_CAP {
+        dsh_memcpy(arena + usize_from_u32(pipes_off), tape + usize_from_u32(TAPE_OFF_PIPES * 4u32), pipe_cnt * 8u32);
+    }
+
+    let ub = uid * 12u32;
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 0u32, 768u32, src_off);
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 1u32, 768u32, src_len);
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 2u32, 768u32, code_off);
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 3u32, 768u32, code_len);
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 4u32, 768u32, words_off);
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 5u32, 768u32, word_cnt);
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 6u32, 768u32, redirs_off);
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 7u32, 768u32, redir_cnt);
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 8u32, 768u32, pipes_off);
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 9u32, 768u32, pipe_cnt);
+    dsh_u32_set(addr_of_mut(ST_UNITS), ub + 10u32, 768u32, 1u32);
+    st_meta_set32(STM_UNIT_COUNT, uid + 1u32);
+    uid
+}
+
+pub fn st_unit_get(uid: U32, field: U32) -> U32 {
+    returns(_ => true)
+    if uid >= ST_UNIT_CAP || field >= 12u32 { return 0u32; }
+    dsh_u32_at(addr_of(ST_UNITS), uid * 12u32 + field, 768u32)
+}
+
+pub fn st_func_find(name: USize, nlen: U32) -> U32 {
+    returns(r => r <= ST_FUNC_CAP)
+    if name == 0usize || nlen == 0u32 || st_meta_get32(STM_FUNC_COUNT) == 0u32 { return ST_FUNC_CAP; }
+    var i = 0u32;
+    while i < ST_FUNC_CAP {
+        invariant i <= ST_FUNC_CAP
+        decreases ST_FUNC_CAP - i
+        let b = i * 8u32;
+        if dsh_u32_at(addr_of(ST_FUNCS), b, 1024u32) != 0u32 &&
+           dsh_u32_at(addr_of(ST_FUNCS), b + 2u32, 1024u32) == nlen {
+            let no = dsh_u32_at(addr_of(ST_FUNCS), b + 1u32, 1024u32);
+            if no < ST_VAR_HEAP_CAP && nlen <= ST_VAR_HEAP_CAP - no &&
+               dsh_bytes_eq(addr_of(ST_VAR_HEAP) + usize_from_u32(no), nlen, name, nlen) {
+                return i;
+            }
+        }
+        i = i + 1u32;
+    }
+    ST_FUNC_CAP
+}
+
+pub fn st_func_define(name: USize, nlen: U32, uid: U32, start_pc: U32, end_pc: U32, redir_pack: U64) -> Bool {
+    returns(_ => true)
+    if name == 0usize || nlen == 0u32 || uid >= ST_UNIT_CAP { return false; }
+    var slot = st_func_find(name, nlen);
+    var is_new = false;
+    if slot >= ST_FUNC_CAP {
+        is_new = true;
+        var i = 0u32;
+        while i < ST_FUNC_CAP {
+            invariant i <= ST_FUNC_CAP
+            decreases ST_FUNC_CAP - i
+            if dsh_u32_at(addr_of(ST_FUNCS), i * 8u32, 1024u32) == 0u32 {
+                slot = i;
+                break;
+            }
+            i = i + 1u32;
+        }
+    }
+    if slot >= ST_FUNC_CAP { return false; }
+    let pack = st_heap_alloc_copy(name, nlen);
+    if pack == 0u64 { return false; }
+    let b = slot * 8u32;
+    dsh_u32_set(addr_of_mut(ST_FUNCS), b + 0u32, 1024u32, 1u32);
+    dsh_u32_set(addr_of_mut(ST_FUNCS), b + 1u32, 1024u32, u32_from_u64_trunc(pack >> 32u64));
+    dsh_u32_set(addr_of_mut(ST_FUNCS), b + 2u32, 1024u32, nlen);
+    dsh_u32_set(addr_of_mut(ST_FUNCS), b + 3u32, 1024u32, uid);
+    dsh_u32_set(addr_of_mut(ST_FUNCS), b + 4u32, 1024u32, start_pc);
+    dsh_u32_set(addr_of_mut(ST_FUNCS), b + 5u32, 1024u32, end_pc);
+    dsh_u32_set(addr_of_mut(ST_FUNCS), b + 6u32, 1024u32, u32_from_u64_trunc(redir_pack));
+    dsh_u32_set(addr_of_mut(ST_FUNCS), b + 7u32, 1024u32, u32_from_u64_trunc(redir_pack >> 32u64));
+    if is_new {
+        st_meta_set32(STM_FUNC_COUNT, st_meta_get32(STM_FUNC_COUNT) + 1u32);
+    }
+    true
+}
+
+pub fn st_func_unset(name: USize, nlen: U32) -> Bool {
+    returns(_ => true)
+    let slot = st_func_find(name, nlen);
+    if slot >= ST_FUNC_CAP { return false; }
+    dsh_u32_set(addr_of_mut(ST_FUNCS), slot * 8u32, 1024u32, 0u32);
+    let fc = st_meta_get32(STM_FUNC_COUNT);
+    if fc > 0u32 { st_meta_set32(STM_FUNC_COUNT, fc - 1u32); }
+    true
+}
+
+pub fn st_func_field(slot: U32, f: U32) -> U32 {
+    returns(_ => true)
+    if slot >= ST_FUNC_CAP || f >= 8u32 { return 0u32; }
+    dsh_u32_at(addr_of(ST_FUNCS), slot * 8u32 + f, 1024u32)
+}
+
+pub fn st_func_uid(slot: U32) -> U32 {
+    returns(_ => true)
+    st_func_field(slot, 3u32)
+}
+
+pub fn st_func_start_pc(slot: U32) -> U32 {
+    returns(_ => true)
+    st_func_field(slot, 4u32)
+}
+
+pub fn st_func_end_pc(slot: U32) -> U32 {
+    returns(_ => true)
+    st_func_field(slot, 5u32)
+}
+
+pub fn st_set_arg0(p: USize, l: U32) -> Unit {
+    returns(_ => true)
+    if p == 0usize || l == 0u32 {
+        st_meta_set32(STM_ARG0_OFF, 0u32);
+        st_meta_set32(STM_ARG0_LEN, 0u32);
+        return;
+    }
+    let pack = st_heap_alloc_copy(p, l);
+    if pack == 0u64 { return; }
+    st_meta_set32(STM_ARG0_OFF, u32_from_u64_trunc(pack >> 32u64));
+    st_meta_set32(STM_ARG0_LEN, l);
+}
+
+// Directory stack helpers (`pushd`, `popd`, `dirs`)
+pub fn st_dir_count() -> U32 {
+    returns(c => c <= ST_DIR_CAP)
+    let c = st_meta_get32(STM_DIR_COUNT);
+    if c > ST_DIR_CAP { ST_DIR_CAP } else { c }
+}
+
+pub fn st_dir_clear() -> Unit {
+    returns(_ => true)
+    st_meta_set32(STM_DIR_COUNT, 0u32);
+}
+
+pub fn st_dir_push(p: USize, l: U32) -> Bool {
+    returns(_ => true)
+    if p == 0usize || l == 0u32 { return false; }
+    let cnt = st_dir_count();
+    if cnt >= ST_DIR_CAP { return false; }
+    let pack = st_heap_alloc_copy(p, l);
+    if pack == 0u64 { return false; }
+    dsh_u32_set(addr_of_mut(ST_DIRS), cnt * 2u32, 64u32, u32_from_u64_trunc(pack >> 32u64));
+    dsh_u32_set(addr_of_mut(ST_DIRS), cnt * 2u32 + 1u32, 64u32, l);
+    st_meta_set32(STM_DIR_COUNT, cnt + 1u32);
+    true
+}
+
+pub fn st_dir_get(idx: U32, out_pl: USize) -> Bool {
+    requires out_pl != 0usize
+    returns(_ => true)
+    dsh_u64_set(out_pl, 0u32, 2u32, 0u64);
+    dsh_u64_set(out_pl, 1u32, 2u32, 0u64);
+    let cnt = st_dir_count();
+    if idx >= cnt { return false; }
+    let o = dsh_u32_at(addr_of(ST_DIRS), idx * 2u32, 64u32);
+    let l = dsh_u32_at(addr_of(ST_DIRS), idx * 2u32 + 1u32, 64u32);
+    if o >= ST_VAR_HEAP_CAP || l > ST_VAR_HEAP_CAP - o { return false; }
+    dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_VAR_HEAP) + usize_from_u32(o)));
+    dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(l));
+    true
+}
+
+pub fn st_dir_pop(out_buf: USize, cap: U32) -> U32 {
+    returns(r => r <= cap)
+    if out_buf == 0usize || cap == 0u32 { return 0u32; }
+    let cnt = st_dir_count();
+    if cnt == 0u32 { return 0u32; }
+    let idx = cnt - 1u32;
+    let o = dsh_u32_at(addr_of(ST_DIRS), idx * 2u32, 64u32);
+    let l = dsh_u32_at(addr_of(ST_DIRS), idx * 2u32 + 1u32, 64u32);
+    st_meta_set32(STM_DIR_COUNT, idx);
+    if o >= ST_VAR_HEAP_CAP || l > ST_VAR_HEAP_CAP - o { return 0u32; }
+    let cp = if l > cap { cap } else { l };
+    if cp > 0u32 {
+        dsh_memcpy(out_buf, addr_of(ST_VAR_HEAP) + usize_from_u32(o), cp);
+    }
+    cp
+}
+
+// ============================================================================
+// Aliases, Traps, Jobs, Dir Stack, PIPESTATUS, BASH_REMATCH, Cmd Hash
+// ============================================================================
+
+pub fn st_alias_find(name: USize, nlen: U32) -> U32 {
+    returns(r => r <= ST_ALIAS_CAP)
+    if name == 0usize || nlen == 0u32 { return ST_ALIAS_CAP; }
+    var i = 0u32;
+    while i < ST_ALIAS_CAP {
+        invariant i <= ST_ALIAS_CAP
+        decreases ST_ALIAS_CAP - i
+        let b = i * 6u32;
+        if dsh_u32_at(addr_of(ST_ALIASES), b, 768u32) != 0u32 &&
+           dsh_u32_at(addr_of(ST_ALIASES), b + 2u32, 768u32) == nlen {
+            let no = dsh_u32_at(addr_of(ST_ALIASES), b + 1u32, 768u32);
+            if no < ST_VAR_HEAP_CAP && nlen <= ST_VAR_HEAP_CAP - no &&
+               dsh_bytes_eq(addr_of(ST_VAR_HEAP) + usize_from_u32(no), nlen, name, nlen) {
+                return i;
+            }
+        }
+        i = i + 1u32;
+    }
+    ST_ALIAS_CAP
+}
+
+pub fn st_alias_set(name: USize, nlen: U32, val: USize, vlen: U32) -> Bool {
+    returns(_ => true)
+    if name == 0usize || nlen == 0u32 { return false; }
+    var slot = st_alias_find(name, nlen);
+    if slot >= ST_ALIAS_CAP {
+        var i = 0u32;
+        while i < ST_ALIAS_CAP {
+            invariant i <= ST_ALIAS_CAP
+            decreases ST_ALIAS_CAP - i
+            if dsh_u32_at(addr_of(ST_ALIASES), i * 6u32, 768u32) == 0u32 { slot = i; break; }
+            i = i + 1u32;
+        }
+    }
+    if slot >= ST_ALIAS_CAP { return false; }
+    if !st_heap_ensure_free(st_heap_align_cap(nlen) + st_heap_align_cap(vlen)) { return false; }
+    let np = st_heap_alloc_copy(name, nlen);
+    let vp = st_heap_alloc_copy(val, vlen);
+    if np == 0u64 || vp == 0u64 { return false; }
+    let b = slot * 6u32;
+    dsh_u32_set(addr_of_mut(ST_ALIASES), b + 0u32, 768u32, 1u32);
+    dsh_u32_set(addr_of_mut(ST_ALIASES), b + 1u32, 768u32, u32_from_u64_trunc(np >> 32u64));
+    dsh_u32_set(addr_of_mut(ST_ALIASES), b + 2u32, 768u32, nlen);
+    dsh_u32_set(addr_of_mut(ST_ALIASES), b + 3u32, 768u32, u32_from_u64_trunc(vp >> 32u64));
+    dsh_u32_set(addr_of_mut(ST_ALIASES), b + 4u32, 768u32, vlen);
+    true
+}
+
+pub fn st_alias_unset(name: USize, nlen: U32) -> Bool {
+    returns(_ => true)
+    let slot = st_alias_find(name, nlen);
+    if slot >= ST_ALIAS_CAP { return false; }
+    dsh_u32_set(addr_of_mut(ST_ALIASES), slot * 6u32, 768u32, 0u32);
+    true
+}
+
+pub fn st_trap_set(sig: U32, state_kind: U32, cmd: USize, clen: U32) -> Bool {
+    returns(_ => true)
+    if sig >= TRAP_MAX { return false; }
+    let b = sig * 4u32;
+    if state_kind == 0u32 {
+        dsh_u32_set(addr_of_mut(ST_TRAPS), b + 0u32, 144u32, 0u32);
+        dsh_u32_set(addr_of_mut(ST_TRAPS), b + 1u32, 144u32, 0u32);
+        dsh_u32_set(addr_of_mut(ST_TRAPS), b + 2u32, 144u32, 0u32);
+        if sig >= 1u32 && sig <= 31u32 { let _ = dsys_sig_set_disp(sig, false); }
+        return true;
+    }
+    if state_kind == 2u32 {
+        dsh_u32_set(addr_of_mut(ST_TRAPS), b + 0u32, 144u32, 2u32);
+        dsh_u32_set(addr_of_mut(ST_TRAPS), b + 1u32, 144u32, 0u32);
+        dsh_u32_set(addr_of_mut(ST_TRAPS), b + 2u32, 144u32, 0u32);
+        if sig >= 1u32 && sig <= 31u32 { let _ = dsys_sig_set_disp(sig, true); }
+        return true;
+    }
+    let pack = st_heap_alloc_copy(cmd, clen);
+    if pack == 0u64 { return false; }
+    dsh_u32_set(addr_of_mut(ST_TRAPS), b + 0u32, 144u32, 1u32);
+    dsh_u32_set(addr_of_mut(ST_TRAPS), b + 1u32, 144u32, u32_from_u64_trunc(pack >> 32u64));
+    dsh_u32_set(addr_of_mut(ST_TRAPS), b + 2u32, 144u32, clen);
+    true
+}
+
+pub fn st_trap_state(sig: U32) -> U32 {
+    returns(_ => true)
+    if sig >= TRAP_MAX { return 0u32; }
+    dsh_u32_at(addr_of(ST_TRAPS), sig * 4u32, 144u32)
+}
+
+pub fn st_trap_cmd_off(sig: U32) -> U32 {
+    returns(_ => true)
+    if sig >= TRAP_MAX { return 0u32; }
+    dsh_u32_at(addr_of(ST_TRAPS), sig * 4u32 + 1u32, 144u32)
+}
+
+pub fn st_trap_cmd_len(sig: U32) -> U32 {
+    returns(_ => true)
+    if sig >= TRAP_MAX { return 0u32; }
+    dsh_u32_at(addr_of(ST_TRAPS), sig * 4u32 + 2u32, 144u32)
+}
+
+pub fn st_trap_clear_subshell() -> Unit {
+    returns(_ => true)
+    var s = 0u32;
+    while s < TRAP_MAX {
+        invariant s <= TRAP_MAX
+        decreases TRAP_MAX - s
+        let b = s * 4u32;
+        if dsh_u32_at(addr_of(ST_TRAPS), b, 144u32) == 1u32 {
+            dsh_u32_set(addr_of_mut(ST_TRAPS), b, 144u32, 0u32);
+            if s >= 1u32 && s <= 31u32 { let _ = dsys_sig_set_disp(s, false); }
+        }
+        s = s + 1u32;
+    }
+    st_meta_set32(STM_PENDING_TRAPS, 0u32);
+}
+
+pub fn st_pipestatus_set(idx: U32, code: U32) -> Unit {
+    returns(_ => true)
+    if idx < 64u32 {
+        dsh_u32_set(addr_of_mut(ST_PIPESTATUS), idx, 64u32, code & 255u32);
+    }
+}
+
+pub fn st_pipestatus_get(idx: U32) -> U32 {
+    returns(r => r <= 255u32)
+    if idx >= 64u32 { return 0u32; }
+    dsh_u32_at(addr_of(ST_PIPESTATUS), idx, 64u32) & 255u32
+}
+
+pub fn st_rematch_store(src: USize, slen: U32, caps32: USize) -> Unit {
+    returns(_ => true)
+    if src == 0usize || caps32 == 0usize {
+        st_meta_set32(STM_REMATCH_CNT, 0u32);
+        return;
+    }
+    let copy_n = if slen > ST_REMATCH_BUF_CAP { ST_REMATCH_BUF_CAP } else { slen };
+    if copy_n > 0u32 { dsh_memcpy(addr_of_mut(ST_REMATCH_BUF), src, copy_n); }
+    var cnt = 0u32;
+    var i = 0u32;
+    while i < 16u32 {
+        invariant i <= 16u32
+        decreases 16u32 - i
+        let s = dsh_u32_at(caps32, i * 2u32, 32u32);
+        let e = dsh_u32_at(caps32, i * 2u32 + 1u32, 32u32);
+        if s > 0u32 && s - 1u32 <= e && e <= copy_n {
+            let off = s - 1u32;
+            dsh_u32_set(addr_of_mut(ST_REMATCH_OFF), i, 16u32, off);
+            dsh_u32_set(addr_of_mut(ST_REMATCH_LEN), i, 16u32, e - off);
+            cnt = i + 1u32;
+        } else {
+            dsh_u32_set(addr_of_mut(ST_REMATCH_OFF), i, 16u32, 0xFFFF_FFFFu32);
+            dsh_u32_set(addr_of_mut(ST_REMATCH_LEN), i, 16u32, 0u32);
+        }
+        i = i + 1u32;
+    }
+    st_meta_set32(STM_REMATCH_CNT, cnt);
+}
+
+pub fn st_rematch_get(idx: U32, out_pl: USize) -> Bool {
+    requires out_pl != 0usize
+    returns(_ => true)
+    dsh_u64_set(out_pl, 0u32, 2u32, 0u64);
+    dsh_u64_set(out_pl, 1u32, 2u32, 0u64);
+    if idx >= 16u32 || idx >= st_meta_get32(STM_REMATCH_CNT) { return false; }
+    let o = dsh_u32_at(addr_of(ST_REMATCH_OFF), idx, 16u32);
+    let l = dsh_u32_at(addr_of(ST_REMATCH_LEN), idx, 16u32);
+    if o == 0xFFFF_FFFFu32 || o > ST_REMATCH_BUF_CAP || l > ST_REMATCH_BUF_CAP - o { return false; }
+    dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_REMATCH_BUF) + usize_from_u32(o)));
+    dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(l));
+    true
+}
+
+// Job table helpers
+pub fn st_job_add(pid: I32, pgid: I32) -> U32 {
+    returns(r => r <= ST_JOB_CAP)
+    var i = 0u32;
+    while i < ST_JOB_CAP {
+        invariant i <= ST_JOB_CAP
+        decreases ST_JOB_CAP - i
+        if dsh_u32_at(addr_of(ST_JOBS), i * 6u32, 384u32) == 0u32 {
+            let b = i * 6u32;
+            dsh_u32_set(addr_of_mut(ST_JOBS), b + 0u32, 384u32, 1u32);
+            dsh_u32_set(addr_of_mut(ST_JOBS), b + 1u32, 384u32, u32_from_u64_trunc(u64_from_i64_bits(i64_from_i32(pid))));
+            dsh_u32_set(addr_of_mut(ST_JOBS), b + 2u32, 384u32, u32_from_u64_trunc(u64_from_i64_bits(i64_from_i32(pgid))));
+            dsh_u32_set(addr_of_mut(ST_JOBS), b + 3u32, 384u32, 0u32);
+            return i;
+        }
+        i = i + 1u32;
+    }
+    ST_JOB_CAP
+}
+
+pub fn st_job_active(slot: U32) -> Bool {
+    returns(_ => true)
+    if slot >= ST_JOB_CAP { return false; }
+    dsh_u32_at(addr_of(ST_JOBS), slot * 6u32, 384u32) != 0u32
+}
+
+pub fn st_job_pid(slot: U32) -> I32 {
+    returns(_ => true)
+    if slot >= ST_JOB_CAP { return 0i32; }
+    i32_from_i64_trunc(i64_from_u64_bits(u64_from_u32(dsh_u32_at(addr_of(ST_JOBS), slot * 6u32 + 1u32, 384u32))))
+}
+
+pub fn st_job_clear(slot: U32) -> Unit {
+    returns(_ => true)
+    if slot < ST_JOB_CAP {
+        dsh_u32_set(addr_of_mut(ST_JOBS), slot * 6u32, 384u32, 0u32);
+    }
+}
+
+// PATH command hash cache lookup/insert
+pub fn st_cmd_hash_get(name: USize, nlen: U32, out_pl: USize) -> Bool {
+    requires out_pl != 0usize
+    returns(_ => true)
+    if !st_opt_is(OPT_HASHALL) || name == 0usize || nlen == 0u32 { return false; }
+    let h = u32_from_u64_trunc(dsh_fnv1a(name, nlen));
+    var idx = h & ST_HASH_MASK;
+    var step = 0u32;
+    while step < ST_HASH_CAP {
+        invariant step <= ST_HASH_CAP && idx < ST_HASH_CAP
+        decreases ST_HASH_CAP - step
+        let b = idx * 6u32;
+        if dsh_u32_at(addr_of(ST_CMD_HASH), b, 1536u32) == 0u32 { return false; }
+        if dsh_u32_at(addr_of(ST_CMD_HASH), b + 1u32, 1536u32) == h &&
+           dsh_u32_at(addr_of(ST_CMD_HASH), b + 3u32, 1536u32) == nlen {
+            let no = dsh_u32_at(addr_of(ST_CMD_HASH), b + 2u32, 1536u32);
+            if no < ST_VAR_HEAP_CAP && nlen <= ST_VAR_HEAP_CAP - no &&
+               dsh_bytes_eq(addr_of(ST_VAR_HEAP) + usize_from_u32(no), nlen, name, nlen) {
+                let po = dsh_u32_at(addr_of(ST_CMD_HASH), b + 4u32, 1536u32);
+                let pl = dsh_u32_at(addr_of(ST_CMD_HASH), b + 5u32, 1536u32);
+                if po < ST_VAR_HEAP_CAP && pl <= ST_VAR_HEAP_CAP - po {
+                    dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(addr_of(ST_VAR_HEAP) + usize_from_u32(po)));
+                    dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(pl));
+                    return true;
+                }
+            }
+        }
+        idx = (idx + 1u32) & ST_HASH_MASK;
+        step = step + 1u32;
+    }
+    false
+}
+
+pub fn st_cmd_hash_put(name: USize, nlen: U32, path: USize, plen: U32) -> Unit {
+    returns(_ => true)
+    if !st_opt_is(OPT_HASHALL) || name == 0usize || nlen == 0u32 || path == 0usize || plen == 0u32 { return; }
+    let h = u32_from_u64_trunc(dsh_fnv1a(name, nlen));
+    var idx = h & ST_HASH_MASK;
+    var step = 0u32;
+    while step < ST_HASH_CAP {
+        invariant step <= ST_HASH_CAP && idx < ST_HASH_CAP
+        decreases ST_HASH_CAP - step
+        let b = idx * 6u32;
+        if dsh_u32_at(addr_of(ST_CMD_HASH), b, 1536u32) == 0u32 {
+            if !st_heap_ensure_free(st_heap_align_cap(nlen) + st_heap_align_cap(plen)) { return; }
+            let np = st_heap_alloc_copy(name, nlen);
+            let pp = st_heap_alloc_copy(path, plen);
+            if np == 0u64 || pp == 0u64 { return; }
+            dsh_u32_set(addr_of_mut(ST_CMD_HASH), b + 0u32, 1536u32, 1u32);
+            dsh_u32_set(addr_of_mut(ST_CMD_HASH), b + 1u32, 1536u32, h);
+            dsh_u32_set(addr_of_mut(ST_CMD_HASH), b + 2u32, 1536u32, u32_from_u64_trunc(np >> 32u64));
+            dsh_u32_set(addr_of_mut(ST_CMD_HASH), b + 3u32, 1536u32, nlen);
+            dsh_u32_set(addr_of_mut(ST_CMD_HASH), b + 4u32, 1536u32, u32_from_u64_trunc(pp >> 32u64));
+            dsh_u32_set(addr_of_mut(ST_CMD_HASH), b + 5u32, 1536u32, plen);
+            return;
+        }
+        idx = (idx + 1u32) & ST_HASH_MASK;
+        step = step + 1u32;
+    }
+}
+
+// ============================================================================
+// Shell State Initialization & Environment Import
+// ============================================================================
+
+pub fn st_init() -> Unit {
+    returns(_ => true)
+    st_meta_set32(STM_VAR_HEAP_USED, 16u32);
+    st_meta_set32(STM_VAR_COUNT, 0u32);
+    st_meta_set32(STM_LOCAL_TOP, 0u32);
+    st_meta_set32(STM_FRAME_DEPTH, 1u32); // Frame 0 = top-level script/shell
+    st_meta_set32(STM_POS_TOP, 0u32);
+    st_meta_set32(STM_UNIT_COUNT, 0u32);
+    st_meta_set32(STM_UNIT_ARENA_USED, 0u32);
+    st_meta_set32(STM_DIR_COUNT, 0u32);
+    st_meta_set32(STM_SCRATCH_TOP, 0u32);
+    st_meta_set32(STM_WORD_TOP, 0u32);
+    st_meta_set32(STM_LAST_STATUS, 0u32);
+    st_meta_set32(STM_LAST_BG_PID, 0u32);
+    st_meta_set(STM_SHELL_PID, u64_from_i64_bits(dsys_getpid()));
+    st_meta_set(STM_SHELL_PPID, u64_from_i64_bits(dsys_getppid()));
+    st_meta_set(STM_SHELL_UID, u64_from_i64_bits(dsys_getuid()));
+    st_meta_set(STM_SHELL_EUID, u64_from_i64_bits(dsys_geteuid()));
+    st_meta_set(STM_SHELL_GID, u64_from_i64_bits(dsys_getgid()));
+    st_meta_set(STM_SHELL_EGID, u64_from_i64_bits(dsys_getegid()));
+    st_meta_set32(STM_OPTS, OPT_BRACEEXPAND | OPT_HASHALL);
+    st_meta_set32(STM_SHOPTS, 0u32);
+    st_meta_set32(STM_LINENO, 1u32);
+    st_meta_set(STM_START_SEC, dsys_clock_sec());
+    st_meta_set(STM_RAND_STATE, dsys_getrandom_u64() | 1u64);
+    st_meta_set32(STM_ERREXIT_SUPPRESS, 0u32);
+    st_meta_set32(STM_SUBSHELL_DEPTH, 0u32);
+    st_meta_set32(STM_PIPESTATUS_CNT, 0u32);
+    st_meta_set32(STM_REMATCH_CNT, 0u32);
+    st_meta_set32(STM_FLOW_KIND, FLOW_NONE);
+    st_meta_set32(STM_FLOW_VAL, 0u32);
+    st_meta_set32(STM_LOOP_DEPTH, 0u32);
+    st_meta_set32(STM_NEXT_ARR_ID, 1u32);
+
+    // Default IFS = " \t\n"
+    let _ = st_var_set(bytes_ptr(b"IFS"), 3u32, bytes_ptr(b" \t\n"), 3u32);
+    let _ = st_var_set(bytes_ptr(b"PS1"), 3u32, bytes_ptr(b"dash$ "), 6u32);
+    let _ = st_var_set(bytes_ptr(b"PS2"), 3u32, bytes_ptr(b"> "), 2u32);
+    let _ = st_var_set(bytes_ptr(b"PS4"), 3u32, bytes_ptr(b"+ "), 2u32);
+    let _ = st_var_set(bytes_ptr(b"BASH_VERSION"), 12u32, bytes_ptr(b"5.3.0(1)-dash"), 13u32);
+    let _ = st_var_set(bytes_ptr(b"SHELL"), 5u32, bytes_ptr(b"/mnt/ext2/dash"), 14u32);
+
+    // Import OS environment (`environ` is NULL-terminated array of `char*` `"K=V"`)
+    let envp = dsys_environ();
+    if envp != 0usize {
+        var ei = 0u32;
+        while ei < 512u32 {
+            invariant ei <= 512u32
+            decreases 512u32 - ei
+            let entry = usize_from_u64(dsh_u64_at(envp, ei, 512u32));
+            if entry == 0usize { break; }
+            var elen = 0u32;
+            var eq_pos = 0xFFFF_FFFFu32;
+            while elen < 16384u32 {
+                invariant elen <= 16384u32
+                decreases 16384u32 - elen
+                let c = dsh_u8_at(entry, elen, 16384u32);
+                if c == 0u8 { break; }
+                if c == 61u8 && eq_pos == 0xFFFF_FFFFu32 { eq_pos = elen; }
+                elen = elen + 1u32;
+            }
+            if eq_pos > 0u32 && eq_pos < elen {
+                let slot = st_var_intern(entry, eq_pos);
+                if slot < ST_VAR_CAP {
+                    let vptr = entry + usize_from_u32(eq_pos + 1u32);
+                    let vlen = elen - (eq_pos + 1u32);
+                    let _ = st_var_store_slot(slot, vptr, vlen);
+                    st_var_set_flags(slot, st_var_flags(slot) | VAR_FL_EXPORT);
+                }
+            }
+            ei = ei + 1u32;
+        }
+    }
+
+    // POSIX/Bash ALWAYS initializes OPTIND=1 at shell startup, ignoring inherited env OPTIND!
+    let _ = st_var_set(bytes_ptr(b"OPTIND"), 6u32, bytes_ptr(b"1"), 1u32);
+
+    // Ensure PATH & PWD exist
+    var tmp_pl: [U64; 2] = zeroed;
+    if !st_var_get(bytes_ptr(b"PATH"), 4u32, addr_of_mut(tmp_pl)) {
+        let _ = st_var_set(bytes_ptr(b"PATH"), 4u32, bytes_ptr(b"/mnt/ext2:/usr/local/bin:/usr/bin:/bin"), 38u32);
+    }
+    var cwd_buf: [U8; 1024] = zeroed;
+    let cwdr = dsys_getcwd(addr_of_mut(cwd_buf), 1024u32);
+    if cwdr > 0i64 {
+        var clen = 0u32;
+        while clen < 1023u32 && dsh_u8_at(addr_of(cwd_buf), clen, 1024u32) != 0u8 {
+            invariant clen <= 1023u32
+            decreases 1023u32 - clen
+            clen = clen + 1u32;
+        }
+        if clen > 0u32 {
+            let pslot = st_var_intern(bytes_ptr(b"PWD"), 3u32);
+            if pslot < ST_VAR_CAP {
+                let _ = st_var_store_slot(pslot, addr_of(cwd_buf), clen);
+                st_var_set_flags(pslot, st_var_flags(pslot) | VAR_FL_EXPORT);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Arithmetic Variable Callback Bridges (for `dsh_arith_eval_cb`)
+// ============================================================================
+
+pub fn st_arith_get_cb(env: USize, name: USize, nlen: U32, out_buf: USize, out_cap: U32) -> U32 {
+    returns(_ => true)
+    let _ = env;
+    if name == 0usize || nlen == 0u32 || out_buf == 0usize { return 0u32; }
+    // Fast path for normal non-special variables (zero ST_SCRATCH mark/reset, direct hash lookup!)
+    let c0 = dsh_u8_at(name, 0u32, nlen);
+    if nlen < 3u32 || c0 < 66u8 || c0 > 85u8 {
+        var slot = st_var_find(name, nlen);
+        if slot >= ST_VAR_CAP { return 0u32; }
+        if (st_var_flags(slot) & VAR_FL_NAMEREF) != 0u32 {
+            slot = st_var_resolve_ref(slot);
+            if slot >= ST_VAR_CAP { return 0u32; }
+        }
+        let fl = st_var_flags(slot);
+        if (fl & (VAR_FL_ARRAY | VAR_FL_ASSOC)) == 0u32 {
+            if !st_var_is_set(slot) { return 0u32; }
+            let vo = st_var_val_off(slot);
+            let vl = st_var_val_len(slot);
+            if vl > out_cap { return vl + 1u32; }
+            if vl > 0u32 && vo < ST_VAR_HEAP_CAP && vl <= ST_VAR_HEAP_CAP - vo {
+                dsh_memcpy(out_buf, addr_of(ST_VAR_HEAP) + usize_from_u32(vo), vl);
+            }
+            return vl + 1u32;
+        }
+    }
+    let sm = st_scratch_mark();
+    var pl: [U64; 2] = zeroed;
+    if !st_var_get(name, nlen, addr_of_mut(pl)) {
+        st_scratch_reset(sm);
+        return 0u32;
+    }
+    let vp = usize_from_u64(dsh_u64_at(addr_of(pl), 0u32, 2u32));
+    let vl = u32_from_u64_trunc(dsh_u64_at(addr_of(pl), 1u32, 2u32));
+    if vl > out_cap {
+        st_scratch_reset(sm);
+        return vl + 1u32; // signals explicit DSH_ERR_OVERFLOW in arith engine (never truncates!)
+    }
+    if vl > 0u32 && vp != 0usize {
+        dsh_memcpy(out_buf, vp, vl);
+    }
+    st_scratch_reset(sm);
+    vl + 1u32
+}
+
+pub fn st_arith_set_cb(env: USize, name: USize, nlen: U32, val: I64) -> U32 {
+    returns(_ => true)
+    let _ = env;
+    st_var_set_i64(name, nlen, val)
+}
+
+pub fn st_eval_arith(expr: USize, elen: U32, out_err: USize) -> I64 {
+    returns(_ => true)
+    var ctx: [U64; 16] = zeroed;
+    let cp = addr_of_mut(ctx);
+    let r = dsh_arith_eval_cb(cp, expr, elen, 1usize, fn_ptr(st_arith_get_cb), fn_ptr(st_arith_set_cb));
+    if out_err != 0usize {
+        dsh_u32_set(out_err, 0u32, 1u32, dsh_arith_err(cp));
+    }
+    r
+}

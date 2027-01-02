@@ -1,0 +1,2034 @@
+// DewOS Bash (`dash`) — Zero-Recursion Flat NFA Bytecode Glob, Extglob & POSIX ERE Engine.
+// Data-oriented architecture: ZERO AST nodes, ZERO recursion (compiles under `--os=none --prove-strict`, 0 `assume`).
+//
+// Features:
+//   - Shell globbing: `*`, `?`, `[...]` (both `!` and `^` negation), POSIX classes `[:alpha:]`..`[:xdigit:]`,
+//     backslash escapes, `DSH_PAT_NOCASE`, `DSH_PAT_PATHNAME`, `DSH_PAT_PERIOD` (exact component-boundary tracking)
+//   - Bash extglob: `?()`, `*()`, `+()`, `@()`, `!()` with bracket-aware `|` splitting and full `*` backtracking
+//   - Parameter expansion helpers: shortest/longest prefix & suffix strip, leftmost-longest find (with O(N) literal fast path)
+//   - Full POSIX ERE (`[[ s =~ re ]]`): leftmost-longest matching, 16 capture groups (`BASH_REMATCH[0..15]`) with
+//     clean per-branch capture snapshots, dialect-correct `[^...]` (`!` is literal in ERE), case-folded POSIX classes,
+//     strict syntax validation (`DSH_PAT_ERR_SYNTAX` -> Bash status 2), and explicit resource limit reporting (`DSH_PAT_ERR_LIMIT`).
+
+pub const DSH_PAT_NOCASE: U32 = 1u32
+pub const DSH_PAT_PATHNAME: U32 = 2u32
+pub const DSH_PAT_PERIOD: U32 = 4u32
+pub const DSH_PAT_EXTGLOB: U32 = 8u32
+
+// Flat NFA bytecode opcodes (4 U32s per instruction, max 512 instructions = 2048 U32s)
+local const NFA_MAX_INST: U32 = 512u32
+local const NFA_WORDS: U32 = 2048u32
+
+local const NF_ACCEPT: U32 = 0u32
+local const NF_LIT: U32 = 1u32        // (op, byte, next_pc, 0)
+local const NF_ANY: U32 = 2u32        // (op, 0, next_pc, 0)
+local const NF_CLASS: U32 = 3u32      // (op, pat_start, pat_end, next_pc)
+local const NF_BOL: U32 = 4u32        // (op, 0, next_pc, 0)
+local const NF_EOL: U32 = 5u32        // (op, 0, next_pc, 0)
+local const NF_JMP: U32 = 6u32        // (op, target_pc, 0, 0)
+local const NF_SPLIT: U32 = 7u32      // (op, target_a, target_b, 0)
+local const NF_SAVE_OPEN: U32 = 8u32  // (op, grp, next_pc, 0)
+local const NF_SAVE_CLOSE: U32 = 9u32 // (op, grp, next_pc, 0)
+local const NF_NOT_EXT: U32 = 10u32   // (op, sub_start, sub_end, next_pc)
+
+local const ERE_MAX_STEPS: U32 = 65536u32
+local const ERE_MAX_STACK: U32 = 512u32
+local const ERE_UNDO_CAP: U32 = 4096u32
+local const ERE_MAX_BOUND: U32 = 255u32
+
+// Static non-reentrant NFA workspaces (keeps DewOS Ring-3 stack frames < 512 B!)
+#align(16)
+static mut PAT_ERE_CODE: [U32; 2048] = zeroed
+#align(16)
+static mut PAT_ERE_STK_PC: [U32; 512] = zeroed
+#align(16)
+static mut PAT_ERE_STK_SP: [U32; 512] = zeroed
+#align(16)
+static mut PAT_ERE_STK_UNDO: [U32; 512] = zeroed
+#align(16)
+static mut PAT_ERE_UNDO_SLOT: [U32; 4096] = zeroed
+#align(16)
+static mut PAT_ERE_UNDO_OLD: [U32; 4096] = zeroed
+#align(16)
+static mut PAT_ERE_EP_VIS: [U32; 512] = zeroed
+
+#align(16)
+static mut PAT_GLOB_CODE: [U32; 2048] = zeroed
+#align(16)
+static mut PAT_ADD_WORK: [U32; 512] = zeroed
+#align(16)
+static mut PAT_TH_CUR: [U32; 512] = zeroed
+#align(16)
+static mut PAT_TH_NXT: [U32; 512] = zeroed
+#align(16)
+static mut PAT_TH_VIS: [U32; 512] = zeroed
+#align(16)
+static mut PAT_NOT_PC: [U32; 512] = zeroed
+#align(16)
+static mut PAT_NOT_SP: [U32; 512] = zeroed
+#align(16)
+static mut PAT_NOT_EV: [U32; 512] = zeroed
+
+// ============================================================================
+// POSIX Character Classes & Dialect-Aware Bracket Expressions
+// ============================================================================
+
+local fn pat_char_eq(a: U8, b: U8, nocase: Bool) -> Bool {
+    returns(_ => true)
+    if a == b { return true; }
+    if nocase { return dsh_to_lower(a) == dsh_to_lower(b); }
+    false
+}
+
+local fn pat_posix_class_match(name: USize, nlen: U32, ch: U8, nocase: Bool) -> Bool {
+    returns(_ => true)
+    if name == 0usize { return false; }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"alnum"), 5u32) {
+        return dsh_is_alpha(ch) || dsh_is_digit(ch);
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"alpha"), 5u32) {
+        return dsh_is_alpha(ch);
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"blank"), 5u32) {
+        return ch == 32u8 || ch == 9u8;
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"cntrl"), 5u32) {
+        return ch < 32u8 || ch == 127u8;
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"digit"), 5u32) {
+        return dsh_is_digit(ch);
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"graph"), 5u32) {
+        return ch >= 33u8 && ch <= 126u8;
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"lower"), 5u32) {
+        if nocase { return dsh_is_alpha(ch); }
+        return ch >= 97u8 && ch <= 122u8;
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"print"), 5u32) {
+        return ch >= 32u8 && ch <= 126u8;
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"punct"), 5u32) {
+        return (ch >= 33u8 && ch <= 47u8) || (ch >= 58u8 && ch <= 64u8) ||
+               (ch >= 91u8 && ch <= 96u8) || (ch >= 123u8 && ch <= 126u8);
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"space"), 5u32) {
+        return ch == 32u8 || (ch >= 9u8 && ch <= 13u8);
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"upper"), 5u32) {
+        if nocase { return dsh_is_alpha(ch); }
+        return ch >= 65u8 && ch <= 90u8;
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"xdigit"), 6u32) {
+        return dsh_hex_val(ch) < 16u32;
+    }
+    false
+}
+
+// Find closing `:]` starting at `pat[p] == '['`, `pat[p+1] == ':'`, within `pat[0..end_lim)`.
+// Returns index right after `:]` (`> p + 2 && <= end_lim`), or `0` if unclosed.
+local fn pat_find_class_end(pat: USize, plen: U32, p: U32, end_lim: U32) -> U32 {
+    returns(r => r <= end_lim)
+    if pat == 0usize || end_lim > plen { return 0u32; }
+    if end_lim < 3u32 || p >= end_lim - 2u32 { return 0u32; }
+    var q = p + 2u32;
+    let q_lim = end_lim - 1u32;
+    while q < q_lim {
+        invariant q <= q_lim
+        decreases q_lim - q
+        if dsh_u8_at(pat, q, plen) == 58u8 && dsh_u8_at(pat, q + 1u32, plen) == 93u8 {
+            return q + 2u32;
+        }
+        q = q + 1u32;
+    }
+    0u32
+}
+
+// Find closing `]` of bracket expression starting at `pat[pstart] == '['`.
+// Returns index of closing `]` + 1 (in `pstart+2..=plen`), or `0` if unclosed!
+local fn pat_scan_bracket_end(pat: USize, plen: U32, pstart: U32, is_ere: Bool) -> U32 {
+    returns(r => r <= plen)
+    if pat == 0usize || plen >= 0x7FFF_FFFFu32 || pstart >= plen || dsh_u8_at(pat, pstart, plen) != 91u8 { return 0u32; }
+    var p = pstart + 1u32;
+    if p >= plen { return 0u32; }
+    let c0 = dsh_u8_at(pat, p, plen);
+    if c0 == 94u8 || (!is_ere && c0 == 33u8) {
+        p = p + 1u32;
+        if p >= plen { return 0u32; }
+    }
+    // Leading `]` immediately after `[` or `[^`/`[!` is a literal character, not closing bracket
+    if dsh_u8_at(pat, p, plen) == 93u8 {
+        p = p + 1u32;
+    }
+    if p > plen { return 0u32; }
+    while p < plen {
+        invariant p <= plen
+        decreases plen - p
+        let c = dsh_u8_at(pat, p, plen);
+        if c == 93u8 {
+            return p + 1u32;
+        }
+        if c == 91u8 && p + 1u32 < plen && dsh_u8_at(pat, p + 1u32, plen) == 58u8 {
+            let cend = pat_find_class_end(pat, plen, p, plen);
+            if cend > p && cend <= plen {
+                p = cend;
+                continue;
+            }
+            return 0u32;
+        }
+        if !is_ere && c == 92u8 && p + 1u32 < plen {
+            p = p + 2u32;
+            continue;
+        }
+        p = p + 1u32;
+    }
+    0u32
+}
+
+// Evaluate bracket expression `pat[pstart..pend)` (where `pat[pstart] == '['` and `pat[pend-1] == ']'`)
+// against byte `ch`. Dialect-exact: ERE negates ONLY on `^` (`!` is literal); glob negates on `^` or `!`.
+local fn pat_eval_bracket(pat: USize, plen: U32, pstart: U32, pend: U32, ch: U8, flags_ere: U32) -> Bool {
+    returns(_ => true)
+    if pat == 0usize || plen >= 0x7FFF_FFFFu32 || pstart >= plen || pend > plen || pend <= pstart + 1u32 { return false; }
+    let nocase = (flags_ere & DSH_PAT_NOCASE) != 0u32;
+    let is_ere = (flags_ere & 0x8000_0000u32) != 0u32;
+    let end_inner = pend - 1u32;
+    var p = pstart + 1u32;
+    var neg = false;
+    if p < end_inner {
+        let c0 = dsh_u8_at(pat, p, plen);
+        if c0 == 94u8 || (!is_ere && c0 == 33u8) {
+            neg = true;
+            p = p + 1u32;
+        }
+    }
+    if p > end_inner { return false; }
+    var matched = false;
+    while p < end_inner {
+        invariant p <= end_inner
+        decreases end_inner - p
+        let c = dsh_u8_at(pat, p, plen);
+        if c == 91u8 && end_inner - p >= 2u32 && dsh_u8_at(pat, p + 1u32, plen) == 58u8 {
+            let cend = pat_find_class_end(pat, plen, p, end_inner);
+            if cend > p && cend <= end_inner && cend - p >= 4u32 {
+                let cname = pat + usize_from_u32(p + 2u32);
+                let clen = cend - p - 4u32;
+                if pat_posix_class_match(cname, clen, ch, nocase) { matched = true; }
+                p = cend;
+                continue;
+            }
+        }
+        var lo = c;
+        var step1 = 1u32;
+        if !is_ere && c == 92u8 && end_inner - p >= 2u32 {
+            lo = dsh_u8_at(pat, p + 1u32, plen);
+            step1 = 2u32;
+        }
+        if end_inner - p > step1 + 1u32 && dsh_u8_at(pat, p + step1, plen) == 45u8 {
+            var hi = dsh_u8_at(pat, p + step1 + 1u32, plen);
+            var step2 = step1 + 2u32;
+            if !is_ere && hi == 92u8 && end_inner - p > step2 {
+                hi = dsh_u8_at(pat, p + step2, plen);
+                step2 = step2 + 1u32;
+            }
+            if ch >= lo && ch <= hi {
+                matched = true;
+            } else if nocase {
+                let lc = dsh_to_lower(ch);
+                let uc = dsh_to_upper(ch);
+                if (lc >= lo && lc <= hi) || (uc >= lo && uc <= hi) {
+                    matched = true;
+                }
+            }
+            if step2 <= end_inner - p && step2 >= 1u32 {
+                p = p + step2;
+                continue;
+            }
+            p = end_inner;
+            continue;
+        }
+        if pat_char_eq(lo, ch, nocase) { matched = true; }
+        if step1 == 2u32 && end_inner - p >= 2u32 {
+            p = p + 2u32;
+            continue;
+        }
+        p = p + 1u32;
+    }
+    if neg { !matched } else { matched }
+}
+
+// ============================================================================
+// Flat NFA Bytecode Builder Helpers
+// ============================================================================
+
+local fn nf_set(code: USize, pc: U32, op: U32, a1: U32, a2: U32, a3: U32) -> Unit {
+    returns(_ => true)
+    if code == 0usize || pc >= NFA_MAX_INST { return; }
+    let b = pc * 4u32;
+    dsh_u32_set(code, b + 0u32, NFA_WORDS, op);
+    dsh_u32_set(code, b + 1u32, NFA_WORDS, a1);
+    dsh_u32_set(code, b + 2u32, NFA_WORDS, a2);
+    dsh_u32_set(code, b + 3u32, NFA_WORDS, a3);
+}
+
+local fn nf_op(code: USize, pc: U32) -> U32 {
+    returns(_ => true)
+    if code == 0usize || pc >= NFA_MAX_INST { return NF_ACCEPT; }
+    dsh_u32_at(code, pc * 4u32, NFA_WORDS)
+}
+
+local fn nf_a1(code: USize, pc: U32) -> U32 {
+    returns(_ => true)
+    if code == 0usize || pc >= NFA_MAX_INST { return 0u32; }
+    dsh_u32_at(code, pc * 4u32 + 1u32, NFA_WORDS)
+}
+
+local fn nf_a2(code: USize, pc: U32) -> U32 {
+    returns(_ => true)
+    if code == 0usize || pc >= NFA_MAX_INST { return 0u32; }
+    dsh_u32_at(code, pc * 4u32 + 2u32, NFA_WORDS)
+}
+
+local fn nf_a3(code: USize, pc: U32) -> U32 {
+    returns(_ => true)
+    if code == 0usize || pc >= NFA_MAX_INST { return 0u32; }
+    dsh_u32_at(code, pc * 4u32 + 3u32, NFA_WORDS)
+}
+
+local fn nf_emit(code: USize, n_ptr: USize, op: U32, a1: U32, a2: U32, a3: U32) -> U32 {
+    returns(pc => pc <= NFA_MAX_INST)
+    if code == 0usize || n_ptr == 0usize { return NFA_MAX_INST; }
+    let n = dsh_u32_at(n_ptr, 0u32, 1u32);
+    if n >= NFA_MAX_INST { return NFA_MAX_INST; }
+    nf_set(code, n, op, a1, a2, a3);
+    dsh_u32_set(n_ptr, 0u32, 1u32, n + 1u32);
+    n
+}
+
+// Patch the single "exit next_pc" of instruction at `pc` (or open jump list)
+local fn nf_patch_next(code: USize, pc: U32, target: U32) -> Unit {
+    returns(_ => true)
+    if code == 0usize || pc >= NFA_MAX_INST { return; }
+    let op = nf_op(code, pc);
+    let b = pc * 4u32;
+    if op == NF_JMP {
+        dsh_u32_set(code, b + 1u32, NFA_WORDS, target);
+    } else if op == NF_LIT || op == NF_ANY || op == NF_BOL || op == NF_EOL || op == NF_SAVE_OPEN || op == NF_SAVE_CLOSE {
+        dsh_u32_set(code, b + 2u32, NFA_WORDS, target);
+    } else if op == NF_CLASS || op == NF_NOT_EXT {
+        dsh_u32_set(code, b + 3u32, NFA_WORDS, target);
+    } else if op == NF_SPLIT {
+        dsh_u32_set(code, b + 2u32, NFA_WORDS, target);
+    }
+}
+
+// Clone NFA slice `[src_start..src_end)` to end of `code`, relocating internal jump targets by `delta`.
+// Returns new start PC (or NFA_MAX_INST on overflow).
+local fn nf_clone_slice(code: USize, n_ptr: USize, src_start: U32, src_end: U32) -> U32 {
+    returns(r => r <= NFA_MAX_INST)
+    if code == 0usize || n_ptr == 0usize || src_end < src_start || src_end > NFA_MAX_INST { return NFA_MAX_INST; }
+    let n = dsh_u32_at(n_ptr, 0u32, 1u32);
+    let cnt = src_end - src_start;
+    if n >= NFA_MAX_INST || cnt > NFA_MAX_INST - n { return NFA_MAX_INST; }
+    let dst_start = n;
+    var i = 0u32;
+    while i < cnt {
+        invariant i <= cnt
+        decreases cnt - i
+        let spc = src_start + i;
+        let dpc = dst_start + i;
+        let op = nf_op(code, spc);
+        var a1 = nf_a1(code, spc);
+        var a2 = nf_a2(code, spc);
+        var a3 = nf_a3(code, spc);
+        // Relocate internal targets in [src_start..=src_end]
+        if op == NF_JMP {
+            if a1 >= src_start && a1 <= src_end { a1 = dst_start + (a1 - src_start); }
+        } else if op == NF_SPLIT {
+            if a1 >= src_start && a1 <= src_end { a1 = dst_start + (a1 - src_start); }
+            if a2 >= src_start && a2 <= src_end { a2 = dst_start + (a2 - src_start); }
+        } else if op == NF_LIT || op == NF_ANY || op == NF_BOL || op == NF_EOL || op == NF_SAVE_OPEN || op == NF_SAVE_CLOSE {
+            if a2 >= src_start && a2 <= src_end { a2 = dst_start + (a2 - src_start); }
+        } else if op == NF_CLASS || op == NF_NOT_EXT {
+            if a3 >= src_start && a3 <= src_end { a3 = dst_start + (a3 - src_start); }
+        }
+        nf_set(code, dpc, op, a1, a2, a3);
+        i = i + 1u32;
+    }
+    dsh_u32_set(n_ptr, 0u32, 1u32, dst_start + cnt);
+    dst_start
+}
+
+// ============================================================================
+// Zero-Recursion Iterative POSIX ERE -> Flat NFA Compiler
+// ============================================================================
+// Explicit group stack (max depth 32): each frame has 6 U32s:
+//   [0] grp_id (0 = root, 1..15 = capture group, 16+ = non-capturing overflow)
+//   [1] alt_head_pc (start of current branch)
+//   [2] alt_split_pc (last NF_SPLIT chaining previous branches, or NFA_MAX_INST)
+//   [3] end_jmp_head (linked list of NF_JMPs at end of finished branches -> patched to group end!)
+//   [4] atom_start_pc (start of last emitted atom in current branch, or NFA_MAX_INST)
+//   [5] open_pc (PC of NF_SAVE_OPEN or group entry)
+
+local fn ere_parse_bound(pat: USize, plen: U32, start: U32, out_min: USize, out_max: USize, out_next: USize) -> U32 {
+    returns(r => r <= DSH_PAT_ERR_LIMIT)
+    if pat == 0usize || out_min == 0usize || out_max == 0usize || out_next == 0usize { return DSH_PAT_ERR_SYNTAX; }
+    var p = start + 1u32; // skip `{`
+    if p >= plen || !dsh_is_digit(dsh_u8_at(pat, p, plen)) { return DSH_PAT_ERR_SYNTAX; }
+    var mn = 0u32;
+    var overflow = false;
+    while p < plen {
+        invariant p <= plen
+        decreases plen - p
+        let c = dsh_u8_at(pat, p, plen);
+        if c < 48u8 || c > 57u8 { break; }
+        let d = u32_from_u8(c - 48u8);
+        if mn > 10000u32 { overflow = true; } else { mn = mn * 10u32 + d; }
+        p = p + 1u32;
+    }
+    var mx = mn;
+    var unbounded = false;
+    if p < plen && dsh_u8_at(pat, p, plen) == 44u8 {
+        p = p + 1u32;
+        if p < plen && dsh_u8_at(pat, p, plen) == 125u8 {
+            unbounded = true;
+            mx = 0xFFFF_FFFFu32;
+        } else {
+            if p >= plen || !dsh_is_digit(dsh_u8_at(pat, p, plen)) { return DSH_PAT_ERR_SYNTAX; }
+            mx = 0u32;
+            while p < plen {
+                invariant p <= plen
+                decreases plen - p
+                let c = dsh_u8_at(pat, p, plen);
+                if c < 48u8 || c > 57u8 { break; }
+                let d = u32_from_u8(c - 48u8);
+                if mx > 10000u32 { overflow = true; } else { mx = mx * 10u32 + d; }
+                p = p + 1u32;
+            }
+        }
+    }
+    if p >= plen || dsh_u8_at(pat, p, plen) != 125u8 { return DSH_PAT_ERR_SYNTAX; }
+    if !unbounded && !overflow && mn > mx { return DSH_PAT_ERR_SYNTAX; }
+    if overflow || mn > ERE_MAX_BOUND || (!unbounded && mx > ERE_MAX_BOUND) {
+        return DSH_PAT_ERR_LIMIT;
+    }
+    dsh_u32_set(out_min, 0u32, 1u32, mn);
+    dsh_u32_set(out_max, 0u32, 1u32, mx);
+    dsh_u32_set(out_next, 0u32, 1u32, p + 1u32);
+    DSH_PAT_MATCH
+}
+
+// Compile POSIX ERE `pat[0..plen)` into `code[0..NFA_WORDS)`.
+// Writes start PC into `out_start[0]` and total states into `out_n[0]`.
+// Returns `DSH_PAT_MATCH` (1) on success, `DSH_PAT_ERR_SYNTAX` (2), or `DSH_PAT_ERR_LIMIT` (3).
+local fn ere_compile(pat: USize, plen: U32, code: USize, out_start: USize, out_n: USize) -> U32 {
+    returns(r => r <= DSH_PAT_ERR_LIMIT)
+    if code == 0usize || out_start == 0usize || out_n == 0usize { return DSH_PAT_ERR_SYNTAX; }
+    dsh_u32_set(out_n, 0u32, 1u32, 0u32);
+    dsh_u32_set(out_start, 0u32, 1u32, 0u32);
+    if pat == 0usize && plen > 0u32 { return DSH_PAT_ERR_SYNTAX; }
+
+    var gstk: [U32; 256] = zeroed; // up to 32 frames x 8 U32s
+    let gp = addr_of_mut(gstk);
+    var gtop = 0u32;
+    var next_grp = 1u32;
+
+    // Emit root group 0 open: `NF_SAVE_OPEN 0 -> 1`
+    let root_open = nf_emit(code, out_n, NF_SAVE_OPEN, 0u32, 1u32, 0u32);
+    if root_open >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+    let root_head = nf_emit(code, out_n, NF_JMP, 2u32, 0u32, 0u32);
+    if root_head >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+
+    // Frame fields (8 U32s per frame):
+    //   [0] grp_id
+    //   [1] entry_jmp_pc  (JMP/SPLIT node whose target_a is first alt, updated on `|`)
+    //   [2] cur_alt_start (PC where current alt began)
+    //   [3] end_jmp_list  (singly-linked list of NF_JMP PCs ending completed alts, NFA_MAX_INST = nil)
+    //   [4] last_atom_start (NFA_MAX_INST if no atom yet in current alt)
+    //   [5] last_atom_end
+    //   [6] open_pc       (PC of NF_SAVE_OPEN for this group)
+    //   [7] prev_tail_pc  (PC of last instruction before last_atom_start whose next_pc points to last_atom_start!)
+    // Actually: instead of `prev_tail_pc`, we always emit a fresh JMP slot BEFORE each atom? No, even cleaner:
+    // Every atom starts at `a_start` and ends at `a_end` (falling through sequentially to `a_end`).
+    // To wrap `[a_start..a_end)` in `*`, `+`, `?`, `{m,n}` WITHOUT needing `prev_tail_pc`:
+    //   Shift `[a_start..a_end)` down by 1 instruction (moving internal jumps +1), put `NF_SPLIT` at `a_start`!
+    //   WAIT A SECOND! Shifting a small slice `[a_start..a_end)` right by 1 slot takes O(atom_len) and leaves
+    //   `a_start` at the EXACT SAME PC so every incoming edge to `a_start` stays 100% VALID!!
+    dsh_u32_set(gp, 0u32, 256u32, 0u32);
+    dsh_u32_set(gp, 1u32, 256u32, root_head);
+    dsh_u32_set(gp, 2u32, 256u32, dsh_u32_at(out_n, 0u32, 1u32));
+    dsh_u32_set(gp, 3u32, 256u32, NFA_MAX_INST);
+    dsh_u32_set(gp, 4u32, 256u32, NFA_MAX_INST);
+    dsh_u32_set(gp, 5u32, 256u32, NFA_MAX_INST);
+    dsh_u32_set(gp, 6u32, 256u32, root_open);
+    gtop = 1u32;
+
+    var p = 0u32;
+    while p < plen {
+        invariant p <= plen && gtop >= 1u32 && gtop <= 32u32
+        decreases plen - p
+        let fb = (gtop - 1u32) * 8u32;
+        let c = dsh_u8_at(pat, p, plen);
+
+        // `(` open group
+        if c == 40u8 {
+            if gtop >= 32u32 { return DSH_PAT_ERR_LIMIT; }
+            let gid = next_grp;
+            if next_grp < 32u32 { next_grp = next_grp + 1u32; }
+            let cur_n = dsh_u32_at(out_n, 0u32, 1u32);
+            let open_pc = if gid < 16u32 {
+                nf_emit(code, out_n, NF_SAVE_OPEN, gid, cur_n + 1u32, 0u32)
+            } else {
+                nf_emit(code, out_n, NF_JMP, cur_n + 1u32, 0u32, 0u32)
+            };
+            if open_pc >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+            let h_pc = nf_emit(code, out_n, NF_JMP, open_pc + 2u32, 0u32, 0u32);
+            if h_pc >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+            let nb = gtop * 8u32;
+            dsh_u32_set(gp, nb + 0u32, 256u32, gid);
+            dsh_u32_set(gp, nb + 1u32, 256u32, h_pc);
+            dsh_u32_set(gp, nb + 2u32, 256u32, dsh_u32_at(out_n, 0u32, 1u32));
+            dsh_u32_set(gp, nb + 3u32, 256u32, NFA_MAX_INST);
+            dsh_u32_set(gp, nb + 4u32, 256u32, NFA_MAX_INST);
+            dsh_u32_set(gp, nb + 5u32, 256u32, NFA_MAX_INST);
+            dsh_u32_set(gp, nb + 6u32, 256u32, open_pc);
+            gtop = gtop + 1u32;
+            p = p + 1u32;
+            continue;
+        }
+
+        // `|` alternation
+        if c == 124u8 {
+            // End current alt with a JMP added to end_jmp_list
+            let prev_end = dsh_u32_at(gp, fb + 3u32, 256u32);
+            let ej = nf_emit(code, out_n, NF_JMP, prev_end, 0u32, 0u32);
+            if ej >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+            dsh_u32_set(gp, fb + 3u32, 256u32, ej);
+            // Chain entry_jmp_pc -> SPLIT(old_target, new_alt_split)
+            let new_alt_hdr = nf_emit(code, out_n, NF_JMP, dsh_u32_at(out_n, 0u32, 1u32) + 1u32, 0u32, 0u32);
+            if new_alt_hdr >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+            let ent = dsh_u32_at(gp, fb + 1u32, 256u32);
+            let old_tgt = nf_a1(code, ent);
+            nf_set(code, ent, NF_SPLIT, old_tgt, new_alt_hdr, 0u32);
+            dsh_u32_set(gp, fb + 1u32, 256u32, new_alt_hdr);
+            dsh_u32_set(gp, fb + 2u32, 256u32, dsh_u32_at(out_n, 0u32, 1u32));
+            dsh_u32_set(gp, fb + 4u32, 256u32, NFA_MAX_INST);
+            dsh_u32_set(gp, fb + 5u32, 256u32, NFA_MAX_INST);
+            p = p + 1u32;
+            continue;
+        }
+
+        // `)` close group
+        if c == 41u8 {
+            if gtop <= 1u32 { return DSH_PAT_ERR_SYNTAX; } // unmatched `)`!
+            let gid = dsh_u32_at(gp, fb + 0u32, 256u32);
+            let open_pc = dsh_u32_at(gp, fb + 6u32, 256u32);
+            let close_target = dsh_u32_at(out_n, 0u32, 1u32);
+            // Patch all queued end_jmps to `close_target`
+            var jcur = dsh_u32_at(gp, fb + 3u32, 256u32);
+            var jguard = 0u32;
+            while jcur < NFA_MAX_INST && jguard < NFA_MAX_INST {
+                invariant jguard <= NFA_MAX_INST
+                decreases NFA_MAX_INST - jguard
+                let nxt = nf_a1(code, jcur);
+                nf_set(code, jcur, NF_JMP, close_target, 0u32, 0u32);
+                jcur = nxt;
+                jguard = jguard + 1u32;
+            }
+            let close_pc = if gid < 16u32 {
+                nf_emit(code, out_n, NF_SAVE_CLOSE, gid, close_target + 1u32, 0u32)
+            } else {
+                nf_emit(code, out_n, NF_JMP, close_target + 1u32, 0u32, 0u32)
+            };
+            if close_pc >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+            let end_pc = dsh_u32_at(out_n, 0u32, 1u32);
+            gtop = gtop - 1u32;
+            let pfb = (gtop - 1u32) * 8u32;
+            dsh_u32_set(gp, pfb + 4u32, 256u32, open_pc);
+            dsh_u32_set(gp, pfb + 5u32, 256u32, end_pc);
+            p = p + 1u32;
+            continue;
+        }
+
+        // Quantifiers `*`, `+`, `?`, `{m,n}`
+        if c == 42u8 || c == 43u8 || c == 63u8 || c == 123u8 {
+            let a_start = dsh_u32_at(gp, fb + 4u32, 256u32);
+            let a_end = dsh_u32_at(gp, fb + 5u32, 256u32);
+            if a_start >= NFA_MAX_INST || a_end <= a_start || a_end > NFA_MAX_INST {
+                return DSH_PAT_ERR_SYNTAX; // dangling quantifier!
+            }
+            var qmin = 0u32;
+            var qmax = 0xFFFF_FFFFu32;
+            var next_p = p + 1u32;
+            if c == 42u8 { qmin = 0u32; qmax = 0xFFFF_FFFFu32; }
+            else if c == 43u8 { qmin = 1u32; qmax = 0xFFFF_FFFFu32; }
+            else if c == 63u8 { qmin = 0u32; qmax = 1u32; }
+            else {
+                var bmin: U32 = 0u32;
+                var bmax: U32 = 0u32;
+                var bnxt: U32 = 0u32;
+                let br = ere_parse_bound(pat, plen, p, addr_of_mut(bmin), addr_of_mut(bmax), addr_of_mut(bnxt));
+                if br != DSH_PAT_MATCH { return br; }
+                if bnxt <= p || bnxt > plen { return DSH_PAT_ERR_SYNTAX; }
+                if bmin > ERE_MAX_BOUND || (bmax != 0xFFFF_FFFFu32 && bmax > ERE_MAX_BOUND) { return DSH_PAT_ERR_LIMIT; }
+                qmin = bmin;
+                qmax = bmax;
+                next_p = bnxt;
+            }
+            if next_p <= p || next_p > plen { return DSH_PAT_ERR_SYNTAX; }
+            if qmin > ERE_MAX_BOUND || (qmax != 0xFFFF_FFFFu32 && qmax > ERE_MAX_BOUND) { return DSH_PAT_ERR_LIMIT; }
+            // Reject chained quantifier on same atom (e.g. `a**` -> syntax error in strict ERE)
+            dsh_u32_set(gp, fb + 4u32, 256u32, NFA_MAX_INST);
+            dsh_u32_set(gp, fb + 5u32, 256u32, NFA_MAX_INST);
+
+            let cur_n = dsh_u32_at(out_n, 0u32, 1u32);
+            if a_end != cur_n { return DSH_PAT_ERR_SYNTAX; }
+
+            if qmin == 0u32 && qmax == 0u32 {
+                // `{0}`: replace atom with NOP jump to `a_start + 1`
+                dsh_u32_set(out_n, 0u32, 1u32, a_start);
+                let jp = nf_emit(code, out_n, NF_JMP, a_start + 1u32, 0u32, 0u32);
+                if jp >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                p = next_p;
+                continue;
+            }
+            if qmin == 1u32 && qmax == 1u32 {
+                p = next_p;
+                continue;
+            }
+            if qmin == 1u32 && qmax == 0xFFFF_FFFFu32 {
+                // `+`: append `NF_SPLIT(a_start, a_end + 1)`
+                let sp = nf_emit(code, out_n, NF_SPLIT, a_start, a_end + 1u32, 0u32);
+                if sp >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                p = next_p;
+                continue;
+            }
+            if qmin == 0u32 && (qmax == 1u32 || qmax == 0xFFFF_FFFFu32) {
+                // `?` or `*`: shift `[a_start..a_end)` right by 1, put `NF_SPLIT(a_start+1, after)` at `a_start`
+                if cur_n + 2u32 > NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                let len_a = a_end - a_start;
+                var si = len_a;
+                while si > 0u32 {
+                    invariant si <= len_a
+                    decreases si
+                    si = si - 1u32;
+                    let src_pc = a_start + si;
+                    let dst_pc = src_pc + 1u32;
+                    let op = nf_op(code, src_pc);
+                    var a1 = nf_a1(code, src_pc);
+                    var a2 = nf_a2(code, src_pc);
+                    var a3 = nf_a3(code, src_pc);
+                    if op == NF_JMP {
+                        if a1 >= a_start && a1 <= a_end { a1 = a1 + 1u32; }
+                    } else if op == NF_SPLIT {
+                        if a1 >= a_start && a1 <= a_end { a1 = a1 + 1u32; }
+                        if a2 >= a_start && a2 <= a_end { a2 = a2 + 1u32; }
+                    } else if op == NF_LIT || op == NF_ANY || op == NF_BOL || op == NF_EOL || op == NF_SAVE_OPEN || op == NF_SAVE_CLOSE {
+                        if a2 >= a_start && a2 <= a_end { a2 = a2 + 1u32; }
+                    } else if op == NF_CLASS || op == NF_NOT_EXT {
+                        if a3 >= a_start && a3 <= a_end { a3 = a3 + 1u32; }
+                    }
+                    nf_set(code, dst_pc, op, a1, a2, a3);
+                }
+                dsh_u32_set(out_n, 0u32, 1u32, a_end + 1u32);
+                if qmax == 1u32 {
+                    nf_set(code, a_start, NF_SPLIT, a_start + 1u32, a_end + 1u32, 0u32);
+                } else {
+                    let tail_jmp = nf_emit(code, out_n, NF_JMP, a_start, 0u32, 0u32);
+                    if tail_jmp >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                    nf_set(code, a_start, NF_SPLIT, a_start + 1u32, tail_jmp + 1u32, 0u32);
+                }
+                p = next_p;
+                continue;
+            }
+            // General `{qmin, qmax}` (qmin <= 255, qmax <= 255 or unbounded)
+            // We already have 1 copy at `[a_start..a_end)`.
+            if qmin == 0u32 {
+                // Convert existing copy to optional `?` and clone `qmax - 1` more optional copies
+                // First wrap existing copy as optional by shifting +1
+                if cur_n + 1u32 > NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                let len_a = a_end - a_start;
+                var si = len_a;
+                while si > 0u32 {
+                    invariant si <= len_a
+                    decreases si
+                    si = si - 1u32;
+                    let src_pc = a_start + si;
+                    let dst_pc = src_pc + 1u32;
+                    let op = nf_op(code, src_pc);
+                    var a1 = nf_a1(code, src_pc);
+                    var a2 = nf_a2(code, src_pc);
+                    var a3 = nf_a3(code, src_pc);
+                    if op == NF_JMP {
+                        if a1 >= a_start && a1 <= a_end { a1 = a1 + 1u32; }
+                    } else if op == NF_SPLIT {
+                        if a1 >= a_start && a1 <= a_end { a1 = a1 + 1u32; }
+                        if a2 >= a_start && a2 <= a_end { a2 = a2 + 1u32; }
+                    } else if op == NF_LIT || op == NF_ANY || op == NF_BOL || op == NF_EOL || op == NF_SAVE_OPEN || op == NF_SAVE_CLOSE {
+                        if a2 >= a_start && a2 <= a_end { a2 = a2 + 1u32; }
+                    } else if op == NF_CLASS || op == NF_NOT_EXT {
+                        if a3 >= a_start && a3 <= a_end { a3 = a3 + 1u32; }
+                    }
+                    nf_set(code, dst_pc, op, a1, a2, a3);
+                }
+                dsh_u32_set(out_n, 0u32, 1u32, a_end + 1u32);
+                nf_set(code, a_start, NF_SPLIT, a_start + 1u32, a_end + 1u32, 0u32);
+                let opt_s = a_start;
+                let opt_e = a_end + 1u32;
+                if qmax > 1u32 && qmax <= ERE_MAX_BOUND {
+                    var rem = qmax - 1u32;
+                    while rem > 0u32 {
+                        invariant rem <= qmax
+                        decreases rem
+                        let cpc = nf_clone_slice(code, out_n, opt_s, opt_e);
+                        if cpc >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                        rem = rem - 1u32;
+                    }
+                }
+                p = next_p;
+                continue;
+            }
+            // qmin >= 1: emit `qmin - 1` mandatory clones
+            if qmin > 1u32 && qmin <= ERE_MAX_BOUND {
+                var mrem = qmin - 1u32;
+                while mrem > 0u32 {
+                    invariant mrem <= qmin
+                    decreases mrem
+                    let cpc = nf_clone_slice(code, out_n, a_start, a_end);
+                    if cpc >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                    mrem = mrem - 1u32;
+                }
+            }
+            if qmax == 0xFFFF_FFFFu32 {
+                // `{qmin,}`: add trailing `*` loop using a clone of `[a_start..a_end)`
+                let loop_hdr = nf_emit(code, out_n, NF_SPLIT, 0u32, 0u32, 0u32);
+                if loop_hdr >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                let cpc = nf_clone_slice(code, out_n, a_start, a_end);
+                if cpc >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                let back = nf_emit(code, out_n, NF_JMP, loop_hdr, 0u32, 0u32);
+                if back >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                nf_set(code, loop_hdr, NF_SPLIT, cpc, back + 1u32, 0u32);
+            } else if qmax > qmin && qmax <= ERE_MAX_BOUND {
+                var orem = qmax - qmin;
+                while orem > 0u32 {
+                    invariant orem <= qmax
+                    decreases orem
+                    let sp_pc = nf_emit(code, out_n, NF_SPLIT, 0u32, 0u32, 0u32);
+                    if sp_pc >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                    let cpc = nf_clone_slice(code, out_n, a_start, a_end);
+                    if cpc >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+                    let after_c = dsh_u32_at(out_n, 0u32, 1u32);
+                    nf_set(code, sp_pc, NF_SPLIT, cpc, after_c, 0u32);
+                    orem = orem - 1u32;
+                }
+            }
+            p = next_p;
+            continue;
+        }
+
+        // Ordinary atoms: `^`, `$`, `.`, `[...]`, `\x`, literal
+        let a_start = dsh_u32_at(out_n, 0u32, 1u32);
+        if c == 94u8 {
+            if nf_emit(code, out_n, NF_BOL, 0u32, a_start + 1u32, 0u32) >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+            dsh_u32_set(gp, fb + 4u32, 256u32, a_start);
+            dsh_u32_set(gp, fb + 5u32, 256u32, dsh_u32_at(out_n, 0u32, 1u32));
+            p = p + 1u32;
+            continue;
+        }
+        if c == 36u8 {
+            if nf_emit(code, out_n, NF_EOL, 0u32, a_start + 1u32, 0u32) >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+            dsh_u32_set(gp, fb + 4u32, 256u32, a_start);
+            dsh_u32_set(gp, fb + 5u32, 256u32, dsh_u32_at(out_n, 0u32, 1u32));
+            p = p + 1u32;
+            continue;
+        }
+        if c == 46u8 {
+            if nf_emit(code, out_n, NF_ANY, 0u32, a_start + 1u32, 0u32) >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+            dsh_u32_set(gp, fb + 4u32, 256u32, a_start);
+            dsh_u32_set(gp, fb + 5u32, 256u32, dsh_u32_at(out_n, 0u32, 1u32));
+            p = p + 1u32;
+            continue;
+        }
+        if c == 91u8 {
+            let bend = pat_scan_bracket_end(pat, plen, p, true);
+            if bend <= p || bend > plen { return DSH_PAT_ERR_SYNTAX; }
+            if nf_emit(code, out_n, NF_CLASS, p, bend, a_start + 1u32) >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+            dsh_u32_set(gp, fb + 4u32, 256u32, a_start);
+            dsh_u32_set(gp, fb + 5u32, 256u32, dsh_u32_at(out_n, 0u32, 1u32));
+            p = bend;
+            continue;
+        }
+        if c == 92u8 {
+            if plen - p < 2u32 { return DSH_PAT_ERR_SYNTAX; }
+            let esc = dsh_u8_at(pat, p + 1u32, plen);
+            if nf_emit(code, out_n, NF_LIT, u32_from_u8(esc), a_start + 1u32, 0u32) >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+            dsh_u32_set(gp, fb + 4u32, 256u32, a_start);
+            dsh_u32_set(gp, fb + 5u32, 256u32, dsh_u32_at(out_n, 0u32, 1u32));
+            p = p + 2u32;
+            continue;
+        }
+        if nf_emit(code, out_n, NF_LIT, u32_from_u8(c), a_start + 1u32, 0u32) >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+        dsh_u32_set(gp, fb + 4u32, 256u32, a_start);
+        dsh_u32_set(gp, fb + 5u32, 256u32, dsh_u32_at(out_n, 0u32, 1u32));
+        p = p + 1u32;
+    }
+
+    if gtop != 1u32 { return DSH_PAT_ERR_SYNTAX; } // unclosed `(`!
+    // Close root group 0 and emit NF_ACCEPT
+    let close_t = dsh_u32_at(out_n, 0u32, 1u32);
+    var jcur = dsh_u32_at(gp, 3u32, 256u32);
+    var jguard = 0u32;
+    while jcur < NFA_MAX_INST && jguard < NFA_MAX_INST {
+        invariant jguard <= NFA_MAX_INST
+        decreases NFA_MAX_INST - jguard
+        let nxt = nf_a1(code, jcur);
+        nf_set(code, jcur, NF_JMP, close_t, 0u32, 0u32);
+        jcur = nxt;
+        jguard = jguard + 1u32;
+    }
+    if nf_emit(code, out_n, NF_SAVE_CLOSE, 0u32, close_t + 1u32, 0u32) >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+    if nf_emit(code, out_n, NF_ACCEPT, 0u32, 0u32, 0u32) >= NFA_MAX_INST { return DSH_PAT_ERR_LIMIT; }
+    dsh_u32_set(out_start, 0u32, 1u32, root_open);
+    DSH_PAT_MATCH
+}
+
+// ============================================================================
+// Iterative Leftmost-Longest POSIX ERE Backtracking VM with Capture Snapshots
+// ============================================================================
+
+local fn ere_copy32(dst: USize, d_off: U32, d_cap: U32, src: USize, s_off: U32, s_cap: U32) -> Unit {
+    returns(_ => true)
+    var i = 0u32;
+    while i < 32u32 {
+        invariant i <= 32u32
+        decreases 32u32 - i
+        dsh_u32_set(dst, d_off + i, d_cap, dsh_u32_at(src, s_off + i, s_cap));
+        i = i + 1u32;
+    }
+}
+
+local fn ere_zero_u32(dst: USize, n: U32, cap: U32) -> Unit {
+    returns(_ => true)
+    var i = 0u32;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        dsh_u32_set(dst, i, cap, 0u32);
+        i = i + 1u32;
+    }
+}
+
+// Run ERE backtracking VM at fixed start offset `s0` using caller-owned workspace `ws[11]`.
+// ws[0]=code, ws[1]=n_inst|(start_pc<<32), ws[2]=pat, ws[3]=plen|(flags<<32),
+// ws[4]=str_ptr, ws[5]=slen|(s0<<32), ws[6]=stk_pc, ws[7]=stk_sp, ws[8]=stk_cid, ws[9]=cap_pool, ws[10]=ep_vis
+// Returns DSH_PAT_MATCH (writes caps32), DSH_PAT_NOMATCH, or DSH_PAT_ERR_LIMIT.
+local fn ere_rewind_undo(uslot_p: USize, uold_p: USize, ccap_p: USize, cur_top: U32, target: U32) -> U32 {
+    returns(r => r <= ERE_UNDO_CAP)
+    var ut = cur_top;
+    if ut > ERE_UNDO_CAP { ut = ERE_UNDO_CAP; }
+    while ut > target {
+        invariant ut <= ERE_UNDO_CAP
+        decreases ut
+        ut = ut - 1u32;
+        let sl = dsh_u32_at(uslot_p, ut, ERE_UNDO_CAP);
+        let ov = dsh_u32_at(uold_p, ut, ERE_UNDO_CAP);
+        if sl < 32u32 { dsh_u32_set(ccap_p, sl, 32u32, ov); }
+    }
+    ut
+}
+
+local fn ere_run_at_start(ws: USize, steps_ptr: USize, caps32: USize) -> U32 {
+    returns(r => r <= DSH_PAT_ERR_LIMIT)
+    if ws == 0usize || steps_ptr == 0usize { return DSH_PAT_NOMATCH; }
+    let cp = usize_from_u64(dsh_u64_at(ws, 0u32, 11u32));
+    let n_inst = u32_from_u64_trunc(dsh_u64_at(ws, 1u32, 11u32));
+    let start_pc = u32_from_u64_trunc(dsh_u64_at(ws, 1u32, 11u32) >> 32u64);
+    let pat = usize_from_u64(dsh_u64_at(ws, 2u32, 11u32));
+    let plen = u32_from_u64_trunc(dsh_u64_at(ws, 3u32, 11u32));
+    let flags = u32_from_u64_trunc(dsh_u64_at(ws, 3u32, 11u32) >> 32u64);
+    let str_ptr = usize_from_u64(dsh_u64_at(ws, 4u32, 11u32));
+    let slen = u32_from_u64_trunc(dsh_u64_at(ws, 5u32, 11u32));
+    let s0 = u32_from_u64_trunc(dsh_u64_at(ws, 5u32, 11u32) >> 32u64);
+    let spc_p = addr_of_mut(PAT_ERE_STK_PC);
+    let ssp_p = addr_of_mut(PAT_ERE_STK_SP);
+    let sundo_p = addr_of_mut(PAT_ERE_STK_UNDO);
+    let uslot_p = addr_of_mut(PAT_ERE_UNDO_SLOT);
+    let uold_p = addr_of_mut(PAT_ERE_UNDO_OLD);
+    let evis_p = addr_of_mut(PAT_ERE_EP_VIS);
+
+    let nocase = (flags & DSH_PAT_NOCASE) != 0u32;
+    let flags_ere = flags | 0x8000_0000u32;
+
+    var cur_caps: [U32; 32] = zeroed;
+    var best_caps: [U32; 32] = zeroed;
+    let ccap_p = addr_of_mut(cur_caps);
+    let bcap_p = addr_of_mut(best_caps);
+
+    var steps = dsh_u32_at(steps_ptr, 0u32, 1u32);
+    if steps >= ERE_MAX_STEPS { return DSH_PAT_ERR_LIMIT; }
+
+    var found = false;
+    var best_end = 0u32;
+    var hit_limit = false;
+    var ep_stamp = 1u32;
+    ere_zero_u32(evis_p, NFA_MAX_INST, NFA_MAX_INST);
+
+    // Undo-log capture restoration: O(1) per save, zero snapshot copies, zero leak on backtrack!
+    var undo_top = 0u32;
+    dsh_u32_set(spc_p, 0u32, ERE_MAX_STACK, start_pc);
+    dsh_u32_set(ssp_p, 0u32, ERE_MAX_STACK, s0);
+    dsh_u32_set(sundo_p, 0u32, ERE_MAX_STACK, 0u32);
+    var top = 1u32;
+
+    while top > 0u32 && steps < ERE_MAX_STEPS {
+        invariant steps <= ERE_MAX_STEPS
+        decreases ERE_MAX_STEPS - steps
+        steps = steps + 1u32;
+        top = top - 1u32;
+        var pc = dsh_u32_at(spc_p, top, ERE_MAX_STACK);
+        var sp = dsh_u32_at(ssp_p, top, ERE_MAX_STACK);
+        let target_undo = dsh_u32_at(sundo_p, top, ERE_MAX_STACK);
+        undo_top = ere_rewind_undo(uslot_p, uold_p, ccap_p, undo_top, target_undo);
+
+        ep_stamp = ep_stamp + 1u32;
+        if ep_stamp == 0u32 {
+            ere_zero_u32(evis_p, NFA_MAX_INST, NFA_MAX_INST);
+            ep_stamp = 1u32;
+        }
+
+        var inner = 0u32;
+        while inner < 65536u32 {
+            invariant inner <= 65536u32
+            decreases 65536u32 - inner
+            inner = inner + 1u32;
+            if pc >= n_inst { break; }
+            let op = nf_op(cp, pc);
+            if op == NF_ACCEPT {
+                if !found || sp > best_end {
+                    found = true;
+                    best_end = sp;
+                    ere_copy32(bcap_p, 0u32, 32u32, ccap_p, 0u32, 32u32);
+                }
+                break;
+            }
+            if op == NF_LIT {
+                if sp >= slen || str_ptr == 0usize { break; }
+                let want = u8_from_u32_trunc(nf_a1(cp, pc));
+                if !pat_char_eq(want, dsh_u8_at(str_ptr, sp, slen), nocase) { break; }
+                sp = sp + 1u32;
+                pc = nf_a2(cp, pc);
+                ep_stamp = ep_stamp + 1u32;
+                continue;
+            }
+            if op == NF_ANY {
+                if sp >= slen { break; }
+                sp = sp + 1u32;
+                pc = nf_a2(cp, pc);
+                ep_stamp = ep_stamp + 1u32;
+                continue;
+            }
+            if op == NF_CLASS {
+                if sp >= slen || str_ptr == 0usize { break; }
+                let ch = dsh_u8_at(str_ptr, sp, slen);
+                if !pat_eval_bracket(pat, plen, nf_a1(cp, pc), nf_a2(cp, pc), ch, flags_ere) { break; }
+                sp = sp + 1u32;
+                pc = nf_a3(cp, pc);
+                ep_stamp = ep_stamp + 1u32;
+                continue;
+            }
+            if op == NF_BOL {
+                if sp != 0u32 { break; }
+                pc = nf_a2(cp, pc);
+                continue;
+            }
+            if op == NF_EOL {
+                if sp != slen { break; }
+                pc = nf_a2(cp, pc);
+                continue;
+            }
+            if op == NF_JMP {
+                if dsh_u32_at(evis_p, pc, NFA_MAX_INST) == ep_stamp { break; }
+                dsh_u32_set(evis_p, pc, NFA_MAX_INST, ep_stamp);
+                pc = nf_a1(cp, pc);
+                continue;
+            }
+            if op == NF_SAVE_OPEN {
+                let g = nf_a1(cp, pc);
+                if g < 16u32 {
+                    let sidx = g * 2u32;
+                    if top > 0u32 && undo_top < ERE_UNDO_CAP {
+                        dsh_u32_set(uslot_p, undo_top, ERE_UNDO_CAP, sidx);
+                        dsh_u32_set(uold_p, undo_top, ERE_UNDO_CAP, dsh_u32_at(ccap_p, sidx, 32u32));
+                        undo_top = undo_top + 1u32;
+                        dsh_u32_set(ccap_p, sidx, 32u32, sp + 1u32);
+                        pc = nf_a2(cp, pc);
+                        continue;
+                    }
+                    if top > 0u32 { hit_limit = true; }
+                    dsh_u32_set(ccap_p, sidx, 32u32, sp + 1u32);
+                }
+                pc = nf_a2(cp, pc);
+                continue;
+            }
+            if op == NF_SAVE_CLOSE {
+                let g = nf_a1(cp, pc);
+                if g < 16u32 {
+                    let sidx = g * 2u32 + 1u32;
+                    if top > 0u32 && undo_top < ERE_UNDO_CAP {
+                        dsh_u32_set(uslot_p, undo_top, ERE_UNDO_CAP, sidx);
+                        dsh_u32_set(uold_p, undo_top, ERE_UNDO_CAP, dsh_u32_at(ccap_p, sidx, 32u32));
+                        undo_top = undo_top + 1u32;
+                        dsh_u32_set(ccap_p, sidx, 32u32, sp);
+                        pc = nf_a2(cp, pc);
+                        continue;
+                    }
+                    if top > 0u32 { hit_limit = true; }
+                    dsh_u32_set(ccap_p, sidx, 32u32, sp);
+                }
+                pc = nf_a2(cp, pc);
+                continue;
+            }
+            if op == NF_SPLIT {
+                if dsh_u32_at(evis_p, pc, NFA_MAX_INST) == ep_stamp { break; }
+                dsh_u32_set(evis_p, pc, NFA_MAX_INST, ep_stamp);
+                let ta = nf_a1(cp, pc);
+                let tb = nf_a2(cp, pc);
+                if top < ERE_MAX_STACK {
+                    dsh_u32_set(spc_p, top, ERE_MAX_STACK, tb);
+                    dsh_u32_set(ssp_p, top, ERE_MAX_STACK, sp);
+                    dsh_u32_set(sundo_p, top, ERE_MAX_STACK, undo_top);
+                    top = top + 1u32;
+                } else {
+                    hit_limit = true;
+                }
+                pc = ta;
+                continue;
+            }
+            break;
+        }
+        if inner >= 65536u32 { hit_limit = true; }
+    }
+
+    dsh_u32_set(steps_ptr, 0u32, 1u32, steps);
+    // Never silently return a shortened match if search budget/stack was exhausted!
+    if hit_limit || (top > 0u32 && steps >= ERE_MAX_STEPS) { return DSH_PAT_ERR_LIMIT; }
+    if found {
+        if caps32 != 0usize {
+            ere_copy32(caps32, 0u32, 32u32, bcap_p, 0u32, 32u32);
+        }
+        return DSH_PAT_MATCH;
+    }
+    DSH_PAT_NOMATCH
+}
+
+// Returns: DSH_PAT_MATCH (1), DSH_PAT_NOMATCH (0), DSH_PAT_ERR_SYNTAX (2), DSH_PAT_ERR_LIMIT (3)
+pub fn dsh_ere_match_status(pat: USize, plen: U32, str_ptr: USize, slen: U32, flags: U32, caps32: USize) -> U32 {
+    returns(r => r <= DSH_PAT_ERR_LIMIT)
+    if caps32 != 0usize { ere_zero_u32(caps32, 32u32, 32u32); }
+    if slen >= 0x7FFF_FFFFu32 { return DSH_PAT_ERR_LIMIT; }
+    var start_pc: U32 = 0u32;
+    var n_inst: U32 = 0u32;
+    let cp = addr_of_mut(PAT_ERE_CODE);
+    let cr = ere_compile(pat, plen, cp, addr_of_mut(start_pc), addr_of_mut(n_inst));
+    if cr != DSH_PAT_MATCH { return cr; }
+
+    var ws: [U64; 11] = zeroed;
+    let wsp = addr_of_mut(ws);
+    dsh_u64_set(wsp, 0u32, 11u32, u64_from_usize(cp));
+    dsh_u64_set(wsp, 1u32, 11u32, u64_from_u32(n_inst) | (u64_from_u32(start_pc) << 32u64));
+    dsh_u64_set(wsp, 2u32, 11u32, u64_from_usize(pat));
+    dsh_u64_set(wsp, 3u32, 11u32, u64_from_u32(plen) | (u64_from_u32(flags) << 32u64));
+    dsh_u64_set(wsp, 4u32, 11u32, u64_from_usize(str_ptr));
+
+    var steps: U32 = 0u32;
+    let sp_ptr = addr_of_mut(steps);
+    var s0 = 0u32;
+    let s0_lim = slen + 1u32;
+    while s0 < s0_lim {
+        invariant s0 <= s0_lim
+        decreases s0_lim - s0
+        dsh_u64_set(wsp, 5u32, 11u32, u64_from_u32(slen) | (u64_from_u32(s0) << 32u64));
+        let r = ere_run_at_start(wsp, sp_ptr, caps32);
+        if r != DSH_PAT_NOMATCH { return r; }
+        s0 = s0 + 1u32;
+    }
+    DSH_PAT_NOMATCH
+}
+
+pub fn dsh_ere_match(pat: USize, plen: U32, str_ptr: USize, slen: U32, flags: U32, caps32: USize) -> Bool {
+    returns(_ => true)
+    dsh_ere_match_status(pat, plen, str_ptr, slen, flags, caps32) == DSH_PAT_MATCH
+}
+
+// ============================================================================
+// Zero-Recursion Iterative Glob + Extglob -> Flat NFA Compiler & Runner
+// ============================================================================
+
+local fn glob_is_ext_prefix(pat: USize, plen: U32, p: U32, extglob: Bool) -> Bool {
+    returns(_ => true)
+    if !extglob || pat == 0usize || p + 1u32 >= plen { return false; }
+    let c = dsh_u8_at(pat, p, plen);
+    let c1 = dsh_u8_at(pat, p + 1u32, plen);
+    c1 == 40u8 && (c == 63u8 || c == 42u8 || c == 43u8 || c == 64u8 || c == 33u8)
+}
+
+// Find matching `)` for extglob starting at `pat[open_p] == '('`, skipping `[...]` brackets & `\` escapes!
+local fn glob_find_ext_close(pat: USize, plen: U32, open_p: U32) -> U32 {
+    returns(r => r <= plen)
+    if pat == 0usize || open_p >= plen || dsh_u8_at(pat, open_p, plen) != 40u8 { return 0u32; }
+    var p = open_p + 1u32;
+    var depth = 1u32;
+    while p < plen {
+        invariant p <= plen
+        decreases plen - p
+        let c = dsh_u8_at(pat, p, plen);
+        if c == 92u8 && plen - p >= 2u32 {
+            p = p + 2u32;
+            continue;
+        }
+        if c == 91u8 {
+            let bend = pat_scan_bracket_end(pat, plen, p, false);
+            if bend > p && bend <= plen { p = bend; continue; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 40u8 { depth = depth + 1u32; p = p + 1u32; continue; }
+        if c == 41u8 {
+            depth = depth - 1u32;
+            if depth == 0u32 { return p; }
+            p = p + 1u32;
+            continue;
+        }
+        p = p + 1u32;
+    }
+    0u32
+}
+
+local fn nf_patch_jmp_list(code: USize, head: U32, target: U32) -> Unit {
+    returns(_ => true)
+    var jcur = head;
+    var jg = 0u32;
+    while jcur < NFA_MAX_INST && jg < NFA_MAX_INST {
+        invariant jg <= NFA_MAX_INST
+        decreases NFA_MAX_INST - jg
+        let nxt = nf_a1(code, jcur);
+        nf_set(code, jcur, NF_JMP, target, 0u32, 0u32);
+        jcur = nxt;
+        jg = jg + 1u32;
+    }
+}
+
+local fn glob_skip_stars(pat: USize, plen: U32, start: U32, extglob: Bool) -> U32 {
+    returns(r => r <= plen)
+    if start >= plen { return plen; }
+    var q = start;
+    while plen - q > 1u32 && dsh_u8_at(pat, q + 1u32, plen) == 42u8 &&
+          !glob_is_ext_prefix(pat, plen, q + 1u32, extglob) {
+        invariant q < plen
+        decreases plen - q
+        q = q + 1u32;
+    }
+    q + 1u32
+}
+
+// Compile glob/extglob `pat[0..plen)` into flat NFA `code[0..NFA_WORDS)` (zero recursion!).
+// Returns true on success (sets `out_n[0]` and `out_has_not[0]`).
+local fn glob_compile(pat: USize, plen: U32, flags: U32, code: USize, out_n: USize, out_has_not: USize) -> Bool {
+    returns(_ => true)
+    if code == 0usize || out_n == 0usize || out_has_not == 0usize { return false; }
+    dsh_u32_set(out_n, 0u32, 1u32, 0u32);
+    dsh_u32_set(out_has_not, 0u32, 1u32, 0u32);
+    let extglob = (flags & DSH_PAT_EXTGLOB) != 0u32;
+
+    // Explicit extglob group frame stack (max depth 16, 8 U32s per frame):
+    //   [0] ext_kind (0=root, 63='?', 42='*', 43='+', 64='@', 33='!')
+    //   [1] entry_hdr_pc (JMP/SPLIT chaining alternatives)
+    //   [2] end_jmp_list (linked list of NF_JMP PCs ending completed alts)
+    //   [3] grp_start_pc (start PC of this extglob group)
+    //   [4] not_inst_pc  (for '!', PC of NF_NOT_EXT placeholder)
+    var gstk: [U32; 128] = zeroed;
+    let gp = addr_of_mut(gstk);
+    var gtop = 1u32;
+    dsh_u32_set(gp, 0u32, 128u32, 0u32);
+    dsh_u32_set(gp, 1u32, 128u32, NFA_MAX_INST);
+    dsh_u32_set(gp, 2u32, 128u32, NFA_MAX_INST);
+    dsh_u32_set(gp, 3u32, 128u32, 0u32);
+    dsh_u32_set(gp, 4u32, 128u32, NFA_MAX_INST);
+
+    var p = 0u32;
+    while p < plen {
+        invariant p <= plen && gtop >= 1u32 && gtop <= 16u32
+        decreases plen - p
+        let fb = (gtop - 1u32) * 8u32;
+        let gkind = dsh_u32_at(gp, fb + 0u32, 128u32);
+        let c = dsh_u8_at(pat, p, plen);
+
+        // Inside extglob: `|` separates alternatives (bracket expressions were already skipped as atoms!)
+        if gkind != 0u32 && c == 124u8 {
+            let prev_end = dsh_u32_at(gp, fb + 2u32, 128u32);
+            let ej = nf_emit(code, out_n, NF_JMP, prev_end, 0u32, 0u32);
+            if ej >= NFA_MAX_INST { return false; }
+            dsh_u32_set(gp, fb + 2u32, 128u32, ej);
+            let new_hdr = nf_emit(code, out_n, NF_JMP, dsh_u32_at(out_n, 0u32, 1u32) + 1u32, 0u32, 0u32);
+            if new_hdr >= NFA_MAX_INST { return false; }
+            let ent = dsh_u32_at(gp, fb + 1u32, 128u32);
+            let old_t = nf_a1(code, ent);
+            nf_set(code, ent, NF_SPLIT, old_t, new_hdr, 0u32);
+            dsh_u32_set(gp, fb + 1u32, 128u32, new_hdr);
+            p = p + 1u32;
+            continue;
+        }
+
+        // Inside extglob: `)` closes extglob
+        if gtop > 1u32 && gkind != 0u32 && c == 41u8 {
+            let grp_start = dsh_u32_at(gp, fb + 3u32, 128u32);
+            let join_pc = dsh_u32_at(out_n, 0u32, 1u32);
+            nf_patch_jmp_list(code, dsh_u32_at(gp, fb + 2u32, 128u32), join_pc);
+            if gkind == 33u32 {
+                // `!(...)`: emit sub-NFA NF_ACCEPT, patch NF_NOT_EXT(sub_start, sub_end, after)
+                let acc_pc = nf_emit(code, out_n, NF_ACCEPT, 0u32, 0u32, 0u32);
+                if acc_pc >= NFA_MAX_INST { return false; }
+                let after_pc = dsh_u32_at(out_n, 0u32, 1u32);
+                let not_pc = dsh_u32_at(gp, fb + 4u32, 128u32);
+                nf_set(code, not_pc, NF_NOT_EXT, grp_start, after_pc, after_pc);
+            } else if gkind == 63u32 {
+                // `?(...)`: entry split skips to join_pc
+                let sp = nf_a1(code, grp_start);
+                nf_set(code, grp_start, NF_SPLIT, sp, join_pc, 0u32);
+            } else if gkind == 42u32 {
+                // `*(...)`: emit back-jump to grp_start, entry split skips past back-jump
+                let back = nf_emit(code, out_n, NF_JMP, grp_start, 0u32, 0u32);
+                if back >= NFA_MAX_INST { return false; }
+                let sp = nf_a1(code, grp_start);
+                nf_set(code, grp_start, NF_SPLIT, sp, back + 1u32, 0u32);
+            } else if gkind == 43u32 {
+                // `+(...)`: emit split looping back to grp_start or continuing
+                let sp = nf_emit(code, out_n, NF_SPLIT, grp_start, join_pc + 1u32, 0u32);
+                if sp >= NFA_MAX_INST { return false; }
+            }
+            gtop = gtop - 1u32;
+            p = p + 1u32;
+            continue;
+        }
+
+        // Open extglob `?(`, `*(`, `+(`, `@(`, `!(` if matching `)` exists
+        if plen - p >= 2u32 && glob_is_ext_prefix(pat, plen, p, extglob) && glob_find_ext_close(pat, plen, p + 1u32) > 0u32 {
+            if gtop >= 16u32 { return false; }
+            var not_pc = NFA_MAX_INST;
+            if c == 33u8 {
+                dsh_u32_set(out_has_not, 0u32, 1u32, 1u32);
+                not_pc = nf_emit(code, out_n, NF_NOT_EXT, 0u32, 0u32, 0u32);
+                if not_pc >= NFA_MAX_INST { return false; }
+            }
+            let grp_start = dsh_u32_at(out_n, 0u32, 1u32);
+            if c == 63u8 || c == 42u8 {
+                // Reserve leading split slot for 0-repetition bypass
+                let rs = nf_emit(code, out_n, NF_JMP, grp_start + 1u32, 0u32, 0u32);
+                if rs >= NFA_MAX_INST { return false; }
+            }
+            let hdr_pc = nf_emit(code, out_n, NF_JMP, dsh_u32_at(out_n, 0u32, 1u32) + 1u32, 0u32, 0u32);
+            if hdr_pc >= NFA_MAX_INST { return false; }
+            let nb = gtop * 8u32;
+            dsh_u32_set(gp, nb + 0u32, 128u32, u32_from_u8(c));
+            dsh_u32_set(gp, nb + 1u32, 128u32, hdr_pc);
+            dsh_u32_set(gp, nb + 2u32, 128u32, NFA_MAX_INST);
+            dsh_u32_set(gp, nb + 3u32, 128u32, grp_start);
+            dsh_u32_set(gp, nb + 4u32, 128u32, not_pc);
+            gtop = gtop + 1u32;
+            p = p + 2u32;
+            continue;
+        }
+
+        // Glob `*`: collapse consecutive `*` and emit `SPLIT(any, after); ANY -> split`
+        if c == 42u8 {
+            let nxt = glob_skip_stars(pat, plen, p, extglob);
+            let cur = dsh_u32_at(out_n, 0u32, 1u32);
+            if nf_emit(code, out_n, NF_SPLIT, cur + 1u32, cur + 2u32, 0u32) >= NFA_MAX_INST { return false; }
+            if nf_emit(code, out_n, NF_ANY, 0u32, cur, 0u32) >= NFA_MAX_INST { return false; }
+            if nxt > p && nxt <= plen { p = nxt; continue; }
+            p = p + 1u32;
+            continue;
+        }
+
+        // Glob `?`
+        if c == 63u8 {
+            let cur = dsh_u32_at(out_n, 0u32, 1u32);
+            if nf_emit(code, out_n, NF_ANY, 0u32, cur + 1u32, 0u32) >= NFA_MAX_INST { return false; }
+            p = p + 1u32;
+            continue;
+        }
+
+        // Glob `[...]` (if unclosed, literal `[`)
+        if c == 91u8 {
+            let bend = pat_scan_bracket_end(pat, plen, p, false);
+            let cur = dsh_u32_at(out_n, 0u32, 1u32);
+            if bend > p && bend <= plen {
+                if nf_emit(code, out_n, NF_CLASS, p, bend, cur + 1u32) >= NFA_MAX_INST { return false; }
+                p = bend;
+                continue;
+            }
+            if nf_emit(code, out_n, NF_LIT, 91u32, cur + 1u32, 0u32) >= NFA_MAX_INST { return false; }
+            p = p + 1u32;
+            continue;
+        }
+
+        // Backslash escape
+        if c == 92u8 && plen - p >= 2u32 {
+            let esc = dsh_u8_at(pat, p + 1u32, plen);
+            let cur = dsh_u32_at(out_n, 0u32, 1u32);
+            if nf_emit(code, out_n, NF_LIT, u32_from_u8(esc), cur + 1u32, 0u32) >= NFA_MAX_INST { return false; }
+            p = p + 2u32;
+            continue;
+        }
+
+        // Literal byte
+        let cur = dsh_u32_at(out_n, 0u32, 1u32);
+        if nf_emit(code, out_n, NF_LIT, u32_from_u8(c), cur + 1u32, 0u32) >= NFA_MAX_INST { return false; }
+        p = p + 1u32;
+    }
+
+    if gtop != 1u32 { return false; }
+    if nf_emit(code, out_n, NF_ACCEPT, 0u32, 0u32, 0u32) >= NFA_MAX_INST { return false; }
+    true
+}
+
+// Check if wildcard/class at `sp` is blocked by `DSH_PAT_PATHNAME` or `DSH_PAT_PERIOD`
+// using the ORIGINAL string buffer `str_ptr[0..full_len)`!
+local fn glob_wild_blocked(str_ptr: USize, full_len: U32, sp: U32, flags: U32) -> Bool {
+    returns(_ => true)
+    if str_ptr == 0usize || sp >= full_len { return true; }
+    let ch = dsh_u8_at(str_ptr, sp, full_len);
+    let pathname = (flags & DSH_PAT_PATHNAME) != 0u32;
+    let period = (flags & DSH_PAT_PERIOD) != 0u32;
+    if pathname && ch == 47u8 { return true; }
+    if period && ch == 46u8 {
+        if sp == 0u32 { return true; }
+        if pathname && dsh_u8_at(str_ptr, sp - 1u32, full_len) == 47u8 { return true; }
+    }
+    false
+}
+
+// Add epsilon closure of `start_pc` into `list[0..cnt]` using generation-stamped `vis[512]`
+// `ni_spc` packs `(n_inst) | (start_pc << 32)`.
+local fn nfa_add_state(code: USize, ni_spc: U64, vis: USize, gen: U32, list: USize, cnt_ptr: USize) -> Unit {
+    returns(_ => true)
+    if code == 0usize || vis == 0usize || list == 0usize || cnt_ptr == 0usize { return; }
+    let n_inst = u32_from_u64_trunc(ni_spc);
+    let start_pc = u32_from_u64_trunc(ni_spc >> 32u64);
+    let wp = addr_of_mut(PAT_ADD_WORK);
+    var wtop = 0u32;
+    if start_pc < n_inst && start_pc < NFA_MAX_INST {
+        dsh_u32_set(wp, 0u32, NFA_MAX_INST, start_pc);
+        wtop = 1u32;
+    }
+    var guard_n = 0u32;
+    while wtop > 0u32 && guard_n < 1024u32 {
+        invariant wtop <= NFA_MAX_INST && guard_n <= 1024u32
+        decreases 1024u32 - guard_n
+        guard_n = guard_n + 1u32;
+        wtop = wtop - 1u32;
+        let pc = dsh_u32_at(wp, wtop, NFA_MAX_INST);
+        if pc >= n_inst || pc >= NFA_MAX_INST { continue; }
+        if dsh_u32_at(vis, pc, NFA_MAX_INST) == gen { continue; }
+        dsh_u32_set(vis, pc, NFA_MAX_INST, gen);
+        let op = nf_op(code, pc);
+        if op == NF_JMP {
+            let t = nf_a1(code, pc);
+            if t < n_inst && wtop < NFA_MAX_INST {
+                dsh_u32_set(wp, wtop, NFA_MAX_INST, t);
+                wtop = wtop + 1u32;
+            }
+            continue;
+        }
+        if op == NF_SPLIT {
+            let ta = nf_a1(code, pc);
+            let tb = nf_a2(code, pc);
+            if tb < n_inst && wtop < NFA_MAX_INST {
+                dsh_u32_set(wp, wtop, NFA_MAX_INST, tb);
+                wtop = wtop + 1u32;
+            }
+            if ta < n_inst && wtop < NFA_MAX_INST {
+                dsh_u32_set(wp, wtop, NFA_MAX_INST, ta);
+                wtop = wtop + 1u32;
+            }
+            continue;
+        }
+        let c = dsh_u32_at(cnt_ptr, 0u32, 1u32);
+        if c < NFA_MAX_INST {
+            dsh_u32_set(list, c, NFA_MAX_INST, pc);
+            dsh_u32_set(cnt_ptr, 0u32, 1u32, c + 1u32);
+        }
+    }
+}
+
+// Fast O(N * M) Thompson NFA runner on slice `[start_pc..n_inst)` for string slice `str[s0..s_end)`
+// (retaining original `full_len` for exact `PATHNAME|PERIOD` boundary checks!).
+// Supports `mode`: 0 = exact match at `s_end`, 1 = shortest prefix >= s0, 2 = longest prefix <= s_end.
+// Returns matched end offset + 1, or 0 if no match!
+local fn glob_thompson_run(code: USize, n_inst: U32, start_pc: U32, pat_ctx4: USize, str_ctx4: USize) -> U32 {
+    returns(_ => true)
+    if code == 0usize || pat_ctx4 == 0usize || str_ctx4 == 0usize { return 0u32; }
+    let pat = usize_from_u64(dsh_u64_at(pat_ctx4, 0u32, 4u32));
+    let plen = u32_from_u64_trunc(dsh_u64_at(pat_ctx4, 1u32, 4u32));
+    let flags = u32_from_u64_trunc(dsh_u64_at(pat_ctx4, 2u32, 4u32));
+    let mode = u32_from_u64_trunc(dsh_u64_at(pat_ctx4, 3u32, 4u32));
+    let str_ptr = usize_from_u64(dsh_u64_at(str_ctx4, 0u32, 4u32));
+    let full_len = u32_from_u64_trunc(dsh_u64_at(str_ctx4, 1u32, 4u32));
+    let s0 = u32_from_u64_trunc(dsh_u64_at(str_ctx4, 2u32, 4u32));
+    let s_end_raw = u32_from_u64_trunc(dsh_u64_at(str_ctx4, 3u32, 4u32));
+    let s_end = if s_end_raw > full_len { full_len } else { s_end_raw };
+    if s0 > s_end || s_end >= 0x7FFF_FFFFu32 { return 0u32; }
+
+    let nocase = (flags & DSH_PAT_NOCASE) != 0u32;
+    let clp = addr_of_mut(PAT_TH_CUR);
+    let nlp = addr_of_mut(PAT_TH_NXT);
+    let vp = addr_of_mut(PAT_TH_VIS);
+    ere_zero_u32(vp, NFA_MAX_INST, NFA_MAX_INST);
+
+    var gen = 1u32;
+    var cur_cnt: U32 = 0u32;
+    nfa_add_state(code, u64_from_u32(n_inst) | (u64_from_u32(start_pc) << 32u64), vp, gen, clp, addr_of_mut(cur_cnt));
+
+    var best = 0u32;
+    var sp = s0;
+    let sp_lim = s_end + 1u32;
+    while sp < sp_lim {
+        invariant sp <= sp_lim
+        decreases sp_lim - sp
+        // Check if NF_ACCEPT is in cur_l
+        var has_acc = false;
+        var ci = 0u32;
+        let cc = if cur_cnt > NFA_MAX_INST { NFA_MAX_INST } else { cur_cnt };
+        while ci < cc {
+            invariant ci <= cc
+            decreases cc - ci
+            if nf_op(code, dsh_u32_at(clp, ci, NFA_MAX_INST)) == NF_ACCEPT {
+                has_acc = true;
+                break;
+            }
+            ci = ci + 1u32;
+        }
+        if has_acc {
+            if mode == 1u32 { return sp + 1u32; }
+            if mode == 2u32 { best = sp + 1u32; }
+            if mode == 0u32 && sp == s_end { return sp + 1u32; }
+        }
+        if sp == s_end || cc == 0u32 { break; }
+
+        // Advance one byte `str_ptr[sp]`
+        let ch = if str_ptr != 0usize { dsh_u8_at(str_ptr, sp, full_len) } else { 0u8 };
+        let blocked = glob_wild_blocked(str_ptr, full_len, sp, flags);
+        gen = gen + 1u32;
+        if gen == 0u32 {
+            var zi = 0u32;
+            while zi < NFA_MAX_INST {
+                invariant zi <= NFA_MAX_INST
+                decreases NFA_MAX_INST - zi
+                dsh_u32_set(vp, zi, NFA_MAX_INST, 0u32);
+                zi = zi + 1u32;
+            }
+            gen = 1u32;
+        }
+        var nxt_cnt: U32 = 0u32;
+        var si = 0u32;
+        while si < cc {
+            invariant si <= cc
+            decreases cc - si
+            let pc = dsh_u32_at(clp, si, NFA_MAX_INST);
+            let op = nf_op(code, pc);
+            if op == NF_LIT {
+                if pat_char_eq(u8_from_u32_trunc(nf_a1(code, pc)), ch, nocase) {
+                    nfa_add_state(code, u64_from_u32(n_inst) | (u64_from_u32(nf_a2(code, pc)) << 32u64), vp, gen, nlp, addr_of_mut(nxt_cnt));
+                }
+            } else if op == NF_ANY {
+                if !blocked {
+                    nfa_add_state(code, u64_from_u32(n_inst) | (u64_from_u32(nf_a2(code, pc)) << 32u64), vp, gen, nlp, addr_of_mut(nxt_cnt));
+                }
+            } else if op == NF_CLASS {
+                if !blocked && pat_eval_bracket(pat, plen, nf_a1(code, pc), nf_a2(code, pc), ch, flags) {
+                    nfa_add_state(code, u64_from_u32(n_inst) | (u64_from_u32(nf_a3(code, pc)) << 32u64), vp, gen, nlp, addr_of_mut(nxt_cnt));
+                }
+            }
+            si = si + 1u32;
+        }
+        // Swap cur_l <- nxt_l
+        let cc_w = if nxt_cnt > NFA_MAX_INST { NFA_MAX_INST } else { nxt_cnt };
+        cur_cnt = cc_w;
+        var wi = 0u32;
+        while wi < cc_w {
+            invariant wi <= cc_w
+            decreases cc_w - wi
+            dsh_u32_set(clp, wi, NFA_MAX_INST, dsh_u32_at(nlp, wi, NFA_MAX_INST));
+            wi = wi + 1u32;
+        }
+        sp = sp + 1u32;
+    }
+    best
+}
+
+// Iterative backtracking runner for globs containing `!(sub)` extglob negation (zero recursion!).
+// Calls `glob_thompson_run` to test `!(sub)` candidate spans cleanly with exact PATHNAME|PERIOD constraints.
+local fn glob_not_ext_run(code: USize, n_inst: U32, pat_ctx4: USize, str_ctx4: USize) -> Bool {
+    returns(_ => true)
+    if code == 0usize || pat_ctx4 == 0usize || str_ctx4 == 0usize { return false; }
+    let pat = usize_from_u64(dsh_u64_at(pat_ctx4, 0u32, 4u32));
+    let plen = u32_from_u64_trunc(dsh_u64_at(pat_ctx4, 1u32, 4u32));
+    let flags = u32_from_u64_trunc(dsh_u64_at(pat_ctx4, 2u32, 4u32));
+    let str_ptr = usize_from_u64(dsh_u64_at(str_ctx4, 0u32, 4u32));
+    let full_len = u32_from_u64_trunc(dsh_u64_at(str_ctx4, 1u32, 4u32));
+    let s0 = u32_from_u64_trunc(dsh_u64_at(str_ctx4, 2u32, 4u32));
+    let s_end_raw = u32_from_u64_trunc(dsh_u64_at(str_ctx4, 3u32, 4u32));
+    let s_end = if s_end_raw > full_len { full_len } else { s_end_raw };
+    if s0 > s_end || s_end >= 0x7FFF_FFFFu32 { return false; }
+
+    let nocase = (flags & DSH_PAT_NOCASE) != 0u32;
+    let pathname = (flags & DSH_PAT_PATHNAME) != 0u32;
+    let period = (flags & DSH_PAT_PERIOD) != 0u32;
+
+    let spc_p = addr_of_mut(PAT_NOT_PC);
+    let ssp_p = addr_of_mut(PAT_NOT_SP);
+    let ev_p = addr_of_mut(PAT_NOT_EV);
+    ere_zero_u32(ev_p, 512u32, 512u32);
+
+    dsh_u32_set(spc_p, 0u32, 512u32, 0u32);
+    dsh_u32_set(ssp_p, 0u32, 512u32, s0);
+    var top = 1u32;
+    var steps = 0u32;
+    var ep_gen = 1u32;
+
+    while top > 0u32 && steps < ERE_MAX_STEPS {
+        invariant steps <= ERE_MAX_STEPS
+        decreases ERE_MAX_STEPS - steps
+        steps = steps + 1u32;
+        top = top - 1u32;
+        var pc = dsh_u32_at(spc_p, top, 512u32);
+        var sp = dsh_u32_at(ssp_p, top, 512u32);
+        ep_gen = ep_gen + 1u32;
+        if ep_gen == 0u32 {
+            var zi = 0u32;
+            while zi < 512u32 {
+                invariant zi <= 512u32
+                decreases 512u32 - zi
+                dsh_u32_set(ev_p, zi, 512u32, 0u32);
+                zi = zi + 1u32;
+            }
+            ep_gen = 1u32;
+        }
+        var inner = 0u32;
+        while inner < 1024u32 {
+            invariant inner <= 1024u32
+            decreases 1024u32 - inner
+            inner = inner + 1u32;
+            if pc >= n_inst { break; }
+            let op = nf_op(code, pc);
+            if op == NF_ACCEPT {
+                if sp == s_end { return true; }
+                break;
+            }
+            if op == NF_LIT {
+                if sp >= s_end || str_ptr == 0usize { break; }
+                if !pat_char_eq(u8_from_u32_trunc(nf_a1(code, pc)), dsh_u8_at(str_ptr, sp, full_len), nocase) { break; }
+                sp = sp + 1u32;
+                pc = nf_a2(code, pc);
+                ep_gen = ep_gen + 1u32;
+                continue;
+            }
+            if op == NF_ANY {
+                if sp >= s_end || glob_wild_blocked(str_ptr, full_len, sp, flags) { break; }
+                sp = sp + 1u32;
+                pc = nf_a2(code, pc);
+                ep_gen = ep_gen + 1u32;
+                continue;
+            }
+            if op == NF_CLASS {
+                if sp >= s_end || str_ptr == 0usize || glob_wild_blocked(str_ptr, full_len, sp, flags) { break; }
+                if !pat_eval_bracket(pat, plen, nf_a1(code, pc), nf_a2(code, pc), dsh_u8_at(str_ptr, sp, full_len), flags) { break; }
+                sp = sp + 1u32;
+                pc = nf_a3(code, pc);
+                ep_gen = ep_gen + 1u32;
+                continue;
+            }
+            if op == NF_JMP {
+                if dsh_u32_at(ev_p, pc, 512u32) == ep_gen { break; }
+                dsh_u32_set(ev_p, pc, 512u32, ep_gen);
+                pc = nf_a1(code, pc);
+                continue;
+            }
+            if op == NF_SPLIT {
+                if dsh_u32_at(ev_p, pc, 512u32) == ep_gen { break; }
+                dsh_u32_set(ev_p, pc, 512u32, ep_gen);
+                let ta = nf_a1(code, pc);
+                let tb = nf_a2(code, pc);
+                if top < 512u32 {
+                    dsh_u32_set(spc_p, top, 512u32, tb);
+                    dsh_u32_set(ssp_p, top, 512u32, sp);
+                    top = top + 1u32;
+                }
+                pc = ta;
+                continue;
+            }
+            if op == NF_NOT_EXT {
+                if sp > s_end { break; }
+                // `!(sub)` matches any span `str[sp..ep)` (within PATHNAME/PERIOD limits) where `sub` does NOT match!
+                let sub_s = nf_a1(code, pc);
+                let sub_e = nf_a2(code, pc);
+                let nxt_pc = nf_a3(code, pc);
+                // Compute max allowed endpoint `max_ep`: cannot cross `/` when PATHNAME is set!
+                var max_ep = s_end;
+                if pathname && str_ptr != 0usize {
+                    var scan = sp;
+                    while scan < s_end {
+                        invariant scan <= s_end
+                        decreases s_end - scan
+                        if dsh_u8_at(str_ptr, scan, full_len) == 47u8 {
+                            max_ep = scan;
+                            break;
+                        }
+                        scan = scan + 1u32;
+                    }
+                }
+                // PERIOD: if `sp` is at start of a component and starts with `.`, `!(...)` cannot match non-empty hidden name!
+                let hidden_at_sp = period && sp < max_ep && str_ptr != 0usize &&
+                                   dsh_u8_at(str_ptr, sp, full_len) == 46u8 &&
+                                   (sp == 0u32 || (pathname && dsh_u8_at(str_ptr, sp - 1u32, full_len) == 47u8));
+                var pctx: [U64; 4] = zeroed;
+                var sctx: [U64; 4] = zeroed;
+                dsh_u64_set(addr_of_mut(pctx), 0u32, 4u32, u64_from_usize(pat));
+                dsh_u64_set(addr_of_mut(pctx), 1u32, 4u32, u64_from_u32(plen));
+                dsh_u64_set(addr_of_mut(pctx), 2u32, 4u32, u64_from_u32(flags));
+                dsh_u64_set(addr_of_mut(pctx), 3u32, 4u32, 0u64);
+                dsh_u64_set(addr_of_mut(sctx), 0u32, 4u32, u64_from_usize(str_ptr));
+                dsh_u64_set(addr_of_mut(sctx), 1u32, 4u32, u64_from_u32(full_len));
+                dsh_u64_set(addr_of_mut(sctx), 2u32, 4u32, u64_from_u32(sp));
+
+                let ep_hi = if hidden_at_sp { sp } else { max_ep };
+                if ep_hi < 0x7FFF_FFFFu32 && sp <= ep_hi {
+                    let ep_lim = ep_hi + 1u32;
+                    var ep = sp;
+                    while ep < ep_lim && top < 512u32 {
+                        invariant ep <= ep_lim
+                        decreases ep_lim - ep
+                        dsh_u64_set(addr_of_mut(sctx), 3u32, 4u32, u64_from_u32(ep));
+                        let sub_hit = glob_thompson_run(code, sub_e, sub_s, addr_of(pctx), addr_of(sctx)) != 0u32;
+                        if !sub_hit {
+                            dsh_u32_set(spc_p, top, 512u32, nxt_pc);
+                            dsh_u32_set(ssp_p, top, 512u32, ep);
+                            top = top + 1u32;
+                        }
+                        ep = ep + 1u32;
+                    }
+                }
+                break;
+            }
+            break;
+        }
+    }
+    false
+}
+
+// Public Glob/Extglob matcher (0 recursion, O(N*M) Thompson NFA for standard/extglob, bounded stack for `!(...)`)
+// Check whether `pat[0..plen)` is a simple glob (literals, `?`, `*`, `\c`; no `[...]` or extglob).
+local fn pat_is_simple_glob(pat: USize, plen: U32, flags: U32) -> Bool {
+    returns(_ => true)
+    if (flags & (DSH_PAT_PATHNAME | DSH_PAT_PERIOD)) != 0u32 { return false; }
+    if pat == 0usize { return plen == 0u32; }
+    let ext = (flags & DSH_PAT_EXTGLOB) != 0u32;
+    var i = 0u32;
+    while i < plen {
+        invariant i <= plen
+        decreases plen - i
+        let c = dsh_u8_at(pat, i, plen);
+        if c == 92u8 {
+            if plen - i >= 2u32 { i = i + 2u32; continue; }
+            return false;
+        }
+        if c == 91u8 { return false; } // bracket expression `[...]` -> Thompson NFA
+        if ext && (c == 63u8 || c == 42u8 || c == 43u8 || c == 64u8 || c == 33u8) {
+            if plen - i >= 2u32 && dsh_u8_at(pat, i + 1u32, plen) == 40u8 { return false; }
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
+// Fast O(N) two-pointer matcher for simple globs (zero NFA compilation!).
+// Returns 0 = nomatch, 1 = match, 2 = step budget hit (caller falls back to Thompson NFA).
+local fn pat_match_simple_glob(pat: USize, plen: U32, str_ptr: USize, slen: U32, nocase: Bool) -> U32 {
+    returns(r => r <= 2u32)
+    var pi = 0u32;
+    var si = 0u32;
+    var star_p = 0xFFFF_FFFFu32;
+    var star_s = 0u32;
+    var steps = 0u32;
+    while si < slen && steps < 65536u32 {
+        invariant si <= slen && pi <= plen && steps <= 65536u32
+        decreases 65536u32 - steps
+        steps = steps + 1u32;
+        if pi < plen {
+            let pc = dsh_u8_at(pat, pi, plen);
+            if pc == 42u8 { // `*`
+                star_p = pi + 1u32;
+                star_s = si;
+                pi = pi + 1u32;
+                continue;
+            }
+            if pc == 63u8 { // `?`
+                pi = pi + 1u32;
+                si = si + 1u32;
+                continue;
+            }
+            if pc == 92u8 && plen - pi >= 2u32 {
+                let lit2 = dsh_u8_at(pat, pi + 1u32, plen);
+                let sc2 = dsh_u8_at(str_ptr, si, slen);
+                let eq2 = if nocase { dsh_to_lower(lit2) == dsh_to_lower(sc2) } else { lit2 == sc2 };
+                if eq2 {
+                    pi = pi + 2u32;
+                    si = si + 1u32;
+                    continue;
+                }
+            } else {
+                let sc = dsh_u8_at(str_ptr, si, slen);
+                let eq = if nocase { dsh_to_lower(pc) == dsh_to_lower(sc) } else { pc == sc };
+                if eq {
+                    pi = pi + 1u32;
+                    si = si + 1u32;
+                    continue;
+                }
+            }
+        }
+        if star_p != 0xFFFF_FFFFu32 && star_p <= plen && star_s < slen {
+            star_s = star_s + 1u32;
+            si = star_s;
+            pi = star_p;
+            continue;
+        }
+        return 0u32;
+    }
+    if steps >= 65536u32 { return 2u32; }
+    while pi < plen && dsh_u8_at(pat, pi, plen) == 42u8 {
+        invariant pi <= plen
+        decreases plen - pi
+        pi = pi + 1u32;
+    }
+    if pi == plen { 1u32 } else { 0u32 }
+}
+
+pub fn dsh_pat_match(pat: USize, plen: U32, str_ptr: USize, slen: U32, flags: U32) -> Bool {
+    returns(_ => true)
+    if slen >= 0x7FFF_FFFFu32 { return false; }
+    if pat_is_simple_glob(pat, plen, flags) {
+        let sr = pat_match_simple_glob(pat, plen, str_ptr, slen, (flags & DSH_PAT_NOCASE) != 0u32);
+        if sr != 2u32 { return sr == 1u32; }
+    }
+    var n_inst: U32 = 0u32;
+    var has_not: U32 = 0u32;
+    let cp = addr_of_mut(PAT_GLOB_CODE);
+    if !glob_compile(pat, plen, flags, cp, addr_of_mut(n_inst), addr_of_mut(has_not)) {
+        return false;
+    }
+    var pctx: [U64; 4] = zeroed;
+    var sctx: [U64; 4] = zeroed;
+    dsh_u64_set(addr_of_mut(pctx), 0u32, 4u32, u64_from_usize(pat));
+    dsh_u64_set(addr_of_mut(pctx), 1u32, 4u32, u64_from_u32(plen));
+    dsh_u64_set(addr_of_mut(pctx), 2u32, 4u32, u64_from_u32(flags));
+    dsh_u64_set(addr_of_mut(pctx), 3u32, 4u32, 0u64);
+    dsh_u64_set(addr_of_mut(sctx), 0u32, 4u32, u64_from_usize(str_ptr));
+    dsh_u64_set(addr_of_mut(sctx), 1u32, 4u32, u64_from_u32(slen));
+    dsh_u64_set(addr_of_mut(sctx), 2u32, 4u32, 0u64);
+    dsh_u64_set(addr_of_mut(sctx), 3u32, 4u32, u64_from_u32(slen));
+    if has_not == 0u32 {
+        return glob_thompson_run(cp, n_inst, 0u32, addr_of(pctx), addr_of(sctx)) != 0u32;
+    }
+    glob_not_ext_run(cp, n_inst, addr_of(pctx), addr_of(sctx))
+}
+
+// ============================================================================
+// Parameter Expansion Helpers: `#`, `##`, `%`, `%%`, and `/` / `//` Find
+// ============================================================================
+
+// Strip shortest (`longest == false`) or longest (`longest == true`) matching prefix.
+// Returns `new_start_offset + 1` (so 0 = no match, 1 = matched empty prefix -> start=0, k+1 = strip k bytes).
+pub fn dsh_pat_strip_prefix(pat: USize, plen: U32, str_ptr: USize, slen: U32, longest: Bool, flags: U32) -> U32 {
+    returns(_ => true)
+    if slen >= 0x7FFF_FFFFu32 { return 0u32; }
+    // Fast path for `*<pure-literal>` (e.g., `${p##*/}`, `${p#*/}`, `${y##*_}`) — zero NFA overhead!
+    // Must exclude extglob `*(...)` (where `*(` is an extglob quantifier, not literal `*` + `(`)
+    // as well as NOCASE / PATHNAME / PERIOD modes.
+    if (flags & (DSH_PAT_NOCASE | DSH_PAT_PATHNAME | DSH_PAT_PERIOD)) == 0u32 &&
+       pat != 0usize && plen >= 2u32 && dsh_u8_at(pat, 0u32, plen) == 42u8 &&
+       ((flags & DSH_PAT_EXTGLOB) == 0u32 || dsh_u8_at(pat, 1u32, plen) != 40u8) {
+        let lp = pat + 1usize;
+        let ll = plen - 1u32;
+        if pat_is_pure_literal(lp, ll, flags) {
+            if ll > slen { return 0u32; }
+            if ll == 1u32 {
+                let target = dsh_u8_at(lp, 0u32, 1u32);
+                if longest {
+                    var k = slen;
+                    while k > 0u32 {
+                        invariant k <= slen
+                        decreases k
+                        k = k - 1u32;
+                        if dsh_u8_at(str_ptr, k, slen) == target { return k + 2u32; }
+                    }
+                    return 0u32;
+                }
+                var k = 0u32;
+                while k < slen {
+                    invariant k <= slen
+                    decreases slen - k
+                    if dsh_u8_at(str_ptr, k, slen) == target { return k + 2u32; }
+                    k = k + 1u32;
+                }
+                return 0u32;
+            }
+            let max_s = slen - ll;
+            let lim = max_s + 1u32;
+            if longest {
+                var k = lim;
+                while k > 0u32 {
+                    invariant k <= lim
+                    decreases k
+                    k = k - 1u32;
+                    if dsh_bytes_eq(str_ptr + usize_from_u32(k), ll, lp, ll) { return k + ll + 1u32; }
+                }
+                return 0u32;
+            }
+            var k = 0u32;
+            while k < lim {
+                invariant k <= lim
+                decreases lim - k
+                if dsh_bytes_eq(str_ptr + usize_from_u32(k), ll, lp, ll) { return k + ll + 1u32; }
+                k = k + 1u32;
+            }
+            return 0u32;
+        }
+    }
+    var n_inst: U32 = 0u32;
+    var has_not: U32 = 0u32;
+    let cp = addr_of_mut(PAT_GLOB_CODE);
+    if !glob_compile(pat, plen, flags, cp, addr_of_mut(n_inst), addr_of_mut(has_not)) {
+        return 0u32;
+    }
+    var pctx: [U64; 4] = zeroed;
+    var sctx: [U64; 4] = zeroed;
+    dsh_u64_set(addr_of_mut(pctx), 0u32, 4u32, u64_from_usize(pat));
+    dsh_u64_set(addr_of_mut(pctx), 1u32, 4u32, u64_from_u32(plen));
+    dsh_u64_set(addr_of_mut(pctx), 2u32, 4u32, u64_from_u32(flags));
+    dsh_u64_set(addr_of_mut(pctx), 3u32, 4u32, if longest { 2u64 } else { 1u64 });
+    dsh_u64_set(addr_of_mut(sctx), 0u32, 4u32, u64_from_usize(str_ptr));
+    dsh_u64_set(addr_of_mut(sctx), 1u32, 4u32, u64_from_u32(slen));
+    dsh_u64_set(addr_of_mut(sctx), 2u32, 4u32, 0u64);
+    dsh_u64_set(addr_of_mut(sctx), 3u32, 4u32, u64_from_u32(slen));
+    if has_not == 0u32 {
+        // Single O(N*M) pass!
+        return glob_thompson_run(cp, n_inst, 0u32, addr_of(pctx), addr_of(sctx));
+    }
+    // With `!(...)`: test candidate endpoints
+    if longest {
+        var i = slen;
+        while true {
+            invariant i <= slen
+            decreases i
+            dsh_u64_set(addr_of_mut(sctx), 3u32, 4u32, u64_from_u32(i));
+            if glob_not_ext_run(cp, n_inst, addr_of(pctx), addr_of(sctx)) { return i + 1u32; }
+            if i == 0u32 { break; }
+            i = i - 1u32;
+        }
+        return 0u32;
+    }
+    var i = 0u32;
+    let ilim = slen + 1u32;
+    while i < ilim {
+        invariant i <= ilim
+        decreases ilim - i
+        dsh_u64_set(addr_of_mut(sctx), 3u32, 4u32, u64_from_u32(i));
+        if glob_not_ext_run(cp, n_inst, addr_of(pctx), addr_of(sctx)) { return i + 1u32; }
+        i = i + 1u32;
+    }
+    0u32
+}
+
+// Strip shortest (`longest == false`) or longest (`longest == true`) matching suffix.
+// Returns `new_len + 1` (0 = no match).
+pub fn dsh_pat_strip_suffix(pat: USize, plen: U32, str_ptr: USize, slen: U32, longest: Bool, flags: U32) -> U32 {
+    returns(_ => true)
+    if slen >= 0x7FFF_FFFFu32 { return 0u32; }
+    // O(plen) pure-literal suffix fast path (eliminates O(N^2 * M) blowup on `${f%.txt}`!)
+    if pat_is_pure_literal(pat, plen, flags) {
+        if plen == 0u32 { return slen + 1u32; }
+        if plen > slen || str_ptr == 0usize || pat == 0usize { return 0u32; }
+        let nocase = (flags & DSH_PAT_NOCASE) != 0u32;
+        let off = slen - plen;
+        var k = 0u32;
+        while k < plen {
+            invariant k <= plen
+            decreases plen - k
+            if !pat_char_eq(dsh_u8_at(pat, k, plen), dsh_u8_at(str_ptr, off + k, slen), nocase) {
+                return 0u32;
+            }
+            k = k + 1u32;
+        }
+        return off + 1u32;
+    }
+    var n_inst: U32 = 0u32;
+    var has_not: U32 = 0u32;
+    let cp = addr_of_mut(PAT_GLOB_CODE);
+    if !glob_compile(pat, plen, flags, cp, addr_of_mut(n_inst), addr_of_mut(has_not)) {
+        return 0u32;
+    }
+    var pctx: [U64; 4] = zeroed;
+    var sctx: [U64; 4] = zeroed;
+    dsh_u64_set(addr_of_mut(pctx), 0u32, 4u32, u64_from_usize(pat));
+    dsh_u64_set(addr_of_mut(pctx), 1u32, 4u32, u64_from_u32(plen));
+    dsh_u64_set(addr_of_mut(pctx), 2u32, 4u32, u64_from_u32(flags));
+    dsh_u64_set(addr_of_mut(pctx), 3u32, 4u32, 0u64);
+    dsh_u64_set(addr_of_mut(sctx), 0u32, 4u32, u64_from_usize(str_ptr));
+    dsh_u64_set(addr_of_mut(sctx), 1u32, 4u32, u64_from_u32(slen));
+    dsh_u64_set(addr_of_mut(sctx), 3u32, 4u32, u64_from_u32(slen));
+    if longest {
+        var i = 0u32;
+        let ilim = slen + 1u32;
+        while i < ilim {
+            invariant i <= ilim
+            decreases ilim - i
+            dsh_u64_set(addr_of_mut(sctx), 2u32, 4u32, u64_from_u32(i));
+            let hit = if has_not == 0u32 {
+                glob_thompson_run(cp, n_inst, 0u32, addr_of(pctx), addr_of(sctx)) != 0u32
+            } else {
+                glob_not_ext_run(cp, n_inst, addr_of(pctx), addr_of(sctx))
+            };
+            if hit { return i + 1u32; }
+            i = i + 1u32;
+        }
+        return 0u32;
+    }
+    var i = slen;
+    while true {
+        invariant i <= slen
+        decreases i
+        dsh_u64_set(addr_of_mut(sctx), 2u32, 4u32, u64_from_u32(i));
+        let hit = if has_not == 0u32 {
+            glob_thompson_run(cp, n_inst, 0u32, addr_of(pctx), addr_of(sctx)) != 0u32
+        } else {
+            glob_not_ext_run(cp, n_inst, addr_of(pctx), addr_of(sctx))
+        };
+        if hit { return i + 1u32; }
+        if i == 0u32 { break; }
+        i = i - 1u32;
+    }
+    0u32
+}
+
+// Check if pattern is a pure literal (no `*`, `?`, `[`, `\`, or extglob prefixes)
+local fn pat_is_pure_literal(pat: USize, plen: U32, flags: U32) -> Bool {
+    returns(_ => true)
+    if pat == 0usize { return plen == 0u32; }
+    let ext = (flags & DSH_PAT_EXTGLOB) != 0u32;
+    var i = 0u32;
+    while i < plen {
+        invariant i <= plen
+        decreases plen - i
+        let c = dsh_u8_at(pat, i, plen);
+        if c == 42u8 || c == 63u8 || c == 91u8 || c == 92u8 { return false; }
+        if ext && glob_is_ext_prefix(pat, plen, i, true) { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+// Leftmost-longest substring match for `${var/pat/rep}` & `${var//pat/rep}`.
+// Fast O(N) path for literal patterns, single Thompson pass per start offset for globs!
+// Returns `(1 << 63) | (start << 32) | end`, or `0` if no match.
+pub fn dsh_pat_find(pat: USize, plen: U32, str_ptr: USize, slen: U32, flags: U32) -> U64 {
+    returns(_ => true)
+    if slen >= 0x7FFF_FFFFu32 { return 0u64; }
+    let nocase = (flags & DSH_PAT_NOCASE) != 0u32;
+    // O(N) literal fast path (eliminates O(N^2) matcher blowup on large strings!)
+    if pat_is_pure_literal(pat, plen, flags) {
+        if plen == 0u32 { return (1u64 << 63u64); }
+        if plen > slen || str_ptr == 0usize || pat == 0usize { return 0u64; }
+        let limit = slen - plen;
+        let lim1 = limit + 1u32;
+        let first = dsh_u8_at(pat, 0u32, plen);
+        var s = 0u32;
+        while s < lim1 {
+            invariant s <= lim1
+            decreases lim1 - s
+            if pat_char_eq(first, dsh_u8_at(str_ptr, s, slen), nocase) {
+                var k = 1u32;
+                var eq = true;
+                while k < plen {
+                    invariant k <= plen && s < lim1
+                    decreases plen - k
+                    if !pat_char_eq(dsh_u8_at(pat, k, plen), dsh_u8_at(str_ptr, s + k, slen), nocase) {
+                        eq = false;
+                        break;
+                    }
+                    k = k + 1u32;
+                }
+                if eq {
+                    return (1u64 << 63u64) | (u64_from_u32(s) << 32u64) | u64_from_u32(s + plen);
+                }
+            }
+            s = s + 1u32;
+        }
+        return 0u64;
+    }
+
+    var n_inst: U32 = 0u32;
+    var has_not: U32 = 0u32;
+    let cp = addr_of_mut(PAT_GLOB_CODE);
+    if !glob_compile(pat, plen, flags, cp, addr_of_mut(n_inst), addr_of_mut(has_not)) {
+        return 0u64;
+    }
+    var pctx: [U64; 4] = zeroed;
+    var sctx: [U64; 4] = zeroed;
+    dsh_u64_set(addr_of_mut(pctx), 0u32, 4u32, u64_from_usize(pat));
+    dsh_u64_set(addr_of_mut(pctx), 1u32, 4u32, u64_from_u32(plen));
+    dsh_u64_set(addr_of_mut(pctx), 2u32, 4u32, u64_from_u32(flags));
+    dsh_u64_set(addr_of_mut(pctx), 3u32, 4u32, 2u64); // longest from s0
+    dsh_u64_set(addr_of_mut(sctx), 0u32, 4u32, u64_from_usize(str_ptr));
+    dsh_u64_set(addr_of_mut(sctx), 1u32, 4u32, u64_from_u32(slen));
+    dsh_u64_set(addr_of_mut(sctx), 3u32, 4u32, u64_from_u32(slen));
+
+    var s = 0u32;
+    let s_lim = slen + 1u32;
+    while s < s_lim {
+        invariant s <= s_lim
+        decreases s_lim - s
+        dsh_u64_set(addr_of_mut(sctx), 2u32, 4u32, u64_from_u32(s));
+        if has_not == 0u32 {
+            let hit = glob_thompson_run(cp, n_inst, 0u32, addr_of(pctx), addr_of(sctx));
+            if hit != 0u32 {
+                return (1u64 << 63u64) | (u64_from_u32(s) << 32u64) | u64_from_u32(hit - 1u32);
+            }
+        } else {
+            var e = slen;
+            while e >= s {
+                invariant e <= slen && s < s_lim
+                decreases e
+                dsh_u64_set(addr_of_mut(sctx), 3u32, 4u32, u64_from_u32(e));
+                if glob_not_ext_run(cp, n_inst, addr_of(pctx), addr_of(sctx)) {
+                    return (1u64 << 63u64) | (u64_from_u32(s) << 32u64) | u64_from_u32(e);
+                }
+                if e == 0u32 || e <= s { break; }
+                e = e - 1u32;
+            }
+        }
+        s = s + 1u32;
+    }
+    0u64
+}
+
+// Exported C-ABI fuzz entrypoints
+export fn dash_fuzz_pat(pat: USize, plen: U32, str_ptr: USize, slen: U32, flags: U32) -> U32 {
+    returns(r => r <= 1u32)
+    if dsh_pat_match(pat, plen, str_ptr, slen, flags) { 1u32 } else { 0u32 }
+}
+
+export fn dash_fuzz_ere(pat: USize, plen: U32, str_ptr: USize, slen: U32, flags: U32) -> U32 {
+    returns(r => r <= DSH_PAT_ERR_LIMIT)
+    var caps: [U32; 32] = zeroed;
+    dsh_ere_match_status(pat, plen, str_ptr, slen, flags, addr_of_mut(caps))
+}

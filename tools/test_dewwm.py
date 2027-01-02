@@ -39,6 +39,7 @@ DEWMON_ELF = OUT_DIR / "dewmon.elf"
 
 sys.path.insert(0, str(ROOT / "tools"))
 import test_busybox  # noqa: E402
+import test_dash  # noqa: E402
 import test_desktop  # noqa: E402
 
 
@@ -180,19 +181,23 @@ def build_dewwm_stack() -> None:
         f"dewwm={DEWWM_ELF.stat().st_size:,} B, dewterm={DEWTERM_ELF.stat().st_size:,} B"
     )
 
-    # Fetch/reuse verified static musl BusyBox for live /bin/sh inside DewTerm PTYs
+    # Build DewOS `dash` (pure-Dew Bash, --prove-strict, 0 assume) and fetch BusyBox coreutils
+    dash_bin = test_dash.build_dash_binary()
     test_busybox.fetch_busybox()
 
-    # Stage ext2 rootfs (no placeholder apps; only core DewWM + DewTerm + BusyBox + wallpapers)
+    # Stage ext2 rootfs (DewWM + DewTerm + DewOS `dash`/`bash` + BusyBox coreutils + wallpapers)
     if STAGING.exists():
         shutil.rmtree(STAGING)
     STAGING.mkdir(parents=True)
     shutil.copy2(DEWWM_ELF, STAGING / "dewwm.elf")
     shutil.copy2(DEWTERM_ELF, STAGING / "dewterm.elf")
+    shutil.copy2(dash_bin, STAGING / "dash")
     shutil.copy2(test_busybox.BUSYBOX_BIN, STAGING / "busybox")
     os.chmod(STAGING / "dewwm.elf", 0o755)
     os.chmod(STAGING / "dewterm.elf", 0o755)
+    os.chmod(STAGING / "dash", 0o755)
     os.chmod(STAGING / "busybox", 0o755)
+    os.link(STAGING / "dash", STAGING / "bash")
     # Hardlink common BusyBox applets into /mnt/ext2 (zero extra disk blocks) so
     # users can run `ls`, `cat`, `uname`, `ps`, `free`, `grep`, `clear`, etc. directly!
     for applet in (
@@ -204,8 +209,8 @@ def build_dewwm_stack() -> None:
     ):
         os.link(STAGING / "busybox", STAGING / applet)
     (STAGING / "README.txt").write_text(
-        "Welcome to DewOS + DewWM (100% pure Dew, --prove-strict, 0 assume)!\n"
-        "You are running real BusyBox ash inside DewTerm over /dev/ptmx + Wayland.\n"
+        "Welcome to DewOS + DewWM + dash (100% pure Dew, --prove-strict, 0 assume)!\n"
+        "You are running DewOS dash (Bash-compatible shell in Dew) inside DewTerm over /dev/ptmx + Wayland.\n"
         "Try: ls /mnt/ext2, uname -a, free, ps, or Alt+Enter for another terminal!\n",
         encoding="utf-8",
     )

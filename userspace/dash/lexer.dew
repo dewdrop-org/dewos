@@ -1,0 +1,1196 @@
+// DewOS Bash (`dash`) — Zero-Recursion Iterative POSIX/Bash Lexer.
+// Tokenizes full Bash 5.3 syntax into flat `[U32; DSH_MAX_TOKENS * 4]` token buffer:
+//   - Comments `#...`, line continuations `\<LF>`, `'...'`, `"..."`, `$'...'`, `$"..."`
+//   - Iterative explicit-stack nested `$(...)`, `$((...))`, `${...}`, `` `...` `` (handles `$(case x in x) ...;; esac)`)
+//   - Balanced assignment subscripts `a[1 + 2]=x`, array literals `a=(...)`, extglob `+(...)`, procsub `<(...)`/`>(...)`
+//   - Arithmetic span lookahead on `((...))` so `<<` inside `((x = 1 << 2))` NEVER triggers heredoc collection
+//   - Multi-heredoc queueing & draining on `\n` and EOF, with unquoted `\<LF>` line-continuation handling,
+//     full delimiter quote removal (including `$'...'`), and explicit overflow detection (>128B delimiter)
+//   - Contextual `[[` / `]]` (emitted as `TOK_WORD` so `for x in [[ ]]; do ...` works!)
+//   - 0 `recursive fn`, 0 `unsafe`, 0 `assume`, compiles under `--os=none --prove-strict`.
+
+local const LEX_MAX_HEREDOCS: U32 = 16u32
+local const LEX_MAX_DELIM: U32 = 128u32
+local const LEX_MAX_NEST: U32 = 64u32
+
+// Nesting stack frame kinds for iterative word scanner
+local const NEST_DQUOTE: U32 = 1u32    // inside "..."
+local const NEST_CMDSUB: U32 = 2u32    // inside $(...)
+local const NEST_ARITH: U32 = 3u32     // inside $((...))
+local const NEST_PARAM: U32 = 4u32     // inside ${...}
+local const NEST_BACKTICK: U32 = 5u32  // inside `...`
+local const NEST_PAREN: U32 = 6u32     // inside array=(...), extglob @(...), procsub <(...)
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+local fn lex_is_meta(c: U8) -> Bool {
+    returns(_ => true)
+    c == 32u8 || c == 9u8 || c == 10u8 ||
+    c == 59u8 || c == 38u8 || c == 124u8 ||
+    c == 60u8 || c == 62u8 || c == 40u8 || c == 41u8
+}
+
+local fn lex_is_extglob_ch(c: U8) -> Bool {
+    returns(_ => true)
+    c == 63u8 || c == 42u8 || c == 43u8 || c == 64u8 || c == 33u8
+}
+
+// Scan ahead from `start_off` (right after `((`) to see if a balanced `))` exists at paren depth 0.
+// Returns `(1 << 32) | end_off` (where `src[end_off..end_off+2] == "))"`), or `0` if not an arithmetic span.
+pub fn dsh_scan_dparen_body(src: USize, slen: U32, start_off: U32) -> U64 {
+    returns(_ => true)
+    if src == 0usize || start_off > slen { return 0u64; }
+    var p = start_off;
+    var depth = 0u32;
+    var in_sq = false;
+    var in_dq = false;
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        if in_sq {
+            if c == 39u8 { in_sq = false; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 92u8 && slen - p >= 2u32 {
+            p = p + 2u32;
+            continue;
+        }
+        if in_dq {
+            if c == 34u8 { in_dq = false; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 39u8 { in_sq = true; p = p + 1u32; continue; }
+        if c == 34u8 { in_dq = true; p = p + 1u32; continue; }
+        if c == 40u8 { depth = depth + 1u32; p = p + 1u32; continue; }
+        if c == 41u8 {
+            if depth == 0u32 {
+                if slen - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 41u8 {
+                    return u64_from_u32(p) | (1u64 << 32u64);
+                }
+                return 0u64;
+            }
+            depth = depth - 1u32;
+            p = p + 1u32;
+            continue;
+        }
+        p = p + 1u32;
+    }
+    0u64
+}
+
+// Parse ANSI-C `$'...'` escape inside heredoc delimiter (or skip `$'...'` cleanly).
+// Writes decoded bytes into `dst` (if `dst != 0`), returns `0xFFFF_FFFF` on overflow, else new `dlen`.
+local fn lex_decode_ansic_delim(src: USize, slen: U32, s_pos: U32, s_end: U32, dst: USize, cur_len: U32) -> U64 {
+    returns(_ => true)
+    // Returns `(new_p << 32) | new_dlen`, or `(1 << 63)` on overflow
+    if src == 0usize || s_pos > s_end || s_end > slen { return (u64_from_u32(s_end) << 32u64) | u64_from_u32(cur_len); }
+    var p = s_pos;
+    var dl = cur_len;
+    while p < s_end {
+        invariant p <= s_end
+        decreases s_end - p
+        let c = dsh_u8_at(src, p, slen);
+        if c == 39u8 {
+            return (u64_from_u32(p + 1u32) << 32u64) | u64_from_u32(dl);
+        }
+        var out_b = c;
+        var adv = 1u32;
+        if c == 92u8 && s_end - p >= 2u32 {
+            let e = dsh_u8_at(src, p + 1u32, slen);
+            adv = 2u32;
+            if e == 110u8 { out_b = 10u8; }
+            else if e == 116u8 { out_b = 9u8; }
+            else if e == 114u8 { out_b = 13u8; }
+            else if e == 97u8 { out_b = 7u8; }
+            else if e == 98u8 { out_b = 8u8; }
+            else if e == 102u8 { out_b = 12u8; }
+            else if e == 118u8 { out_b = 11u8; }
+            else if e == 101u8 || e == 69u8 { out_b = 27u8; }
+            else if e == 120u8 && s_end - p >= 3u32 && dsh_hex_val(dsh_u8_at(src, p + 2u32, slen)) < 16u32 {
+                var hv = dsh_hex_val(dsh_u8_at(src, p + 2u32, slen));
+                adv = 3u32;
+                if s_end - p >= 4u32 && dsh_hex_val(dsh_u8_at(src, p + 3u32, slen)) < 16u32 {
+                    hv = (hv << 4u32) | dsh_hex_val(dsh_u8_at(src, p + 3u32, slen));
+                    adv = 4u32;
+                }
+                out_b = u8_from_u32_trunc(hv);
+            } else {
+                out_b = e;
+            }
+        }
+        if dl >= LEX_MAX_DELIM { return 1u64 << 63u64; }
+        if dst != 0usize { dsh_u8_set(dst, dl, LEX_MAX_DELIM, out_b); }
+        dl = dl + 1u32;
+        if adv >= 1u32 && adv <= s_end - p { p = p + adv; continue; }
+        p = s_end;
+    }
+    (u64_from_u32(p) << 32u64) | u64_from_u32(dl)
+}
+
+local fn lex_unquote_dq_delim(src: USize, slen: U32, s_pos: U32, s_end: U32, dst: USize, cur_len: U32) -> U64 {
+    returns(_ => true)
+    if src == 0usize || s_pos > s_end || s_end > slen { return (u64_from_u32(s_end) << 32u64) | u64_from_u32(cur_len); }
+    var p = s_pos;
+    var dl = cur_len;
+    while p < s_end {
+        invariant p <= s_end
+        decreases s_end - p
+        let dc = dsh_u8_at(src, p, slen);
+        if dc == 34u8 {
+            return (u64_from_u32(p + 1u32) << 32u64) | u64_from_u32(dl);
+        }
+        if dc == 92u8 && s_end - p >= 2u32 {
+            let nx = dsh_u8_at(src, p + 1u32, slen);
+            if nx == 10u8 { p = p + 2u32; continue; }
+            if nx == 34u8 || nx == 92u8 || nx == 36u8 || nx == 96u8 {
+                if dl >= LEX_MAX_DELIM { return 1u64 << 63u64; }
+                if dst != 0usize { dsh_u8_set(dst, dl, LEX_MAX_DELIM, nx); }
+                dl = dl + 1u32;
+                p = p + 2u32;
+                continue;
+            }
+        }
+        if dl >= LEX_MAX_DELIM { return 1u64 << 63u64; }
+        if dst != 0usize { dsh_u8_set(dst, dl, LEX_MAX_DELIM, dc); }
+        dl = dl + 1u32;
+        p = p + 1u32;
+    }
+    (u64_from_u32(p) << 32u64) | u64_from_u32(dl)
+}
+
+local fn lex_unquote_sq_delim(src: USize, slen: U32, s_pos: U32, s_end: U32, dst: USize, cur_len: U32) -> U64 {
+    returns(_ => true)
+    if src == 0usize || s_pos > s_end || s_end > slen { return (u64_from_u32(s_end) << 32u64) | u64_from_u32(cur_len); }
+    var p = s_pos;
+    var dl = cur_len;
+    while p < s_end {
+        invariant p <= s_end
+        decreases s_end - p
+        let c = dsh_u8_at(src, p, slen);
+        if c == 39u8 {
+            return (u64_from_u32(p + 1u32) << 32u64) | u64_from_u32(dl);
+        }
+        if dl >= LEX_MAX_DELIM { return 1u64 << 63u64; }
+        if dst != 0usize { dsh_u8_set(dst, dl, LEX_MAX_DELIM, c); }
+        dl = dl + 1u32;
+        p = p + 1u32;
+    }
+    (u64_from_u32(p) << 32u64) | u64_from_u32(dl)
+}
+
+// Unquote heredoc delimiter `src[off..off+len)` into `dst[0..LEX_MAX_DELIM)`.
+// Returns `(quoted_bit << 32) | dlen`, or `(1 << 63)` on overflow (>128 bytes)!
+local fn lex_unquote_delim(src: USize, slen: U32, off: U32, len: U32, dst: USize) -> U64 {
+    returns(_ => true)
+    if src == 0usize { return 0u64; }
+    if off > slen { return 0u64; }
+    if len > slen - off { return 0u64; }
+    let end = off + len;
+    var p = off;
+    var dl = 0u32;
+    var quoted = 0u64;
+    while p < end {
+        invariant p <= end
+        decreases end - p
+        let c = dsh_u8_at(src, p, slen);
+        if c == 36u8 && end - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 39u8 {
+            quoted = 1u64;
+            let r = lex_decode_ansic_delim(src, slen, p + 2u32, end, dst, dl);
+            if (r >> 63u64) != 0u64 { return r; }
+            let np = u32_from_u64_trunc(r >> 32u64);
+            dl = u32_from_u64_trunc(r);
+            if np > p && np <= end { p = np; continue; }
+            p = end;
+            continue;
+        }
+        if c == 36u8 && end - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 34u8 {
+            quoted = 1u64;
+            let r = lex_unquote_dq_delim(src, slen, p + 2u32, end, dst, dl);
+            if (r >> 63u64) != 0u64 { return r; }
+            let np = u32_from_u64_trunc(r >> 32u64);
+            dl = u32_from_u64_trunc(r);
+            if np > p && np <= end { p = np; continue; }
+            p = end;
+            continue;
+        }
+        if c == 39u8 {
+            quoted = 1u64;
+            let r = lex_unquote_sq_delim(src, slen, p + 1u32, end, dst, dl);
+            if (r >> 63u64) != 0u64 { return r; }
+            let np = u32_from_u64_trunc(r >> 32u64);
+            dl = u32_from_u64_trunc(r);
+            if np > p && np <= end { p = np; continue; }
+            p = end;
+            continue;
+        }
+        if c == 34u8 {
+            quoted = 1u64;
+            let r = lex_unquote_dq_delim(src, slen, p + 1u32, end, dst, dl);
+            if (r >> 63u64) != 0u64 { return r; }
+            let np = u32_from_u64_trunc(r >> 32u64);
+            dl = u32_from_u64_trunc(r);
+            if np > p && np <= end { p = np; continue; }
+            p = end;
+            continue;
+        }
+        if c == 92u8 && end - p >= 2u32 {
+            let nx = dsh_u8_at(src, p + 1u32, slen);
+            if nx == 10u8 { p = p + 2u32; continue; }
+            quoted = 1u64;
+            if dl >= LEX_MAX_DELIM { return 1u64 << 63u64; }
+            if dst != 0usize { dsh_u8_set(dst, dl, LEX_MAX_DELIM, nx); }
+            dl = dl + 1u32;
+            p = p + 2u32;
+            continue;
+        }
+        if dl >= LEX_MAX_DELIM { return 1u64 << 63u64; }
+        if dst != 0usize { dsh_u8_set(dst, dl, LEX_MAX_DELIM, c); }
+        dl = dl + 1u32;
+        p = p + 1u32;
+    }
+    (quoted << 32u64) | u64_from_u32(dl)
+}
+
+local fn lex_count_trailing_bs(src: USize, slen: U32, line_start: U32, line_end: U32) -> U32 {
+    returns(_ => true)
+    if src == 0usize || line_end > slen || line_start >= line_end { return 0u32; }
+    var bs = 0u32;
+    var k = line_end;
+    while k > line_start && dsh_u8_at(src, k - 1u32, slen) == 92u8 {
+        invariant k <= line_end && k >= line_start
+        decreases k - line_start
+        bs = bs + 1u32;
+        k = k - 1u32;
+    }
+    bs
+}
+
+local fn lex_skip_tabs(src: USize, slen: U32, start: U32) -> U32 {
+    returns(r => r <= slen)
+    if src == 0usize || start >= slen { return slen; }
+    var q = start;
+    while q < slen && dsh_u8_at(src, q, slen) == 9u8 {
+        invariant q <= slen
+        decreases slen - q
+        q = q + 1u32;
+    }
+    q
+}
+
+local fn lex_find_nl(src: USize, slen: U32, start: U32) -> U32 {
+    returns(r => r <= slen)
+    if src == 0usize || start >= slen { return slen; }
+    var q = start;
+    while q < slen && dsh_u8_at(src, q, slen) != 10u8 {
+        invariant q <= slen
+        decreases slen - q
+        q = q + 1u32;
+    }
+    q
+}
+
+// Read one heredoc body starting at `src[start..slen)` until delimiter `delim[0..dlen)` matches.
+// `dlen_flags`: low 30 bits = dlen, bit 31 = strip_tabs (`<<-`), bit 30 = expand_hd (unquoted delim -> join `\<LF>`!).
+// Writes `(body_start << 32) | body_len` into `out_span[0]`, returns new `p` after delimiter line.
+local fn lex_read_heredoc_body(src: USize, slen: U32, start: U32, delim: USize, dlen_flags: U32, out_span: USize) -> U32 {
+    returns(np => np <= slen)
+    if src == 0usize || start > slen { return slen; }
+    let dlen = dlen_flags & 0x3FFF_FFFFu32;
+    let strip_tabs = (dlen_flags & 0x8000_0000u32) != 0u32;
+    let expand_hd = (dlen_flags & 0x4000_0000u32) != 0u32;
+    let body_start = start;
+    var p = start;
+    var prev_cont = false;
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        let line_start = p;
+        let cmp_start = if strip_tabs && !prev_cont { lex_skip_tabs(src, slen, p) } else { p };
+        let line_end = lex_find_nl(src, slen, cmp_start);
+        let next_p = if line_end < slen { line_end + 1u32 } else { slen };
+        let cmp_len = if line_end >= cmp_start { line_end - cmp_start } else { 0u32 };
+        if !prev_cont && cmp_len == dlen {
+            let eq = if dlen == 0u32 {
+                true
+            } else if delim != 0usize {
+                dsh_bytes_eq(src + usize_from_u32(cmp_start), cmp_len, delim, dlen)
+            } else {
+                false
+            };
+            if eq {
+                if out_span != 0usize {
+                    dsh_u64_set(out_span, 0u32, 1u32, (u64_from_u32(body_start) << 32u64) | u64_from_u32(line_start - body_start));
+                }
+                return next_p;
+            }
+        }
+        if expand_hd && line_end < slen {
+            let bs = lex_count_trailing_bs(src, slen, line_start, line_end);
+            prev_cont = (bs & 1u32) != 0u32;
+        } else {
+            prev_cont = false;
+        }
+        if next_p > p && next_p <= slen { p = next_p; continue; }
+        p = slen;
+    }
+    if out_span != 0usize {
+        // Bit 63 marks unclosed heredoc (hit EOF without seeing delimiter) for PS2 REPL detection!
+        dsh_u64_set(out_span, 0u32, 1u32, (1u64 << 63u64) | (u64_from_u32(body_start) << 32u64) | u64_from_u32(slen - body_start));
+    }
+    slen
+}
+
+// ============================================================================
+// Assignment Classification (`a=b`, `a+=b`, `a[1 + 2]=b`, `a=(...)`)
+// ============================================================================
+
+// Returns: 0 = not assignment, 1 = plain `a=b`, 2 = `a+=b`, 3 = `a=(...)`, 4 = `a+=(...)`
+local fn lex_classify_assign(src: USize, slen: U32, off: U32, len: U32) -> U32 {
+    returns(r => r <= 4u32)
+    if src == 0usize || len < 2u32 || off > slen || len > slen - off { return 0u32; }
+    let c0 = dsh_u8_at(src, off, slen);
+    if !dsh_is_name_start(c0) { return 0u32; }
+    let end = off + len;
+    var p = off + 1u32;
+    while p < end && dsh_is_name_cont(dsh_u8_at(src, p, slen)) {
+        invariant p <= end
+        decreases end - p
+        p = p + 1u32;
+    }
+    // Optional balanced subscript `[...]`
+    if p < end && dsh_u8_at(src, p, slen) == 91u8 {
+        p = p + 1u32;
+        var bdep = 1u32;
+        var in_sq = false;
+        var in_dq = false;
+        while p < end && bdep > 0u32 {
+            invariant p <= end
+            decreases end - p
+            let c = dsh_u8_at(src, p, slen);
+            if in_sq {
+                if c == 39u8 { in_sq = false; }
+                p = p + 1u32;
+                continue;
+            }
+            if c == 92u8 && end - p >= 2u32 { p = p + 2u32; continue; }
+            if in_dq {
+                if c == 34u8 { in_dq = false; }
+                p = p + 1u32;
+                continue;
+            }
+            if c == 39u8 { in_sq = true; p = p + 1u32; continue; }
+            if c == 34u8 { in_dq = true; p = p + 1u32; continue; }
+            if c == 91u8 { bdep = bdep + 1u32; }
+            else if c == 93u8 { bdep = bdep - 1u32; }
+            p = p + 1u32;
+        }
+        if bdep != 0u32 { return 0u32; }
+    }
+    var plus = false;
+    if p < end && dsh_u8_at(src, p, slen) == 43u8 {
+        plus = true;
+        p = p + 1u32;
+    }
+    if p >= end || dsh_u8_at(src, p, slen) != 61u8 { return 0u32; }
+    let after_eq = p + 1u32;
+    var is_arr = false;
+    if after_eq < end && dsh_u8_at(src, after_eq, slen) == 40u8 && dsh_u8_at(src, end - 1u32, slen) == 41u8 {
+        // Verify the opening `(` at `after_eq` balances specifically with the final `)` at `end - 1`
+        // so `a=(1)+(2)` is NOT misclassified as an array compound literal!
+        var ap = after_eq + 1u32;
+        var pdep = 1u32;
+        var asq = false;
+        var adq = false;
+        while ap < end && pdep > 0u32 {
+            invariant ap <= end
+            decreases end - ap
+            let ac = dsh_u8_at(src, ap, slen);
+            if asq { if ac == 39u8 { asq = false; } ap = ap + 1u32; continue; }
+            if ac == 92u8 && end - ap >= 2u32 { ap = ap + 2u32; continue; }
+            if adq { if ac == 34u8 { adq = false; } ap = ap + 1u32; continue; }
+            if ac == 39u8 { asq = true; ap = ap + 1u32; continue; }
+            if ac == 34u8 { adq = true; ap = ap + 1u32; continue; }
+            if ac == 40u8 { pdep = pdep + 1u32; }
+            else if ac == 41u8 { pdep = pdep - 1u32; }
+            ap = ap + 1u32;
+        }
+        is_arr = pdep == 0u32 && ap == end;
+    }
+    if is_arr {
+        return if plus { 4u32 } else { 3u32 };
+    }
+    if plus { 2u32 } else { 1u32 }
+}
+
+// Check if `src[p..slen)` starts an assignment subscript `IDENT[...]=` or `IDENT[...]+=` and return index after `]`.
+// Returns 0 if not an assignment subscript.
+local fn lex_scan_assign_sub(src: USize, slen: U32, word_start: U32, brk_pos: U32) -> U32 {
+    returns(r => r <= slen)
+    if src == 0usize || word_start >= brk_pos || brk_pos >= slen { return 0u32; }
+    if !dsh_is_name_start(dsh_u8_at(src, word_start, slen)) { return 0u32; }
+    var k = word_start + 1u32;
+    while k < brk_pos {
+        invariant k <= brk_pos
+        decreases brk_pos - k
+        if !dsh_is_name_cont(dsh_u8_at(src, k, slen)) { return 0u32; }
+        k = k + 1u32;
+    }
+    var p = brk_pos + 1u32;
+    var bdep = 1u32;
+    var in_sq = false;
+    var in_dq = false;
+    while p < slen && bdep > 0u32 {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        if in_sq {
+            if c == 39u8 { in_sq = false; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 92u8 && slen - p >= 2u32 { p = p + 2u32; continue; }
+        if in_dq {
+            if c == 34u8 { in_dq = false; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 39u8 { in_sq = true; p = p + 1u32; continue; }
+        if c == 34u8 { in_dq = true; p = p + 1u32; continue; }
+        if c == 91u8 { bdep = bdep + 1u32; }
+        else if c == 93u8 { bdep = bdep - 1u32; }
+        p = p + 1u32;
+    }
+    if bdep != 0u32 { return 0u32; }
+    // Verify followed by `=` or `+=`
+    if p < slen && dsh_u8_at(src, p, slen) == 61u8 { return p; }
+    if slen - p >= 2u32 && dsh_u8_at(src, p, slen) == 43u8 && dsh_u8_at(src, p + 1u32, slen) == 61u8 { return p; }
+    0u32
+}
+
+// ============================================================================
+// Zero-Recursion Iterative Word Scanner (Explicit Nesting Stack!)
+// ============================================================================
+// Scans one complete Bash word starting at `src[start..slen)`.
+// Handles `'...'`, `"..."`, `$'...'`, `$"..."`, nested `$(...)` (with `case ... esac` paren awareness!),
+// `$((...))`, `${...}`, `` `...` ``, balanced assignment subscripts `a[1 + 2]=x`, array assignments `a=(...)`,
+// extglob `+(...)`, and process substitutions `<(...)`/`>(...)`.
+// Writes flags into `out_flags[0]`, line delta into `out_lines[0]`, error into `out_err[0]`.
+// Returns end offset `end_p <= slen`.
+local fn lex_skip_sq(src: USize, slen: U32, start: U32, out_lines: USize) -> U64 {
+    returns(_ => true)
+    // Returns `(closed << 32) | new_p`
+    if src == 0usize || start > slen { return u64_from_u32(slen); }
+    var p = start;
+    var ln = 0u32;
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        if c == 10u8 { ln = ln + 1u32; }
+        p = p + 1u32;
+        if c == 39u8 {
+            if out_lines != 0usize { dsh_u32_set(out_lines, 0u32, 1u32, ln); }
+            return (1u64 << 32u64) | u64_from_u32(p);
+        }
+    }
+    if out_lines != 0usize { dsh_u32_set(out_lines, 0u32, 1u32, ln); }
+    u64_from_u32(p)
+}
+
+local fn lex_skip_ansic(src: USize, slen: U32, start: U32, out_lines: USize) -> U64 {
+    returns(_ => true)
+    if src == 0usize || start > slen { return u64_from_u32(slen); }
+    var p = start;
+    var ln = 0u32;
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        if c == 92u8 && slen - p >= 2u32 {
+            if dsh_u8_at(src, p + 1u32, slen) == 10u8 { ln = ln + 1u32; }
+            p = p + 2u32;
+            continue;
+        }
+        if c == 10u8 { ln = ln + 1u32; }
+        p = p + 1u32;
+        if c == 39u8 {
+            if out_lines != 0usize { dsh_u32_set(out_lines, 0u32, 1u32, ln); }
+            return (1u64 << 32u64) | u64_from_u32(p);
+        }
+    }
+    if out_lines != 0usize { dsh_u32_set(out_lines, 0u32, 1u32, ln); }
+    u64_from_u32(p)
+}
+
+local fn lex_scan_ident_end(src: USize, slen: U32, start: U32) -> U32 {
+    returns(r => r <= slen)
+    if src == 0usize || start >= slen { return slen; }
+    var p = start + 1u32;
+    while p < slen && dsh_is_name_cont(dsh_u8_at(src, p, slen)) {
+        invariant p <= slen
+        decreases slen - p
+        p = p + 1u32;
+    }
+    p
+}
+
+// Step helper for `NEST_CMDSUB` inside `lex_scan_word`: returns new `p` (`> orig_p && <= slen`).
+// Updates `top` in `state4[0]`, `lines` in `state4[1]`, `err` in `state4[2]`.
+local fn lex_step_cmdsub(src: USize, slen: U32, p: U32, start: U32, skp: USize, sap_st: USize) -> U32 {
+    returns(_ => true)
+    if p >= slen { return slen; }
+    if src == 0usize || skp == 0usize || sap_st == 0usize { return slen; }
+    let sap = usize_from_u64(dsh_u64_at(sap_st, 0u32, 2u32));
+    let st4 = usize_from_u64(dsh_u64_at(sap_st, 1u32, 2u32));
+    if sap == 0usize || st4 == 0usize { return p + 1u32; }
+    let top = dsh_u32_at(st4, 0u32, 4u32);
+    if top == 0u32 || top > LEX_MAX_NEST { return p + 1u32; }
+    let c = dsh_u8_at(src, p, slen);
+    var aux = dsh_u32_at(sap, top - 1u32, LEX_MAX_NEST);
+    let case_dep = aux & 0xFFFFu32;
+    let in_case_pat = (aux & 0x20000u32) != 0u32;
+    if c == 35u8 && (p == start || lex_is_meta(dsh_u8_at(src, p - 1u32, slen))) {
+        let nl = lex_find_nl(src, slen, p);
+        if nl > p && nl <= slen { return nl; }
+        return p + 1u32;
+    }
+    if dsh_is_alpha(c) && (p == start || lex_is_meta(dsh_u8_at(src, p - 1u32, slen))) {
+        let ws = p;
+        let we = lex_scan_ident_end(src, slen, p);
+        let wl = if we >= ws { we - ws } else { 0u32 };
+        let boundary_after = we >= slen || lex_is_meta(dsh_u8_at(src, we, slen));
+        if boundary_after {
+            if dsh_bytes_eq(src + usize_from_u32(ws), wl, bytes_ptr(b"case"), 4u32) {
+                aux = ((case_dep + 1u32) & 0xFFFFu32) | 0x10000u32;
+                dsh_u32_set(sap, top - 1u32, LEX_MAX_NEST, aux);
+            } else if dsh_bytes_eq(src + usize_from_u32(ws), wl, bytes_ptr(b"in"), 2u32) && (aux & 0x10000u32) != 0u32 {
+                aux = (case_dep & 0xFFFFu32) | 0x20000u32;
+                dsh_u32_set(sap, top - 1u32, LEX_MAX_NEST, aux);
+            } else if dsh_bytes_eq(src + usize_from_u32(ws), wl, bytes_ptr(b"esac"), 4u32) && case_dep > 0u32 {
+                dsh_u32_set(sap, top - 1u32, LEX_MAX_NEST, (case_dep - 1u32) & 0xFFFFu32);
+            }
+        }
+        if we > p && we <= slen { return we; }
+        return p + 1u32;
+    }
+    if case_dep > 0u32 && c == 59u8 && slen - p >= 2u32 &&
+       (dsh_u8_at(src, p + 1u32, slen) == 59u8 || dsh_u8_at(src, p + 1u32, slen) == 38u8) {
+        dsh_u32_set(sap, top - 1u32, LEX_MAX_NEST, (case_dep & 0xFFFFu32) | 0x20000u32);
+        return p + 2u32;
+    }
+    if c == 40u8 {
+        if !in_case_pat {
+            if top >= LEX_MAX_NEST { dsh_u32_set(st4, 2u32, 4u32, DSH_ERR_DEPTH); return p; }
+            dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_PAREN);
+            dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+            dsh_u32_set(st4, 0u32, 4u32, top + 1u32);
+        }
+        return p + 1u32;
+    }
+    if c == 41u8 {
+        if in_case_pat {
+            dsh_u32_set(sap, top - 1u32, LEX_MAX_NEST, case_dep & 0xFFFFu32);
+            return p + 1u32;
+        }
+        dsh_u32_set(st4, 0u32, 4u32, top - 1u32);
+        return p + 1u32;
+    }
+    if c == 10u8 { dsh_u32_set(st4, 1u32, 4u32, dsh_u32_at(st4, 1u32, 4u32) + 1u32); }
+    p + 1u32
+}
+
+// Step helper for `$` sequences (`$'...'`, `$"..."`, `$((...))`, `$(...)`, `${...}`)
+local fn lex_step_dollar(src: USize, slen: U32, p: U32, in_dq: Bool, skp: USize, sap_st: USize) -> U32 {
+    returns(_ => true)
+    if p >= slen { return slen; }
+    if src == 0usize || skp == 0usize || sap_st == 0usize { return slen; }
+    let sap = usize_from_u64(dsh_u64_at(sap_st, 0u32, 2u32));
+    let st4 = usize_from_u64(dsh_u64_at(sap_st, 1u32, 2u32));
+    if sap == 0usize || st4 == 0usize || slen - p < 2u32 { return p + 1u32; }
+    let top = dsh_u32_at(st4, 0u32, 4u32);
+    let c1 = dsh_u8_at(src, p + 1u32, slen);
+    if !in_dq && c1 == 39u8 {
+        if top == 0u32 { dsh_u32_set(st4, 3u32, 4u32, dsh_u32_at(st4, 3u32, 4u32) | TOKF_QUOTED); }
+        var ac_ln: U32 = 0u32;
+        let ac = lex_skip_ansic(src, slen, p + 2u32, addr_of_mut(ac_ln));
+        dsh_u32_set(st4, 1u32, 4u32, dsh_u32_at(st4, 1u32, 4u32) + ac_ln);
+        let np = u32_from_u64_trunc(ac);
+        if (ac >> 32u64) == 0u64 {
+            dsh_u32_set(st4, 2u32, 4u32, DSH_ERR_SYNTAX);
+            if np <= slen { return np; }
+            return slen;
+        }
+        if np > p && np <= slen { return np; }
+        return slen;
+    }
+    if !in_dq && c1 == 34u8 {
+        if top == 0u32 { dsh_u32_set(st4, 3u32, 4u32, dsh_u32_at(st4, 3u32, 4u32) | TOKF_QUOTED); }
+        if top >= LEX_MAX_NEST { dsh_u32_set(st4, 2u32, 4u32, DSH_ERR_DEPTH); return p; }
+        dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_DQUOTE);
+        dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+        dsh_u32_set(st4, 0u32, 4u32, top + 1u32);
+        return p + 2u32;
+    }
+    if c1 == 40u8 {
+        if top >= LEX_MAX_NEST { dsh_u32_set(st4, 2u32, 4u32, DSH_ERR_DEPTH); return p; }
+        if slen - p >= 3u32 && dsh_u8_at(src, p + 2u32, slen) == 40u8 {
+            dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_ARITH);
+            dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+            dsh_u32_set(st4, 0u32, 4u32, top + 1u32);
+            return p + 3u32;
+        }
+        dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_CMDSUB);
+        dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+        dsh_u32_set(st4, 0u32, 4u32, top + 1u32);
+        return p + 2u32;
+    }
+    if c1 == 123u8 {
+        if top >= LEX_MAX_NEST { dsh_u32_set(st4, 2u32, 4u32, DSH_ERR_DEPTH); return p; }
+        dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_PARAM);
+        dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+        dsh_u32_set(st4, 0u32, 4u32, top + 1u32);
+        return p + 2u32;
+    }
+    p + 1u32
+}
+
+local fn lex_scan_word(src: USize, slen: U32, start: U32, out_flags: USize, out_lines: USize, out_err: USize) -> U32 {
+    returns(r => r <= slen)
+    if src == 0usize || start >= slen { return slen; }
+    // Caller passes allow_bang_extglob in out_flags[0] (1 = non-command position, allow `!(...)`).
+    let allow_bang = if out_flags != 0usize { dsh_u32_at(out_flags, 0u32, 1u32) != 0u32 } else { false };
+
+    var stk_k: [U32; 64] = zeroed;
+    var stk_aux: [U32; 64] = zeroed;
+    var st4: [U32; 4] = zeroed; // [0]=top, [1]=lines, [2]=err, [3]=flags
+    var sap_st: [U64; 2] = zeroed;
+    let skp = addr_of_mut(stk_k);
+    let sap = addr_of_mut(stk_aux);
+    let stp = addr_of_mut(st4);
+    let ssp = addr_of_mut(sap_st);
+    dsh_u64_set(ssp, 0u32, 2u32, u64_from_usize(sap));
+    dsh_u64_set(ssp, 1u32, 2u32, u64_from_usize(stp));
+
+    var p = start;
+    if slen - p >= 2u32 && (dsh_u8_at(src, p, slen) == 60u8 || dsh_u8_at(src, p, slen) == 62u8) &&
+       dsh_u8_at(src, p + 1u32, slen) == 40u8 {
+        dsh_u32_set(stp, 3u32, 4u32, TOKF_PROC_SUB);
+        dsh_u32_set(skp, 0u32, LEX_MAX_NEST, NEST_CMDSUB);
+        dsh_u32_set(sap, 0u32, LEX_MAX_NEST, 0u32);
+        dsh_u32_set(stp, 0u32, 4u32, 1u32);
+        p = p + 2u32;
+    }
+    if p > slen { return slen; }
+
+    while p < slen && dsh_u32_at(stp, 2u32, 4u32) == DSH_OK {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        let top = dsh_u32_at(stp, 0u32, 4u32);
+        let cur_k = if top > 0u32 { dsh_u32_at(skp, top - 1u32, LEX_MAX_NEST) } else { 0u32 };
+
+        if top == 0u32 && lex_is_meta(c) { break; }
+
+        if c == 92u8 {
+            if slen - p >= 2u32 {
+                if dsh_u8_at(src, p + 1u32, slen) == 10u8 {
+                    dsh_u32_set(stp, 1u32, 4u32, dsh_u32_at(stp, 1u32, 4u32) + 1u32);
+                    if top == 0u32 { dsh_u32_set(stp, 3u32, 4u32, dsh_u32_at(stp, 3u32, 4u32) | TOKF_HAS_CONT); }
+                } else if top == 0u32 {
+                    dsh_u32_set(stp, 3u32, 4u32, dsh_u32_at(stp, 3u32, 4u32) | TOKF_QUOTED);
+                }
+                p = p + 2u32;
+                continue;
+            }
+            if top == 0u32 { dsh_u32_set(stp, 3u32, 4u32, dsh_u32_at(stp, 3u32, 4u32) | TOKF_QUOTED); }
+            p = p + 1u32;
+            continue;
+        }
+
+        if top > 0u32 && cur_k == NEST_DQUOTE {
+            if c == 34u8 { dsh_u32_set(stp, 0u32, 4u32, top - 1u32); p = p + 1u32; continue; }
+            if c == 10u8 { dsh_u32_set(stp, 1u32, 4u32, dsh_u32_at(stp, 1u32, 4u32) + 1u32); p = p + 1u32; continue; }
+            if c == 96u8 {
+                if top >= LEX_MAX_NEST { dsh_u32_set(stp, 2u32, 4u32, DSH_ERR_DEPTH); break; }
+                dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_BACKTICK);
+                dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+                dsh_u32_set(stp, 0u32, 4u32, top + 1u32);
+                p = p + 1u32;
+                continue;
+            }
+            if c == 36u8 {
+                let np = lex_step_dollar(src, slen, p, true, skp, ssp);
+                if np > p && np <= slen { p = np; continue; }
+                if dsh_u32_at(stp, 2u32, 4u32) != DSH_OK { break; }
+                p = p + 1u32;
+                continue;
+            }
+            p = p + 1u32;
+            continue;
+        }
+
+        if top > 0u32 && cur_k == NEST_BACKTICK {
+            if c == 96u8 { dsh_u32_set(stp, 0u32, 4u32, top - 1u32); p = p + 1u32; continue; }
+            if c == 10u8 { dsh_u32_set(stp, 1u32, 4u32, dsh_u32_at(stp, 1u32, 4u32) + 1u32); }
+            p = p + 1u32;
+            continue;
+        }
+
+        if c == 39u8 {
+            if top == 0u32 { dsh_u32_set(stp, 3u32, 4u32, dsh_u32_at(stp, 3u32, 4u32) | TOKF_QUOTED); }
+            var sq_ln: U32 = 0u32;
+            let sq = lex_skip_sq(src, slen, p + 1u32, addr_of_mut(sq_ln));
+            dsh_u32_set(stp, 1u32, 4u32, dsh_u32_at(stp, 1u32, 4u32) + sq_ln);
+            let np = u32_from_u64_trunc(sq);
+            if (sq >> 32u64) == 0u64 { dsh_u32_set(stp, 2u32, 4u32, DSH_ERR_SYNTAX); break; }
+            if np > p && np <= slen { p = np; continue; }
+            p = slen;
+            continue;
+        }
+
+        if c == 34u8 {
+            if top == 0u32 { dsh_u32_set(stp, 3u32, 4u32, dsh_u32_at(stp, 3u32, 4u32) | TOKF_QUOTED); }
+            if top >= LEX_MAX_NEST { dsh_u32_set(stp, 2u32, 4u32, DSH_ERR_DEPTH); break; }
+            dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_DQUOTE);
+            dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+            dsh_u32_set(stp, 0u32, 4u32, top + 1u32);
+            p = p + 1u32;
+            continue;
+        }
+
+        if c == 96u8 {
+            if top >= LEX_MAX_NEST { dsh_u32_set(stp, 2u32, 4u32, DSH_ERR_DEPTH); break; }
+            dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_BACKTICK);
+            dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+            dsh_u32_set(stp, 0u32, 4u32, top + 1u32);
+            p = p + 1u32;
+            continue;
+        }
+
+        if c == 36u8 {
+            let np = lex_step_dollar(src, slen, p, false, skp, ssp);
+            if np > p && np <= slen { p = np; continue; }
+            if dsh_u32_at(stp, 2u32, 4u32) != DSH_OK { break; }
+            p = p + 1u32;
+            continue;
+        }
+
+        if top > 0u32 && cur_k == NEST_PARAM {
+            if c == 125u8 { dsh_u32_set(stp, 0u32, 4u32, top - 1u32); p = p + 1u32; continue; }
+            if c == 10u8 { dsh_u32_set(stp, 1u32, 4u32, dsh_u32_at(stp, 1u32, 4u32) + 1u32); }
+            p = p + 1u32;
+            continue;
+        }
+
+        if top > 0u32 && cur_k == NEST_ARITH {
+            let adep = dsh_u32_at(sap, top - 1u32, LEX_MAX_NEST);
+            if c == 40u8 { dsh_u32_set(sap, top - 1u32, LEX_MAX_NEST, adep + 1u32); p = p + 1u32; continue; }
+            if c == 41u8 {
+                if adep == 0u32 && slen - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 41u8 {
+                    dsh_u32_set(stp, 0u32, 4u32, top - 1u32);
+                    p = p + 2u32;
+                    continue;
+                }
+                if adep > 0u32 { dsh_u32_set(sap, top - 1u32, LEX_MAX_NEST, adep - 1u32); }
+                p = p + 1u32;
+                continue;
+            }
+            if c == 10u8 { dsh_u32_set(stp, 1u32, 4u32, dsh_u32_at(stp, 1u32, 4u32) + 1u32); }
+            p = p + 1u32;
+            continue;
+        }
+
+        if top > 0u32 && cur_k == NEST_CMDSUB {
+            let np = lex_step_cmdsub(src, slen, p, start, skp, ssp);
+            if np > p && np <= slen { p = np; continue; }
+            if dsh_u32_at(stp, 2u32, 4u32) != DSH_OK { break; }
+            p = p + 1u32;
+            continue;
+        }
+
+        if top > 0u32 && cur_k == NEST_PAREN {
+            if c == 40u8 {
+                if top >= LEX_MAX_NEST { dsh_u32_set(stp, 2u32, 4u32, DSH_ERR_DEPTH); break; }
+                dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_PAREN);
+                dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+                dsh_u32_set(stp, 0u32, 4u32, top + 1u32);
+                p = p + 1u32;
+                continue;
+            }
+            if c == 41u8 { dsh_u32_set(stp, 0u32, 4u32, top - 1u32); p = p + 1u32; continue; }
+            if c == 10u8 { dsh_u32_set(stp, 1u32, 4u32, dsh_u32_at(stp, 1u32, 4u32) + 1u32); }
+            p = p + 1u32;
+            continue;
+        }
+
+        if c == 91u8 {
+            let sub_end = lex_scan_assign_sub(src, slen, start, p);
+            if sub_end > p && sub_end <= slen { p = sub_end; continue; }
+        }
+        if c == 61u8 && slen - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 40u8 {
+            if lex_classify_assign(src, slen, start, (p - start) + 1u32) != 0u32 {
+                if top >= LEX_MAX_NEST { dsh_u32_set(stp, 2u32, 4u32, DSH_ERR_DEPTH); break; }
+                dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_PAREN);
+                dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+                dsh_u32_set(stp, 0u32, 4u32, top + 1u32);
+                p = p + 2u32;
+                continue;
+            }
+        }
+        if lex_is_extglob_ch(c) && slen - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 40u8 {
+            if c != 33u8 || p > start || allow_bang {
+                if top >= LEX_MAX_NEST { dsh_u32_set(stp, 2u32, 4u32, DSH_ERR_DEPTH); break; }
+                dsh_u32_set(skp, top, LEX_MAX_NEST, NEST_PAREN);
+                dsh_u32_set(sap, top, LEX_MAX_NEST, 0u32);
+                dsh_u32_set(stp, 0u32, 4u32, top + 1u32);
+                p = p + 2u32;
+                continue;
+            }
+        }
+        p = p + 1u32;
+    }
+
+    var err = dsh_u32_at(stp, 2u32, 4u32);
+    if err == DSH_OK && dsh_u32_at(stp, 0u32, 4u32) != 0u32 { err = DSH_ERR_SYNTAX; }
+    if out_err != 0usize && err != DSH_OK { dsh_u32_set(out_err, 0u32, 1u32, err); }
+    if out_flags != 0usize { dsh_u32_set(out_flags, 0u32, 1u32, dsh_u32_at(stp, 3u32, 4u32)); }
+    if out_lines != 0usize { dsh_u32_set(out_lines, 0u32, 1u32, dsh_u32_at(stp, 1u32, 4u32)); }
+    p
+}
+
+// Drain all queued heredocs starting at `src[start..slen)` (called on `\n` or EOF!)
+local fn lex_drain_heredocs(src: USize, slen: U32, start: U32, toks: USize, hd_meta: USize, hd_delims: USize) -> U32 {
+    returns(np => np <= slen)
+    if start > slen { return slen; }
+    if src == 0usize || toks == 0usize || hd_meta == 0usize || hd_delims == 0usize { return slen; }
+    let hd_cnt = dsh_u32_at(hd_meta, 0u32, 68u32);
+    let lim = if hd_cnt > LEX_MAX_HEREDOCS { LEX_MAX_HEREDOCS } else { hd_cnt };
+    var p = start;
+    var hi = 0u32;
+    while hi < lim {
+        invariant hi <= lim
+        decreases lim - hi
+        let mb = 4u32 + hi * 4u32;
+        let tok_idx = dsh_u32_at(hd_meta, mb + 0u32, 68u32);
+        let dlen_flags = dsh_u32_at(hd_meta, mb + 1u32, 68u32);
+        let tok_fl_line = dsh_u32_at(hd_meta, mb + 2u32, 68u32);
+        var span: U64 = 0u64;
+        let delim_ptr = hd_delims + usize_from_u32(hi * LEX_MAX_DELIM);
+        p = lex_read_heredoc_body(src, slen, p, delim_ptr, dlen_flags, addr_of_mut(span));
+        let unclosed = (span >> 63u64) != 0u64;
+        let boff = u32_from_u64_trunc((span >> 32u64) & 0x7FFF_FFFFu64);
+        let blen = u32_from_u64_trunc(span);
+        let fl_final = if unclosed { tok_fl_line | TOKF_HD_UNCLOSED } else { tok_fl_line };
+        if tok_idx < DSH_MAX_TOKENS {
+            dsh_tok_set(toks, tok_idx, TOK_HEREDOC_BODY, boff, blen, fl_final);
+        }
+        hi = hi + 1u32;
+    }
+    dsh_u32_set(hd_meta, 0u32, 68u32, 0u32);
+    if p > slen { slen } else { p }
+}
+
+local fn lex_count_nls(src: USize, slen: U32, a: U32, b: U32) -> U32 {
+    returns(_ => true)
+    if src == 0usize || a >= b || b > slen { return 0u32; }
+    var cnt = 0u32;
+    var i = a;
+    while i < b {
+        invariant i <= b
+        decreases b - i
+        if dsh_u8_at(src, i, slen) == 10u8 { cnt = cnt + 1u32; }
+        i = i + 1u32;
+    }
+    cnt
+}
+
+local fn lex_all_digits(src: USize, slen: U32, a: U32, b: U32) -> Bool {
+    returns(_ => true)
+    if src == 0usize || a >= b || b > slen { return false; }
+    var i = a;
+    while i < b {
+        invariant i <= b
+        decreases b - i
+        if !dsh_is_digit(dsh_u8_at(src, i, slen)) { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+// ============================================================================
+// Public Lexer Entry Point (`dsh_lex`)
+// ============================================================================
+
+// Classify and emit one operator token at `src[p..slen)` (`; & | ( ) < >`).
+// Returns `(olen << 32) | next_hd_mode` (0 if not an operator or procsub `<(` / `>(`).
+local fn lex_match_op(src: USize, slen: U32, p: U32, arith_end_off: U32, toks: USize, tcnt_line: U64) -> U64 {
+    returns(_ => true)
+    if src == 0usize || p >= slen || toks == 0usize { return 0u64; }
+    let tcnt = u32_from_u64_trunc(tcnt_line);
+    let line = u32_from_u64_trunc(tcnt_line >> 32u64);
+    let c = dsh_u8_at(src, p, slen);
+    let c1 = if slen - p >= 2u32 { dsh_u8_at(src, p + 1u32, slen) } else { 0u8 };
+    let c2 = if slen - p >= 3u32 { dsh_u8_at(src, p + 2u32, slen) } else { 0u8 };
+    var kind = 0u32;
+    var olen = 0u32;
+    var next_hd = 0u32;
+    if c == 59u8 {
+        kind = TOK_SEMI; olen = 1u32;
+        if c1 == 59u8 && c2 == 38u8 { kind = TOK_DSEMI_AND; olen = 3u32; }
+        else if c1 == 59u8 { kind = TOK_DSEMI; olen = 2u32; }
+        else if c1 == 38u8 { kind = TOK_SEMI_AND; olen = 2u32; }
+    } else if c == 38u8 {
+        kind = TOK_AMP; olen = 1u32;
+        if c1 == 38u8 { kind = TOK_AND_IF; olen = 2u32; }
+        else if c1 == 62u8 && c2 == 62u8 { kind = TOK_AMP_DGT; olen = 3u32; }
+        else if c1 == 62u8 { kind = TOK_AMP_GT; olen = 2u32; }
+    } else if c == 124u8 {
+        kind = TOK_PIPE; olen = 1u32;
+        if c1 == 124u8 { kind = TOK_OR_IF; olen = 2u32; }
+        else if c1 == 38u8 { kind = TOK_PIPE_AMP; olen = 2u32; }
+    } else if c == 40u8 {
+        if c1 == 40u8 && slen - p >= 2u32 { kind = TOK_DLPAREN; olen = 2u32; }
+        else { kind = TOK_LPAREN; olen = 1u32; }
+    } else if c == 41u8 {
+        if c1 == 41u8 && slen - p >= 2u32 { kind = TOK_DRPAREN; olen = 2u32; }
+        else { kind = TOK_RPAREN; olen = 1u32; }
+    } else if c == 60u8 {
+        if c1 == 40u8 && p >= arith_end_off { return 0u64; } // `<(...)` procsub -> word
+        kind = TOK_LT; olen = 1u32;
+        if c1 == 60u8 && c2 == 60u8 { kind = TOK_TLT; olen = 3u32; }
+        else if c1 == 60u8 && c2 == 45u8 { kind = TOK_DLT_DASH; olen = 3u32; next_hd = 2u32; }
+        else if c1 == 60u8 { kind = TOK_DLT; olen = 2u32; next_hd = 1u32; }
+        else if c1 == 38u8 { kind = TOK_LT_AND; olen = 2u32; }
+        else if c1 == 62u8 { kind = TOK_LT_GT; olen = 2u32; }
+        if p < arith_end_off { next_hd = 0u32; }
+    } else if c == 62u8 {
+        if c1 == 40u8 && p >= arith_end_off { return 0u64; } // `>(...)` procsub -> word
+        kind = TOK_GT; olen = 1u32;
+        if c1 == 62u8 { kind = TOK_DGT; olen = 2u32; }
+        else if c1 == 38u8 { kind = TOK_GT_AND; olen = 2u32; }
+        else if c1 == 124u8 { kind = TOK_CLOBBER; olen = 2u32; }
+    }
+    if olen == 0u32 { return 0u64; }
+    dsh_tok_set(toks, tcnt, kind, p, olen, line << 8u32);
+    (u64_from_u32(olen) << 32u64) | u64_from_u32(next_hd) | (u64_from_u32(kind) << 8u64)
+}
+
+local fn lex_is_cmd_intro_kw(src: USize, slen: U32, off: U32, len: U32) -> Bool {
+    returns(_ => true)
+    if src == 0usize || off > slen || len > slen - off { return false; }
+    let p = src + usize_from_u32(off);
+    if len == 1u32 {
+        let c = dsh_u8_at(p, 0u32, 1u32);
+        return c == 33u8 || c == 123u8; // `!` or `{`
+    }
+    if len == 2u32 {
+        return dsh_bytes_eq(p, 2u32, bytes_ptr(b"do"), 2u32) ||
+               dsh_bytes_eq(p, 2u32, bytes_ptr(b"if"), 2u32);
+    }
+    if len == 4u32 {
+        return dsh_bytes_eq(p, 4u32, bytes_ptr(b"then"), 4u32) ||
+               dsh_bytes_eq(p, 4u32, bytes_ptr(b"else"), 4u32) ||
+               dsh_bytes_eq(p, 4u32, bytes_ptr(b"elif"), 4u32);
+    }
+    if len == 5u32 {
+        return dsh_bytes_eq(p, 5u32, bytes_ptr(b"while"), 5u32) ||
+               dsh_bytes_eq(p, 5u32, bytes_ptr(b"until"), 5u32);
+    }
+    false
+}
+
+// Static non-reentrant heredoc scratch workspace (keeps DewOS Ring-3 stack frame tiny!)
+#align(16)
+static mut LEX_HD_META: [U32; 68] = zeroed
+#align(16)
+static mut LEX_HD_DELIMS: [U8; 2048] = zeroed
+
+pub fn dsh_lex(src: USize, slen: U32, toks: USize, out_err: USize) -> U32 {
+    returns(r => r <= DSH_MAX_TOKENS)
+    if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, DSH_OK); }
+    if toks == 0usize { return 0u32; }
+    if src == 0usize && slen > 0u32 {
+        if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_SYNTAX); }
+        return 0u32;
+    }
+
+    let hmp = addr_of_mut(LEX_HD_META);
+    let hdp = addr_of_mut(LEX_HD_DELIMS);
+    dsh_u32_set(hmp, 0u32, 68u32, 0u32);
+
+    var p = 0u32;
+    var tcnt = 0u32;
+    var line = 1u32;
+    var expect_hd_delim = 0u32;
+    var arith_end_off = 0u32;
+    var at_cmd = true;
+
+    while p < slen && tcnt < 8191u32 {
+        invariant p <= slen && tcnt < DSH_MAX_TOKENS
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+
+        if c == 32u8 || c == 9u8 { p = p + 1u32; continue; }
+        if c == 92u8 && slen - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 10u8 {
+            line = line + 1u32;
+            p = p + 2u32;
+            continue;
+        }
+        if c == 35u8 && p >= arith_end_off {
+            let nl = lex_find_nl(src, slen, p);
+            if nl > p && nl <= slen { p = nl; continue; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 10u8 {
+            dsh_tok_set(toks, tcnt, TOK_NEWLINE, p, 1u32, line << 8u32);
+            tcnt = tcnt + 1u32;
+            line = line + 1u32;
+            expect_hd_delim = 0u32;
+            at_cmd = true;
+            let p_after_nl = p + 1u32;
+            if dsh_u32_at(hmp, 0u32, 68u32) > 0u32 {
+                let np = lex_drain_heredocs(src, slen, p_after_nl, toks, hmp, hdp);
+                line = line + lex_count_nls(src, slen, p_after_nl, np);
+                if np > p && np <= slen { p = np; continue; }
+                p = slen;
+                continue;
+            }
+            p = p_after_nl;
+            continue;
+        }
+
+        let op_r = lex_match_op(src, slen, p, arith_end_off, toks, u64_from_u32(tcnt) | (u64_from_u32(line) << 32u64));
+        let olen = u32_from_u64_trunc(op_r >> 32u64);
+        if olen > 0u32 {
+            let okind = u32_from_u64_trunc(op_r >> 8u64) & 255u32;
+            expect_hd_delim = u32_from_u64_trunc(op_r) & 255u32;
+            tcnt = tcnt + 1u32;
+            if okind == TOK_SEMI || okind == TOK_AMP || okind == TOK_AND_IF || okind == TOK_OR_IF ||
+               okind == TOK_PIPE || okind == TOK_PIPE_AMP || okind == TOK_LPAREN ||
+               okind == TOK_DSEMI || okind == TOK_SEMI_AND || okind == TOK_DSEMI_AND {
+                at_cmd = true;
+            } else {
+                at_cmd = false;
+            }
+            if okind == TOK_DLPAREN && p >= arith_end_off && slen - p >= 2u32 {
+                let scan = dsh_scan_dparen_body(src, slen, p + 2u32);
+                if (scan >> 32u64) != 0u64 {
+                    let eoff = u32_from_u64_trunc(scan);
+                    if eoff <= slen { arith_end_off = eoff; }
+                }
+            }
+            if olen <= slen - p { p = p + olen; continue; }
+            p = slen;
+            continue;
+        }
+
+        // Word / IO_NUMBER / Assignment / Heredoc delimiter / Process substitution
+        let wstart = p;
+        let wline = line;
+        var wf: U32 = if !at_cmd { 1u32 } else { 0u32 };
+        var wl: U32 = 0u32;
+        var we: U32 = DSH_OK;
+        let wend = lex_scan_word(src, slen, p, addr_of_mut(wf), addr_of_mut(wl), addr_of_mut(we));
+        if we != DSH_OK {
+            if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, we); }
+            return tcnt;
+        }
+        let wlen = if wend >= wstart { wend - wstart } else { 0u32 };
+        line = line + wl;
+
+        if expect_hd_delim != 0u32 {
+            let hd_idx = dsh_u32_at(hmp, 0u32, 68u32);
+            if hd_idx >= LEX_MAX_HEREDOCS {
+                if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_OVERFLOW); }
+                return tcnt;
+            }
+            let delim_dst = hdp + usize_from_u32(hd_idx * LEX_MAX_DELIM);
+            let dq = lex_unquote_delim(src, slen, wstart, wlen, delim_dst);
+            if (dq >> 63u64) != 0u64 {
+                if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_OVERFLOW); }
+                return tcnt;
+            }
+            let dlen = u32_from_u64_trunc(dq) & 0x3FFF_FFFFu32;
+            let is_quoted = (dq >> 32u64) != 0u64;
+            var hflags = 0u32;
+            var df_bits = dlen;
+            if !is_quoted {
+                hflags = hflags | TOKF_EXPAND_HD;
+                df_bits = df_bits | 0x4000_0000u32;
+            }
+            if expect_hd_delim == 2u32 {
+                hflags = hflags | TOKF_STRIP_TAB;
+                df_bits = df_bits | 0x8000_0000u32;
+            }
+            let fl_line = (hflags & 255u32) | (wline << 8u32);
+            dsh_tok_set(toks, tcnt, TOK_HEREDOC_BODY, slen, 0u32, fl_line);
+            let mb = 4u32 + hd_idx * 4u32;
+            dsh_u32_set(hmp, mb + 0u32, 68u32, tcnt);
+            dsh_u32_set(hmp, mb + 1u32, 68u32, df_bits);
+            dsh_u32_set(hmp, mb + 2u32, 68u32, fl_line);
+            dsh_u32_set(hmp, 0u32, 68u32, hd_idx + 1u32);
+            tcnt = tcnt + 1u32;
+            expect_hd_delim = 0u32;
+            at_cmd = false;
+            if wend > p && wend <= slen { p = wend; continue; }
+            p = p + 1u32;
+            continue;
+        }
+
+        var is_ionum = false;
+        if wf == 0u32 && wlen > 0u32 && wlen <= 9u32 && wend < slen {
+            let nxt_c = dsh_u8_at(src, wend, slen);
+            let nxt_c1 = if slen - wend >= 2u32 { dsh_u8_at(src, wend + 1u32, slen) } else { 0u8 };
+            if (nxt_c == 60u8 || nxt_c == 62u8) && nxt_c1 != 40u8 {
+                is_ionum = lex_all_digits(src, slen, wstart, wend);
+            }
+        }
+        if is_ionum {
+            dsh_tok_set(toks, tcnt, TOK_IO_NUM, wstart, wlen, wline << 8u32);
+            tcnt = tcnt + 1u32;
+            if wend > p && wend <= slen { p = wend; continue; }
+            p = p + 1u32;
+            continue;
+        }
+
+        let acls = lex_classify_assign(src, slen, wstart, wlen);
+        if acls != 0u32 {
+            var afl = wf;
+            if acls == 2u32 || acls == 4u32 { afl = afl | TOKF_PLUS_ASSIGN; }
+            if acls == 3u32 || acls == 4u32 { afl = afl | TOKF_ARRAY_ASSIGN; }
+            dsh_tok_set(toks, tcnt, TOK_ASSIGN, wstart, wlen, (afl & 255u32) | (wline << 8u32));
+            tcnt = tcnt + 1u32;
+            if wend > p && wend <= slen { p = wend; continue; }
+            p = p + 1u32;
+            continue;
+        }
+
+        dsh_tok_set(toks, tcnt, TOK_WORD, wstart, wlen, (wf & 255u32) | (wline << 8u32));
+        tcnt = tcnt + 1u32;
+        if at_cmd {
+            at_cmd = wf == 0u32 && lex_is_cmd_intro_kw(src, slen, wstart, wlen);
+        }
+        if wend > p && wend <= slen { p = wend; continue; }
+        p = p + 1u32;
+    }
+
+    if dsh_u32_at(hmp, 0u32, 68u32) > 0u32 {
+        let _ = lex_drain_heredocs(src, slen, slen, toks, hmp, hdp);
+    }
+
+    if p < slen && tcnt + 1u32 >= DSH_MAX_TOKENS {
+        if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_OVERFLOW); }
+        return tcnt;
+    }
+    if tcnt < DSH_MAX_TOKENS {
+        dsh_tok_set(toks, tcnt, TOK_EOF, slen, 0u32, line << 8u32);
+        tcnt = tcnt + 1u32;
+    }
+    tcnt
+}

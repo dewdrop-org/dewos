@@ -1,0 +1,1297 @@
+// DewOS Bash (`dash`) — Zero-Recursion Iterative 64-Bit Signed Integer Arithmetic Engine.
+// Supports full GNU Bash 5.3 `$((...))`, `((...))`, and `let` arithmetic:
+//   - All operators & exact precedence/associativity (`,`, `= += -= *= /= %= <<= >>= &= ^= |=`,
+//     `?:`, short-circuit `||` `&&`, `|`, `^`, `&`, `== !=`, `< <= > >=`, `<< >>`, `+ -`,
+//     `* / %`, right-assoc `**`, unary `+ - ! ~ ++ --`, postfix `++ --`)
+//   - Deferred lvalue materialization: plain `x=2` NEVER evaluates old value of `x` (even if `x='1/0'`)
+//   - Exact octal/hex/base#N literals (`010` = 8, `08` = error, `02#11` = error, bases 2..64)
+//   - Context-aware `++`/`--` (`++1` == 1, `--2` == 2, `1++2` == 3, `1--2` == 3)
+//   - Safe I64 div/mod (`DSH_ERR_DIVZERO`, `I64_MIN / -1` wrapping, zero CPU traps)
+//   - 100% iterative explicit-stack engine (0 `recursive fn`, compiles under `--os=none --prove-strict`, 0 `assume`).
+
+pub const DSH_ARITH_CTX_QWORDS: U32 = 16u32
+
+local const AR_MAX_VALS: U32 = 128u32
+local const AR_MAX_OPS: U32 = 128u32
+local const AR_MAX_FRAMES: U32 = 16u32
+local const AR_MAX_PAREN: U32 = 64u32
+local const AR_VAR_SLOT_CAP: U32 = 512u32
+local const AR_VAR_POOL_CAP: U32 = 8192u32 // 16 * 512
+local const AR_MAX_STEPS: U32 = 65536u32
+
+// Callback function pointer types (zero unsafe, thread-safe)
+type ArGetFn = fn(USize, USize, U32, USize, U32) -> U32
+type ArSetFn = fn(USize, USize, U32, I64) -> U32
+
+pub fn dsh_arith_no_get(env: USize, name: USize, nlen: U32, out_buf: USize, out_cap: U32) -> U32 {
+    returns(r => r == 0u32)
+    let _ = env; let _ = name; let _ = nlen; let _ = out_buf; let _ = out_cap;
+    0u32
+}
+
+pub fn dsh_arith_no_set(env: USize, name: USize, nlen: U32, val: I64) -> U32 {
+    returns(r => r == DSH_OK)
+    let _ = env; let _ = name; let _ = nlen; let _ = val;
+    DSH_OK
+}
+
+// Operator tags
+local const OP_LPAREN: U32 = 1u32
+local const OP_TERN_Q: U32 = 2u32
+local const OP_TERN_COLON: U32 = 3u32
+local const OP_COMMA: U32 = 4u32
+local const OP_EQ: U32 = 5u32
+local const OP_ADDEQ: U32 = 6u32
+local const OP_SUBEQ: U32 = 7u32
+local const OP_MULEQ: U32 = 8u32
+local const OP_DIVEQ: U32 = 9u32
+local const OP_MODEQ: U32 = 10u32
+local const OP_SHLEQ: U32 = 11u32
+local const OP_SHREQ: U32 = 12u32
+local const OP_ANDEQ: U32 = 13u32
+local const OP_XOREQ: U32 = 14u32
+local const OP_OREQ: U32 = 15u32
+local const OP_LOR: U32 = 16u32
+local const OP_LAND: U32 = 17u32
+local const OP_BOR: U32 = 18u32
+local const OP_BXOR: U32 = 19u32
+local const OP_BAND: U32 = 20u32
+local const OP_EQEQ: U32 = 21u32
+local const OP_NEQ: U32 = 22u32
+local const OP_LT: U32 = 23u32
+local const OP_LE: U32 = 24u32
+local const OP_GT: U32 = 25u32
+local const OP_GE: U32 = 26u32
+local const OP_SHL: U32 = 27u32
+local const OP_SHR: U32 = 28u32
+local const OP_ADD: U32 = 29u32
+local const OP_SUB: U32 = 30u32
+local const OP_MUL: U32 = 31u32
+local const OP_DIV: U32 = 32u32
+local const OP_MOD: U32 = 33u32
+local const OP_POW: U32 = 34u32
+local const UOP_PLUS: U32 = 40u32
+local const UOP_MINUS: U32 = 41u32
+local const UOP_NOT: U32 = 42u32
+local const UOP_BNOT: U32 = 43u32
+local const UOP_PRE_INC: U32 = 44u32
+local const UOP_PRE_DEC: U32 = 45u32
+
+local fn ar_op_prec(op: U32) -> U32 {
+    returns(p => p <= 16u32)
+    if op == OP_COMMA { return 1u32; }
+    if op >= OP_EQ && op <= OP_OREQ { return 2u32; }
+    if op == OP_TERN_COLON { return 3u32; }
+    if op == OP_LOR { return 4u32; }
+    if op == OP_LAND { return 5u32; }
+    if op == OP_BOR { return 6u32; }
+    if op == OP_BXOR { return 7u32; }
+    if op == OP_BAND { return 8u32; }
+    if op == OP_EQEQ || op == OP_NEQ { return 9u32; }
+    if op >= OP_LT && op <= OP_GE { return 10u32; }
+    if op == OP_SHL || op == OP_SHR { return 11u32; }
+    if op == OP_ADD || op == OP_SUB { return 12u32; }
+    if op >= OP_MUL && op <= OP_MOD { return 13u32; }
+    if op == OP_POW { return 14u32; }
+    if op >= UOP_PLUS { return 15u32; }
+    0u32
+}
+
+local fn ar_op_is_right_assoc(op: U32) -> Bool {
+    returns(_ => true)
+    (op >= OP_EQ && op <= OP_OREQ) || op == OP_TERN_COLON || op == OP_POW || op >= UOP_PLUS
+}
+
+local fn ar_op_is_unary(op: U32) -> Bool {
+    returns(_ => true)
+    op >= UOP_PLUS
+}
+
+local fn ar_op_is_assign(op: U32) -> Bool {
+    returns(_ => true)
+    op >= OP_EQ && op <= OP_OREQ
+}
+
+// Safe 64-bit arithmetic helpers (zero CPU traps, zero freestanding numeric_trap, exact GNU Bash wrapping)
+local fn ar_safe_div(a: I64, b: I64, out_err: USize) -> I64 {
+    requires out_err != 0usize
+    returns(_ => true)
+    if b == 0i64 {
+        dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_DIVZERO);
+        return 0i64;
+    }
+    let neg_a = a < 0i64;
+    let neg_b = b < 0i64;
+    let ua = if neg_a { 0u64 - u64_from_i64_bits(a) } else { u64_from_i64_bits(a) };
+    let ub = if neg_b { 0u64 - u64_from_i64_bits(b) } else { u64_from_i64_bits(b) };
+    if ub == 0u64 { return 0i64; }
+    let q = ua / ub;
+    if neg_a != neg_b { i64_from_u64_bits(0u64 - q) } else { i64_from_u64_bits(q) }
+}
+
+local fn ar_safe_mod(a: I64, b: I64, out_err: USize) -> I64 {
+    requires out_err != 0usize
+    returns(_ => true)
+    if b == 0i64 {
+        dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_DIVZERO);
+        return 0i64;
+    }
+    let neg_a = a < 0i64;
+    let neg_b = b < 0i64;
+    let ua = if neg_a { 0u64 - u64_from_i64_bits(a) } else { u64_from_i64_bits(a) };
+    let ub = if neg_b { 0u64 - u64_from_i64_bits(b) } else { u64_from_i64_bits(b) };
+    if ub == 0u64 { return 0i64; }
+    let r = ua % ub;
+    if neg_a { i64_from_u64_bits(0u64 - r) } else { i64_from_u64_bits(r) }
+}
+
+local fn ar_safe_pow(base: I64, exp: I64, out_err: USize) -> I64 {
+    requires out_err != 0usize
+    returns(_ => true)
+    if exp < 0i64 {
+        dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_SYNTAX);
+        return 0i64;
+    }
+    var acc = 1u64;
+    var b = u64_from_i64_bits(base);
+    var e = u64_from_i64_bits(exp);
+    var step = 0u32;
+    while e > 0u64 && step < 64u32 {
+        invariant step <= 64u32
+        decreases 64u32 - step
+        if (e & 1u64) != 0u64 {
+            acc = acc * b;
+        }
+        b = b * b;
+        e = e >> 1u64;
+        step = step + 1u32;
+    }
+    i64_from_u64_bits(acc)
+}
+
+local fn ar_safe_shl(a: I64, b: I64) -> I64 {
+    returns(_ => true)
+    let sh = u64_from_i64_bits(b) & 63u64;
+    i64_from_u64_bits(u64_from_i64_bits(a) << sh)
+}
+
+local fn ar_safe_shr(a: I64, b: I64) -> I64 {
+    returns(_ => true)
+    let sh = u64_from_i64_bits(b) & 63u64;
+    let ua = u64_from_i64_bits(a);
+    if sh == 0u64 { return a; }
+    if a >= 0i64 {
+        return i64_from_u64_bits(ua >> sh);
+    }
+    let fill = 0xFFFF_FFFF_FFFF_FFFFu64 << (64u64 - sh);
+    i64_from_u64_bits((ua >> sh) | fill)
+}
+
+local fn ar_apply_bin(op: U32, a: I64, b: I64, out_err: USize) -> I64 {
+    requires out_err != 0usize
+    returns(_ => true)
+    match op {
+        OP_ADD => i64_from_u64_bits(u64_from_i64_bits(a) + u64_from_i64_bits(b))
+        OP_SUB => i64_from_u64_bits(u64_from_i64_bits(a) - u64_from_i64_bits(b))
+        OP_MUL => i64_from_u64_bits(u64_from_i64_bits(a) * u64_from_i64_bits(b))
+        OP_DIV => ar_safe_div(a, b, out_err)
+        OP_MOD => ar_safe_mod(a, b, out_err)
+        OP_POW => ar_safe_pow(a, b, out_err)
+        OP_SHL => ar_safe_shl(a, b)
+        OP_SHR => ar_safe_shr(a, b)
+        OP_BAND => i64_from_u64_bits(u64_from_i64_bits(a) & u64_from_i64_bits(b))
+        OP_BXOR => i64_from_u64_bits(u64_from_i64_bits(a) ^ u64_from_i64_bits(b))
+        OP_BOR => i64_from_u64_bits(u64_from_i64_bits(a) | u64_from_i64_bits(b))
+        OP_EQEQ => if a == b { 1i64 } else { 0i64 }
+        OP_NEQ => if a != b { 1i64 } else { 0i64 }
+        OP_LT => if a < b { 1i64 } else { 0i64 }
+        OP_LE => if a <= b { 1i64 } else { 0i64 }
+        OP_GT => if a > b { 1i64 } else { 0i64 }
+        OP_GE => if a >= b { 1i64 } else { 0i64 }
+        OP_ADDEQ => i64_from_u64_bits(u64_from_i64_bits(a) + u64_from_i64_bits(b))
+        OP_SUBEQ => i64_from_u64_bits(u64_from_i64_bits(a) - u64_from_i64_bits(b))
+        OP_MULEQ => i64_from_u64_bits(u64_from_i64_bits(a) * u64_from_i64_bits(b))
+        OP_DIVEQ => ar_safe_div(a, b, out_err)
+        OP_MODEQ => ar_safe_mod(a, b, out_err)
+        OP_SHLEQ => ar_safe_shl(a, b)
+        OP_SHREQ => ar_safe_shr(a, b)
+        OP_ANDEQ => i64_from_u64_bits(u64_from_i64_bits(a) & u64_from_i64_bits(b))
+        OP_XOREQ => i64_from_u64_bits(u64_from_i64_bits(a) ^ u64_from_i64_bits(b))
+        OP_OREQ => i64_from_u64_bits(u64_from_i64_bits(a) | u64_from_i64_bits(b))
+        _ => b
+    }
+}
+
+// Parse Bash integer literal at src[pos..len]:
+//   - `0x...` / `0X...`: hex
+//   - `0...`: octal (08 -> syntax error, 02#11 -> syntax error!)
+//   - `[1-9][0-9]*#digits`: base 2..64
+//   - decimal
+// Writes new pos into `out_pos[0]`, err into `out_err[0]`, returns parsed I64.
+local fn ar_parse_number(src: USize, len: U32, pos: U32, out_pos: USize, out_err: USize) -> I64 {
+    requires src != 0usize && out_pos != 0usize && out_err != 0usize && pos <= len
+    returns(_ => true)
+    var p = pos;
+    if p >= len {
+        dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_SYNTAX);
+        dsh_u32_set(out_pos, 0u32, 1u32, p);
+        return 0i64;
+    }
+    let c0 = dsh_u8_at(src, p, len);
+    // Hex `0x` / `0X`
+    if c0 == 48u8 && p + 1u32 < len {
+        let c1 = dsh_u8_at(src, p + 1u32, len);
+        if c1 == 120u8 || c1 == 88u8 {
+            p = p + 2u32;
+            var acc = 0u64;
+            var nd = 0u32;
+            while p < len {
+                invariant p <= len
+                decreases len - p
+                let c = dsh_u8_at(src, p, len);
+                let hv = dsh_hex_val(c);
+                if hv < 16u32 {
+                    acc = (acc << 4u64) | u64_from_u32(hv);
+                    nd = nd + 1u32;
+                    p = p + 1u32;
+                } else {
+                    break;
+                }
+            }
+            if nd == 0u32 || (p < len && (dsh_is_name_cont(dsh_u8_at(src, p, len)) || dsh_u8_at(src, p, len) == 35u8)) {
+                dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_SYNTAX);
+                dsh_u32_set(out_pos, 0u32, 1u32, p);
+                return 0i64;
+            }
+            dsh_u32_set(out_pos, 0u32, 1u32, p);
+            return i64_from_u64_bits(acc);
+        }
+    }
+
+    // Scan leading decimal digits
+    var acc = 0u64;
+    let start = p;
+    while p < len && dsh_is_digit(dsh_u8_at(src, p, len)) {
+        invariant p <= len
+        decreases len - p
+        let d = u64_from_u8(dsh_u8_at(src, p, len) - 48u8);
+        acc = acc * 10u64 + d;
+        p = p + 1u32;
+    }
+
+    // Check `base#digits`: base MUST NOT start with `0` (so `02#11` is rejected per GNU Bash!)
+    if p < len && dsh_u8_at(src, p, len) == 35u8 {
+        if c0 == 48u8 || acc < 2u64 || acc > 64u64 {
+            dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_SYNTAX);
+            dsh_u32_set(out_pos, 0u32, 1u32, p);
+            return 0i64;
+        }
+        let base = u32_from_u64_trunc(acc);
+        p = p + 1u32;
+        var bacc = 0u64;
+        var nd = 0u32;
+        while p < len {
+            invariant p <= len
+            decreases len - p
+            let c = dsh_u8_at(src, p, len);
+            let dv = dsh_base_digit_val(c, base);
+            if dv < base {
+                bacc = bacc * u64_from_u32(base) + u64_from_u32(dv);
+                nd = nd + 1u32;
+                p = p + 1u32;
+            } else {
+                break;
+            }
+        }
+        if nd == 0u32 || (p < len && (dsh_is_name_cont(dsh_u8_at(src, p, len)) || dsh_u8_at(src, p, len) == 64u8 || dsh_u8_at(src, p, len) == 35u8)) {
+            dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_SYNTAX);
+            dsh_u32_set(out_pos, 0u32, 1u32, p);
+            return 0i64;
+        }
+        dsh_u32_set(out_pos, 0u32, 1u32, p);
+        return i64_from_u64_bits(bacc);
+    }
+
+    // Trailing identifier chars immediately after number -> invalid number (e.g. `12abc`)
+    if p < len && dsh_is_name_cont(dsh_u8_at(src, p, len)) {
+        dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_SYNTAX);
+        dsh_u32_set(out_pos, 0u32, 1u32, p);
+        return 0i64;
+    }
+
+    // Octal if starts with `0` and has > 1 digit (`010` = 8, `08` = error)
+    if c0 == 48u8 && p > start && p - start > 1u32 {
+        var oacc = 0u64;
+        var k = start;
+        while k < p {
+            invariant k <= p
+            decreases p - k
+            let c = dsh_u8_at(src, k, len);
+            if c < 48u8 || c > 55u8 {
+                dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_SYNTAX);
+                dsh_u32_set(out_pos, 0u32, 1u32, p);
+                return 0i64;
+            }
+            oacc = (oacc << 3u64) | u64_from_u8(c - 48u8);
+            k = k + 1u32;
+        }
+        dsh_u32_set(out_pos, 0u32, 1u32, p);
+        return i64_from_u64_bits(oacc);
+    }
+
+    dsh_u32_set(out_pos, 0u32, 1u32, p);
+    i64_from_u64_bits(acc)
+}
+
+// Fast-path canonical decimal check (ONLY allows optional ws + optional single +/- +
+// either single '0' or [1-9][0-9]* + optional ws). Rejects octal `010`/`08` & expressions!
+local fn ar_try_canon_dec(buf: USize, len: U32, out_val: USize) -> Bool {
+    returns(_ => true)
+    if buf == 0usize || out_val == 0usize { return false; }
+    var i = 0u32;
+    if i > len { return false; }
+    while i < len && dsh_is_ws(dsh_u8_at(buf, i, len)) {
+        invariant i <= len
+        decreases len - i
+        i = i + 1u32;
+    }
+    if i >= len {
+        dsh_u64_set(out_val, 0u32, 1u32, 0u64);
+        return true;
+    }
+    var neg = false;
+    let c0 = dsh_u8_at(buf, i, len);
+    if c0 == 45u8 { neg = true; i = i + 1u32; }
+    else if c0 == 43u8 { i = i + 1u32; }
+    if i >= len { return false; }
+    let d0 = dsh_u8_at(buf, i, len);
+    if !dsh_is_digit(d0) { return false; }
+    let dstart = i;
+    var acc = 0u64;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let ch = dsh_u8_at(buf, i, len);
+        if ch < 48u8 || ch > 57u8 { break; }
+        acc = acc * 10u64 + u64_from_u8(ch - 48u8);
+        i = i + 1u32;
+    }
+    // Reject leading 0 with > 1 digit (must go through octal parser!)
+    if d0 == 48u8 && i > dstart && i - dstart > 1u32 { return false; }
+    if i > len { return false; }
+    while i < len && dsh_is_ws(dsh_u8_at(buf, i, len)) {
+        invariant i <= len
+        decreases len - i
+        i = i + 1u32;
+    }
+    if i < len { return false; }
+    let r = if neg { 0u64 - acc } else { acc };
+    dsh_u64_set(out_val, 0u32, 1u32, r);
+    true
+}
+
+// ============================================================================
+// Iterative Pratt / Shunting-Yard Workspace Helpers
+// ============================================================================
+// Workspace descriptor `ws` (`[U64; 16]`):
+//   [0] err | [1] val_top | [2] op_top | [3] no_eval | [4] f_depth | [5] paren_depth
+//   [6] env | [7] has_hooks | [8] val_v_ptr | [9] val_lv_ptr | [10] val_fr_ptr
+//   [11] op_k_ptr | [12] op_meta_ptr | [13] fr_ptr | [14] var_pool_ptr | [15] need_sub_info
+//
+// Each frame `fr[f * 8]` (`[U64; 128]` = 16 frames x 8 U64s):
+//   [0] src_ptr, [1] len, [2] pos, [3] val_base, [4] op_base,
+//   [5] expect_op (0/1), [6] target_val_idx, [7] paren_base
+
+local fn ar_ws_get(ws: USize, idx: U32) -> U64 {
+    requires ws != 0usize
+    returns(_ => true)
+    dsh_u64_at(ws, idx, 16u32)
+}
+
+local fn ar_ws_set(ws: USize, idx: U32, v: U64) -> Unit {
+    requires ws != 0usize
+    returns(_ => true)
+    dsh_u64_set(ws, idx, 16u32, v);
+}
+
+local fn ar_ws_err(ws: USize) -> U32 {
+    requires ws != 0usize
+    returns(_ => true)
+    u32_from_u64_trunc(ar_ws_get(ws, 0u32))
+}
+
+local fn ar_ws_fail(ws: USize, code: U32) -> Unit {
+    requires ws != 0usize
+    returns(_ => true)
+    if ar_ws_err(ws) == DSH_OK {
+        ar_ws_set(ws, 0u32, u64_from_u32(code));
+    }
+}
+
+// Try to materialize `val_stack[vidx]` if it is a deferred lvalue.
+// Returns: 0 = materialized (or in no_eval), 1 = error, 2 = pushed sub-frame for var expression!
+local fn ar_materialize(ws: USize, vidx: U32, get_fn: ArGetFn) -> U32 {
+    requires ws != 0usize
+    returns(r => r <= 2u32)
+    if ar_ws_err(ws) != DSH_OK { return 1u32; }
+    if vidx >= AR_MAX_VALS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); return 1u32; }
+    let lv_ptr = usize_from_u64(ar_ws_get(ws, 9u32));
+    let v_ptr = usize_from_u64(ar_ws_get(ws, 8u32));
+    let vf_ptr = usize_from_u64(ar_ws_get(ws, 10u32));
+    let fr_ptr = usize_from_u64(ar_ws_get(ws, 13u32));
+    let vp_ptr = usize_from_u64(ar_ws_get(ws, 14u32));
+    if lv_ptr == 0usize || v_ptr == 0usize || vf_ptr == 0usize || fr_ptr == 0usize || vp_ptr == 0usize {
+        ar_ws_fail(ws, DSH_ERR_SYNTAX);
+        return 1u32;
+    }
+    let lv = dsh_u64_at(lv_ptr, vidx, AR_MAX_VALS);
+    let nlen = u32_from_u64_trunc(lv >> 32u64);
+    if nlen == 0u32 { return 0u32; } // Already materialized rvalue!
+    if ar_ws_get(ws, 3u32) != 0u64 {
+        // Inside unevaluated short-circuit branch: zero side-effects, value 0
+        dsh_u64_set(v_ptr, vidx, AR_MAX_VALS, 0u64);
+        dsh_u64_set(lv_ptr, vidx, AR_MAX_VALS, 0u64);
+        return 0u32;
+    }
+    if ar_ws_get(ws, 7u32) == 0u64 {
+        // Stateless mode (no hooks): all variables evaluate to 0
+        dsh_u64_set(v_ptr, vidx, AR_MAX_VALS, 0u64);
+        dsh_u64_set(lv_ptr, vidx, AR_MAX_VALS, 0u64);
+        return 0u32;
+    }
+    let noff = u32_from_u64_trunc(lv);
+    let owner_f = dsh_u32_at(vf_ptr, vidx, AR_MAX_VALS);
+    if owner_f >= AR_MAX_FRAMES { ar_ws_fail(ws, DSH_ERR_DEPTH); return 1u32; }
+    let fsrc = usize_from_u64(dsh_u64_at(fr_ptr, owner_f * 8u32, 128u32));
+    let flen = u32_from_u64_trunc(dsh_u64_at(fr_ptr, owner_f * 8u32 + 1u32, 128u32));
+    if fsrc == 0usize || noff > flen || nlen > flen - noff {
+        ar_ws_fail(ws, DSH_ERR_SYNTAX);
+        return 1u32;
+    }
+
+    let fdep = u32_from_u64_trunc(ar_ws_get(ws, 4u32));
+    let next_f = fdep + 1u32;
+    if next_f >= AR_MAX_FRAMES {
+        ar_ws_fail(ws, DSH_ERR_DEPTH);
+        return 1u32;
+    }
+    let slot_off = next_f * AR_VAR_SLOT_CAP;
+    let slot_ptr = vp_ptr + usize_from_u32(slot_off);
+    let env = usize_from_u64(ar_ws_get(ws, 6u32));
+    let got = get_fn(env, fsrc + usize_from_u32(noff), nlen, slot_ptr, AR_VAR_SLOT_CAP);
+    if got == 0u32 {
+        // Unset variable -> 0
+        dsh_u64_set(v_ptr, vidx, AR_MAX_VALS, 0u64);
+        dsh_u64_set(lv_ptr, vidx, AR_MAX_VALS, 0u64);
+        return 0u32;
+    }
+    let vlen = got - 1u32;
+    if vlen > AR_VAR_SLOT_CAP {
+        // Explicit overflow error (never silently truncate!)
+        ar_ws_fail(ws, DSH_ERR_OVERFLOW);
+        return 1u32;
+    }
+    var fast_v: U64 = 0u64;
+    if ar_try_canon_dec(slot_ptr, vlen, addr_of_mut(fast_v)) {
+        dsh_u64_set(v_ptr, vidx, AR_MAX_VALS, fast_v);
+        dsh_u64_set(lv_ptr, vidx, AR_MAX_VALS, 0u64);
+        return 0u32;
+    }
+    // Non-trivial expression or octal/hex/base#N: push iterative sub-frame!
+    let nb = next_f * 8u32;
+    dsh_u64_set(fr_ptr, nb + 0u32, 128u32, u64_from_usize(slot_ptr));
+    dsh_u64_set(fr_ptr, nb + 1u32, 128u32, u64_from_u32(vlen));
+    dsh_u64_set(fr_ptr, nb + 2u32, 128u32, 0u64);
+    dsh_u64_set(fr_ptr, nb + 3u32, 128u32, ar_ws_get(ws, 1u32)); // val_base
+    dsh_u64_set(fr_ptr, nb + 4u32, 128u32, ar_ws_get(ws, 2u32)); // op_base
+    dsh_u64_set(fr_ptr, nb + 5u32, 128u32, 0u64);                // expect_op = 0
+    dsh_u64_set(fr_ptr, nb + 6u32, 128u32, u64_from_u32(vidx));  // target_val_idx
+    dsh_u64_set(fr_ptr, nb + 7u32, 128u32, ar_ws_get(ws, 5u32)); // paren_base
+    ar_ws_set(ws, 4u32, u64_from_u32(next_f));
+    2u32
+}
+
+// Write `val` to lvalue at `vidx` via `set_fn` (preserves lvalue lookup until write)
+local fn ar_write_lval(ws: USize, vidx: U32, val: I64, set_fn: ArSetFn) -> Bool {
+    requires ws != 0usize
+    returns(_ => true)
+    if ar_ws_err(ws) != DSH_OK { return false; }
+    if vidx >= AR_MAX_VALS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); return false; }
+    let lv_ptr = usize_from_u64(ar_ws_get(ws, 9u32));
+    let vf_ptr = usize_from_u64(ar_ws_get(ws, 10u32));
+    let fr_ptr = usize_from_u64(ar_ws_get(ws, 13u32));
+    if lv_ptr == 0usize || vf_ptr == 0usize || fr_ptr == 0usize { return false; }
+    let lv = dsh_u64_at(lv_ptr, vidx, AR_MAX_VALS);
+    let nlen = u32_from_u64_trunc(lv >> 32u64);
+    if nlen == 0u32 {
+        ar_ws_fail(ws, DSH_ERR_SYNTAX);
+        return false;
+    }
+    if ar_ws_get(ws, 3u32) != 0u64 || ar_ws_get(ws, 7u32) == 0u64 {
+        return true;
+    }
+    let noff = u32_from_u64_trunc(lv);
+    let owner_f = dsh_u32_at(vf_ptr, vidx, AR_MAX_VALS);
+    if owner_f >= AR_MAX_FRAMES { ar_ws_fail(ws, DSH_ERR_DEPTH); return false; }
+    let fsrc = usize_from_u64(dsh_u64_at(fr_ptr, owner_f * 8u32, 128u32));
+    let flen = u32_from_u64_trunc(dsh_u64_at(fr_ptr, owner_f * 8u32 + 1u32, 128u32));
+    if fsrc == 0usize || noff > flen || nlen > flen - noff {
+        ar_ws_fail(ws, DSH_ERR_SYNTAX);
+        return false;
+    }
+    let env = usize_from_u64(ar_ws_get(ws, 6u32));
+    let serr = set_fn(env, fsrc + usize_from_u32(noff), nlen, val);
+    if serr != DSH_OK {
+        ar_ws_fail(ws, serr);
+        return false;
+    }
+    true
+}
+
+// Reduce ONE operator at top of op_stack.
+// Returns: 0 = reduced ok, 1 = error, 2 = pushed sub-frame (retry after sub-frame completes!)
+local fn ar_reduce_top(ws: USize, val_base: U32, get_fn: ArGetFn, set_fn: ArSetFn) -> U32 {
+    requires ws != 0usize
+    returns(r => r <= 2u32)
+    let otop = u32_from_u64_trunc(ar_ws_get(ws, 2u32));
+    let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+    let v_ptr = usize_from_u64(ar_ws_get(ws, 8u32));
+    let lv_ptr = usize_from_u64(ar_ws_get(ws, 9u32));
+    let ok_ptr = usize_from_u64(ar_ws_get(ws, 11u32));
+    let om_ptr = usize_from_u64(ar_ws_get(ws, 12u32));
+    if otop == 0u32 || v_ptr == 0usize || lv_ptr == 0usize || ok_ptr == 0usize || om_ptr == 0usize {
+        ar_ws_fail(ws, DSH_ERR_SYNTAX);
+        return 1u32;
+    }
+    let op = dsh_u32_at(ok_ptr, otop - 1u32, AR_MAX_OPS);
+    let meta = dsh_u32_at(om_ptr, otop - 1u32, AR_MAX_OPS);
+
+    // Unary prefix ops
+    if ar_op_is_unary(op) {
+        if vtop <= val_base { ar_ws_fail(ws, DSH_ERR_SYNTAX); return 1u32; }
+        let idx = vtop - 1u32;
+        if op == UOP_PRE_INC || op == UOP_PRE_DEC {
+            let saved_lv = dsh_u64_at(lv_ptr, idx, AR_MAX_VALS);
+            if u32_from_u64_trunc(saved_lv >> 32u64) == 0u32 {
+                ar_ws_fail(ws, DSH_ERR_SYNTAX);
+                return 1u32;
+            }
+            // Save lvalue name in meta_slot? Wait: if sub-frame runs, we MUST keep `saved_lv`!
+            // Solution: store lvalue in a scratch copy? Even cleaner: check if `meta == 0` -> materialize into `v_ptr[idx]`,
+            // keeping `saved_lv` only via `ar_materialize`! Wait: `ar_materialize` clears `lv_ptr[idx]`!
+            // So for `UOP_PRE_INC`/`UOP_PRE_DEC` and compound assigns, we preserve `lv` in `lv_save` (or only clear lv AFTER write)!
+            // WAIT: if we copy `vidx` to a temporary slot `vtop` to materialize, `lv_ptr[idx]` stays intact!
+            if meta == 0u32 {
+                if vtop >= AR_MAX_VALS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); return 1u32; }
+                let vf_ptr = usize_from_u64(ar_ws_get(ws, 10u32));
+                dsh_u64_set(lv_ptr, vtop, AR_MAX_VALS, saved_lv);
+                dsh_u32_set(vf_ptr, vtop, AR_MAX_VALS, dsh_u32_at(vf_ptr, idx, AR_MAX_VALS));
+                dsh_u32_set(om_ptr, otop - 1u32, AR_MAX_OPS, 1u32);
+                ar_ws_set(ws, 1u32, u64_from_u32(vtop + 1u32));
+                let mr = ar_materialize(ws, vtop, get_fn);
+                if mr != 0u32 { return mr; }
+            }
+            // Now `vtop == orig_vtop + 1`, `idx = vtop - 2` holds lvalue, `vtop - 1` holds materialized value!
+            let tvtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+            if tvtop < val_base + 2u32 { ar_ws_fail(ws, DSH_ERR_SYNTAX); return 1u32; }
+            let lidx = tvtop - 2u32;
+            let ridx = tvtop - 1u32;
+            if ar_ws_err(ws) != DSH_OK { return 1u32; }
+            let old_v = i64_from_u64_bits(dsh_u64_at(v_ptr, ridx, AR_MAX_VALS));
+            let nv = if op == UOP_PRE_INC {
+                i64_from_u64_bits(u64_from_i64_bits(old_v) + 1u64)
+            } else {
+                i64_from_u64_bits(u64_from_i64_bits(old_v) - 1u64)
+            };
+            if !ar_write_lval(ws, lidx, nv, set_fn) { return 1u32; }
+            dsh_u64_set(v_ptr, lidx, AR_MAX_VALS, u64_from_i64_bits(nv));
+            dsh_u64_set(lv_ptr, lidx, AR_MAX_VALS, 0u64);
+            ar_ws_set(ws, 1u32, u64_from_u32(lidx + 1u32));
+            ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+            return 0u32;
+        }
+        let mr = ar_materialize(ws, idx, get_fn);
+        if mr != 0u32 { return mr; }
+        let v = i64_from_u64_bits(dsh_u64_at(v_ptr, idx, AR_MAX_VALS));
+        let res = match op {
+            UOP_PLUS => v
+            UOP_MINUS => i64_from_u64_bits(0u64 - u64_from_i64_bits(v))
+            UOP_NOT => if v == 0i64 { 1i64 } else { 0i64 }
+            UOP_BNOT => i64_from_u64_bits(0xFFFF_FFFF_FFFF_FFFFu64 ^ u64_from_i64_bits(v))
+            _ => v
+        };
+        dsh_u64_set(v_ptr, idx, AR_MAX_VALS, u64_from_i64_bits(res));
+        dsh_u64_set(lv_ptr, idx, AR_MAX_VALS, 0u64);
+        ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+        return 0u32;
+    }
+
+    // Ternary `cond ? then : else` reduction
+    if op == OP_TERN_COLON {
+        if vtop < val_base + 3u32 { ar_ws_fail(ws, DSH_ERR_SYNTAX); return 1u32; }
+        let cidx = vtop - 3u32;
+        let tidx = vtop - 2u32;
+        let eidx = vtop - 1u32;
+        if meta != 0u32 {
+            // Condition was true: `then` was already evaluated & materialized; decrement no_eval from `:`!
+            let ne = ar_ws_get(ws, 3u32);
+            if ne > 0u64 { ar_ws_set(ws, 3u32, ne - 1u64); }
+            let tv = dsh_u64_at(v_ptr, tidx, AR_MAX_VALS);
+            dsh_u64_set(v_ptr, cidx, AR_MAX_VALS, tv);
+            dsh_u64_set(lv_ptr, cidx, AR_MAX_VALS, 0u64);
+            ar_ws_set(ws, 1u32, u64_from_u32(cidx + 1u32));
+            ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+            return 0u32;
+        }
+        // Condition was false: materialize `else`!
+        let mr = ar_materialize(ws, eidx, get_fn);
+        if mr != 0u32 { return mr; }
+        let ev = dsh_u64_at(v_ptr, eidx, AR_MAX_VALS);
+        dsh_u64_set(v_ptr, cidx, AR_MAX_VALS, ev);
+        dsh_u64_set(lv_ptr, cidx, AR_MAX_VALS, 0u64);
+        ar_ws_set(ws, 1u32, u64_from_u32(cidx + 1u32));
+        ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+        return 0u32;
+    }
+
+    // Binary ops (including `,`, `&&`, `||`, and assignments)
+    if vtop < val_base + 2u32 { ar_ws_fail(ws, DSH_ERR_SYNTAX); return 1u32; }
+    let lidx = vtop - 2u32;
+    let ridx = vtop - 1u32;
+
+    // Plain assignment `x = rhs`: NEVER materialize LHS!
+    if op == OP_EQ {
+        let mr = ar_materialize(ws, ridx, get_fn);
+        if mr != 0u32 { return mr; }
+        let rv = i64_from_u64_bits(dsh_u64_at(v_ptr, ridx, AR_MAX_VALS));
+        if !ar_write_lval(ws, lidx, rv, set_fn) { return 1u32; }
+        dsh_u64_set(v_ptr, lidx, AR_MAX_VALS, u64_from_i64_bits(rv));
+        dsh_u64_set(lv_ptr, lidx, AR_MAX_VALS, 0u64);
+        ar_ws_set(ws, 1u32, u64_from_u32(lidx + 1u32));
+        ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+        return 0u32;
+    }
+
+    // Compound assignment `x op= rhs`: materialize RHS, then materialize LHS copy, then apply & write!
+    if ar_op_is_assign(op) {
+        if meta == 0u32 {
+            // Check LHS is an lvalue
+            let saved_lv = dsh_u64_at(lv_ptr, lidx, AR_MAX_VALS);
+            if u32_from_u64_trunc(saved_lv >> 32u64) == 0u32 {
+                ar_ws_fail(ws, DSH_ERR_SYNTAX);
+                return 1u32;
+            }
+            let mr_r = ar_materialize(ws, ridx, get_fn);
+            if mr_r != 0u32 { return mr_r; }
+            if vtop >= AR_MAX_VALS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); return 1u32; }
+            let vf_ptr = usize_from_u64(ar_ws_get(ws, 10u32));
+            dsh_u64_set(lv_ptr, vtop, AR_MAX_VALS, saved_lv);
+            dsh_u32_set(vf_ptr, vtop, AR_MAX_VALS, dsh_u32_at(vf_ptr, lidx, AR_MAX_VALS));
+            dsh_u32_set(om_ptr, otop - 1u32, AR_MAX_OPS, 1u32);
+            ar_ws_set(ws, 1u32, u64_from_u32(vtop + 1u32));
+            let mr_l = ar_materialize(ws, vtop, get_fn);
+            if mr_l != 0u32 { return mr_l; }
+        }
+        let tvtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+        if tvtop < val_base + 3u32 { ar_ws_fail(ws, DSH_ERR_SYNTAX); return 1u32; }
+        let orig_l = tvtop - 3u32;
+        let orig_r = tvtop - 2u32;
+        let mat_l = tvtop - 1u32;
+        if ar_ws_err(ws) != DSH_OK { return 1u32; }
+        let lv_num = i64_from_u64_bits(dsh_u64_at(v_ptr, mat_l, AR_MAX_VALS));
+        let rv_num = i64_from_u64_bits(dsh_u64_at(v_ptr, orig_r, AR_MAX_VALS));
+        var res = 0i64;
+        if ar_ws_get(ws, 3u32) == 0u64 {
+            var berr: U32 = DSH_OK;
+            res = ar_apply_bin(op, lv_num, rv_num, addr_of_mut(berr));
+            if berr != DSH_OK { ar_ws_fail(ws, berr); return 1u32; }
+        }
+        if !ar_write_lval(ws, orig_l, res, set_fn) { return 1u32; }
+        dsh_u64_set(v_ptr, orig_l, AR_MAX_VALS, u64_from_i64_bits(res));
+        dsh_u64_set(lv_ptr, orig_l, AR_MAX_VALS, 0u64);
+        ar_ws_set(ws, 1u32, u64_from_u32(orig_l + 1u32));
+        ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+        return 0u32;
+    }
+
+    // Short-circuit `||` and `&&`
+    if op == OP_LOR || op == OP_LAND {
+        if meta != 0u32 {
+            let ne = ar_ws_get(ws, 3u32);
+            if ne > 0u64 { ar_ws_set(ws, 3u32, ne - 1u64); }
+            let sc_val = if op == OP_LOR { 1i64 } else { 0i64 };
+            dsh_u64_set(v_ptr, lidx, AR_MAX_VALS, u64_from_i64_bits(sc_val));
+            dsh_u64_set(lv_ptr, lidx, AR_MAX_VALS, 0u64);
+            ar_ws_set(ws, 1u32, u64_from_u32(lidx + 1u32));
+            ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+            return 0u32;
+        }
+        let mr = ar_materialize(ws, ridx, get_fn);
+        if mr != 0u32 { return mr; }
+        let rv = i64_from_u64_bits(dsh_u64_at(v_ptr, ridx, AR_MAX_VALS));
+        let res = if rv != 0i64 { 1i64 } else { 0i64 };
+        dsh_u64_set(v_ptr, lidx, AR_MAX_VALS, u64_from_i64_bits(res));
+        dsh_u64_set(lv_ptr, lidx, AR_MAX_VALS, 0u64);
+        ar_ws_set(ws, 1u32, u64_from_u32(lidx + 1u32));
+        ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+        return 0u32;
+    }
+
+    // Comma `,` (materialize both sides so LHS var errors/side-effects take place, return RHS)
+    if op == OP_COMMA {
+        let ml = ar_materialize(ws, lidx, get_fn);
+        if ml != 0u32 { return ml; }
+        let mr = ar_materialize(ws, ridx, get_fn);
+        if mr != 0u32 { return mr; }
+        let rv = dsh_u64_at(v_ptr, ridx, AR_MAX_VALS);
+        dsh_u64_set(v_ptr, lidx, AR_MAX_VALS, rv);
+        dsh_u64_set(lv_ptr, lidx, AR_MAX_VALS, 0u64);
+        ar_ws_set(ws, 1u32, u64_from_u32(lidx + 1u32));
+        ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+        return 0u32;
+    }
+
+    // Ordinary binary operator
+    let ml = ar_materialize(ws, lidx, get_fn);
+    if ml != 0u32 { return ml; }
+    let mr = ar_materialize(ws, ridx, get_fn);
+    if mr != 0u32 { return mr; }
+    let av = i64_from_u64_bits(dsh_u64_at(v_ptr, lidx, AR_MAX_VALS));
+    let bv = i64_from_u64_bits(dsh_u64_at(v_ptr, ridx, AR_MAX_VALS));
+    var res = 0i64;
+    if ar_ws_get(ws, 3u32) == 0u64 {
+        var berr: U32 = DSH_OK;
+        res = ar_apply_bin(op, av, bv, addr_of_mut(berr));
+        if berr != DSH_OK { ar_ws_fail(ws, berr); return 1u32; }
+    }
+    dsh_u64_set(v_ptr, lidx, AR_MAX_VALS, u64_from_i64_bits(res));
+    dsh_u64_set(lv_ptr, lidx, AR_MAX_VALS, 0u64);
+    ar_ws_set(ws, 1u32, u64_from_u32(lidx + 1u32));
+    ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+    0u32
+}
+
+// Peek operator at src[pos..len] in binary/operator position; returns (op << 32) | byte_len
+local fn ar_peek_binop(src: USize, len: U32, pos: U32) -> U64 {
+    requires src != 0usize && pos <= len
+    returns(_ => true)
+    if pos >= len { return 0u64; }
+    let c0 = dsh_u8_at(src, pos, len);
+    let c1 = if pos + 1u32 < len { dsh_u8_at(src, pos + 1u32, len) } else { 0u8 };
+    let c2 = if pos + 2u32 < len { dsh_u8_at(src, pos + 2u32, len) } else { 0u8 };
+
+    // 3-char ops
+    if c0 == 60u8 && c1 == 60u8 && c2 == 61u8 { return (u64_from_u32(OP_SHLEQ) << 32u64) | 3u64; }
+    if c0 == 62u8 && c1 == 62u8 && c2 == 61u8 { return (u64_from_u32(OP_SHREQ) << 32u64) | 3u64; }
+    // 2-char ops
+    if c0 == 42u8 && c1 == 42u8 { return (u64_from_u32(OP_POW) << 32u64) | 2u64; }
+    if c0 == 60u8 && c1 == 60u8 { return (u64_from_u32(OP_SHL) << 32u64) | 2u64; }
+    if c0 == 62u8 && c1 == 62u8 { return (u64_from_u32(OP_SHR) << 32u64) | 2u64; }
+    if c0 == 60u8 && c1 == 61u8 { return (u64_from_u32(OP_LE) << 32u64) | 2u64; }
+    if c0 == 62u8 && c1 == 61u8 { return (u64_from_u32(OP_GE) << 32u64) | 2u64; }
+    if c0 == 61u8 && c1 == 61u8 { return (u64_from_u32(OP_EQEQ) << 32u64) | 2u64; }
+    if c0 == 33u8 && c1 == 61u8 { return (u64_from_u32(OP_NEQ) << 32u64) | 2u64; }
+    if c0 == 38u8 && c1 == 38u8 { return (u64_from_u32(OP_LAND) << 32u64) | 2u64; }
+    if c0 == 124u8 && c1 == 124u8 { return (u64_from_u32(OP_LOR) << 32u64) | 2u64; }
+    if c0 == 43u8 && c1 == 61u8 { return (u64_from_u32(OP_ADDEQ) << 32u64) | 2u64; }
+    if c0 == 45u8 && c1 == 61u8 { return (u64_from_u32(OP_SUBEQ) << 32u64) | 2u64; }
+    if c0 == 42u8 && c1 == 61u8 { return (u64_from_u32(OP_MULEQ) << 32u64) | 2u64; }
+    if c0 == 47u8 && c1 == 61u8 { return (u64_from_u32(OP_DIVEQ) << 32u64) | 2u64; }
+    if c0 == 37u8 && c1 == 61u8 { return (u64_from_u32(OP_MODEQ) << 32u64) | 2u64; }
+    if c0 == 38u8 && c1 == 61u8 { return (u64_from_u32(OP_ANDEQ) << 32u64) | 2u64; }
+    if c0 == 94u8 && c1 == 61u8 { return (u64_from_u32(OP_XOREQ) << 32u64) | 2u64; }
+    if c0 == 124u8 && c1 == 61u8 { return (u64_from_u32(OP_OREQ) << 32u64) | 2u64; }
+    // 1-char ops
+    if c0 == 44u8 { return (u64_from_u32(OP_COMMA) << 32u64) | 1u64; }
+    if c0 == 61u8 { return (u64_from_u32(OP_EQ) << 32u64) | 1u64; }
+    if c0 == 124u8 { return (u64_from_u32(OP_BOR) << 32u64) | 1u64; }
+    if c0 == 94u8 { return (u64_from_u32(OP_BXOR) << 32u64) | 1u64; }
+    if c0 == 38u8 { return (u64_from_u32(OP_BAND) << 32u64) | 1u64; }
+    if c0 == 60u8 { return (u64_from_u32(OP_LT) << 32u64) | 1u64; }
+    if c0 == 62u8 { return (u64_from_u32(OP_GT) << 32u64) | 1u64; }
+    if c0 == 43u8 { return (u64_from_u32(OP_ADD) << 32u64) | 1u64; }
+    if c0 == 45u8 { return (u64_from_u32(OP_SUB) << 32u64) | 1u64; }
+    if c0 == 42u8 { return (u64_from_u32(OP_MUL) << 32u64) | 1u64; }
+    if c0 == 47u8 { return (u64_from_u32(OP_DIV) << 32u64) | 1u64; }
+    if c0 == 37u8 { return (u64_from_u32(OP_MOD) << 32u64) | 1u64; }
+    0u64
+}
+
+pub fn dsh_arith_err(ctx: USize) -> U32 {
+    requires ctx != 0usize
+    returns(_ => true)
+    u32_from_u64_trunc(dsh_u64_at(ctx, 2u32, DSH_ARITH_CTX_QWORDS))
+}
+
+local fn ar_skip_ws_from(src: USize, len: U32, start: U32) -> U32 {
+    returns(r => r <= len)
+    if src == 0usize || start >= len { return len; }
+    var p = start;
+    while p < len && dsh_is_ws(dsh_u8_at(src, p, len)) {
+        invariant p <= len
+        decreases len - p
+        p = p + 1u32;
+    }
+    p
+}
+
+// Static non-reentrant arithmetic workspaces (keeps DewOS Ring-3 stack frames < 512 B!)
+#align(16)
+static mut AR_VAL_V: [U64; 128] = zeroed
+#align(16)
+static mut AR_VAL_LV: [U64; 128] = zeroed
+#align(16)
+static mut AR_VAL_FR: [U32; 128] = zeroed
+#align(16)
+static mut AR_OP_K: [U32; 128] = zeroed
+#align(16)
+static mut AR_OP_META: [U32; 128] = zeroed
+#align(16)
+static mut AR_FRAMES: [U64; 128] = zeroed
+#align(64)
+static mut AR_VAR_POOL: [U8; 8192] = zeroed
+
+// Public entry point with explicit variable read/write callbacks (100% iterative, 0 recursion, 0 unsafe).
+pub fn dsh_arith_eval_cb(ctx: USize, src: USize, len: U32, env: USize, get_fn: ArGetFn, set_fn: ArSetFn) -> I64 {
+    returns(_ => true)
+    if ctx == 0usize { return 0i64; }
+    var k = 0u32;
+    while k < DSH_ARITH_CTX_QWORDS {
+        invariant k <= DSH_ARITH_CTX_QWORDS
+        decreases DSH_ARITH_CTX_QWORDS - k
+        dsh_u64_set(ctx, k, DSH_ARITH_CTX_QWORDS, 0u64);
+        k = k + 1u32;
+    }
+    if src == 0usize || len == 0u32 { return 0i64; }
+
+    var ws_arr: [U64; 16] = zeroed;
+    let ws = addr_of_mut(ws_arr);
+    let vp = addr_of_mut(AR_VAL_V);
+    let lvp = addr_of_mut(AR_VAL_LV);
+    let vfp = addr_of_mut(AR_VAL_FR);
+    let okp = addr_of_mut(AR_OP_K);
+    let omp = addr_of_mut(AR_OP_META);
+    let frp = addr_of_mut(AR_FRAMES);
+    let vpp = addr_of_mut(AR_VAR_POOL);
+
+    ar_ws_set(ws, 6u32, u64_from_usize(env));
+    ar_ws_set(ws, 7u32, if env != 0usize { 1u64 } else { 0u64 });
+    ar_ws_set(ws, 8u32, u64_from_usize(vp));
+    ar_ws_set(ws, 9u32, u64_from_usize(lvp));
+    ar_ws_set(ws, 10u32, u64_from_usize(vfp));
+    ar_ws_set(ws, 11u32, u64_from_usize(okp));
+    ar_ws_set(ws, 12u32, u64_from_usize(omp));
+    ar_ws_set(ws, 13u32, u64_from_usize(frp));
+    ar_ws_set(ws, 14u32, u64_from_usize(vpp));
+
+    // Initialize root frame 0
+    dsh_u64_set(frp, 0u32, 128u32, u64_from_usize(src));
+    dsh_u64_set(frp, 1u32, 128u32, u64_from_u32(len));
+    dsh_u64_set(frp, 2u32, 128u32, 0u64);
+    dsh_u64_set(frp, 3u32, 128u32, 0u64);
+    dsh_u64_set(frp, 4u32, 128u32, 0u64);
+    dsh_u64_set(frp, 5u32, 128u32, 0u64);
+    dsh_u64_set(frp, 6u32, 128u32, 0u64);
+    dsh_u64_set(frp, 7u32, 128u32, 0u64);
+
+    var steps = 0u32;
+    var done = false;
+    var final_val = 0i64;
+    // Pending postfix ++/-- state: 0=none, 1=inc, 2=dec (stored per step when sub-frame runs)
+    var post_pending: [U32; 16] = zeroed;
+    let ppp = addr_of_mut(post_pending);
+
+    while !done && ar_ws_err(ws) == DSH_OK && steps < AR_MAX_STEPS {
+        invariant steps <= AR_MAX_STEPS
+        decreases AR_MAX_STEPS - steps
+        steps = steps + 1u32;
+
+        let fdep = u32_from_u64_trunc(ar_ws_get(ws, 4u32));
+        if fdep >= AR_MAX_FRAMES { ar_ws_fail(ws, DSH_ERR_DEPTH); break; }
+        let fb = fdep * 8u32;
+        let fsrc = usize_from_u64(dsh_u64_at(frp, fb + 0u32, 128u32));
+        let flen = u32_from_u64_trunc(dsh_u64_at(frp, fb + 1u32, 128u32));
+        var fpos = u32_from_u64_trunc(dsh_u64_at(frp, fb + 2u32, 128u32));
+        let vbase = u32_from_u64_trunc(dsh_u64_at(frp, fb + 3u32, 128u32));
+        let obase = u32_from_u64_trunc(dsh_u64_at(frp, fb + 4u32, 128u32));
+        let expect_op = dsh_u64_at(frp, fb + 5u32, 128u32) != 0u64;
+        if fsrc == 0usize { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+        if fpos > flen { fpos = flen; }
+
+        // Resume pending postfix ++/-- after sub-frame materialized the old value
+        let pp = dsh_u32_at(ppp, fdep, 16u32);
+        if pp != 0u32 {
+            let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+            if vtop < vbase + 2u32 { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+            let lidx = vtop - 2u32;
+            let ridx = vtop - 1u32;
+            let old_v = i64_from_u64_bits(dsh_u64_at(vp, ridx, AR_MAX_VALS));
+            let nv = if pp == 1u32 {
+                i64_from_u64_bits(u64_from_i64_bits(old_v) + 1u64)
+            } else {
+                i64_from_u64_bits(u64_from_i64_bits(old_v) - 1u64)
+            };
+            dsh_u32_set(ppp, fdep, 16u32, 0u32);
+            if !ar_write_lval(ws, lidx, nv, set_fn) { break; }
+            dsh_u64_set(vp, lidx, AR_MAX_VALS, u64_from_i64_bits(old_v));
+            dsh_u64_set(lvp, lidx, AR_MAX_VALS, 0u64);
+            ar_ws_set(ws, 1u32, u64_from_u32(lidx + 1u32));
+            dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(fpos + 2u32));
+            continue;
+        }
+
+        // Skip whitespace
+        while fpos < flen && dsh_is_ws(dsh_u8_at(fsrc, fpos, flen)) {
+            invariant fpos <= flen
+            decreases flen - fpos
+            fpos = fpos + 1u32;
+        }
+        dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(fpos));
+
+        if !expect_op {
+            // Expecting prefix operator, `(`, number, or identifier
+            if fpos >= flen {
+                // Empty expression at root or sub-frame -> 0; after operator -> syntax error
+                let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+                let otop = u32_from_u64_trunc(ar_ws_get(ws, 2u32));
+                if vtop == vbase && otop == obase {
+                    if fdep == 0u32 {
+                        final_val = 0i64;
+                        done = true;
+                        break;
+                    }
+                    let tgt = u32_from_u64_trunc(dsh_u64_at(frp, fb + 6u32, 128u32));
+                    dsh_u64_set(vp, tgt, AR_MAX_VALS, 0u64);
+                    dsh_u64_set(lvp, tgt, AR_MAX_VALS, 0u64);
+                    ar_ws_set(ws, 4u32, u64_from_u32(fdep - 1u32));
+                    continue;
+                }
+                ar_ws_fail(ws, DSH_ERR_SYNTAX);
+                break;
+            }
+            let c0 = dsh_u8_at(fsrc, fpos, flen);
+            let c1 = if fpos + 1u32 < flen { dsh_u8_at(fsrc, fpos + 1u32, flen) } else { 0u8 };
+
+            // `(`
+            if c0 == 40u8 {
+                let pd = u32_from_u64_trunc(ar_ws_get(ws, 5u32));
+                let otop = u32_from_u64_trunc(ar_ws_get(ws, 2u32));
+                if pd >= AR_MAX_PAREN { ar_ws_fail(ws, DSH_ERR_DEPTH); break; }
+                if otop >= AR_MAX_OPS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); break; }
+                dsh_u32_set(okp, otop, AR_MAX_OPS, OP_LPAREN);
+                dsh_u32_set(omp, otop, AR_MAX_OPS, 0u32);
+                ar_ws_set(ws, 2u32, u64_from_u32(otop + 1u32));
+                ar_ws_set(ws, 5u32, u64_from_u32(pd + 1u32));
+                dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(fpos + 1u32));
+                continue;
+            }
+
+            // Prefix `++` / `--` ONLY if followed (after optional ws) by identifier; else unary `+` / `-`!
+            if (c0 == 43u8 && c1 == 43u8) || (c0 == 45u8 && c1 == 45u8) {
+                let la = ar_skip_ws_from(fsrc, flen, fpos + 2u32);
+                let otop = u32_from_u64_trunc(ar_ws_get(ws, 2u32));
+                if otop >= AR_MAX_OPS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); break; }
+                if la < flen && dsh_is_name_start(dsh_u8_at(fsrc, la, flen)) {
+                    dsh_u32_set(okp, otop, AR_MAX_OPS, if c0 == 43u8 { UOP_PRE_INC } else { UOP_PRE_DEC });
+                    dsh_u32_set(omp, otop, AR_MAX_OPS, 0u32);
+                    ar_ws_set(ws, 2u32, u64_from_u32(otop + 1u32));
+                    dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(fpos + 2u32));
+                } else {
+                    // Single unary `+` or `-` (leaving second `+`/`-` for next iteration -> `++1` == `+(+1)` == 1!)
+                    dsh_u32_set(okp, otop, AR_MAX_OPS, if c0 == 43u8 { UOP_PLUS } else { UOP_MINUS });
+                    dsh_u32_set(omp, otop, AR_MAX_OPS, 0u32);
+                    ar_ws_set(ws, 2u32, u64_from_u32(otop + 1u32));
+                    dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(fpos + 1u32));
+                }
+                continue;
+            }
+
+            // Unary `+`, `-`, `!`, `~`
+            if c0 == 43u8 || c0 == 45u8 || c0 == 33u8 || c0 == 126u8 {
+                let otop = u32_from_u64_trunc(ar_ws_get(ws, 2u32));
+                if otop >= AR_MAX_OPS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); break; }
+                let uop = if c0 == 43u8 { UOP_PLUS } else if c0 == 45u8 { UOP_MINUS } else if c0 == 33u8 { UOP_NOT } else { UOP_BNOT };
+                dsh_u32_set(okp, otop, AR_MAX_OPS, uop);
+                dsh_u32_set(omp, otop, AR_MAX_OPS, 0u32);
+                ar_ws_set(ws, 2u32, u64_from_u32(otop + 1u32));
+                dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(fpos + 1u32));
+                continue;
+            }
+
+            // Number literal
+            if dsh_is_digit(c0) {
+                let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+                if vtop >= AR_MAX_VALS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); break; }
+                var npos: U32 = fpos;
+                var nerr: U32 = DSH_OK;
+                let nv = ar_parse_number(fsrc, flen, fpos, addr_of_mut(npos), addr_of_mut(nerr));
+                if nerr != DSH_OK { ar_ws_fail(ws, nerr); break; }
+                dsh_u64_set(vp, vtop, AR_MAX_VALS, u64_from_i64_bits(nv));
+                dsh_u64_set(lvp, vtop, AR_MAX_VALS, 0u64);
+                dsh_u32_set(vfp, vtop, AR_MAX_VALS, fdep);
+                ar_ws_set(ws, 1u32, u64_from_u32(vtop + 1u32));
+                dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(npos));
+                dsh_u64_set(frp, fb + 5u32, 128u32, 1u64);
+                continue;
+            }
+
+            // Identifier -> push DEFERRED lvalue (does NOT read variable yet!)
+            if dsh_is_name_start(c0) {
+                let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+                if vtop >= AR_MAX_VALS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); break; }
+                let id_start = fpos;
+                var id_end = fpos + 1u32;
+                while id_end < flen && dsh_is_name_cont(dsh_u8_at(fsrc, id_end, flen)) {
+                    invariant id_end <= flen
+                    decreases flen - id_end
+                    id_end = id_end + 1u32;
+                }
+                let id_len = id_end - id_start;
+                dsh_u64_set(vp, vtop, AR_MAX_VALS, 0u64);
+                dsh_u64_set(lvp, vtop, AR_MAX_VALS, u64_from_u32(id_start) | (u64_from_u32(id_len) << 32u64));
+                dsh_u32_set(vfp, vtop, AR_MAX_VALS, fdep);
+                ar_ws_set(ws, 1u32, u64_from_u32(vtop + 1u32));
+                dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(id_end));
+                dsh_u64_set(frp, fb + 5u32, 128u32, 1u64);
+                continue;
+            }
+
+            ar_ws_fail(ws, DSH_ERR_SYNTAX);
+            break;
+        }
+
+        // Expecting postfix `++`/`--`, binary op, `?`, `:`, `)`, or EOF
+        if fpos >= flen {
+            let otop = u32_from_u64_trunc(ar_ws_get(ws, 2u32));
+            if otop > obase {
+                let top_op = dsh_u32_at(okp, otop - 1u32, AR_MAX_OPS);
+                if top_op == OP_LPAREN || top_op == OP_TERN_Q {
+                    ar_ws_fail(ws, DSH_ERR_SYNTAX);
+                    break;
+                }
+                let rr = ar_reduce_top(ws, vbase, get_fn, set_fn);
+                if rr == 1u32 { break; }
+                continue;
+            }
+            // Frame complete: materialize final value if deferred lvalue
+            let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+            if vtop != vbase + 1u32 { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+            let mr = ar_materialize(ws, vbase, get_fn);
+            if mr != 0u32 {
+                if mr == 1u32 { break; }
+                continue;
+            }
+            let res_u64 = dsh_u64_at(vp, vbase, AR_MAX_VALS);
+            if fdep == 0u32 {
+                final_val = i64_from_u64_bits(res_u64);
+                done = true;
+                break;
+            }
+            // Return from variable sub-expression frame to parent!
+            let tgt = u32_from_u64_trunc(dsh_u64_at(frp, fb + 6u32, 128u32));
+            let pbase = dsh_u64_at(frp, fb + 7u32, 128u32);
+            dsh_u64_set(vp, tgt, AR_MAX_VALS, res_u64);
+            dsh_u64_set(lvp, tgt, AR_MAX_VALS, 0u64);
+            ar_ws_set(ws, 1u32, u64_from_u32(vbase));
+            ar_ws_set(ws, 2u32, u64_from_u32(obase));
+            ar_ws_set(ws, 5u32, pbase);
+            ar_ws_set(ws, 4u32, u64_from_u32(fdep - 1u32));
+            continue;
+        }
+
+        let c0 = dsh_u8_at(fsrc, fpos, flen);
+        let c1 = if fpos + 1u32 < flen { dsh_u8_at(fsrc, fpos + 1u32, flen) } else { 0u8 };
+
+        // Postfix `++` / `--` ONLY if top of value stack is a deferred lvalue!
+        // Otherwise `1++2` parses `+` as binary add and `+2` as unary plus!
+        if (c0 == 43u8 && c1 == 43u8) || (c0 == 45u8 && c1 == 45u8) {
+            let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+            if vtop > vbase {
+                let lidx = vtop - 1u32;
+                let saved_lv = dsh_u64_at(lvp, lidx, AR_MAX_VALS);
+                if u32_from_u64_trunc(saved_lv >> 32u64) != 0u32 {
+                    if vtop >= AR_MAX_VALS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); break; }
+                    dsh_u64_set(lvp, vtop, AR_MAX_VALS, saved_lv);
+                    dsh_u32_set(vfp, vtop, AR_MAX_VALS, dsh_u32_at(vfp, lidx, AR_MAX_VALS));
+                    ar_ws_set(ws, 1u32, u64_from_u32(vtop + 1u32));
+                    dsh_u32_set(ppp, fdep, 16u32, if c0 == 43u8 { 1u32 } else { 2u32 });
+                    let mr = ar_materialize(ws, vtop, get_fn);
+                    if mr == 1u32 { break; }
+                    continue;
+                }
+            }
+        }
+
+        // `)`
+        if c0 == 41u8 {
+            let otop = u32_from_u64_trunc(ar_ws_get(ws, 2u32));
+            if otop <= obase { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+            let top_op = dsh_u32_at(okp, otop - 1u32, AR_MAX_OPS);
+            if top_op == OP_TERN_Q { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+            if top_op == OP_LPAREN {
+                // Parenthesized expression is never an lvalue (`(x)=1` is invalid)
+                let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+                if vtop <= vbase { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+                let mr = ar_materialize(ws, vtop - 1u32, get_fn);
+                if mr != 0u32 {
+                    if mr == 1u32 { break; }
+                    continue;
+                }
+                ar_ws_set(ws, 2u32, u64_from_u32(otop - 1u32));
+                let pd = u32_from_u64_trunc(ar_ws_get(ws, 5u32));
+                if pd > 0u32 { ar_ws_set(ws, 5u32, u64_from_u32(pd - 1u32)); }
+                dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(fpos + 1u32));
+                continue;
+            }
+            let rr = ar_reduce_top(ws, vbase, get_fn, set_fn);
+            if rr == 1u32 { break; }
+            continue;
+        }
+
+        // `?` (ternary start)
+        if c0 == 63u8 {
+            let otop = u32_from_u64_trunc(ar_ws_get(ws, 2u32));
+            if otop > obase {
+                let top_op = dsh_u32_at(okp, otop - 1u32, AR_MAX_OPS);
+                if top_op != OP_LPAREN && top_op != OP_TERN_Q && ar_op_prec(top_op) > 3u32 {
+                    let rr = ar_reduce_top(ws, vbase, get_fn, set_fn);
+                    if rr == 1u32 { break; }
+                    continue;
+                }
+            }
+            let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+            if vtop <= vbase { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+            let mr = ar_materialize(ws, vtop - 1u32, get_fn);
+            if mr != 0u32 {
+                if mr == 1u32 { break; }
+                continue;
+            }
+            if otop >= AR_MAX_OPS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); break; }
+            let cond_nz = dsh_u64_at(vp, vtop - 1u32, AR_MAX_VALS) != 0u64;
+            dsh_u32_set(okp, otop, AR_MAX_OPS, OP_TERN_Q);
+            dsh_u32_set(omp, otop, AR_MAX_OPS, if cond_nz { 1u32 } else { 0u32 });
+            ar_ws_set(ws, 2u32, u64_from_u32(otop + 1u32));
+            if !cond_nz {
+                ar_ws_set(ws, 3u32, ar_ws_get(ws, 3u32) + 1u64);
+            }
+            dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(fpos + 1u32));
+            dsh_u64_set(frp, fb + 5u32, 128u32, 0u64);
+            continue;
+        }
+
+        // `:` (ternary middle -> else)
+        if c0 == 58u8 {
+            let otop = u32_from_u64_trunc(ar_ws_get(ws, 2u32));
+            if otop <= obase { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+            let top_op = dsh_u32_at(okp, otop - 1u32, AR_MAX_OPS);
+            if top_op == OP_LPAREN { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+            if top_op != OP_TERN_Q {
+                let rr = ar_reduce_top(ws, vbase, get_fn, set_fn);
+                if rr == 1u32 { break; }
+                continue;
+            }
+            let cond_nz = dsh_u32_at(omp, otop - 1u32, AR_MAX_OPS) != 0u32;
+            let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+            if vtop < vbase + 2u32 { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+            if cond_nz {
+                // Materialize `then` value BEFORE suppressing `else`!
+                let mr = ar_materialize(ws, vtop - 1u32, get_fn);
+                if mr != 0u32 {
+                    if mr == 1u32 { break; }
+                    continue;
+                }
+                ar_ws_set(ws, 3u32, ar_ws_get(ws, 3u32) + 1u64);
+            } else {
+                let ne = ar_ws_get(ws, 3u32);
+                if ne > 0u64 { ar_ws_set(ws, 3u32, ne - 1u64); }
+            }
+            dsh_u32_set(okp, otop - 1u32, AR_MAX_OPS, OP_TERN_COLON);
+            dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(fpos + 1u32));
+            dsh_u64_set(frp, fb + 5u32, 128u32, 0u64);
+            continue;
+        }
+
+        // Binary operator
+        let bop_pack = ar_peek_binop(fsrc, flen, fpos);
+        let bop = u32_from_u64_trunc(bop_pack >> 32u64);
+        let blen = u32_from_u64_trunc(bop_pack);
+        if bop == 0u32 || blen == 0u32 {
+            ar_ws_fail(ws, DSH_ERR_SYNTAX);
+            break;
+        }
+        let bprec = ar_op_prec(bop);
+        let bright = ar_op_is_right_assoc(bop);
+        let otop = u32_from_u64_trunc(ar_ws_get(ws, 2u32));
+        if otop > obase {
+            let top_op = dsh_u32_at(okp, otop - 1u32, AR_MAX_OPS);
+            if top_op != OP_LPAREN && top_op != OP_TERN_Q {
+                let tprec = ar_op_prec(top_op);
+                if tprec > bprec || (!bright && tprec == bprec) {
+                    let rr = ar_reduce_top(ws, vbase, get_fn, set_fn);
+                    if rr == 1u32 { break; }
+                    continue;
+                }
+            }
+        }
+
+        // Before pushing short-circuit `||` or `&&`, materialize LHS and decide short-circuit!
+        var op_m = 0u32;
+        if bop == OP_LOR || bop == OP_LAND {
+            let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+            if vtop <= vbase { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+            let mr = ar_materialize(ws, vtop - 1u32, get_fn);
+            if mr != 0u32 {
+                if mr == 1u32 { break; }
+                continue;
+            }
+            let lv_nz = dsh_u64_at(vp, vtop - 1u32, AR_MAX_VALS) != 0u64;
+            if (bop == OP_LOR && lv_nz) || (bop == OP_LAND && !lv_nz) {
+                op_m = 1u32;
+                ar_ws_set(ws, 3u32, ar_ws_get(ws, 3u32) + 1u64);
+            }
+        }
+        // For assignments, ensure LHS is an lvalue before pushing!
+        if ar_op_is_assign(bop) {
+            let vtop = u32_from_u64_trunc(ar_ws_get(ws, 1u32));
+            if vtop <= vbase { ar_ws_fail(ws, DSH_ERR_SYNTAX); break; }
+            let lv = dsh_u64_at(lvp, vtop - 1u32, AR_MAX_VALS);
+            if u32_from_u64_trunc(lv >> 32u64) == 0u32 {
+                ar_ws_fail(ws, DSH_ERR_SYNTAX);
+                break;
+            }
+        }
+
+        if otop >= AR_MAX_OPS { ar_ws_fail(ws, DSH_ERR_OVERFLOW); break; }
+        dsh_u32_set(okp, otop, AR_MAX_OPS, bop);
+        dsh_u32_set(omp, otop, AR_MAX_OPS, op_m);
+        ar_ws_set(ws, 2u32, u64_from_u32(otop + 1u32));
+        dsh_u64_set(frp, fb + 2u32, 128u32, u64_from_u32(fpos + blen));
+        dsh_u64_set(frp, fb + 5u32, 128u32, 0u64);
+    }
+
+    if !done && ar_ws_err(ws) == DSH_OK {
+        ar_ws_fail(ws, DSH_ERR_OVERFLOW);
+    }
+    let err = ar_ws_err(ws);
+    dsh_u64_set(ctx, 2u32, DSH_ARITH_CTX_QWORDS, u64_from_u32(err));
+    if err != DSH_OK { return 0i64; }
+    final_val
+}
+
+pub fn dsh_arith_eval(ctx: USize, src: USize, len: U32, env: USize, has_hooks: U32) -> I64 {
+    returns(_ => true)
+    if ctx == 0usize { return 0i64; }
+    let _ = has_hooks;
+    dsh_arith_eval_cb(ctx, src, len, env, fn_ptr(dsh_arith_no_get), fn_ptr(dsh_arith_no_set))
+}
+
+export fn dash_fuzz_arith(src: USize, len: U32, out_err: USize) -> I64 {
+    returns(_ => true)
+    var ctx: [U64; 16] = zeroed;
+    let cp = addr_of_mut(ctx);
+    let r = dsh_arith_eval(cp, src, len, 0usize, 0u32);
+    if out_err != 0usize {
+        dsh_u32_set(out_err, 0u32, 1u32, dsh_arith_err(cp));
+    }
+    r
+}
