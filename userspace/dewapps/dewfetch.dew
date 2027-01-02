@@ -1,0 +1,247 @@
+// DewFetch — Pure-Dew Ring-3 TLS 1.3 HTTPS Client (`userspace/dewapps/dewfetch.dew`).
+// 100% pure Dew, zero libc, zero heap allocations, 0 assume, --prove-strict verified.
+//
+// Connects over DewOS VirtIO-Net TCP (`AF_INET`, `SOCK_STREAM`) to `10.0.2.100:8443`,
+// obtains CSPRNG entropy from DewOS `SYS_getrandom(318)`, completes a live RFC 8446
+// TLS 1.3 handshake (`TLS_CHACHA20_POLY1305_SHA256` + `X25519` + `Ed25519` X.509 CertVerify),
+// sends an encrypted HTTP/1.1 GET request, verifies & prints the decrypted response,
+// sends encrypted `close_notify`, and wipes all session secrets!
+
+#align(16)
+static mut DF_TLS_CTX: [U8; 33792] = zeroed
+#align(16)
+static mut DF_TX_BUF: [U8; 20480] = zeroed
+#align(16)
+static mut DF_RX_BUF: [U8; 20480] = zeroed
+#align(16)
+static mut DF_APP_BUF: [U8; 20480] = zeroed
+#align(8)
+static mut DF_RAND64: [U8; 64] = zeroed
+
+local fn df_puts(ptr: USize, len: U32) -> Unit {
+    returns(_ => true)
+    lsys_log(ptr, len);
+}
+
+local fn df_write_all(fd: I64, buf: USize, len: U32) -> U32 {
+    returns(r => r <= 1u32)
+    if fd < 0i64 || buf == 0usize { return 0u32; }
+    var off = 0u32;
+    var steps = 0u32;
+    while off < len && steps < 4096u32 {
+        invariant off <= len && steps <= 4096u32 && buf != 0usize
+        decreases 4096u32 - steps
+        steps = steps + 1u32;
+        let rem = len - off;
+        let rc = lsys_write(fd, buf + usize_from_u32(off), u64_from_u32(rem));
+        if rc > 0i64 {
+            let n = u32_from_u64_trunc(u64_from_i64_bits(rc));
+            if n == 0u32 || n > rem { return 0u32; }
+            off = off + n;
+        } else if rc == -11i64 || rc == -4i64 {
+            let _ = lsys_raw5(LNR_SCHED_YIELD, 0u64, 0u64, 0u64, 0u64, 0u64);
+        } else {
+            return 0u32;
+        }
+    }
+    if off == len { 1u32 } else { 0u32 }
+}
+
+local fn df_read_exact(fd: I64, buf: USize, len: U32) -> U32 {
+    returns(r => r <= 1u32)
+    if fd < 0i64 || buf == 0usize { return 0u32; }
+    var off = 0u32;
+    var steps = 0u32;
+    while off < len && steps < 8192u32 {
+        invariant off <= len && steps <= 8192u32 && buf != 0usize
+        decreases 8192u32 - steps
+        steps = steps + 1u32;
+        let rem = len - off;
+        let chunk = if rem > 4096u32 { 4096u32 } else { rem };
+        let rc = lsys_read(fd, buf + usize_from_u32(off), u64_from_u32(chunk));
+        if rc > 0i64 {
+            let n = u32_from_u64_trunc(u64_from_i64_bits(rc));
+            if n == 0u32 || n > chunk { return 0u32; }
+            off = off + n;
+        } else if rc == -11i64 || rc == -4i64 {
+            let _ = lsys_raw5(LNR_SCHED_YIELD, 0u64, 0u64, 0u64, 0u64, 0u64);
+        } else {
+            return 0u32;
+        }
+    }
+    if off == len { 1u32 } else { 0u32 }
+}
+
+local fn df_read_tls_record(fd: I64, buf: USize, cap: U32) -> U32 {
+    returns(_ => true)
+    if cap < 5u32 || buf == 0usize { return 0u32; }
+    if df_read_exact(fd, buf, 5u32) == 0u32 { return 0u32; }
+    prove buf != 0usize;
+    // SAFETY:
+    // Validity/Bounds: df_read_exact populated 5 header bytes at buf[0..5); offsets 3, 4 < 5 <= cap.
+    // Alignment: 1-byte U8 loads.
+    // Aliasing: Single-threaded Ring-3 RX buffer.
+    // Context: TLS record length decode.
+    // Proof: buf != 0usize proved above.
+    let b3 = u32_from_u8(unsafe { raw_read::<U8>(buf + 3usize) });
+    let b4 = u32_from_u8(unsafe { raw_read::<U8>(buf + 4usize) });
+    let body_len = (b3 << 8u32) | b4;
+    if body_len > TLS_MAX_CIPHERTEXT || 5u32 + body_len > cap { return 0u32; }
+    if body_len > 0u32 {
+        if df_read_exact(fd, buf + 5usize, body_len) == 0u32 { return 0u32; }
+    }
+    5u32 + body_len
+}
+
+pub fn main() -> I32 {
+    returns(_ => true)
+    df_puts(bytes_ptr(b"[dewfetch] starting pure-Dew TLS 1.3 HTTPS client over DewOS VirtIO-Net\n"), 72u32);
+
+    let rp = addr_of_mut(DF_RAND64);
+    let gr = lsys_getrandom(rp, 64u64);
+    if gr != 64i64 {
+        df_puts(bytes_ptr(b"[dewfetch] FAIL getrandom\n"), 26u32);
+        return 1i32;
+    }
+    df_puts(bytes_ptr(b"[dewfetch] getrandom=64 ok\n"), 27u32);
+
+    let ctx = addr_of_mut(DF_TLS_CTX);
+    let tx = addr_of_mut(DF_TX_BUF);
+    let rx = addr_of_mut(DF_RX_BUF);
+    let app = addr_of_mut(DF_APP_BUF);
+
+    if dew_tls13_init(ctx, rp, 0usize) != TLS_OK {
+        df_puts(bytes_ptr(b"[dewfetch] FAIL tls13_init\n"), 27u32);
+        return 2i32;
+    }
+    df_puts(bytes_ptr(b"[dewfetch] tls13_init ok\n"), 25u32);
+
+    let fd = lsys_socket_inet_tcp();
+    if fd < 0i64 {
+        df_puts(bytes_ptr(b"[dewfetch] FAIL socket\n"), 23u32);
+        return 3i32;
+    }
+
+    // Connect to 10.0.2.2:18443 (QEMU SLIRP host loopback -> live OpenSSL 4.1.1 TLS 1.3 server)
+    let crc = lsys_connect_ipv4(fd, 10u8, 0u8, 2u8, 2u8, 18443u16);
+    if crc < 0i64 {
+        df_puts(bytes_ptr(b"[dewfetch] FAIL tcp connect 10.0.2.2:18443\n"), 43u32);
+        let _ = lsys_close(fd);
+        return 4i32;
+    }
+    df_puts(bytes_ptr(b"[dewfetch] TCP connected 10.0.2.2:18443\n"), 40u32);
+
+    // 1. Send TLS 1.3 ClientHello (SNI="dewos.local", X25519, ChaCha20-Poly1305, Ed25519)
+    let ch_len = dew_tls13_build_client_hello(ctx, rp + 32usize, bytes_ptr(b"dewos.local"), 11u32, tx, 20480u32);
+    ct_secure_zero(rp, 64u32);
+    if ch_len == 0u32 || df_write_all(fd, tx, ch_len) == 0u32 {
+        df_puts(bytes_ptr(b"[dewfetch] FAIL send ClientHello\n"), 33u32);
+        dew_tls13_wipe(ctx);
+        let _ = lsys_close(fd);
+        return 5i32;
+    }
+
+    // 2. Drive TLS 1.3 Handshake to TLS_ST_ESTABLISHED
+    var info: [U32; 2] = zeroed;
+    let ip = addr_of_mut(info);
+    var hs_steps = 0u32;
+    while dew_tls13_state(ctx) != TLS_ST_ESTABLISHED && hs_steps < 32u32 {
+        invariant hs_steps <= 32u32
+        decreases 32u32 - hs_steps
+        let rlen = df_read_tls_record(fd, rx, 20480u32);
+        if rlen == 0u32 {
+            df_puts(bytes_ptr(b"[dewfetch] FAIL read handshake record\n"), 38u32);
+            dew_tls13_wipe(ctx);
+            let _ = lsys_close(fd);
+            return 6i32;
+        }
+        let err = dew_tls13_feed_record(ctx, rx, rlen, tx, 20480u32, ip);
+        if err != TLS_OK {
+            df_puts(bytes_ptr(b"[dewfetch] FAIL tls13 handshake verify\n"), 39u32);
+            let _ = lsys_close(fd);
+            return 7i32;
+        }
+        // SAFETY:
+        // Validity/Bounds: info is [U32; 2] (8 bytes).
+        // Alignment: 4-byte aligned U32 array.
+        // Aliasing: Local stack info.
+        // Context: Read TLS feed_record output metadata.
+        // Proof: 4 < 8 trivial.
+        let out_n = unsafe { raw_read::<U32>(ip) };
+        let out_k = unsafe { raw_read::<U32>(ip + 4usize) };
+        if out_k == 1u32 && out_n > 0u32 {
+            if df_write_all(fd, tx, out_n) == 0u32 {
+                df_puts(bytes_ptr(b"[dewfetch] FAIL send Client Finished\n"), 37u32);
+                dew_tls13_wipe(ctx);
+                let _ = lsys_close(fd);
+                return 8i32;
+            }
+        }
+        hs_steps = hs_steps + 1u32;
+    }
+
+    if dew_tls13_state(ctx) != TLS_ST_ESTABLISHED {
+        df_puts(bytes_ptr(b"[dewfetch] FAIL handshake did not establish\n"), 44u32);
+        dew_tls13_wipe(ctx);
+        let _ = lsys_close(fd);
+        return 9i32;
+    }
+    df_puts(bytes_ptr(b"[dewfetch] TLS13_ESTABLISHED (X25519 + ChaCha20-Poly1305 + Ed25519)\n"), 68u32);
+
+    // 3. Send encrypted HTTP/1.1 GET request over TLS 1.3
+    let wlen = dew_tls13_write_app(ctx, bytes_ptr(b"GET /hello HTTP/1.1\r\nHost: dewos.local\r\nConnection: close\r\n\r\n"), 61u32, tx, 20480u32);
+    if wlen == 0u32 || df_write_all(fd, tx, wlen) == 0u32 {
+        df_puts(bytes_ptr(b"[dewfetch] FAIL send HTTPS GET\n"), 31u32);
+        dew_tls13_wipe(ctx);
+        let _ = lsys_close(fd);
+        return 10i32;
+    }
+
+    // 4. Read encrypted HTTPS response records until close_notify or EOF
+    var got_app = 0u32;
+    var rd_steps = 0u32;
+    while rd_steps < 32u32 {
+        invariant rd_steps <= 32u32
+        decreases 32u32 - rd_steps
+        let rlen = df_read_tls_record(fd, rx, 20480u32);
+        if rlen == 0u32 { break; }
+        let err = dew_tls13_feed_record(ctx, rx, rlen, app, 20480u32, ip);
+        if err != TLS_OK {
+            df_puts(bytes_ptr(b"[dewfetch] FAIL decrypt app record\n"), 35u32);
+            let _ = lsys_close(fd);
+            return 11i32;
+        }
+        // SAFETY:
+        // Validity/Bounds: info is [U32; 2] (8 bytes).
+        // Alignment: 4-byte aligned U32 array.
+        // Aliasing: Local stack info.
+        // Context: Read TLS feed_record output metadata.
+        // Proof: 4 < 8 trivial.
+        let out_n = unsafe { raw_read::<U32>(ip) };
+        let out_k = unsafe { raw_read::<U32>(ip + 4usize) };
+        if out_k == 2u32 && out_n > 0u32 {
+            lsys_log(app, out_n);
+            ct_secure_zero(app, out_n);
+            got_app = got_app + out_n;
+        } else if out_k == 3u32 {
+            break;
+        }
+        rd_steps = rd_steps + 1u32;
+    }
+
+    if dew_tls13_state(ctx) == TLS_ST_ESTABLISHED {
+        let cn = dew_tls13_close_notify(ctx, tx, 20480u32);
+        if cn > 0u32 {
+            let _ = df_write_all(fd, tx, cn);
+        }
+    }
+    dew_tls13_wipe(ctx);
+    let _ = lsys_close(fd);
+
+    if got_app == 0u32 {
+        df_puts(bytes_ptr(b"[dewfetch] FAIL empty HTTPS response\n"), 37u32);
+        return 12i32;
+    }
+    df_puts(bytes_ptr(b"\n[dewfetch] TLS13_HTTPS_OK\n"), 27u32);
+    0i32
+}

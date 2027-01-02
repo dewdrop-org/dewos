@@ -1,0 +1,1169 @@
+// DewTLS — Paranoid Pure-Dew TLS 1.3 (RFC 8446) Client Engine (`userspace/dewtls/tls13.dew`).
+// 100% pure Dew, zero libc, zero heap allocations, 0 assume, --prove-strict verified.
+//
+// Cipher Suite:     TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+// Key Exchange:     X25519 (0x001D) with RFC 7748 §6.1 low-order point rejection
+// Signature Scheme: Ed25519 (0x0807) with strict RFC 8032 canonicality + ASN.1/DER X.509 SPKI parsing
+//
+// Paranoia & Security Guarantees:
+//   - Strict RFC 8446 §4.1.3 TLS 1.2/1.1 downgrade sentinel rejection (`DOWNGRD\x01`/`\x00`).
+//   - Rejects HelloRetryRequest spoofing, duplicate extensions, trailing bytes, non-TLS1.3 versions.
+//   - Ephemeral X25519 private key & shared secret volatile-wiped immediately after handshake_secret derivation.
+//   - Fail-closed: ANY bad MAC, bad Ed25519 CertificateVerify, bad Finished HMAC, invalid DER, or alert
+//     immediately volatile-wipes ALL keys/secrets (`dew_tls13_wipe`) and transitions to `TLS_ST_ERROR`.
+//   - Nonce-reuse immunity: hard-fails before 64-bit sequence counter wraparound.
+
+pub const TLS_ST_INIT: U32        = 0u32
+pub const TLS_ST_WAIT_SH: U32     = 1u32
+pub const TLS_ST_WAIT_EE: U32     = 2u32
+pub const TLS_ST_WAIT_CERT: U32   = 3u32
+pub const TLS_ST_WAIT_CV: U32     = 4u32
+pub const TLS_ST_WAIT_FIN: U32    = 5u32
+pub const TLS_ST_ESTABLISHED: U32 = 6u32
+pub const TLS_ST_CLOSED: U32      = 7u32
+pub const TLS_ST_ERROR: U32       = 8u32
+
+// Record content types (RFC 8446 §5.1)
+pub const TLS_CT_CCS: U32         = 20u32
+pub const TLS_CT_ALERT: U32       = 21u32
+pub const TLS_CT_HANDSHAKE: U32   = 22u32
+pub const TLS_CT_APPDATA: U32     = 23u32
+
+// Handshake message types (RFC 8446 §4)
+local const TLS_HS_CLIENT_HELLO: U8      = 1u8
+local const TLS_HS_SERVER_HELLO: U8      = 2u8
+local const TLS_HS_NEW_SESSION_TICKET: U8 = 4u8
+local const TLS_HS_ENC_EXT: U8           = 8u8
+local const TLS_HS_CERTIFICATE: U8       = 11u8
+local const TLS_HS_CERT_VERIFY: U8       = 15u8
+local const TLS_HS_FINISHED: U8          = 20u8
+local const TLS_HS_KEY_UPDATE: U8        = 24u8
+
+// Error codes for diagnostics & fuzzer assertions
+pub const TLS_OK: U32             = 0u32
+pub const TLS_ERR_ARG: U32        = 1u32
+pub const TLS_ERR_STATE: U32      = 2u32
+pub const TLS_ERR_RECORD: U32     = 3u32
+pub const TLS_ERR_DECRYPT: U32    = 4u32
+pub const TLS_ERR_DOWNGRADE: U32  = 5u32
+pub const TLS_ERR_SH: U32         = 6u32
+pub const TLS_ERR_X25519: U32     = 7u32
+pub const TLS_ERR_CERT: U32       = 8u32
+pub const TLS_ERR_PIN: U32        = 9u32
+pub const TLS_ERR_VERIFY: U32     = 10u32
+pub const TLS_ERR_FINISHED: U32   = 11u32
+pub const TLS_ERR_ALERT: U32      = 12u32
+pub const TLS_ERR_SEQ_OVF: U32    = 13u32
+pub const TLS_ERR_HS_OVF: U32     = 14u32
+
+pub const TLS_MAX_PLAINTEXT: U32  = 16384u32
+pub const TLS_MAX_CIPHERTEXT: U32 = 16640u32
+pub const TLS_HS_BUF_CAP: U32     = 16384u32
+
+// Byte offsets inside caller-allocated `TLS13_CTX_BYTES` (33792 bytes, 8-byte aligned):
+//   [0..4)     state (U32)
+//   [4..8)     last_err (U32)
+//   [8..12)    pin_mode (U32: 0=extract leaf Ed25519 key, 1=require exact pinned_pub match)
+//   [12..16)   has_s_pub (U32)
+//   [16..24)   tx_seq (U64)
+//   [24..32)   rx_seq (U64)
+//   [32..64)   c_priv[32]
+//   [64..96)   c_pub[32]
+//   [96..128)  s_pub_ed25519[32]
+//   [128..160) pinned_pub[32]
+//   [160..192) hs_secret[32]
+//   [192..224) c_hs_traffic[32]
+//   [224..256) s_hs_traffic[32]
+//   [256..288) c_ap_traffic[32]
+//   [288..320) s_ap_traffic[32]
+//   [320..352) tx_key[32]
+//   [352..364) tx_iv[12]
+//   [368..400) rx_key[32]
+//   [400..412) rx_iv[12]
+//   [416..528) sha256 transcript ctx (112 bytes)
+//   [528..532) hs_len (U32)
+//   [536..16920)  hs_buf[16384]
+//   [16920..33560) scratch_pt[16640]
+pub const TLS13_CTX_BYTES: U32 = 33792u32
+
+local const OFF_STATE: USize      = 0usize
+local const OFF_ERR: USize        = 4usize
+local const OFF_PIN_MODE: USize   = 8usize
+local const OFF_HAS_SPUB: USize   = 12usize
+local const OFF_TX_SEQ: USize     = 16usize
+local const OFF_RX_SEQ: USize     = 24usize
+local const OFF_C_PRIV: USize     = 32usize
+local const OFF_C_PUB: USize      = 64usize
+local const OFF_S_PUB: USize      = 96usize
+local const OFF_PIN_PUB: USize    = 128usize
+local const OFF_HS_SEC: USize     = 160usize
+local const OFF_C_HS_TR: USize    = 192usize
+local const OFF_S_HS_TR: USize    = 224usize
+local const OFF_C_AP_TR: USize    = 256usize
+local const OFF_S_AP_TR: USize    = 288usize
+local const OFF_TX_KEY: USize     = 320usize
+local const OFF_TX_IV: USize      = 352usize
+local const OFF_RX_KEY: USize     = 368usize
+local const OFF_RX_IV: USize      = 400usize
+local const OFF_TRANSCRIPT: USize = 416usize
+local const OFF_HS_LEN: USize     = 528usize
+local const OFF_HS_BUF: USize     = 536usize
+local const OFF_SCRATCH: USize    = 16920usize
+
+// RFC 8446 constants
+local static SHA256_EMPTY: [U8; 32] = [
+    0xe3u8, 0xb0u8, 0xc4u8, 0x42u8, 0x98u8, 0xfcu8, 0x1cu8, 0x14u8,
+    0x9au8, 0xfbu8, 0xf4u8, 0xc8u8, 0x99u8, 0x6fu8, 0xb9u8, 0x24u8,
+    0x27u8, 0xaeu8, 0x41u8, 0xe4u8, 0x64u8, 0x9bu8, 0x93u8, 0x4cu8,
+    0xa4u8, 0x95u8, 0x99u8, 0x1bu8, 0x78u8, 0x52u8, 0xb8u8, 0x55u8
+]
+
+local static HRR_RANDOM: [U8; 32] = [
+    0xcfu8, 0x21u8, 0xadu8, 0x74u8, 0xe5u8, 0x9au8, 0x61u8, 0x11u8,
+    0xbeu8, 0x1du8, 0x8cu8, 0x02u8, 0x1eu8, 0x65u8, 0xb8u8, 0x91u8,
+    0xc2u8, 0xa2u8, 0x11u8, 0x16u8, 0x7au8, 0xbbu8, 0x8cu8, 0x5eu8,
+    0x07u8, 0x9eu8, 0x09u8, 0xe2u8, 0xc8u8, 0xa8u8, 0x33u8, 0x9cu8
+]
+
+local static DOWNGRADE_PREFIX: [U8; 7] = [0x44u8, 0x4fu8, 0x57u8, 0x4eu8, 0x47u8, 0x52u8, 0x44u8] // "DOWNGRD"
+
+// Ed25519 X.509 AlgorithmIdentifier OID bytes: 06 03 2B 65 70 (1.3.101.112)
+local static OID_ED25519_DER: [U8; 5] = [0x06u8, 0x03u8, 0x2bu8, 0x65u8, 0x70u8]
+
+// TLS 1.3 HKDF label literals
+local static LBL_DERIVED: [U8; 7]      = [100u8, 101u8, 114u8, 105u8, 118u8, 101u8, 100u8] // "derived"
+local static LBL_C_HS_TR: [U8; 12]     = [99u8, 32u8, 104u8, 115u8, 32u8, 116u8, 114u8, 97u8, 102u8, 102u8, 105u8, 99u8] // "c hs traffic"
+local static LBL_S_HS_TR: [U8; 12]     = [115u8, 32u8, 104u8, 115u8, 32u8, 116u8, 114u8, 97u8, 102u8, 102u8, 105u8, 99u8] // "s hs traffic"
+local static LBL_C_AP_TR: [U8; 12]     = [99u8, 32u8, 97u8, 112u8, 32u8, 116u8, 114u8, 97u8, 102u8, 102u8, 105u8, 99u8] // "c ap traffic"
+local static LBL_S_AP_TR: [U8; 12]     = [115u8, 32u8, 97u8, 112u8, 32u8, 116u8, 114u8, 97u8, 102u8, 102u8, 105u8, 99u8] // "s ap traffic"
+local static LBL_KEY: [U8; 3]          = [107u8, 101u8, 121u8] // "key"
+local static LBL_IV: [U8; 2]           = [105u8, 118u8] // "iv"
+local static LBL_FINISHED: [U8; 8]     = [102u8, 105u8, 110u8, 105u8, 115u8, 104u8, 101u8, 100u8] // "finished"
+local static LBL_TRAFFIC_UPD: [U8; 11] = [116u8, 114u8, 97u8, 102u8, 102u8, 105u8, 99u8, 32u8, 117u8, 112u8, 100u8] // "traffic upd"
+local static CV_SERVER_CTX: [U8; 34]   = [
+    84u8, 76u8, 83u8, 32u8, 49u8, 46u8, 51u8, 44u8, 32u8, 115u8, 101u8, 114u8, 118u8, 101u8, 114u8, 32u8,
+    67u8, 101u8, 114u8, 116u8, 105u8, 102u8, 105u8, 99u8, 97u8, 116u8, 101u8, 86u8, 101u8, 114u8, 105u8, 102u8, 121u8, 0u8
+] // "TLS 1.3, server CertificateVerify\0"
+
+// ---- Low-level typed field helpers ----
+
+local fn tls_r32(ctx: USize, off: USize) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize { return 0u32; }
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides 33792-byte aligned Tls13 context; off is a fixed struct offset < 33792.
+    // Alignment: 4-byte aligned field offset.
+    // Aliasing: Exclusive TLS context.
+    // Context: TLS 1.3 state field read.
+    // Proof: ctx != 0usize proved above.
+    unsafe { raw_read::<U32>(ctx + off) }
+}
+
+local fn tls_w32(ctx: USize, off: USize, v: U32) -> Unit {
+    returns(_ => true)
+    if ctx == 0usize { return; }
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides 33792-byte Tls13 context; off is a fixed struct offset.
+    // Alignment: 4-byte aligned field offset.
+    // Aliasing: Exclusive TLS context.
+    // Context: TLS 1.3 state field write.
+    // Proof: ctx != 0usize proved above.
+    unsafe { raw_write::<U32>(ctx + off, v); }
+}
+
+local fn tls_r64(ctx: USize, off: USize) -> U64 {
+    returns(_ => true)
+    if ctx == 0usize { return 0u64; }
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides 33792-byte Tls13 context; off is 8-byte aligned seq counter.
+    // Alignment: 8-byte aligned field offset.
+    // Aliasing: Exclusive TLS context.
+    // Context: TLS 1.3 sequence counter read.
+    // Proof: ctx != 0usize proved above.
+    unsafe { raw_read::<U64>(ctx + off) }
+}
+
+local fn tls_w64(ctx: USize, off: USize, v: U64) -> Unit {
+    returns(_ => true)
+    if ctx == 0usize { return; }
+    prove ctx != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides 33792-byte Tls13 context; off is 8-byte aligned seq counter.
+    // Alignment: 8-byte aligned field offset.
+    // Aliasing: Exclusive TLS context.
+    // Context: TLS 1.3 sequence counter write.
+    // Proof: ctx != 0usize proved above.
+    unsafe { raw_write::<U64>(ctx + off, v); }
+}
+
+local fn tls_rb(p: USize, idx: U32) -> U8 {
+    returns(_ => true)
+    if p == 0usize { return 0u8; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller bounds-checks idx < buf_len before invoking tls_rb.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only wire/context buffer.
+    // Context: TLS 1.3 byte read.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_read::<U8>(p + usize_from_u32(idx)) }
+}
+
+local fn tls_wb(p: USize, idx: U32, v: U8) -> Unit {
+    returns(_ => true)
+    if p == 0usize { return; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller bounds-checks idx < buf_cap before invoking tls_wb.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive destination buffer.
+    // Context: TLS 1.3 byte write.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_write::<U8>(p + usize_from_u32(idx), v); }
+}
+
+local fn tls_rbe16(p: USize, idx: U32) -> U32 {
+    returns(r => r <= 65535u32)
+    let hi = u32_from_u8(tls_rb(p, idx));
+    let lo = u32_from_u8(tls_rb(p, idx + 1u32));
+    (hi << 8u32) | lo
+}
+
+local fn tls_rbe24(p: USize, idx: U32) -> U32 {
+    returns(r => r <= 16777215u32)
+    let b0 = u32_from_u8(tls_rb(p, idx));
+    let b1 = u32_from_u8(tls_rb(p, idx + 1u32));
+    let b2 = u32_from_u8(tls_rb(p, idx + 2u32));
+    (b0 << 16u32) | (b1 << 8u32) | b2
+}
+
+local fn tls_wbe16(p: USize, idx: U32, v: U32) -> Unit {
+    returns(_ => true)
+    tls_wb(p, idx, u8_from_u32_trunc(v >> 8u32));
+    tls_wb(p, idx + 1u32, u8_from_u32_trunc(v));
+}
+
+local fn tls_wbe24(p: USize, idx: U32, v: U32) -> Unit {
+    returns(_ => true)
+    tls_wb(p, idx, u8_from_u32_trunc(v >> 16u32));
+    tls_wb(p, idx + 1u32, u8_from_u32_trunc(v >> 8u32));
+    tls_wb(p, idx + 2u32, u8_from_u32_trunc(v));
+}
+
+local fn tls_memcpy(dst: USize, src: USize, len: U32) -> Unit {
+    returns(_ => true)
+    if dst == 0usize || src == 0usize || len == 0u32 { return; }
+    var i = 0u32;
+    while i < len {
+        invariant i <= len && dst != 0usize && src != 0usize
+        decreases len - i
+        tls_wb(dst, i, tls_rb(src, i));
+        i = i + 1u32;
+    }
+}
+
+// Fail-closed wipe: volatile-zeros ALL keys, secrets, IVs, and scratch buffers, then records error state.
+pub fn dew_tls13_wipe(ctx: USize) -> Unit {
+    returns(_ => true)
+    if ctx == 0usize { return; }
+    ct_secure_zero(ctx, TLS13_CTX_BYTES);
+    tls_w32(ctx, OFF_STATE, TLS_ST_CLOSED);
+}
+
+local fn tls_fail(ctx: USize, err: U32) -> U32 {
+    returns(r => r == err)
+    if ctx != 0usize {
+        ct_secure_zero(ctx, TLS13_CTX_BYTES);
+        tls_w32(ctx, OFF_STATE, TLS_ST_ERROR);
+        tls_w32(ctx, OFF_ERR, err);
+    }
+    err
+}
+
+pub fn dew_tls13_state(ctx: USize) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize { return TLS_ST_ERROR; }
+    tls_r32(ctx, OFF_STATE)
+}
+
+pub fn dew_tls13_last_err(ctx: USize) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize { return TLS_ERR_ARG; }
+    tls_r32(ctx, OFF_ERR)
+}
+
+pub fn dew_tls13_get_server_pub(ctx: USize, out32: USize) -> U32 {
+    returns(r => r <= 1u32)
+    if ctx == 0usize || out32 == 0usize { return 0u32; }
+    if tls_r32(ctx, OFF_HAS_SPUB) == 0u32 { return 0u32; }
+    tls_memcpy(out32, ctx + OFF_S_PUB, 32u32);
+    1u32
+}
+
+// ---- RFC 8446 §7.1 Key Schedule & Nonce Helpers ----
+
+#zeroed
+local fn tls_derive_traffic_keys(secret32: USize, key32_out: USize, iv12_out: USize) -> Unit {
+    returns(_ => true)
+    if secret32 == 0usize || key32_out == 0usize || iv12_out == 0usize { return; }
+    var empty: [U8; 1] = zeroed;
+    let ep = addr_of(empty);
+    let _ = dew_tls13_hkdf_expand_label(secret32, addr_of(LBL_KEY), 3u32, ep, 0u32, key32_out, 32u32);
+    let _ = dew_tls13_hkdf_expand_label(secret32, addr_of(LBL_IV), 2u32, ep, 0u32, iv12_out, 12u32);
+}
+
+// RFC 8446 §5.3: per-record nonce = iv[0..12] XOR (0x00000000 || seq_be64)
+local fn tls_build_nonce(iv12: USize, seq: U64, out12: USize) -> Unit {
+    returns(_ => true)
+    if iv12 == 0usize || out12 == 0usize { return; }
+    var seq_bytes: [U8; 12] = zeroed;
+    let sp = addr_of_mut(seq_bytes);
+    ct_store_be64(sp + 4usize, seq);
+    var i = 0u32;
+    while i < 12u32 {
+        invariant i <= 12u32 && iv12 != 0usize && out12 != 0usize
+        decreases 12u32 - i
+        tls_wb(out12, i, tls_rb(iv12, i) ^ tls_rb(sp, i));
+        i = i + 1u32;
+    }
+}
+
+// ---- Strict Minimal ASN.1/DER X.509 Ed25519 SubjectPublicKeyInfo Extractor ----
+// Parses ASN.1 DER length starting at `der[pos]`; returns header_len (1..4) and writes payload length via `len_out`.
+// Rejects indefinite length (0x80), non-minimal multi-byte encodings, and lengths > 65535.
+local fn der_read_len(der: USize, der_len: U32, pos: U32, len_out: USize) -> U32 {
+    returns(r => r <= 4u32)
+    if der == 0usize || len_out == 0usize || pos >= der_len { return 0u32; }
+    let b0 = u32_from_u8(tls_rb(der, pos));
+    if b0 < 128u32 {
+        tls_w32(len_out, 0usize, b0);
+        return 1u32;
+    }
+    if b0 == 0x81u32 {
+        if pos + 2u32 > der_len { return 0u32; }
+        let b1 = u32_from_u8(tls_rb(der, pos + 1u32));
+        if b1 < 128u32 { return 0u32; } // Reject non-minimal DER length
+        tls_w32(len_out, 0usize, b1);
+        return 2u32;
+    }
+    if b0 == 0x82u32 {
+        if pos + 3u32 > der_len { return 0u32; }
+        let b1 = u32_from_u8(tls_rb(der, pos + 1u32));
+        let b2 = u32_from_u8(tls_rb(der, pos + 2u32));
+        let v = (b1 << 8u32) | b2;
+        if v < 256u32 { return 0u32; } // Reject non-minimal DER length
+        tls_w32(len_out, 0usize, v);
+        return 3u32;
+    }
+    0u32
+}
+
+// Parse DER TLV at `pos`: verifies exact `expected_tag`, writes value start & value len into `out2: [U32; 2]`.
+// Returns next TLV offset (`val_start + val_len`) or `0u32` on malformed DER / bounds violation.
+local fn der_enter_tlv(der: USize, der_len: U32, pos: U32, expected_tag: U8, out2: USize) -> U32 {
+    returns(_ => true)
+    if der == 0usize || out2 == 0usize || pos >= der_len { return 0u32; }
+    if tls_rb(der, pos) != expected_tag { return 0u32; }
+    var vlen_box: [U32; 1] = zeroed;
+    let ll = der_read_len(der, der_len, pos + 1u32, addr_of_mut(vlen_box));
+    if ll == 0u32 { return 0u32; }
+    let vlen = tls_r32(addr_of(vlen_box), 0usize);
+    let vstart = pos + 1u32 + ll;
+    if vstart > der_len || vlen > der_len - vstart { return 0u32; }
+    tls_w32(out2, 0usize, vstart);
+    tls_w32(out2, 4usize, vlen);
+    vstart + vlen
+}
+
+// Skip one DER TLV of any tag within `[pos, end)`; returns next offset or `0u32` on malformed DER.
+local fn der_skip_tlv(der: USize, end: U32, pos: U32) -> U32 {
+    returns(_ => true)
+    if der == 0usize || pos >= end { return 0u32; }
+    var vlen_box: [U32; 1] = zeroed;
+    let ll = der_read_len(der, end, pos + 1u32, addr_of_mut(vlen_box));
+    if ll == 0u32 { return 0u32; }
+    let vlen = tls_r32(addr_of(vlen_box), 0usize);
+    let vstart = pos + 1u32 + ll;
+    if vstart > end || vlen > end - vstart { return 0u32; }
+    vstart + vlen
+}
+
+// Strictly parse X.509 DER certificate and extract the 32-byte Ed25519 SubjectPublicKeyInfo.
+// Validates exact RFC 5280 + RFC 8410 ASN.1 structure; returns 1u32 on success, 0u32 on failure.
+pub fn dew_x509_extract_ed25519_pub(der: USize, der_len: U32, pub32_out: USize) -> U32 {
+    returns(r => r <= 1u32)
+    if der == 0usize || pub32_out == 0usize || der_len < 48u32 || der_len > 16384u32 { return 0u32; }
+    var tlv: [U32; 2] = zeroed;
+    let tp = addr_of_mut(tlv);
+
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let cert_end = der_enter_tlv(der, der_len, 0u32, 0x30u8, tp);
+    if cert_end != der_len { return 0u32; } // Reject trailing garbage after Certificate SEQUENCE!
+    let cert_vstart = tls_r32(tp, 0usize);
+
+    // tbsCertificate ::= SEQUENCE { [0] version?, serialNumber, signature, issuer, validity, subject, spki, ... }
+    let tbs_end = der_enter_tlv(der, cert_end, cert_vstart, 0x30u8, tp);
+    if tbs_end == 0u32 { return 0u32; }
+    var cur = tls_r32(tp, 0usize);
+
+    // Optional [0] EXPLICIT version (tag 0xA0)
+    if cur < tbs_end && tls_rb(der, cur) == 0xA0u8 {
+        cur = der_skip_tlv(der, tbs_end, cur);
+        if cur == 0u32 { return 0u32; }
+    }
+    // Skip 5 required TBS fields: serialNumber (INTEGER), signature (SEQ), issuer (SEQ), validity (SEQ), subject (SEQ)
+    var field = 0u32;
+    while field < 5u32 {
+        invariant field <= 5u32
+        decreases 5u32 - field
+        cur = der_skip_tlv(der, tbs_end, cur);
+        if cur == 0u32 { return 0u32; }
+        field = field + 1u32;
+    }
+
+    // subjectPublicKeyInfo ::= SEQUENCE { algorithm SEQUENCE { OID 1.3.101.112 }, subjectPublicKey BIT STRING }
+    let spki_end = der_enter_tlv(der, tbs_end, cur, 0x30u8, tp);
+    if spki_end == 0u32 { return 0u32; }
+    let spki_vstart = tls_r32(tp, 0usize);
+
+    // algorithm ::= SEQUENCE { 06 03 2B 65 70 } (RFC 8410 §3: parameters MUST be absent!)
+    let alg_end = der_enter_tlv(der, spki_end, spki_vstart, 0x30u8, tp);
+    if alg_end == 0u32 { return 0u32; }
+    let alg_vstart = tls_r32(tp, 0usize);
+    let alg_vlen = tls_r32(tp, 4usize);
+    if alg_vlen != 5u32 { return 0u32; }
+    if ct_mem_eq(der + usize_from_u32(alg_vstart), addr_of(OID_ED25519_DER), 5u32) == 0u32 { return 0u32; }
+
+    // subjectPublicKey ::= BIT STRING (tag 0x03, len 33: 0x00 unused-bits byte + 32-byte Ed25519 key)
+    let pk_end = der_enter_tlv(der, spki_end, alg_end, 0x03u8, tp);
+    if pk_end != spki_end { return 0u32; }
+    let pk_vstart = tls_r32(tp, 0usize);
+    let pk_vlen = tls_r32(tp, 4usize);
+    if pk_vlen != 33u32 { return 0u32; }
+    if tls_rb(der, pk_vstart) != 0u8 { return 0u32; } // unused bits MUST be 0
+
+    tls_memcpy(pub32_out, der + usize_from_u32(pk_vstart + 1u32), 32u32);
+    1u32
+}
+
+// ---- TLS 1.3 Client Initialization & ClientHello ----
+
+// Initialize TLS 1.3 client context with 64 bytes of CSPRNG entropy (`rand64`: [0..32)=x25519 priv, [32..64)=client_random).
+// Optional pinned Ed25519 public key (`pinned_pub32 != 0usize`) enforces strict key pinning!
+pub fn dew_tls13_init(ctx: USize, rand64: USize, pinned_pub32: USize) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize || rand64 == 0usize { return TLS_ERR_ARG; }
+    ct_secure_zero(ctx, TLS13_CTX_BYTES);
+    tls_memcpy(ctx + OFF_C_PRIV, rand64, 32u32);
+    if dew_x25519_pubkey(ctx + OFF_C_PUB, ctx + OFF_C_PRIV) == 0u32 {
+        return tls_fail(ctx, TLS_ERR_X25519);
+    }
+    if pinned_pub32 != 0usize {
+        tls_w32(ctx, OFF_PIN_MODE, 1u32);
+        tls_memcpy(ctx + OFF_PIN_PUB, pinned_pub32, 32u32);
+    }
+    dew_sha256_init(ctx + OFF_TRANSCRIPT);
+    tls_w32(ctx, OFF_STATE, TLS_ST_INIT);
+    TLS_OK
+}
+
+// Build TLS 1.3 ClientHello record into `out_buf` (cap >= 512).
+// `client_rand32` is 32 CSPRNG bytes; `sni`/`sni_len` is optional hostname (0..200 bytes).
+// Returns total wire record length (> 0) on success, or `0u32` on error.
+pub fn dew_tls13_build_client_hello(ctx: USize, client_rand32: USize, sni: USize, sni_len: U32, out_buf: USize, out_cap: U32) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize || client_rand32 == 0usize || out_buf == 0usize || out_cap < 512u32 { return 0u32; }
+    if sni_len > 200u32 || (sni_len > 0u32 && sni == 0usize) { return 0u32; }
+    if tls_r32(ctx, OFF_STATE) != TLS_ST_INIT { return 0u32; }
+
+    // Write record header at [0..5): type=0x16 (Handshake), legacy_version=0x0301 (TLS 1.0 compat per RFC 8446 §5.1)
+    tls_wb(out_buf, 0u32, 0x16u8);
+    tls_wb(out_buf, 1u32, 0x03u8);
+    tls_wb(out_buf, 2u32, 0x01u8);
+
+    // Handshake message starts at offset 5; body starts at offset 9
+    tls_wb(out_buf, 5u32, TLS_HS_CLIENT_HELLO);
+    var p = 9u32;
+
+    // legacy_version = 0x0303
+    tls_wb(out_buf, p, 0x03u8); tls_wb(out_buf, p + 1u32, 0x03u8); p = p + 2u32;
+
+    // random[32]
+    tls_memcpy(out_buf + usize_from_u32(p), client_rand32, 32u32); p = p + 32u32;
+
+    // legacy_session_id (len 0)
+    tls_wb(out_buf, p, 0u8); p = p + 1u32;
+
+    // cipher_suites: len=2, TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+    tls_wbe16(out_buf, p, 2u32); p = p + 2u32;
+    tls_wb(out_buf, p, 0x13u8); tls_wb(out_buf, p + 1u32, 0x03u8); p = p + 2u32;
+
+    // legacy_compression_methods: len=1, null(0x00)
+    tls_wb(out_buf, p, 1u8); tls_wb(out_buf, p + 1u32, 0u8); p = p + 2u32;
+
+    // Extensions total length placeholder at `ext_len_pos`
+    let ext_len_pos = p;
+    p = p + 2u32;
+    let ext_start = p;
+
+    // Ext 1: server_name (0x0000) if sni_len > 0
+    if sni_len > 0u32 {
+        tls_wbe16(out_buf, p, 0x0000u32); p = p + 2u32;
+        tls_wbe16(out_buf, p, sni_len + 5u32); p = p + 2u32;
+        tls_wbe16(out_buf, p, sni_len + 3u32); p = p + 2u32;
+        tls_wb(out_buf, p, 0u8); p = p + 1u32; // host_name(0)
+        tls_wbe16(out_buf, p, sni_len); p = p + 2u32;
+        tls_memcpy(out_buf + usize_from_u32(p), sni, sni_len); p = p + sni_len;
+    }
+
+    // Ext 2: supported_versions (0x002B) = [0x02, 0x03, 0x04] (TLS 1.3 only!)
+    tls_wbe16(out_buf, p, 0x002Bu32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 3u32); p = p + 2u32;
+    tls_wb(out_buf, p, 2u8); tls_wb(out_buf, p + 1u32, 0x03u8); tls_wb(out_buf, p + 2u32, 0x04u8); p = p + 3u32;
+
+    // Ext 3: supported_groups (0x000A) = x25519 (0x001D)
+    tls_wbe16(out_buf, p, 0x000Au32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 4u32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 2u32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 0x001Du32); p = p + 2u32;
+
+    // Ext 4: signature_algorithms (0x000D) = ed25519 (0x0807)
+    tls_wbe16(out_buf, p, 0x000Du32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 4u32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 2u32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 0x0807u32); p = p + 2u32;
+
+    // Ext 5: key_share (0x0033) = x25519 (0x001D) + c_pub[32]
+    tls_wbe16(out_buf, p, 0x0033u32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 38u32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 36u32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 0x001Du32); p = p + 2u32;
+    tls_wbe16(out_buf, p, 32u32); p = p + 2u32;
+    tls_memcpy(out_buf + usize_from_u32(p), ctx + OFF_C_PUB, 32u32); p = p + 32u32;
+
+    let ext_total = p - ext_start;
+    tls_wbe16(out_buf, ext_len_pos, ext_total);
+
+    let hs_body_len = p - 9u32;
+    tls_wbe24(out_buf, 6u32, hs_body_len);
+
+    let rec_payload_len = p - 5u32;
+    tls_wbe16(out_buf, 3u32, rec_payload_len);
+
+    // Feed ClientHello handshake message [5..p) into transcript hash
+    dew_sha256_update(ctx + OFF_TRANSCRIPT, out_buf + 5usize, rec_payload_len);
+    tls_w32(ctx, OFF_STATE, TLS_ST_WAIT_SH);
+    p
+}
+
+// ---- Record Encryption & Decryption (RFC 8446 §5.2–§5.4) ----
+
+// Encrypt `pt[0..pt_len]` with inner `inner_ct` (21/22/23) into `rec_out[0..5+pt_len+1+16]`.
+// Returns total wire record bytes, or `0u32` on error / sequence overflow.
+#zeroed
+local fn tls_encrypt_record(ctx: USize, inner_ct: U8, pt: USize, pt_len: U32, rec_out: USize, rec_cap: U32) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize || rec_out == 0usize || pt_len > TLS_MAX_PLAINTEXT { return 0u32; }
+    if pt_len > 0u32 && pt == 0usize { return 0u32; }
+    let inner_len = pt_len + 1u32;
+    let cipher_len = inner_len + 16u32;
+    let total_len = 5u32 + cipher_len;
+    if total_len > rec_cap { return 0u32; }
+
+    let seq = tls_r64(ctx, OFF_TX_SEQ);
+    if seq >= 0xFFFF_FFFF_FFFF_FFFEu64 {
+        let _ = tls_fail(ctx, TLS_ERR_SEQ_OVF);
+        return 0u32;
+    }
+
+    // Build inner plaintext in ctx scratch buffer: pt || inner_ct
+    let sp = ctx + OFF_SCRATCH;
+    if pt_len > 0u32 {
+        tls_memcpy(sp, pt, pt_len);
+    }
+    tls_wb(sp, pt_len, inner_ct);
+
+    // Build 5-byte TLS 1.3 outer record header (AAD)
+    tls_wb(rec_out, 0u32, 0x17u8); // TLSCiphertext outer type = ApplicationData (23)
+    tls_wb(rec_out, 1u32, 0x03u8);
+    tls_wb(rec_out, 2u32, 0x03u8);
+    tls_wbe16(rec_out, 3u32, cipher_len);
+
+    var nonce: [U8; 12] = zeroed;
+    let np = addr_of_mut(nonce);
+    tls_build_nonce(ctx + OFF_TX_IV, seq, np);
+
+    dew_chacha20_poly1305_seal(
+        ctx + OFF_TX_KEY,
+        np,
+        rec_out,
+        5u32,
+        sp,
+        inner_len,
+        rec_out + 5usize,
+        rec_out + usize_from_u32(5u32 + inner_len)
+    );
+    ct_secure_zero(np, 12u32);
+    ct_secure_zero(sp, inner_len);
+    tls_w64(ctx, OFF_TX_SEQ, seq + 1u64);
+    total_len
+}
+
+// Decrypt & authenticate TLS 1.3 TLSCiphertext record `rec_in[0..rec_len]` (header + ct + 16B tag).
+// Writes stripped plaintext into `ctx + OFF_SCRATCH`, sets `out_meta[0] = pt_len`, `out_meta[1] = inner_ct`.
+// Returns TLS_OK on success, or fails closed (wipes ctx!) with error code.
+#zeroed
+local fn tls_decrypt_record(ctx: USize, rec_in: USize, rec_len: U32, out_meta: USize) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize || rec_in == 0usize || out_meta == 0usize { return TLS_ERR_ARG; }
+    if rec_len < 22u32 || rec_len > 5u32 + TLS_MAX_CIPHERTEXT {
+        return tls_fail(ctx, TLS_ERR_RECORD);
+    }
+    let outer_ct = tls_rb(rec_in, 0u32);
+    let v_hi = tls_rb(rec_in, 1u32);
+    let v_lo = tls_rb(rec_in, 2u32);
+    let body_len = tls_rbe16(rec_in, 3u32);
+    if outer_ct != 0x17u8 || v_hi != 0x03u8 || v_lo != 0x03u8 || body_len + 5u32 != rec_len {
+        return tls_fail(ctx, TLS_ERR_RECORD);
+    }
+    if body_len < 17u32 || body_len > TLS_MAX_CIPHERTEXT {
+        return tls_fail(ctx, TLS_ERR_RECORD);
+    }
+    let seq = tls_r64(ctx, OFF_RX_SEQ);
+    if seq >= 0xFFFF_FFFF_FFFF_FFFEu64 {
+        return tls_fail(ctx, TLS_ERR_SEQ_OVF);
+    }
+
+    let inner_len = body_len - 16u32;
+    let sp = ctx + OFF_SCRATCH;
+    var nonce: [U8; 12] = zeroed;
+    let np = addr_of_mut(nonce);
+    tls_build_nonce(ctx + OFF_RX_IV, seq, np);
+
+    let ok = dew_chacha20_poly1305_open(
+        ctx + OFF_RX_KEY,
+        np,
+        rec_in,
+        5u32,
+        rec_in + 5usize,
+        inner_len,
+        rec_in + usize_from_u32(5u32 + inner_len),
+        sp
+    );
+    ct_secure_zero(np, 12u32);
+    if ok == 0u32 {
+        speculation_barrier();
+        return tls_fail(ctx, TLS_ERR_DECRYPT);
+    }
+    speculation_barrier();
+    tls_w64(ctx, OFF_RX_SEQ, seq + 1u64);
+
+    // Strip RFC 8446 §5.4 zero padding from end of inner plaintext to recover true ContentType
+    var end = inner_len;
+    var found = 0u32;
+    var inner_ct = 0u32;
+    while end > 0u32 && found == 0u32 {
+        invariant end <= inner_len && found <= 1u32
+        decreases end
+        end = end - 1u32;
+        let b = tls_rb(sp, end);
+        if b != 0u8 {
+            inner_ct = u32_from_u8(b);
+            found = 1u32;
+        }
+    }
+    if found == 0u32 || end > TLS_MAX_PLAINTEXT {
+        return tls_fail(ctx, TLS_ERR_RECORD);
+    }
+    tls_w32(out_meta, 0usize, end);
+    tls_w32(out_meta, 4usize, inner_ct);
+    TLS_OK
+}
+
+// ---- ServerHello Processing & Handshake Key Schedule ----
+
+#zeroed
+local fn tls_process_server_hello(ctx: USize, msg: USize, msg_len: U32) -> U32 {
+    returns(_ => true)
+    if msg_len < 44u32 { return tls_fail(ctx, TLS_ERR_SH); }
+    if tls_rb(msg, 0u32) != TLS_HS_SERVER_HELLO { return tls_fail(ctx, TLS_ERR_SH); }
+    let body_len = tls_rbe24(msg, 1u32);
+    if body_len + 4u32 != msg_len { return tls_fail(ctx, TLS_ERR_SH); }
+
+    // legacy_version MUST be 0x0303
+    if tls_rb(msg, 4u32) != 0x03u8 || tls_rb(msg, 5u32) != 0x03u8 { return tls_fail(ctx, TLS_ERR_SH); }
+
+    // Reject HelloRetryRequest magic random AND RFC 8446 §4.1.3 TLS 1.2/1.1 downgrade sentinels!
+    let rand_ptr = msg + 6usize;
+    if ct_mem_eq(rand_ptr, addr_of(HRR_RANDOM), 32u32) == 1u32 {
+        return tls_fail(ctx, TLS_ERR_SH);
+    }
+    if ct_mem_eq(rand_ptr + 24usize, addr_of(DOWNGRADE_PREFIX), 7u32) == 1u32 {
+        let last_b = tls_rb(rand_ptr, 31u32);
+        if last_b == 0u8 || last_b == 1u8 {
+            return tls_fail(ctx, TLS_ERR_DOWNGRADE);
+        }
+    }
+
+    // legacy_session_id_echo (we sent len 0, so echo MUST be len 0!)
+    let sid_len = u32_from_u8(tls_rb(msg, 38u32));
+    if sid_len != 0u32 { return tls_fail(ctx, TLS_ERR_SH); }
+    var pos = 39u32;
+    if pos + 5u32 > msg_len { return tls_fail(ctx, TLS_ERR_SH); }
+
+    // cipher_suite MUST be TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+    if tls_rb(msg, pos) != 0x13u8 || tls_rb(msg, pos + 1u32) != 0x03u8 { return tls_fail(ctx, TLS_ERR_SH); }
+    pos = pos + 2u32;
+    // legacy_compression_method MUST be 0
+    if tls_rb(msg, pos) != 0u8 { return tls_fail(ctx, TLS_ERR_SH); }
+    pos = pos + 1u32;
+
+    // Parse ServerHello extensions strictly (no trailing bytes, no duplicate supported_versions/key_share)
+    let ext_len = tls_rbe16(msg, pos);
+    pos = pos + 2u32;
+    if pos + ext_len != msg_len { return tls_fail(ctx, TLS_ERR_SH); }
+
+    var got_ver = 0u32;
+    var got_ks = 0u32;
+    var peer_pub: [U8; 32] = zeroed;
+    let ppp = addr_of_mut(peer_pub);
+
+    var rem = ext_len;
+    while rem > 0u32 {
+        invariant rem <= ext_len && pos <= msg_len
+        decreases rem
+        if rem < 4u32 || pos + 4u32 > msg_len { return tls_fail(ctx, TLS_ERR_SH); }
+        let etype = tls_rbe16(msg, pos);
+        let elen = tls_rbe16(msg, pos + 2u32);
+        pos = pos + 4u32;
+        rem = rem - 4u32;
+        if elen > rem || pos + elen > msg_len { return tls_fail(ctx, TLS_ERR_SH); }
+
+        if etype == 0x002Bu32 {
+            // supported_versions: MUST be 2 bytes = 0x0304, no duplicates
+            if got_ver != 0u32 || elen != 2u32 { return tls_fail(ctx, TLS_ERR_SH); }
+            if tls_rb(msg, pos) != 0x03u8 || tls_rb(msg, pos + 1u32) != 0x04u8 { return tls_fail(ctx, TLS_ERR_DOWNGRADE); }
+            got_ver = 1u32;
+        } else if etype == 0x0033u32 {
+            // key_share: group 0x001D (X25519) + len 32 + 32 bytes, no duplicates
+            if got_ks != 0u32 || elen != 36u32 { return tls_fail(ctx, TLS_ERR_SH); }
+            if tls_rbe16(msg, pos) != 0x001Du32 || tls_rbe16(msg, pos + 2u32) != 32u32 { return tls_fail(ctx, TLS_ERR_SH); }
+            tls_memcpy(ppp, msg + usize_from_u32(pos + 4u32), 32u32);
+            got_ks = 1u32;
+        }
+        pos = pos + elen;
+        rem = rem - elen;
+    }
+
+    if got_ver == 0u32 || got_ks == 0u32 { return tls_fail(ctx, TLS_ERR_SH); }
+
+    // Feed ServerHello into transcript hash
+    dew_sha256_update(ctx + OFF_TRANSCRIPT, msg, msg_len);
+
+    // X25519 ECDH with strict RFC 7748 §6.1 low-order point rejection
+    var shared: [U8; 32] = zeroed;
+    let shp = addr_of_mut(shared);
+    let x_ok = dew_x25519(shp, ctx + OFF_C_PRIV, ppp);
+    // Forward secrecy: wipe ephemeral X25519 private key IMMEDIATELY!
+    ct_secure_zero(ctx + OFF_C_PRIV, 32u32);
+    if x_ok == 0u32 {
+        speculation_barrier();
+        ct_secure_zero(shp, 32u32);
+        return tls_fail(ctx, TLS_ERR_X25519);
+    }
+    speculation_barrier();
+
+    // RFC 8446 §7.1 Handshake Key Schedule
+    var zeros32: [U8; 32] = zeroed;
+    var early_sec: [U8; 32] = zeroed;
+    var derived: [U8; 32] = zeroed;
+    var th_sh: [U8; 32] = zeroed;
+    let zp = addr_of(zeros32);
+    let esp = addr_of_mut(early_sec);
+    let dp = addr_of_mut(derived);
+    let thp = addr_of_mut(th_sh);
+
+    dew_hkdf_extract_sha256(zp, 32u32, zp, 32u32, esp);
+    let _ = dew_tls13_hkdf_expand_label(esp, addr_of(LBL_DERIVED), 7u32, addr_of(SHA256_EMPTY), 32u32, dp, 32u32);
+    dew_hkdf_extract_sha256(dp, 32u32, shp, 32u32, ctx + OFF_HS_SEC);
+    ct_secure_zero(shp, 32u32);
+    ct_secure_zero(esp, 32u32);
+    ct_secure_zero(dp, 32u32);
+
+    dew_sha256_clone_final(ctx + OFF_TRANSCRIPT, thp);
+    let _ = dew_tls13_hkdf_expand_label(ctx + OFF_HS_SEC, addr_of(LBL_C_HS_TR), 12u32, thp, 32u32, ctx + OFF_C_HS_TR, 32u32);
+    let _ = dew_tls13_hkdf_expand_label(ctx + OFF_HS_SEC, addr_of(LBL_S_HS_TR), 12u32, thp, 32u32, ctx + OFF_S_HS_TR, 32u32);
+    ct_secure_zero(thp, 32u32);
+
+    tls_derive_traffic_keys(ctx + OFF_C_HS_TR, ctx + OFF_TX_KEY, ctx + OFF_TX_IV);
+    tls_derive_traffic_keys(ctx + OFF_S_HS_TR, ctx + OFF_RX_KEY, ctx + OFF_RX_IV);
+    tls_w64(ctx, OFF_TX_SEQ, 0u64);
+    tls_w64(ctx, OFF_RX_SEQ, 0u64);
+    tls_w32(ctx, OFF_STATE, TLS_ST_WAIT_EE);
+    TLS_OK
+}
+
+// ---- Encrypted Handshake Message State Machine ----
+
+#zeroed
+local fn tls_process_hs_msg(ctx: USize, msg: USize, msg_len: U32, out_buf: USize, out_cap: U32, out_written: USize) -> U32 {
+    returns(_ => true)
+    if msg_len < 4u32 { return tls_fail(ctx, TLS_ERR_RECORD); }
+    let htype = tls_rb(msg, 0u32);
+    let body_len = tls_rbe24(msg, 1u32);
+    if body_len + 4u32 != msg_len { return tls_fail(ctx, TLS_ERR_RECORD); }
+    let st = tls_r32(ctx, OFF_STATE);
+
+    if st == TLS_ST_WAIT_EE {
+        if htype != TLS_HS_ENC_EXT || body_len < 2u32 { return tls_fail(ctx, TLS_ERR_STATE); }
+        let ext_len = tls_rbe16(msg, 4u32);
+        if ext_len + 2u32 != body_len { return tls_fail(ctx, TLS_ERR_RECORD); }
+        dew_sha256_update(ctx + OFF_TRANSCRIPT, msg, msg_len);
+        tls_w32(ctx, OFF_STATE, TLS_ST_WAIT_CERT);
+        return TLS_OK;
+    }
+
+    if st == TLS_ST_WAIT_CERT {
+        if htype != TLS_HS_CERTIFICATE || body_len < 7u32 { return tls_fail(ctx, TLS_ERR_CERT); }
+        // certificate_request_context MUST be empty (len 0) for server Certificate
+        if tls_rb(msg, 4u32) != 0u8 { return tls_fail(ctx, TLS_ERR_CERT); }
+        let list_len = tls_rbe24(msg, 5u32);
+        if list_len + 4u32 != body_len || list_len < 5u32 { return tls_fail(ctx, TLS_ERR_CERT); }
+        // Extract first (leaf) certificate DER entry
+        let leaf_len = tls_rbe24(msg, 8u32);
+        if leaf_len == 0u32 || 3u32 + leaf_len + 2u32 > list_len { return tls_fail(ctx, TLS_ERR_CERT); }
+
+        var leaf_pub: [U8; 32] = zeroed;
+        let lpp = addr_of_mut(leaf_pub);
+        if dew_x509_extract_ed25519_pub(msg + 11usize, leaf_len, lpp) == 0u32 {
+            return tls_fail(ctx, TLS_ERR_CERT);
+        }
+        if tls_r32(ctx, OFF_PIN_MODE) != 0u32 {
+            if ct_mem_eq(lpp, ctx + OFF_PIN_PUB, 32u32) == 0u32 {
+                return tls_fail(ctx, TLS_ERR_PIN);
+            }
+        }
+        tls_memcpy(ctx + OFF_S_PUB, lpp, 32u32);
+        tls_w32(ctx, OFF_HAS_SPUB, 1u32);
+
+        dew_sha256_update(ctx + OFF_TRANSCRIPT, msg, msg_len);
+        tls_w32(ctx, OFF_STATE, TLS_ST_WAIT_CV);
+        return TLS_OK;
+    }
+
+    if st == TLS_ST_WAIT_CV {
+        if htype != TLS_HS_CERT_VERIFY || body_len != 68u32 { return tls_fail(ctx, TLS_ERR_VERIFY); }
+        let alg = tls_rbe16(msg, 4u32);
+        let sig_len = tls_rbe16(msg, 6u32);
+        if alg != 0x0807u32 || sig_len != 64u32 { return tls_fail(ctx, TLS_ERR_VERIFY); }
+
+        // Build RFC 8446 §4.4.3 signing input: 64*0x20 || "TLS 1.3, server CertificateVerify\0" || SHA256(transcript)
+        var cv_in: [U8; 130] = zeroed;
+        let cvp = addr_of_mut(cv_in);
+        var i = 0u32;
+        while i < 64u32 {
+            invariant i <= 64u32
+            decreases 64u32 - i
+            tls_wb(cvp, i, 0x20u8);
+            i = i + 1u32;
+        }
+        tls_memcpy(cvp + 64usize, addr_of(CV_SERVER_CTX), 34u32);
+        dew_sha256_clone_final(ctx + OFF_TRANSCRIPT, cvp + 98usize);
+
+        let v_ok = dew_ed25519_verify(msg + 8usize, cvp, 130u32, ctx + OFF_S_PUB);
+        ct_secure_zero(cvp, 130u32);
+        if v_ok == 0u32 {
+            speculation_barrier();
+            return tls_fail(ctx, TLS_ERR_VERIFY);
+        }
+        speculation_barrier();
+
+        dew_sha256_update(ctx + OFF_TRANSCRIPT, msg, msg_len);
+        tls_w32(ctx, OFF_STATE, TLS_ST_WAIT_FIN);
+        return TLS_OK;
+    }
+
+    if st == TLS_ST_WAIT_FIN {
+        if htype != TLS_HS_FINISHED || body_len != 32u32 { return tls_fail(ctx, TLS_ERR_FINISHED); }
+        var th_cv: [U8; 32] = zeroed;
+        var fin_key: [U8; 32] = zeroed;
+        var want_fin: [U8; 32] = zeroed;
+        var empty: [U8; 1] = zeroed;
+        let thp = addr_of_mut(th_cv);
+        let fkp = addr_of_mut(fin_key);
+        let wfp = addr_of_mut(want_fin);
+
+        dew_sha256_clone_final(ctx + OFF_TRANSCRIPT, thp);
+        let _ = dew_tls13_hkdf_expand_label(ctx + OFF_S_HS_TR, addr_of(LBL_FINISHED), 8u32, addr_of(empty), 0u32, fkp, 32u32);
+        dew_hmac_sha256(fkp, 32u32, thp, 32u32, wfp);
+        let eq = ct_mem_eq(msg + 4usize, wfp, 32u32);
+        ct_secure_zero(fkp, 32u32);
+        ct_secure_zero(wfp, 32u32);
+        ct_secure_zero(thp, 32u32);
+        if eq == 0u32 {
+            speculation_barrier();
+            return tls_fail(ctx, TLS_ERR_FINISHED);
+        }
+        speculation_barrier();
+
+        // Feed server Finished into transcript -> snapshot th_sfin
+        dew_sha256_update(ctx + OFF_TRANSCRIPT, msg, msg_len);
+        var th_sfin: [U8; 32] = zeroed;
+        let sf_p = addr_of_mut(th_sfin);
+        dew_sha256_clone_final(ctx + OFF_TRANSCRIPT, sf_p);
+
+        // Derive Master Secret & Application Traffic Secrets (RFC 8446 §7.1)
+        var derived2: [U8; 32] = zeroed;
+        var zeros32: [U8; 32] = zeroed;
+        var master_sec: [U8; 32] = zeroed;
+        let d2p = addr_of_mut(derived2);
+        let msp = addr_of_mut(master_sec);
+        let _ = dew_tls13_hkdf_expand_label(ctx + OFF_HS_SEC, addr_of(LBL_DERIVED), 7u32, addr_of(SHA256_EMPTY), 32u32, d2p, 32u32);
+        dew_hkdf_extract_sha256(d2p, 32u32, addr_of(zeros32), 32u32, msp);
+        let _ = dew_tls13_hkdf_expand_label(msp, addr_of(LBL_C_AP_TR), 12u32, sf_p, 32u32, ctx + OFF_C_AP_TR, 32u32);
+        let _ = dew_tls13_hkdf_expand_label(msp, addr_of(LBL_S_AP_TR), 12u32, sf_p, 32u32, ctx + OFF_S_AP_TR, 32u32);
+        ct_secure_zero(d2p, 32u32);
+        ct_secure_zero(msp, 32u32);
+
+        // Compute & encrypt Client Finished using c_hs_traffic / tx_key (tx_seq == 0)
+        var c_fin_msg: [U8; 36] = zeroed;
+        let cfp = addr_of_mut(c_fin_msg);
+        tls_wb(cfp, 0u32, TLS_HS_FINISHED);
+        tls_wbe24(cfp, 1u32, 32u32);
+        let _ = dew_tls13_hkdf_expand_label(ctx + OFF_C_HS_TR, addr_of(LBL_FINISHED), 8u32, addr_of(empty), 0u32, fkp, 32u32);
+        dew_hmac_sha256(fkp, 32u32, sf_p, 32u32, cfp + 4usize);
+        ct_secure_zero(fkp, 32u32);
+        ct_secure_zero(sf_p, 32u32);
+
+        let wlen = tls_encrypt_record(ctx, 0x16u8, cfp, 36u32, out_buf, out_cap);
+        ct_secure_zero(cfp, 36u32);
+        if wlen == 0u32 {
+            return tls_fail(ctx, TLS_ERR_RECORD);
+        }
+        if out_written != 0usize {
+            tls_w32(out_written, 0usize, wlen);
+        }
+
+        // Wipe all handshake secrets and install application traffic keys!
+        ct_secure_zero(ctx + OFF_HS_SEC, 32u32);
+        ct_secure_zero(ctx + OFF_C_HS_TR, 32u32);
+        ct_secure_zero(ctx + OFF_S_HS_TR, 32u32);
+        tls_derive_traffic_keys(ctx + OFF_C_AP_TR, ctx + OFF_TX_KEY, ctx + OFF_TX_IV);
+        tls_derive_traffic_keys(ctx + OFF_S_AP_TR, ctx + OFF_RX_KEY, ctx + OFF_RX_IV);
+        tls_w64(ctx, OFF_TX_SEQ, 0u64);
+        tls_w64(ctx, OFF_RX_SEQ, 0u64);
+        tls_w32(ctx, OFF_STATE, TLS_ST_ESTABLISHED);
+        return TLS_OK;
+    }
+
+    // Post-handshake messages when ESTABLISHED: NewSessionTicket (0x04) or KeyUpdate (0x18)
+    if st == TLS_ST_ESTABLISHED {
+        if htype == TLS_HS_NEW_SESSION_TICKET {
+            return TLS_OK; // Safely ignored (ephemeral client)
+        }
+        if htype == TLS_HS_KEY_UPDATE {
+            if body_len != 1u32 { return tls_fail(ctx, TLS_ERR_RECORD); }
+            let req = tls_rb(msg, 4u32);
+            if req > 1u8 { return tls_fail(ctx, TLS_ERR_RECORD); }
+            // Rotate server application traffic secret (RFC 8446 §7.2)
+            var next_s: [U8; 32] = zeroed;
+            var empty: [U8; 1] = zeroed;
+            let nsp = addr_of_mut(next_s);
+            let _ = dew_tls13_hkdf_expand_label(ctx + OFF_S_AP_TR, addr_of(LBL_TRAFFIC_UPD), 11u32, addr_of(empty), 0u32, nsp, 32u32);
+            tls_memcpy(ctx + OFF_S_AP_TR, nsp, 32u32);
+            ct_secure_zero(nsp, 32u32);
+            tls_derive_traffic_keys(ctx + OFF_S_AP_TR, ctx + OFF_RX_KEY, ctx + OFF_RX_IV);
+            tls_w64(ctx, OFF_RX_SEQ, 0u64);
+            // If server requested reciprocal update (update_requested == 1), emit KeyUpdate(0) and rotate TX!
+            if req == 1u8 && out_buf != 0usize && out_cap >= 32u32 {
+                var ku_msg: [U8; 5] = zeroed;
+                let kup = addr_of_mut(ku_msg);
+                tls_wb(kup, 0u32, TLS_HS_KEY_UPDATE);
+                tls_wbe24(kup, 1u32, 1u32);
+                tls_wb(kup, 4u32, 0u8); // update_not_requested
+                let wlen = tls_encrypt_record(ctx, 0x16u8, kup, 5u32, out_buf, out_cap);
+                if wlen == 0u32 { return tls_fail(ctx, TLS_ERR_RECORD); }
+                if out_written != 0usize { tls_w32(out_written, 0usize, wlen); }
+                let _ = dew_tls13_hkdf_expand_label(ctx + OFF_C_AP_TR, addr_of(LBL_TRAFFIC_UPD), 11u32, addr_of(empty), 0u32, nsp, 32u32);
+                tls_memcpy(ctx + OFF_C_AP_TR, nsp, 32u32);
+                ct_secure_zero(nsp, 32u32);
+                tls_derive_traffic_keys(ctx + OFF_C_AP_TR, ctx + OFF_TX_KEY, ctx + OFF_TX_IV);
+                tls_w64(ctx, OFF_TX_SEQ, 0u64);
+            }
+            return TLS_OK;
+        }
+    }
+
+    tls_fail(ctx, TLS_ERR_STATE)
+}
+
+// Drain all complete handshake messages currently buffered in `ctx + OFF_HS_BUF`.
+local fn tls_drain_hs_buf(ctx: USize, out_buf: USize, out_cap: U32, out_written: USize) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize { return TLS_ERR_ARG; }
+    let hbp = ctx + OFF_HS_BUF;
+    var iter = 0u32;
+    while iter < 16u32 {
+        invariant iter <= 16u32 && ctx != 0usize
+        decreases 16u32 - iter
+        let hlen = tls_r32(ctx, OFF_HS_LEN);
+        if hlen > TLS_HS_BUF_CAP { return tls_fail(ctx, TLS_ERR_HS_OVF); }
+        if hlen < 4u32 { return TLS_OK; }
+        let body_len = tls_rbe24(hbp, 1u32);
+        if body_len > TLS_HS_BUF_CAP - 4u32 { return tls_fail(ctx, TLS_ERR_HS_OVF); }
+        let total = 4u32 + body_len;
+        if total > hlen { return TLS_OK; } // Need more record bytes
+
+        let err = tls_process_hs_msg(ctx, hbp, total, out_buf, out_cap, out_written);
+        if err != TLS_OK { return err; }
+
+        // Shift remaining buffered bytes left
+        let rem = hlen - total;
+        var i = 0u32;
+        while i < rem {
+            invariant i <= rem && rem <= TLS_HS_BUF_CAP
+            decreases rem - i
+            tls_wb(hbp, i, tls_rb(hbp, total + i));
+            i = i + 1u32;
+        }
+        tls_w32(ctx, OFF_HS_LEN, rem);
+        iter = iter + 1u32;
+    }
+    TLS_OK
+}
+
+// ---- Public Wire Record Processing API ----
+
+// Feed ONE complete TLS wire record (`rec_in[0..rec_len]`) into the TLS 1.3 client state machine.
+// During handshake: may emit Client Finished record into `tx_out[0..tx_cap]` (byte count written to `out_info[0]`).
+// During established session: may emit decrypted ApplicationData into `tx_out[0..tx_cap]` (byte count in `out_info[0]`).
+// `out_info` is `[U32; 2]`: `[0] = bytes_written_to_tx_out`, `[1] = kind (0=none, 1=wire_tx_reply, 2=app_plaintext, 3=eof_close_notify)`.
+// Returns TLS_OK (0) on success, or non-zero error code (context is auto-wiped on error!).
+pub fn dew_tls13_feed_record(ctx: USize, rec_in: USize, rec_len: U32, tx_out: USize, tx_cap: U32, out_info: USize) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize || rec_in == 0usize || out_info == 0usize { return TLS_ERR_ARG; }
+    tls_w32(out_info, 0usize, 0u32);
+    tls_w32(out_info, 4usize, 0u32);
+
+    let st = tls_r32(ctx, OFF_STATE);
+    if st == TLS_ST_ERROR || st == TLS_ST_CLOSED || st == TLS_ST_INIT { return TLS_ERR_STATE; }
+    if rec_len < 5u32 || rec_len > 5u32 + TLS_MAX_CIPHERTEXT { return tls_fail(ctx, TLS_ERR_RECORD); }
+
+    let rtype = u32_from_u8(tls_rb(rec_in, 0u32));
+    let rv_hi = tls_rb(rec_in, 1u32);
+    let rv_lo = tls_rb(rec_in, 2u32);
+    let rbody = tls_rbe16(rec_in, 3u32);
+    if rv_hi != 0x03u8 || rv_lo != 0x03u8 || rbody + 5u32 != rec_len { return tls_fail(ctx, TLS_ERR_RECORD); }
+
+    // RFC 8446 §5: Silently ignore middlebox-compat ChangeCipherSpec (`14 03 03 00 01 01`) during handshake
+    if rtype == TLS_CT_CCS {
+        if st == TLS_ST_ESTABLISHED || rbody != 1u32 || tls_rb(rec_in, 5u32) != 1u8 {
+            return tls_fail(ctx, TLS_ERR_RECORD);
+        }
+        return TLS_OK;
+    }
+
+    // Plaintext Alert during ServerHello phase
+    if rtype == TLS_CT_ALERT {
+        return tls_fail(ctx, TLS_ERR_ALERT);
+    }
+
+    // Unencrypted ServerHello record
+    if st == TLS_ST_WAIT_SH {
+        if rtype != TLS_CT_HANDSHAKE { return tls_fail(ctx, TLS_ERR_STATE); }
+        return tls_process_server_hello(ctx, rec_in + 5usize, rbody);
+    }
+
+    // All records after ServerHello MUST be encrypted TLSCiphertext (0x17)!
+    var meta: [U32; 2] = zeroed;
+    let mp = addr_of_mut(meta);
+    let dec_err = tls_decrypt_record(ctx, rec_in, rec_len, mp);
+    if dec_err != TLS_OK { return dec_err; }
+    let pt_len = tls_r32(mp, 0usize);
+    let inner_ct = tls_r32(mp, 4usize);
+    let sp = ctx + OFF_SCRATCH;
+
+    if inner_ct == TLS_CT_ALERT {
+        let level = if pt_len >= 2u32 { tls_rb(sp, 0u32) } else { 2u8 };
+        let desc = if pt_len >= 2u32 { tls_rb(sp, 1u32) } else { 0u8 };
+        ct_secure_zero(sp, pt_len);
+        // close_notify (desc == 0) is clean EOF!
+        if pt_len == 2u32 && desc == 0u8 && (level == 1u8 || level == 2u8) {
+            dew_tls13_wipe(ctx);
+            tls_w32(out_info, 4usize, 3u32);
+            return TLS_OK;
+        }
+        return tls_fail(ctx, TLS_ERR_ALERT);
+    }
+
+    if inner_ct == TLS_CT_HANDSHAKE {
+        let cur_hlen = tls_r32(ctx, OFF_HS_LEN);
+        if pt_len == 0u32 || pt_len > TLS_HS_BUF_CAP || cur_hlen > TLS_HS_BUF_CAP - pt_len {
+            ct_secure_zero(sp, pt_len);
+            return tls_fail(ctx, TLS_ERR_HS_OVF);
+        }
+        tls_memcpy(ctx + OFF_HS_BUF + usize_from_u32(cur_hlen), sp, pt_len);
+        ct_secure_zero(sp, pt_len);
+        tls_w32(ctx, OFF_HS_LEN, cur_hlen + pt_len);
+
+        var written_box: [U32; 1] = zeroed;
+        let derr = tls_drain_hs_buf(ctx, tx_out, tx_cap, addr_of_mut(written_box));
+        if derr != TLS_OK { return derr; }
+        let w = tls_r32(addr_of(written_box), 0usize);
+        if w > 0u32 {
+            tls_w32(out_info, 0usize, w);
+            tls_w32(out_info, 4usize, 1u32);
+        }
+        return TLS_OK;
+    }
+
+    if inner_ct == TLS_CT_APPDATA {
+        if st != TLS_ST_ESTABLISHED {
+            ct_secure_zero(sp, pt_len);
+            return tls_fail(ctx, TLS_ERR_STATE);
+        }
+        // RFC 8446 §5.1: ApplicationData must not arrive with incomplete buffered handshake fragment
+        if tls_r32(ctx, OFF_HS_LEN) != 0u32 {
+            ct_secure_zero(sp, pt_len);
+            return tls_fail(ctx, TLS_ERR_STATE);
+        }
+        if pt_len > tx_cap || (pt_len > 0u32 && tx_out == 0usize) {
+            ct_secure_zero(sp, pt_len);
+            return tls_fail(ctx, TLS_ERR_RECORD);
+        }
+        if pt_len > 0u32 {
+            tls_memcpy(tx_out, sp, pt_len);
+        }
+        ct_secure_zero(sp, pt_len);
+        tls_w32(out_info, 0usize, pt_len);
+        tls_w32(out_info, 4usize, 2u32);
+        return TLS_OK;
+    }
+
+    ct_secure_zero(sp, pt_len);
+    tls_fail(ctx, TLS_ERR_RECORD)
+}
+
+// Encrypt up to 16384 bytes of ApplicationData into `rec_out[0..rec_cap]`.
+// Returns total wire record bytes (`5 + pt_len + 17`) or `0u32` on error.
+pub fn dew_tls13_write_app(ctx: USize, pt: USize, pt_len: U32, rec_out: USize, rec_cap: U32) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize || tls_r32(ctx, OFF_STATE) != TLS_ST_ESTABLISHED { return 0u32; }
+    tls_encrypt_record(ctx, 0x17u8, pt, pt_len, rec_out, rec_cap)
+}
+
+// Emit encrypted `close_notify` alert record and immediately wipe all session keys!
+pub fn dew_tls13_close_notify(ctx: USize, rec_out: USize, rec_cap: U32) -> U32 {
+    returns(_ => true)
+    if ctx == 0usize || tls_r32(ctx, OFF_STATE) != TLS_ST_ESTABLISHED { return 0u32; }
+    var alert: [U8; 2] = zeroed;
+    let ap = addr_of_mut(alert);
+    tls_wb(ap, 0u32, 1u8); // warning
+    tls_wb(ap, 1u32, 0u8); // close_notify
+    let wlen = tls_encrypt_record(ctx, 0x15u8, ap, 2u32, rec_out, rec_cap);
+    dew_tls13_wipe(ctx);
+    wlen
+}

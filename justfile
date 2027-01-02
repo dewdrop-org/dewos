@@ -261,6 +261,38 @@ test-dewwm: build-x86_64
 play-dewwm: build-x86_64
     {{PYTHON}} tools/test_dewwm.py --interactive
 
+# Milestone M15: Static CT machine-code audit + 16-core OpenSSL 4.1.1 & Zig std.crypto dual-oracle fuzzing + dudect timing tests.
+test-crypto:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/fuzz_crypto
+    {{DEW}} compile --target=x86_64 --os=none --cpu=x86-64-v3 --opt release --prove-strict --emit-obj \
+        -o build/fuzz_crypto/dew_crypto.o \
+        userspace/dewcrypto/ct.dew userspace/dewcrypto/sha256.dew userspace/dewcrypto/sha512.dew \
+        userspace/dewcrypto/chacha20_poly1305.dew userspace/dewcrypto/x25519.dew userspace/dewcrypto/ed25519.dew \
+        userspace/dewcrypto/accel_x86_v3.dew
+    {{PYTHON}} tools/audit_ct_asm.py build/fuzz_crypto/dew_crypto.o
+    ZIG15="${ZIG15:-/home/jtenner/.local/share/mise/installs/zig/0.15.2/zig}"
+    (cd tools/fuzz_crypto_oracle && "$ZIG15" build -Doptimize=ReleaseFast && timeout 180s ./zig-out/bin/dewcrypto-oracle)
+
+# Milestone M15: Pure-Dew TLS 1.3 (RFC 8446) vs live OpenSSL 4.1.1 libssl interop + exhaustive bit-flip/downgrade/DER fuzzer.
+test-tls13-oracle:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/fuzz_tls13
+    {{DEW}} compile --target=x86_64 --os=none --profile=kernel --opt release --prove-strict --emit-obj \
+        -o build/fuzz_tls13/dew_tls13.o \
+        userspace/dewcrypto/ct.dew userspace/dewcrypto/sha256.dew userspace/dewcrypto/sha512.dew \
+        userspace/dewcrypto/chacha20_poly1305.dew userspace/dewcrypto/x25519.dew userspace/dewcrypto/ed25519.dew \
+        userspace/dewtls/tls13.dew
+    {{PYTHON}} tools/audit_ct_asm.py build/fuzz_tls13/dew_tls13.o
+    gcc -O3 -Wall -Wextra -o build/fuzz_tls13/dewtls-oracle tools/fuzz_tls13_oracle/main.c build/fuzz_tls13/dew_tls13.o -lssl -lcrypto
+    timeout 180s ./build/fuzz_tls13/dewtls-oracle
+
+# Milestone M15: Live DewOS x86_64 QEMU VirtIO-Net end-to-end TLS 1.3 HTTPS client (dewfetch.elf) vs OpenSSL 4.1.1!
+test-tls13: build-x86_64
+    {{PYTHON}} tools/test_tls13.py
+
 # Tier 2 SMP: Boot multi-core QEMU across x86_64 (-smp 4), riscv64 (-smp 2), and aarch64 (-smp 2).
 test-smp: build-all
     {{PYTHON}} tools/run_qemu.py --arch x86_64 --smp 4
