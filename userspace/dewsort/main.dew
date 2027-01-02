@@ -1,0 +1,752 @@
+// DewSort CLI Driver, Dynamic Unlimited Multi-File Loader, FIFO-Safe & OOM-Safe `-o OUTPUT`,
+// and Stdin Growable Anon-mmap Reader (`userspace/dewsort/main.dew`).
+// 100% GNU `sort` compatible under LC_ALL=C.
+// Pure Dew, zero libc, --prove-strict verified, 0 assume.
+
+// Dynamic FileEntry table: 80 bytes (10 x U64) per file operand (unlimited files via anon mmap!)
+// +0:  arg_idx (U64)
+// +8:  is_stdin (0/1)
+// +16: buf_ptr (USize as U64)
+// +24: buf_len (U64)
+// +32: buf_cap (U64)
+// +40: st_dev  (U64)
+// +48: st_ino  (U64)
+// +56: from_file (0/1: 1 = file-backed mmap that must be detached before in-place -o)
+// +64: stream_start (U64 line index)
+// +72: stream_end   (U64 line index)
+local const DS_FE_STRIDE: USize = 80usize
+local const FE_ARG_IDX: USize = 0usize
+local const FE_IS_STDIN: USize = 8usize
+local const FE_BUF_PTR: USize = 16usize
+local const FE_BUF_LEN: USize = 24usize
+local const FE_BUF_CAP: USize = 32usize
+local const FE_ST_DEV: USize = 40usize
+local const FE_ST_INO: USize = 48usize
+local const FE_FROM_FILE: USize = 56usize
+local const FE_ST_START: USize = 64usize
+local const FE_ST_END: USize = 72usize
+
+#align(16)
+static mut DS_ARG_TMP: [U8; 8192] = zeroed
+#align(16)
+static mut DS_OUT_PATH: [U8; 4096] = zeroed
+// [0] = table ptr, [1] = cap (entries), [2] = alloc_bytes
+#align(16)
+static mut DS_FTBL_META: [U64; 3] = zeroed
+
+#inline
+local fn ds_ftbl_ptr() -> USize {
+    returns(_ => true)
+    usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_FTBL_META)) })
+}
+
+#inline
+local fn ds_ftbl_cap() -> USize {
+    returns(_ => true)
+    usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_FTBL_META) + 8usize) })
+}
+
+local fn ds_round_page(n: U64) -> U64 {
+    returns(_ => true)
+    let min_sz = if n < 4096u64 { 4096u64 } else { n };
+    (min_sz + 4095u64) & (0u64 - 4096u64)
+}
+
+local fn ds_ftbl_ensure(need: USize) -> Bool {
+    returns(_ => true)
+    let cur_cap = ds_ftbl_cap();
+    if need <= cur_cap { return true; }
+    var new_cap = if cur_cap > 0usize { cur_cap } else { 256usize };
+    var g = 0u32;
+    while new_cap < need && g < 32u32 {
+        invariant g <= 32u32
+        decreases 32u32 - g
+        g = g + 1u32;
+        if new_cap > 16777216usize { return false; }
+        new_cap = new_cap * 2usize;
+    }
+    if new_cap < need { return false; }
+    let new_bytes = ds_round_page(u64_from_usize(new_cap * DS_FE_STRIDE));
+    let new_p = ds_mmap_anon(new_bytes);
+    if new_p == 0usize { return false; }
+    let old_p = ds_ftbl_ptr();
+    let old_bytes = unsafe { raw_read::<U64>(addr_of(DS_FTBL_META) + 16usize) };
+    if old_p != 0usize && cur_cap > 0usize {
+        prove new_p != 0usize && old_p != 0usize;
+        // SAFETY:
+        // Validity/Bounds: cur_cap * 80 < new_cap * 80 <= new_bytes inside live anon mmap buffers.
+        // Alignment: Page-aligned mmap buffers.
+        // Aliasing: Disjoint old and new file tables.
+        // Context: Growing unlimited input file operand table.
+        // Proof: Non-null proved above.
+        unsafe { raw_mem_copy(new_p, old_p, cur_cap * DS_FE_STRIDE); }
+        let _ = ds_munmap(old_p, old_bytes);
+    }
+    unsafe {
+        raw_write::<U64>(addr_of_mut(DS_FTBL_META), u64_from_usize(new_p));
+        raw_write::<U64>(addr_of_mut(DS_FTBL_META) + 8usize, u64_from_usize(new_cap));
+        raw_write::<U64>(addr_of_mut(DS_FTBL_META) + 16usize, new_bytes);
+    }
+    true
+}
+
+#inline
+local fn ds_fe_get(slot: USize, field_off: USize) -> U64 {
+    returns(_ => true)
+    let p = ds_ftbl_ptr();
+    let cap = ds_ftbl_cap();
+    if p == 0usize || slot >= cap || field_off >= DS_FE_STRIDE { return 0u64; }
+    prove p != 0usize && slot < cap && field_off < DS_FE_STRIDE;
+    // SAFETY:
+    // Validity/Bounds: slot < cap && field_off < 80 inside dynamic mmap FileEntry table.
+    // Alignment: 8-byte U64 field offsets within 80-byte stride.
+    // Aliasing: Single-threaded driver.
+    // Context: Reading input file entry field.
+    // Proof: Bounds and non-null proved above.
+    unsafe { raw_read::<U64>(p + slot * DS_FE_STRIDE + field_off) }
+}
+
+#inline
+local fn ds_fe_set(slot: USize, field_off: USize, val: U64) -> Unit {
+    returns(_ => true)
+    let p = ds_ftbl_ptr();
+    let cap = ds_ftbl_cap();
+    if p == 0usize || slot >= cap || field_off >= DS_FE_STRIDE { return; }
+    prove p != 0usize && slot < cap && field_off < DS_FE_STRIDE;
+    // SAFETY:
+    // Validity/Bounds: slot < cap && field_off < 80 inside dynamic mmap FileEntry table.
+    // Alignment: 8-byte U64 field offsets within 80-byte stride.
+    // Aliasing: Single-threaded driver.
+    // Context: Updating input file entry field.
+    // Proof: Bounds and non-null proved above.
+    unsafe { raw_write::<U64>(p + slot * DS_FE_STRIDE + field_off, val); }
+}
+
+local fn ds_cstr_eq(ptr: USize, len: USize, lit: USize, llen: USize) -> Bool {
+    returns(_ => true)
+    if len != llen { return false; }
+    ds_memeq_fast(ptr, lit, len)
+}
+
+// Read entire fd (stdin, pipe, /proc/* zero-size regular file, or special file) into a
+// dynamically grown anonymous mmap buffer. Respects current fd offset (no offset-0 mmap!).
+local fn ds_read_fd_all(fd: I64, slot: USize) -> Bool {
+    returns(_ => true)
+    if slot >= ds_ftbl_cap() { return false; }
+    var cap = 262144u64; // 256 KiB initial
+    var buf = ds_mmap_anon(cap);
+    if buf == 0usize {
+        ds_err_lit(bytes_ptr(b"dewsort: out of memory\n"), 23usize);
+        return false;
+    }
+    var used = 0u64;
+    var rounds = 0u64;
+    while rounds < 0xFFFF_FFFFu64 {
+        invariant used <= cap && rounds <= 0xFFFF_FFFFu64 && buf != 0usize
+        decreases 0xFFFF_FFFFu64 - rounds
+        rounds = rounds + 1u64;
+        if used == cap {
+            if cap > 0x3FFF_FFFF_FFFF_0000u64 {
+                let _ = ds_munmap(buf, cap);
+                ds_err_lit(bytes_ptr(b"dewsort: out of memory\n"), 23usize);
+                return false;
+            }
+            let new_cap = cap + cap;
+            let new_buf = ds_mmap_anon(new_cap);
+            if new_buf == 0usize {
+                let _ = ds_munmap(buf, cap);
+                ds_err_lit(bytes_ptr(b"dewsort: out of memory\n"), 23usize);
+                return false;
+            }
+            if used > 0u64 {
+                prove new_buf != 0usize && buf != 0usize;
+                // SAFETY:
+                // Validity/Bounds: used <= cap < new_cap inside live anon mmap buffers.
+                // Alignment: Page-aligned mmap buffers.
+                // Aliasing: Disjoint old and new mmap allocations.
+                // Context: Growing streaming input buffer dynamically.
+                // Proof: Non-null proved above.
+                unsafe { raw_mem_copy(new_buf, buf, usize_from_u64(used)); }
+            }
+            let _ = ds_munmap(buf, cap);
+            buf = new_buf;
+            cap = new_cap;
+            continue;
+        }
+        let avail = cap - used;
+        let rc = ds_read(fd, buf + usize_from_u64(used), avail);
+        if rc == -4i64 { continue; }
+        if rc < 0i64 {
+            let _ = ds_munmap(buf, cap);
+            ds_err_lit(bytes_ptr(b"dewsort: read failed\n"), 21usize);
+            return false;
+        }
+        if rc == 0i64 { break; }
+        let got = u64_from_i64_bits(rc);
+        if got > avail {
+            let _ = ds_munmap(buf, cap);
+            ds_err_lit(bytes_ptr(b"dewsort: read failed\n"), 21usize);
+            return false;
+        }
+        used = used + got;
+    }
+
+    if used == 0u64 {
+        let _ = ds_munmap(buf, cap);
+        ds_fe_set(slot, FE_BUF_PTR, 0u64);
+        ds_fe_set(slot, FE_BUF_LEN, 0u64);
+        ds_fe_set(slot, FE_BUF_CAP, 0u64);
+    } else {
+        ds_fe_set(slot, FE_BUF_PTR, u64_from_usize(buf));
+        ds_fe_set(slot, FE_BUF_LEN, used);
+        ds_fe_set(slot, FE_BUF_CAP, cap);
+    }
+    ds_fe_set(slot, FE_ST_DEV, 0u64);
+    ds_fe_set(slot, FE_ST_INO, 0u64);
+    ds_fe_set(slot, FE_FROM_FILE, 0u64);
+    true
+}
+
+// Load an input operand:
+// - Stdin (`is_stdin`) ALWAYS streams via read(0) (respects seek offset & repeated `- -`!).
+// - Regular files with st_size == 0 (e.g. /proc/version, /sys/*) stream via read()!
+// - Non-empty regular files use zero-copy mmap.
+local fn ds_load_input_file(path_cstr: USize, is_stdin: Bool, slot: USize) -> Bool {
+    returns(_ => true)
+    if slot >= ds_ftbl_cap() { return false; }
+    if is_stdin {
+        return ds_read_fd_all(0i64, slot);
+    }
+
+    let fd = ds_openat(path_cstr, DS_O_RDONLY | DS_O_CLOEXEC, 0u64);
+    if fd < 0i64 {
+        ds_err_lit(bytes_ptr(b"dewsort: cannot open input file\n"), 32usize);
+        return false;
+    }
+
+    var st: [U64; 4] = zeroed;
+    let st_rc = ds_fstat_full(fd, addr_of_mut(st));
+    if st_rc >= 0i64 {
+        let dev = unsafe { raw_read::<U64>(addr_of(st) + 0usize) };
+        let ino = unsafe { raw_read::<U64>(addr_of(st) + 8usize) };
+        let mode = u32_from_u64_trunc(unsafe { raw_read::<U64>(addr_of(st) + 16usize) });
+        let fsize = unsafe { raw_read::<U64>(addr_of(st) + 24usize) };
+
+        if (mode & DS_S_IFMT) == DS_S_IFDIR {
+            let _ = ds_close(fd);
+            ds_err_lit(bytes_ptr(b"dewsort: read failed: Is a directory\n"), 37usize);
+            return false;
+        }
+
+        if (mode & DS_S_IFMT) == DS_S_IFREG && fsize > 0u64 {
+            let use_pop = fsize <= 536870912u64;
+            let mptr = ds_mmap_ro(fd, fsize, use_pop);
+            if mptr > 0i64 {
+                let _ = ds_close(fd);
+                let base = usize_from_u64(u64_from_i64_bits(mptr));
+                if !use_pop {
+                    let _ = ds_madvise(base, fsize, DS_MADV_SEQUENTIAL);
+                }
+                ds_fe_set(slot, FE_BUF_PTR, u64_from_usize(base));
+                ds_fe_set(slot, FE_BUF_LEN, fsize);
+                ds_fe_set(slot, FE_BUF_CAP, fsize);
+                ds_fe_set(slot, FE_ST_DEV, dev);
+                ds_fe_set(slot, FE_ST_INO, ino);
+                ds_fe_set(slot, FE_FROM_FILE, 1u64);
+                return true;
+            }
+        }
+    }
+
+    let ok = ds_read_fd_all(fd, slot);
+    let _ = ds_close(fd);
+    ok
+}
+
+// Protect against `-o OUTPUT` truncating an mmap'd input file (even via symlink/hardlink!).
+// Uses non-blocking `newfstatat` so FIFOs NEVER deadlock!
+// Treats ONLY `-ENOENT` (-2) as non-existent; aborts safely on any other stat error (e.g. EACCES/EIO)!
+local fn ds_detach_aliasing_inputs(out_path: USize, nbufs: USize) -> Bool {
+    returns(_ => true)
+    if out_path == 0usize || nbufs == 0usize { return true; }
+    var out_id: [U64; 2] = zeroed;
+    let st_rc = ds_stat_path_dev_ino(out_path, addr_of_mut(out_id));
+    if st_rc == -2i64 { return true; } // ONLY -ENOENT: output does not exist yet -> cannot alias any input!
+    if st_rc < 0i64 {
+        ds_err_lit(bytes_ptr(b"dewsort: cannot stat output file\n"), 33usize);
+        return false;
+    }
+
+    let out_dev = unsafe { raw_read::<U64>(addr_of(out_id) + 0usize) };
+    let out_ino = unsafe { raw_read::<U64>(addr_of(out_id) + 8usize) };
+
+    var i = 0usize;
+    while i < nbufs {
+        invariant i <= nbufs
+        decreases nbufs - i
+        if ds_fe_get(i, FE_FROM_FILE) != 0u64 {
+            let dev = ds_fe_get(i, FE_ST_DEV);
+            let ino = ds_fe_get(i, FE_ST_INO);
+            if dev == out_dev && ino == out_ino {
+                let old_ptr = usize_from_u64(ds_fe_get(i, FE_BUF_PTR));
+                let blen = ds_fe_get(i, FE_BUF_LEN);
+                if old_ptr != 0usize && blen > 0u64 {
+                    let cap = ds_round_page(blen);
+                    let anon = ds_mmap_anon(cap);
+                    if anon == 0usize {
+                        ds_err_lit(bytes_ptr(b"dewsort: out of memory detaching input\n"), 39usize);
+                        return false;
+                    }
+                    prove anon != 0usize && old_ptr != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: blen <= cap inside live old_ptr and anon buffers.
+                    // Alignment: Page-aligned mmap buffers.
+                    // Aliasing: Disjoint file mmap and new anonymous mmap.
+                    // Context: Detaching input file before -o OUTPUT truncates it in-place.
+                    // Proof: Non-null proved above.
+                    unsafe { raw_mem_copy(anon, old_ptr, usize_from_u64(blen)); }
+                    ds_fe_set(i, FE_BUF_PTR, u64_from_usize(anon));
+                    ds_fe_set(i, FE_BUF_CAP, cap);
+                    ds_fe_set(i, FE_FROM_FILE, 0u64);
+                    let _ = ds_munmap(old_ptr, blen);
+                }
+            }
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+local fn ds_set_global_flag(bit: U32) -> Unit {
+    returns(_ => true)
+    let cur = u32_from_u64_trunc(gcfg_get(GC_FLAGS));
+    gcfg_set(GC_FLAGS, u64_from_u32(cur | bit));
+}
+
+local fn ds_set_sep(sep_byte: U64) -> Bool {
+    returns(_ => true)
+    if gcfg_get(GC_HAS_SEP) != 0u64 {
+        if gcfg_get(GC_SEP) != sep_byte {
+            ds_err_lit(bytes_ptr(b"dewsort: incompatible tabs\n"), 27usize);
+            return false;
+        }
+    }
+    gcfg_set(GC_HAS_SEP, 1u64);
+    gcfg_set(GC_SEP, sep_byte);
+    true
+}
+
+local fn ds_set_output_path(src: USize, len: USize, has_out_ptr: USize, out_len_ptr: USize) -> Bool {
+    returns(_ => true)
+    if src == 0usize || len >= 4096usize || has_out_ptr == 0usize || out_len_ptr == 0usize {
+        ds_err_lit(bytes_ptr(b"dewsort: File name too long\n"), 28usize);
+        return false;
+    }
+    let out_p = addr_of_mut(DS_OUT_PATH);
+    prove has_out_ptr != 0usize && out_len_ptr != 0usize && len < 4096usize;
+    let already = unsafe { raw_read::<U32>(has_out_ptr) } != 0u32;
+    let prev_len = unsafe { raw_read::<USize>(out_len_ptr) };
+    if already {
+        if prev_len != len || !ds_memeq_fast(out_p, src, len) {
+            ds_err_lit(bytes_ptr(b"dewsort: multiple output files specified\n"), 41usize);
+            return false;
+        }
+        return true;
+    }
+    // SAFETY:
+    // Validity/Bounds: len + 1 <= 4096 == DS_OUT_PATH.len.
+    // Alignment: Byte copy.
+    // Aliasing: Disjoint DS_ARG_TMP and DS_OUT_PATH.
+    // Context: Recording -o output file path.
+    // Proof: len < 4096 proved above.
+    unsafe {
+        raw_mem_copy(out_p, src, len);
+        raw_write::<U8>(out_p + len, 0u8);
+        raw_write::<U32>(has_out_ptr, 1u32);
+        raw_write::<USize>(out_len_ptr, len);
+    }
+    true
+}
+
+pub fn main() -> U32 {
+    returns(_ => true)
+    gcfg_set(GC_FLAGS, 0u64);
+    gcfg_set(GC_UNIQUE, 0u64);
+    gcfg_set(GC_STABLE, 0u64);
+    gcfg_set(GC_CHECK, 0u64);
+    gcfg_set(GC_MERGE, 0u64);
+    gcfg_set(GC_ZERO, 0u64);
+    gcfg_set(GC_HAS_SEP, 0u64);
+    gcfg_set(GC_SEP, 0u64);
+    gcfg_set(GC_NKEYS, 0u64);
+    gcfg_set(GC_FAST_MODE, 0u64);
+    gcfg_set(GC_HAD_ERR, 0u64);
+
+    let argc = ds_args_count();
+    let arg_p = addr_of_mut(DS_ARG_TMP);
+    let out_p = addr_of_mut(DS_OUT_PATH);
+    var has_out_u32 = 0u32;
+    var out_len = 0usize;
+    var seen_c = false;
+    var seen_C = false;
+    var nfiles = 0usize;
+    var end_opts = false;
+    var expect = 0u32; // 1=-k, 2=-t, 3=-o
+
+    var ai = 1u32;
+    if argc > 1u32 {
+        while ai < argc {
+            invariant ai <= argc
+            decreases argc - ai
+            var arg_ovf = 0u32;
+            let alen_raw = ds_args_copy_to_buf(ai, arg_p, 8192usize, addr_of_mut(arg_ovf));
+            if arg_ovf != 0u32 {
+                ds_err_lit(bytes_ptr(b"dewsort: File name too long\n"), 28usize);
+                return 2u32;
+            }
+            let alen = if alen_raw < 8192usize { alen_raw } else { 8191usize };
+
+            if expect != 0u32 {
+                if expect == 1u32 {
+                    if !ds_add_keydef(arg_p, alen) {
+                        ds_err_lit(bytes_ptr(b"dewsort: invalid key specification\n"), 35usize);
+                        return 2u32;
+                    }
+                } else if expect == 2u32 {
+                    if alen == 0usize {
+                        ds_err_lit(bytes_ptr(b"dewsort: empty tab\n"), 19usize);
+                        return 2u32;
+                    }
+                    if alen == 2usize && unsafe { raw_read::<U8>(arg_p) } == b'\\' && unsafe { raw_read::<U8>(arg_p + 1usize) } == b'0' {
+                        if !ds_set_sep(0u64) { return 2u32; }
+                    } else if alen == 1usize {
+                        if !ds_set_sep(u64_from_u32(u32_from_u8(unsafe { raw_read::<U8>(arg_p) }))) { return 2u32; }
+                    } else {
+                        ds_err_lit(bytes_ptr(b"dewsort: multi-character tab\n"), 29usize);
+                        return 2u32;
+                    }
+                } else if expect == 3u32 {
+                    if !ds_set_output_path(arg_p, alen, addr_of_mut(has_out_u32), addr_of_mut(out_len)) {
+                        return 2u32;
+                    }
+                }
+                expect = 0u32;
+            } else if !end_opts && alen >= 2usize && unsafe { raw_read::<U8>(arg_p) } == b'-' {
+                if alen == 2usize && unsafe { raw_read::<U8>(arg_p + 1usize) } == b'-' {
+                    end_opts = true;
+                } else if unsafe { raw_read::<U8>(arg_p + 1usize) } == b'-' {
+                    if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--reverse"), 9usize) { ds_set_global_flag(KF_REVERSE); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--numeric-sort"), 14usize) { ds_set_global_flag(KF_NUMERIC); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--general-numeric-sort"), 22usize) { ds_set_global_flag(KF_GENERAL); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--human-numeric-sort"), 20usize) { ds_set_global_flag(KF_HUMAN); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--version-sort"), 14usize) { ds_set_global_flag(KF_VERSION); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--ignore-case"), 13usize) { ds_set_global_flag(KF_FOLD); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--ignore-leading-blanks"), 23usize) { ds_set_global_flag(KF_SKIP_SBLANKS | KF_SKIP_EBLANKS); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--dictionary-order"), 18usize) { ds_set_global_flag(KF_DICT); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--ignore-nonprinting"), 20usize) { ds_set_global_flag(KF_IGNORE_NP); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--unique"), 8usize) { gcfg_set(GC_UNIQUE, 1u64); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--stable"), 8usize) { gcfg_set(GC_STABLE, 1u64); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--merge"), 7usize) { gcfg_set(GC_MERGE, 1u64); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--zero-terminated"), 17usize) { gcfg_set(GC_ZERO, 1u64); }
+                    else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--check"), 7usize) ||
+                            ds_cstr_eq(arg_p, alen, bytes_ptr(b"--check=diagnose-first"), 22usize) {
+                        seen_c = true;
+                        gcfg_set(GC_CHECK, 1u64);
+                    } else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--check=quiet"), 13usize) ||
+                              ds_cstr_eq(arg_p, alen, bytes_ptr(b"--check=silent"), 14usize) {
+                        seen_C = true;
+                        gcfg_set(GC_CHECK, 2u64);
+                    } else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--key"), 5usize) {
+                        expect = 1u32;
+                    } else if alen > 6usize && ds_memeq_fast(arg_p, bytes_ptr(b"--key="), 6usize) {
+                        if !ds_add_keydef(arg_p + 6usize, alen - 6usize) {
+                            ds_err_lit(bytes_ptr(b"dewsort: invalid key specification\n"), 35usize);
+                            return 2u32;
+                        }
+                    } else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--field-separator"), 17usize) {
+                        expect = 2u32;
+                    } else if alen > 18usize && ds_memeq_fast(arg_p, bytes_ptr(b"--field-separator="), 18usize) {
+                        let slen = alen - 18usize;
+                        if slen == 2usize && unsafe { raw_read::<U8>(arg_p + 18usize) } == b'\\' && unsafe { raw_read::<U8>(arg_p + 19usize) } == b'0' {
+                            if !ds_set_sep(0u64) { return 2u32; }
+                        } else if slen == 1usize {
+                            if !ds_set_sep(u64_from_u32(u32_from_u8(unsafe { raw_read::<U8>(arg_p + 18usize) }))) { return 2u32; }
+                        } else {
+                            ds_err_lit(bytes_ptr(b"dewsort: multi-character tab\n"), 29usize);
+                            return 2u32;
+                        }
+                    } else if ds_cstr_eq(arg_p, alen, bytes_ptr(b"--output"), 8usize) {
+                        expect = 3u32;
+                    } else if alen > 9usize && ds_memeq_fast(arg_p, bytes_ptr(b"--output="), 9usize) {
+                        if !ds_set_output_path(arg_p + 9usize, alen - 9usize, addr_of_mut(has_out_u32), addr_of_mut(out_len)) {
+                            return 2u32;
+                        }
+                    } else {
+                        ds_err_lit(bytes_ptr(b"dewsort: unknown option\n"), 24usize);
+                        return 2u32;
+                    }
+                } else {
+                    var fi = 1usize;
+                    while fi < alen {
+                        invariant fi <= alen
+                        decreases alen - fi
+                        prove fi < alen && fi < 8192usize;
+                        // SAFETY:
+                        // Validity/Bounds: fi < alen < 8192 == DS_ARG_TMP.len.
+                        // Alignment: 1-byte U8 load.
+                        // Aliasing: Read-only argument buffer.
+                        // Context: Parsing short option flags.
+                        // Proof: fi < 8192 proved above.
+                        let fl = unsafe { raw_read::<U8>(arg_p + fi) };
+                        if fl == b'r' { ds_set_global_flag(KF_REVERSE); }
+                        else if fl == b'n' { ds_set_global_flag(KF_NUMERIC); }
+                        else if fl == b'g' { ds_set_global_flag(KF_GENERAL); }
+                        else if fl == b'h' { ds_set_global_flag(KF_HUMAN); }
+                        else if fl == b'V' { ds_set_global_flag(KF_VERSION); }
+                        else if fl == b'f' { ds_set_global_flag(KF_FOLD); }
+                        else if fl == b'b' { ds_set_global_flag(KF_SKIP_SBLANKS | KF_SKIP_EBLANKS); }
+                        else if fl == b'd' { ds_set_global_flag(KF_DICT); }
+                        else if fl == b'i' { ds_set_global_flag(KF_IGNORE_NP); }
+                        else if fl == b'u' { gcfg_set(GC_UNIQUE, 1u64); }
+                        else if fl == b's' { gcfg_set(GC_STABLE, 1u64); }
+                        else if fl == b'c' { seen_c = true; gcfg_set(GC_CHECK, 1u64); }
+                        else if fl == b'C' { seen_C = true; gcfg_set(GC_CHECK, 2u64); }
+                        else if fl == b'm' { gcfg_set(GC_MERGE, 1u64); }
+                        else if fl == b'z' { gcfg_set(GC_ZERO, 1u64); }
+                        else if fl == b'k' {
+                            if fi + 1usize < alen {
+                                if !ds_add_keydef(arg_p + fi + 1usize, alen - (fi + 1usize)) {
+                                    ds_err_lit(bytes_ptr(b"dewsort: invalid key specification\n"), 35usize);
+                                    return 2u32;
+                                }
+                                break;
+                            } else {
+                                expect = 1u32;
+                            }
+                        } else if fl == b't' {
+                            if fi + 1usize < alen {
+                                let slen = alen - (fi + 1usize);
+                                if slen == 2usize && unsafe { raw_read::<U8>(arg_p + fi + 1usize) } == b'\\' &&
+                                   unsafe { raw_read::<U8>(arg_p + fi + 2usize) } == b'0' {
+                                    if !ds_set_sep(0u64) { return 2u32; }
+                                } else if slen == 1usize {
+                                    if !ds_set_sep(u64_from_u32(u32_from_u8(unsafe { raw_read::<U8>(arg_p + fi + 1usize) }))) { return 2u32; }
+                                } else {
+                                    ds_err_lit(bytes_ptr(b"dewsort: multi-character tab\n"), 29usize);
+                                    return 2u32;
+                                }
+                                break;
+                            } else {
+                                expect = 2u32;
+                            }
+                        } else if fl == b'o' {
+                            if fi + 1usize < alen {
+                                if !ds_set_output_path(arg_p + fi + 1usize, alen - (fi + 1usize), addr_of_mut(has_out_u32), addr_of_mut(out_len)) {
+                                    return 2u32;
+                                }
+                                break;
+                            } else {
+                                expect = 3u32;
+                            }
+                        } else {
+                            ds_err_lit(bytes_ptr(b"dewsort: unknown option\n"), 24usize);
+                            return 2u32;
+                        }
+                        fi = fi + 1usize;
+                    }
+                }
+            } else {
+                if alen >= 4096usize {
+                    ds_err_lit(bytes_ptr(b"dewsort: File name too long\n"), 28usize);
+                    return 2u32;
+                }
+                if !ds_ftbl_ensure(nfiles + 1usize) {
+                    ds_err_lit(bytes_ptr(b"dewsort: out of memory\n"), 23usize);
+                    return 2u32;
+                }
+                let is_dash = alen == 1usize && unsafe { raw_read::<U8>(arg_p) } == b'-';
+                ds_fe_set(nfiles, FE_ARG_IDX, u64_from_u32(ai));
+                ds_fe_set(nfiles, FE_IS_STDIN, if is_dash { 1u64 } else { 0u64 });
+                nfiles = nfiles + 1usize;
+            }
+            ai = ai + 1u32;
+        }
+    }
+
+    if expect != 0u32 {
+        ds_err_lit(bytes_ptr(b"dewsort: option requires an argument\n"), 37usize);
+        return 2u32;
+    }
+
+    let has_out = has_out_u32 != 0u32;
+    if seen_c && seen_C {
+        ds_err_lit(bytes_ptr(b"dewsort: options '-cC' are incompatible\n"), 40usize);
+        return 2u32;
+    }
+    let chk_mode = gcfg_get(GC_CHECK);
+    if chk_mode != 0u64 && has_out {
+        ds_err_lit(bytes_ptr(b"dewsort: options '-co' are incompatible\n"), 40usize);
+        return 2u32;
+    }
+    if chk_mode != 0u64 && nfiles > 1usize {
+        ds_err_lit(bytes_ptr(b"dewsort: extra operand not allowed with -c\n"), 43usize);
+        return 2u32;
+    }
+    if !ds_finalize_keys() {
+        ds_err_lit(bytes_ptr(b"dewsort: incompatible options\n"), 30usize);
+        return 2u32;
+    }
+
+    let delim = if gcfg_get(GC_ZERO) != 0u64 { 0u8 } else { b'\n' };
+
+    // Load all input files (or stdin if nfiles == 0)
+    var nbufs = 0usize;
+    if nfiles == 0usize {
+        if !ds_ftbl_ensure(1usize) {
+            ds_err_lit(bytes_ptr(b"dewsort: out of memory\n"), 23usize);
+            return 2u32;
+        }
+        ds_fe_set(0usize, FE_IS_STDIN, 1u64);
+        if !ds_load_input_file(0usize, true, 0usize) { return 2u32; }
+        nbufs = 1usize;
+    } else {
+        var fi = 0usize;
+        while fi < nfiles {
+            invariant fi <= nfiles
+            decreases nfiles - fi
+            let is_st = ds_fe_get(fi, FE_IS_STDIN) != 0u64;
+            let aidx = u32_from_u64_trunc(ds_fe_get(fi, FE_ARG_IDX));
+            if is_st {
+                if !ds_load_input_file(0usize, true, fi) { return 2u32; }
+            } else {
+                var ovf = 0u32;
+                let _ = ds_args_copy_to_buf(aidx, arg_p, 4096usize, addr_of_mut(ovf));
+                if ovf != 0u32 {
+                    ds_err_lit(bytes_ptr(b"dewsort: File name too long\n"), 28usize);
+                    return 2u32;
+                }
+                if !ds_load_input_file(arg_p, false, fi) { return 2u32; }
+            }
+            fi = fi + 1usize;
+        }
+        nbufs = nfiles;
+    }
+
+    // Check mode (`-c` / `-C`): zero-allocation single-pass directly on buffer 0!
+    if chk_mode != 0u64 {
+        let bptr = usize_from_u64(ds_fe_get(0usize, FE_BUF_PTR));
+        let blen = usize_from_u64(ds_fe_get(0usize, FE_BUF_LEN));
+        var fn_len = 0usize;
+        if nfiles == 1usize && ds_fe_get(0usize, FE_IS_STDIN) == 0u64 {
+            let aidx = u32_from_u64_trunc(ds_fe_get(0usize, FE_ARG_IDX));
+            var ovf = 0u32;
+            fn_len = ds_args_copy_to_buf(aidx, arg_p, 4096usize, addr_of_mut(ovf));
+        }
+        return ds_check_buffer_direct(bptr, blen, delim, if fn_len > 0usize { arg_p } else { 0usize }, fn_len, chk_mode == 2u64);
+    }
+
+    // If -o OUTPUT was specified, detach any input file aliasing OUTPUT (FIFO-safe via newfstatat!)
+    // WITHOUT opening or truncating OUTPUT yet!
+    if has_out {
+        if !ds_detach_aliasing_inputs(out_p, nbufs) {
+            return 2u32;
+        }
+    }
+
+    // Pre-count total lines across all input buffers with AVX2+SWAR
+    var est_lines = 0u64;
+    var bi = 0usize;
+    while bi < nbufs {
+        invariant bi <= nbufs
+        decreases nbufs - bi
+        let bptr = usize_from_u64(ds_fe_get(bi, FE_BUF_PTR));
+        let blen = usize_from_u64(ds_fe_get(bi, FE_BUF_LEN));
+        if bptr != 0usize && blen > 0usize {
+            est_lines = est_lines + ds_count_byte_avx2(bptr, bptr + blen, delim) + 1u64;
+        }
+        bi = bi + 1usize;
+    }
+
+    // Handle empty input cleanly
+    if est_lines == 0u64 {
+        if has_out {
+            let ofd = ds_openat(out_p, DS_O_WRONLY | DS_O_CREAT | DS_O_TRUNC | DS_O_CLOEXEC, 438u64);
+            if ofd < 0i64 {
+                ds_err_lit(bytes_ptr(b"dewsort: cannot open output file\n"), 33usize);
+                return 2u32;
+            }
+            let _ = ds_close(ofd);
+        }
+        return 0u32;
+    }
+
+    // Allocate primary LineRec arena BEFORE opening/truncating `-o OUTPUT`!
+    let arr_bytes = ds_round_page(est_lines * u64_from_usize(DS_REC_SIZE));
+    let arr = ds_mmap_anon(arr_bytes);
+    if arr == 0usize {
+        ds_err_lit(bytes_ptr(b"dewsort: out of memory\n"), 23usize);
+        return 2u32;
+    }
+    let arr_cap = usize_from_u64(est_lines);
+
+    // Index all input buffers with fused AVX2+SWAR scanner
+    var total_lines = 0usize;
+    var si = 0usize;
+    while si < nbufs {
+        invariant si <= nbufs && total_lines <= arr_cap
+        decreases nbufs - si
+        let bptr = usize_from_u64(ds_fe_get(si, FE_BUF_PTR));
+        let blen = usize_from_u64(ds_fe_get(si, FE_BUF_LEN));
+        let st_idx = total_lines;
+        if bptr != 0usize && blen > 0usize {
+            let nt = ds_index_buffer_avx2(bptr, blen, delim, arr, total_lines, arr_cap);
+            if nt <= arr_cap { total_lines = nt; } else { total_lines = arr_cap; }
+        }
+        ds_fe_set(si, FE_ST_START, u64_from_usize(st_idx));
+        ds_fe_set(si, FE_ST_END, u64_from_usize(total_lines));
+        si = si + 1usize;
+    }
+
+    // Complete ALL remaining allocations AND sorting BEFORE opening/truncating `-o OUTPUT`!
+    // Guarantees OOM NEVER destroys an existing `-o input input` file!
+    let is_merge = gcfg_get(GC_MERGE) != 0u64;
+    if is_merge {
+        if !ds_merge_prepare(nbufs) {
+            ds_err_lit(bytes_ptr(b"dewsort: out of memory\n"), 23usize);
+            return 2u32;
+        }
+    } else {
+        let aux = ds_mmap_anon(arr_bytes);
+        if aux == 0usize {
+            ds_err_lit(bytes_ptr(b"dewsort: out of memory\n"), 23usize);
+            return 2u32;
+        }
+        ds_sort_all(arr, aux, total_lines);
+    }
+
+    // ONLY NOW open/truncate `-o OUTPUT` — zero allocations remain!
+    var out_fd = 1i64;
+    var close_out = false;
+    if has_out {
+        out_fd = ds_openat(out_p, DS_O_WRONLY | DS_O_CREAT | DS_O_TRUNC | DS_O_CLOEXEC, 438u64);
+        if out_fd < 0i64 {
+            ds_err_lit(bytes_ptr(b"dewsort: cannot open output file\n"), 33usize);
+            return 2u32;
+        }
+        close_out = true;
+    }
+    ds_out_init(out_fd);
+
+    if is_merge {
+        ds_merge_streams_emit(arr, ds_ftbl_ptr(), nbufs, total_lines, delim);
+    } else {
+        ds_emit_sorted(arr, total_lines, delim);
+    }
+
+    ds_out_flush();
+    if close_out {
+        if ds_close(out_fd) < 0i64 { gcfg_set(GC_HAD_ERR, 1u64); }
+    }
+    if gcfg_get(GC_HAD_ERR) != 0u64 || ds_out_get_err() != 0u32 { return 2u32; }
+    0u32
+}

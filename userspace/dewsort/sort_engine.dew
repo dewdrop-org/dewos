@@ -1,0 +1,1165 @@
+// DewSort Line Indexer (AVX2+SWAR), MSB Radix + Bottom-Up Stable Mergesort Engine,
+// K-Way Stable Merge (`-m`), and Check (`-c`/`-C`) (`userspace/dewsort/sort_engine.dew`).
+// Pure Dew, zero libc, dynamic anonymous mmap arenas (handles millions of lines),
+// --prove-strict verified, 0 assume.
+
+// LineRec layout: 24 bytes (3 x U64)
+// +0:  prefix: U64 (8-byte big-endian prefix for fast mode)
+// +8:  ptr: U64    (USize pointer to line bytes)
+// +16: len: U64    (USize line length excluding delimiter)
+pub const DS_REC_SIZE: USize = 24usize
+
+#inline
+pub fn ds_rec_get_prefix(arr: USize, idx: USize) -> U64 {
+    returns(_ => true)
+    if arr == 0usize { return 0u64; }
+    prove arr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees idx < cap of LineRec mmap arena.
+    // Alignment: mmap is 4096-byte aligned; stride 24 is 8-byte aligned.
+    // Aliasing: Read-only access during sort.
+    // Context: Reading 8-byte big-endian line prefix.
+    // Proof: arr != 0usize proved above; caller maintains idx < nlines.
+    unsafe { raw_read::<U64>(arr + idx * DS_REC_SIZE) }
+}
+
+#inline
+pub fn ds_rec_get_ptr(arr: USize, idx: USize) -> USize {
+    returns(_ => true)
+    if arr == 0usize { return 0usize; }
+    prove arr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees idx < cap of LineRec arena.
+    // Alignment: stride 24 + offset 8 is 8-byte aligned.
+    // Aliasing: Read-only access.
+    // Context: Reading line data pointer.
+    // Proof: arr != 0usize proved above.
+    usize_from_u64(unsafe { raw_read::<U64>(arr + idx * DS_REC_SIZE + 8usize) })
+}
+
+#inline
+pub fn ds_rec_get_len(arr: USize, idx: USize) -> USize {
+    returns(_ => true)
+    if arr == 0usize { return 0usize; }
+    prove arr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees idx < cap of LineRec arena.
+    // Alignment: stride 24 + offset 16 is 8-byte aligned.
+    // Aliasing: Read-only access.
+    // Context: Reading line length.
+    // Proof: arr != 0usize proved above.
+    usize_from_u64(unsafe { raw_read::<U64>(arr + idx * DS_REC_SIZE + 16usize) })
+}
+
+#inline
+pub fn ds_rec_write(arr: USize, idx: USize, prefix: U64, ptr: USize, len: USize) -> Unit {
+    returns(_ => true)
+    if arr == 0usize { return; }
+    let base = arr + idx * DS_REC_SIZE;
+    prove arr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees idx < cap of LineRec arena.
+    // Alignment: stride 24 is 8-byte aligned.
+    // Aliasing: Exclusive write to slot idx.
+    // Context: Storing LineRec entry.
+    // Proof: arr != 0usize proved above.
+    unsafe {
+        raw_write::<U64>(base, prefix);
+        raw_write::<U64>(base + 8usize, u64_from_usize(ptr));
+        raw_write::<U64>(base + 16usize, u64_from_usize(len));
+    }
+}
+
+#inline
+local fn ds_rec_copy(dst_arr: USize, di: USize, src_arr: USize, si: USize) -> Unit {
+    returns(_ => true)
+    if dst_arr == 0usize || src_arr == 0usize { return; }
+    let d = dst_arr + di * DS_REC_SIZE;
+    let s = src_arr + si * DS_REC_SIZE;
+    prove dst_arr != 0usize && src_arr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees di, si < cap of respective arenas.
+    // Alignment: 8-byte aligned LineRec slots.
+    // Aliasing: Disjoint slots (or dst_arr != src_arr).
+    // Context: Copying 24-byte LineRec during sort/merge/scatter.
+    // Proof: Non-null pointers proved above.
+    unsafe {
+        raw_write::<U64>(d, raw_read::<U64>(s));
+        raw_write::<U64>(d + 8usize, raw_read::<U64>(s + 8usize));
+        raw_write::<U64>(d + 16usize, raw_read::<U64>(s + 16usize));
+    }
+}
+
+// ============================================================================
+// 1. Fused AVX2 SIMD + SWAR Line Indexer
+//    Scans [buf, buf+buflen) in 32B AVX2 chunks, extracting line slices directly
+//    via vpmovmskb + tzcnt, writing LineRecs into [arr + start_idx .. arr + cap).
+//    Returns new total line count.
+// ============================================================================
+#inline
+local fn ds_drain_mask32(
+    p: USize,
+    mask_in: U32,
+    line_start_ptr: USize,
+    arr: USize,
+    count_in: USize,
+    cap: USize,
+) -> USize {
+    returns(r => r <= cap)
+    if line_start_ptr == 0usize { return if count_in <= cap { count_in } else { cap }; }
+    if count_in >= cap { return cap; }
+    let fmode = gcfg_get(GC_FAST_MODE);
+    prove line_start_ptr != 0usize;
+    var line_start = unsafe { raw_read::<USize>(line_start_ptr) };
+    var m = mask_in;
+    var count = count_in;
+    var bit_g = 0u32;
+    while m != 0u32 && count < cap && bit_g < 32u32 {
+        invariant count <= cap && bit_g <= 32u32
+        decreases 32u32 - bit_g
+        bit_g = bit_g + 1u32;
+        let off = usize_from_u32(ds_ctz32(m));
+        let line_end = p + off;
+        let llen = if line_end >= line_start { line_end - line_start } else { 0usize };
+        let pref = if fmode != 0u64 { ds_compute_line_prefix(line_start, llen, fmode) } else { 0u64 };
+        ds_rec_write(arr, count, pref, line_start, llen);
+        count = count + 1usize;
+        line_start = line_end + 1usize;
+        m = m & (m - 1u32);
+    }
+    prove line_start_ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Non-null caller stack USize slot.
+    // Alignment: 8-byte stack USize alignment.
+    // Aliasing: Exclusive local slot from ds_index_buffer_avx2.
+    // Context: Updating line_start after draining 32-byte AVX2 delimiter mask.
+    // Proof: line_start_ptr != 0usize proved above.
+    unsafe { raw_write::<USize>(line_start_ptr, line_start); }
+    count
+}
+
+pub fn ds_index_buffer_avx2(
+    buf: USize,
+    buflen: USize,
+    delim: U8,
+    arr: USize,
+    start_idx: USize,
+    cap: USize,
+) -> USize {
+    returns(r => r <= cap)
+    if buf == 0usize { return if start_idx <= cap { start_idx } else { cap }; }
+    if buflen == 0usize { return if start_idx <= cap { start_idx } else { cap }; }
+    if arr == 0usize { return if start_idx <= cap { start_idx } else { cap }; }
+    if start_idx >= cap { return cap; }
+
+    let fmode = gcfg_get(GC_FAST_MODE);
+
+    let vd = simd_splat::<U8x32>(delim);
+    let end = buf + buflen;
+    var p = buf;
+    var rem = buflen;
+    var line_start = buf;
+    var count = start_idx;
+
+    // 32-byte AVX2 direct delimiter bitmask extraction
+    while rem >= 32usize && count < cap {
+        invariant rem <= buflen && count <= cap && buf != 0usize
+        decreases rem
+        prove rem >= 32usize && buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: rem >= 32 guarantees [p, p+32) is within [buf, end).
+        // Alignment: Unaligned AVX2 vmovdqu load.
+        // Aliasing: Read-only input buffer.
+        // Context: AVX2 32-byte parallel line-delimiter indexing.
+        // Proof: rem >= 32 proved above.
+        let m = simd_movemask(simd_cmpeq(unsafe { raw_read_unaligned::<U8x32>(p) }, vd));
+        if m != 0u32 {
+            let nc = ds_drain_mask32(p, m, addr_of_mut(line_start), arr, count, cap);
+            count = if nc <= cap { nc } else { cap };
+        }
+        p = p + 32usize;
+        rem = rem - 32usize;
+    }
+
+    // Scalar tail (< 32B)
+    if rem <= buflen && count < cap {
+        while rem > 0usize && count < cap {
+            invariant rem <= buflen && count <= cap && buf != 0usize
+            decreases rem
+            prove rem > 0usize && buf != 0usize;
+            // SAFETY:
+            // Validity/Bounds: rem > 0 guarantees p < end.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only input buffer.
+            // Context: Scalar tail line-delimiter indexing.
+            // Proof: rem > 0 proved above.
+            if unsafe { raw_read::<U8>(p) } == delim {
+                let llen = if p >= line_start { p - line_start } else { 0usize };
+                let pref = if fmode != 0u64 { ds_compute_line_prefix(line_start, llen, fmode) } else { 0u64 };
+                ds_rec_write(arr, count, pref, line_start, llen);
+                count = count + 1usize;
+                line_start = p + 1usize;
+            }
+            p = p + 1usize;
+            rem = rem - 1usize;
+        }
+    }
+
+    // Trailing unterminated final line (no trailing '\n' / '\0')
+    if line_start < end && count < cap {
+        let llen = end - line_start;
+        let pref = if fmode != 0u64 { ds_compute_line_prefix(line_start, llen, fmode) } else { 0u64 };
+        ds_rec_write(arr, count, pref, line_start, llen);
+        count = count + 1usize;
+    }
+    count
+}
+
+// ============================================================================
+// 2. Fast & General Record Comparators
+// ============================================================================
+#inline
+local fn ds_cmp_rec_fast(a_arr: USize, ai: USize, b_arr: USize, bi: USize) -> I32 {
+    returns(_ => true)
+    let pa = ds_rec_get_prefix(a_arr, ai);
+    let pb = ds_rec_get_prefix(b_arr, bi);
+    if pa != pb { return if pa < pb { -1i32 } else { 1i32 }; }
+    let ptr_a = ds_rec_get_ptr(a_arr, ai);
+    let len_a = ds_rec_get_len(a_arr, ai);
+    let ptr_b = ds_rec_get_ptr(b_arr, bi);
+    let len_b = ds_rec_get_len(b_arr, bi);
+    if gcfg_get(GC_NKEYS) == 0u64 && gcfg_get(GC_FLAGS) == 0u64 {
+        return ds_memcmp_avx2(ptr_a, len_a, ptr_b, len_b);
+    }
+    ds_cmp_lines_full(ptr_a, len_a, ptr_b, len_b)
+}
+
+#inline
+local fn ds_cmp_rec_general(a_arr: USize, ai: USize, b_arr: USize, bi: USize) -> I32 {
+    returns(_ => true)
+    let ptr_a = ds_rec_get_ptr(a_arr, ai);
+    let len_a = ds_rec_get_len(a_arr, ai);
+    let ptr_b = ds_rec_get_ptr(b_arr, bi);
+    let len_b = ds_rec_get_len(b_arr, bi);
+    ds_cmp_lines_full(ptr_a, len_a, ptr_b, len_b)
+}
+
+// ============================================================================
+// 3. Stable Insertion Sort on [lo, hi) (fast in L1 cache for small runs/buckets)
+// ============================================================================
+#inline
+local fn ds_insert_one(arr: USize, lo: USize, i: USize, fast_mode: Bool) -> Unit {
+    returns(_ => true)
+    if arr == 0usize { return; }
+    if i <= lo { return; }
+    let kp = ds_rec_get_prefix(arr, i);
+    let kptr = ds_rec_get_ptr(arr, i);
+    let klen = ds_rec_get_len(arr, i);
+    var j = i;
+    while j > lo {
+        invariant j >= lo && arr != 0usize
+        decreases j - lo
+        let prev = j - 1usize;
+        var cmp = 0i32;
+        if fast_mode {
+            let pp = ds_rec_get_prefix(arr, prev);
+            if pp != kp {
+                cmp = if pp < kp { -1i32 } else { 1i32 };
+            } else {
+                cmp = ds_cmp_lines_full(ds_rec_get_ptr(arr, prev), ds_rec_get_len(arr, prev), kptr, klen);
+            }
+        } else {
+            cmp = ds_cmp_lines_full(ds_rec_get_ptr(arr, prev), ds_rec_get_len(arr, prev), kptr, klen);
+        }
+        if cmp <= 0i32 { break; }
+        ds_rec_copy(arr, j, arr, prev);
+        j = prev;
+    }
+    if j != i {
+        ds_rec_write(arr, j, kp, kptr, klen);
+    }
+}
+
+local fn ds_insertion_sort(arr: USize, lo: USize, hi: USize, fast_mode: Bool) -> Unit {
+    returns(_ => true)
+    if arr == 0usize { return; }
+    if hi <= lo { return; }
+    if hi - lo <= 1usize { return; }
+    var i = lo + 1usize;
+    while i < hi {
+        invariant i <= hi && arr != 0usize
+        decreases hi - i
+        ds_insert_one(arr, lo, i, fast_mode);
+        i = i + 1usize;
+    }
+}
+
+// ============================================================================
+// 4. Iterative Bottom-Up Stable Mergesort on [lo, hi) using aux[lo..hi)
+//    Guaranteed O(N log N) worst-case, 100% stable, zero recursion!
+// ============================================================================
+local fn ds_merge_runs(
+    src: USize,
+    dst: USize,
+    lo: USize,
+    mid: USize,
+    hi: USize,
+    fast_mode: Bool,
+) -> Unit {
+    returns(_ => true)
+    if src == 0usize { return; }
+    if dst == 0usize { return; }
+    if lo > mid { return; }
+    if mid > hi { return; }
+    var i = lo;
+    var j = mid;
+    var k = lo;
+    while i < mid && j < hi && k < hi {
+        invariant i <= mid && j <= hi && k <= hi
+        decreases hi - k
+        let c = if fast_mode { ds_cmp_rec_fast(src, i, src, j) } else { ds_cmp_rec_general(src, i, src, j) };
+        if c <= 0i32 {
+            // `<= 0` takes left element on tie -> 100% STABLE!
+            ds_rec_copy(dst, k, src, i);
+            i = i + 1usize;
+        } else {
+            ds_rec_copy(dst, k, src, j);
+            j = j + 1usize;
+        }
+        k = k + 1usize;
+    }
+    if i < mid {
+        while i < mid {
+            invariant i <= mid
+            decreases mid - i
+            ds_rec_copy(dst, k, src, i);
+            i = i + 1usize;
+            k = k + 1usize;
+        }
+    }
+    if j < hi {
+        while j < hi {
+            invariant j <= hi
+            decreases hi - j
+            ds_rec_copy(dst, k, src, j);
+            j = j + 1usize;
+            k = k + 1usize;
+        }
+    }
+}
+
+local fn ds_merge_pass(
+    src: USize,
+    dst: USize,
+    lo: USize,
+    hi: USize,
+    width: USize,
+    fast_mode: Bool,
+) -> Unit {
+    returns(_ => true)
+    if src == 0usize { return; }
+    if dst == 0usize { return; }
+    if width == 0usize { return; }
+    if lo >= hi { return; }
+    let total = hi - lo;
+    var s = lo;
+    var rem = total;
+    while rem > 0usize {
+        invariant rem <= total && src != 0usize && dst != 0usize && width > 0usize
+        decreases rem
+        if rem <= width {
+            let bytes = rem * DS_REC_SIZE;
+            prove src != 0usize && dst != 0usize;
+            // SAFETY:
+            // Validity/Bounds: [s, hi) within [lo, hi) <= arena capacity.
+            // Alignment: 8-byte aligned LineRec array copy.
+            // Aliasing: src != dst (ping-pong between arr and aux).
+            // Context: Copying trailing odd run in bottom-up mergesort.
+            // Proof: Non-null proved above.
+            unsafe { raw_mem_copy(dst + s * DS_REC_SIZE, src + s * DS_REC_SIZE, bytes); }
+            break;
+        }
+        let mid = s + width;
+        let rem2 = rem - width;
+        if rem2 <= width {
+            ds_merge_runs(src, dst, s, mid, hi, fast_mode);
+            break;
+        }
+        let end = mid + width;
+        ds_merge_runs(src, dst, s, mid, end, fast_mode);
+        s = end;
+        rem = rem2 - width;
+    }
+}
+
+pub fn ds_mergesort_range(arr: USize, aux: USize, lo: USize, hi: USize, fast_mode: Bool) -> Unit {
+    returns(_ => true)
+    if arr == 0usize { return; }
+    if aux == 0usize { return; }
+    if hi <= lo { return; }
+    let n = hi - lo;
+    if n <= 1usize { return; }
+    if n <= 24usize {
+        ds_insertion_sort(arr, lo, hi, fast_mode);
+        return;
+    }
+
+    // Seed sorted runs of width 16 via L1-cache insertion sort
+    let run_init = 16usize;
+    var r = lo;
+    while r < hi {
+        invariant r <= hi
+        decreases hi - r
+        if hi - r > run_init {
+            ds_insertion_sort(arr, r, r + run_init, fast_mode);
+            r = r + run_init;
+        } else {
+            ds_insertion_sort(arr, r, hi, fast_mode);
+            r = hi;
+        }
+    }
+
+    var src = arr;
+    var dst = aux;
+    var width = run_init;
+    var passes = 0u32;
+    while width < n && passes < 64u32 {
+        invariant passes <= 64u32 && src != 0usize && dst != 0usize
+        decreases 64u32 - passes
+        if width == 0usize { break; }
+        ds_merge_pass(src, dst, lo, hi, width, fast_mode);
+        let tmp = src;
+        src = dst;
+        dst = tmp;
+        width = width << 1usize;
+        passes = passes + 1u32;
+    }
+
+    // If final result ended in aux, copy back into arr
+    if src != arr {
+        let bytes = n * DS_REC_SIZE;
+        prove arr != 0usize && src != 0usize;
+        // SAFETY:
+        // Validity/Bounds: [lo, hi) within arena capacity.
+        // Alignment: 8-byte aligned LineRec arrays.
+        // Aliasing: Disjoint arr and aux.
+        // Context: Copying final sorted range back to primary LineRec array.
+        // Proof: Non-null proved above.
+        unsafe { raw_mem_copy(arr + lo * DS_REC_SIZE, src + lo * DS_REC_SIZE, bytes); }
+    }
+}
+
+// ============================================================================
+// 5. Iterative Stable MSB Radix + Bottom-Up Mergesort Hybrid (Fast Mode!)
+//    Partitions on 8-byte big-endian `prefix` bytes (depth 0..7) using a
+//    fixed 4096-entry work stack (zero recursion, 100% stable, O(N) average,
+//    O(N log N) worst case!).
+// ============================================================================
+local const DS_RSTACK_CAP: USize = 4096usize
+// `DS_RSTACK_SH` packs `(key_idx << 8) | shift` (key_idx in 0..63, shift in 0..64)!
+#align(16)
+static mut DS_RSTACK_LO: [U64; 4096] = zeroed
+#align(16)
+static mut DS_RSTACK_HI: [U64; 4096] = zeroed
+#align(16)
+static mut DS_RSTACK_SH: [U32; 4096] = zeroed
+#align(64)
+static mut DS_RCOUNTS: [U64; 256] = zeroed
+#align(64)
+static mut DS_ROFFSETS: [U64; 256] = zeroed
+
+// Check if all lines in arr[lo..hi) have identical key `k`.
+local fn ds_all_key_equal(arr: USize, lo: USize, hi: USize, k: USize) -> Bool {
+    returns(_ => true)
+    if arr == 0usize || hi <= lo + 1usize { return true; }
+    let p0 = ds_rec_get_ptr(arr, lo);
+    let l0 = ds_rec_get_len(arr, lo);
+    var i = lo + 1usize;
+    while i < hi {
+        invariant i <= hi
+        decreases hi - i
+        if ds_cmp_single_key(p0, l0, ds_rec_get_ptr(arr, i), ds_rec_get_len(arr, i), k) != 0i32 {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+// Recompute arr[lo..hi) prefixes for next key `nk_idx` (kind 3=lex, 4=num).
+local fn ds_rekey_range(arr: USize, lo: USize, hi: USize, nk_idx: USize, kind: U64) -> Unit {
+    returns(_ => true)
+    if arr == 0usize || hi <= lo { return; }
+    var i = lo;
+    while i < hi {
+        invariant i <= hi
+        decreases hi - i
+        let ptr = ds_rec_get_ptr(arr, i);
+        let len = ds_rec_get_len(arr, i);
+        let pref = ds_compute_key_prefix(ptr, len, nk_idx, kind);
+        ds_rec_write(arr, i, pref, ptr, len);
+        i = i + 1usize;
+    }
+}
+
+local fn ds_rstack_push(sp: USize, lo: USize, hi: USize, sh: U32) -> USize {
+    returns(r => r <= DS_RSTACK_CAP)
+    if sp >= DS_RSTACK_CAP { return DS_RSTACK_CAP; }
+    prove sp < DS_RSTACK_CAP;
+    // SAFETY:
+    // Validity/Bounds: sp < 4096 == stack array lengths.
+    // Alignment: #align(16) static arrays.
+    // Aliasing: Single-threaded radix work stack.
+    // Context: Pushing radix sub-bucket frame.
+    // Proof: sp < 4096 proved above.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(DS_RSTACK_LO) + (sp << 3usize), u64_from_usize(lo));
+        raw_write::<U64>(addr_of_mut(DS_RSTACK_HI) + (sp << 3usize), u64_from_usize(hi));
+        raw_write::<U32>(addr_of_mut(DS_RSTACK_SH) + (sp << 2usize), sh);
+    }
+    sp + 1usize
+}
+
+// Single MSB radix partition step on arr[lo..hi) at packed `meta_in = (key_idx << 8) | shift`.
+// Supports multi-key radix chaining when all lines in a large bucket share key `key_idx`!
+local fn ds_radix_partition_step(
+    arr: USize,
+    aux: USize,
+    lo: USize,
+    hi: USize,
+    meta_in: U32,
+    sp_in: USize,
+) -> USize {
+    returns(r => r <= DS_RSTACK_CAP)
+    var sp = if sp_in <= DS_RSTACK_CAP { sp_in } else { DS_RSTACK_CAP };
+    if arr == 0usize { return sp; }
+    if aux == 0usize { return sp; }
+    if hi <= lo { return sp; }
+    let len = hi - lo;
+    if len <= 1usize { return sp; }
+    if len <= 24usize {
+        ds_insertion_sort(arr, lo, hi, true);
+        return sp;
+    }
+    let key_idx = usize_from_u32(meta_in >> 8u32);
+    var sh = meta_in & 255u32;
+    if len <= 256usize || sh > 56u32 {
+        ds_mergesort_range(arr, aux, lo, hi, true);
+        return sp;
+    }
+
+    // Fast sampled check on first 32 elements: if byte at `sh` already varies, skip full diff_or scan!
+    let p0 = ds_rec_get_prefix(arr, lo);
+    let b0_sh = (p0 >> u64_from_u32(sh)) & 255u64;
+    var varies_at_sh = false;
+    var sample_lim = lo + 32usize;
+    if sample_lim > hi { sample_lim = hi; }
+    var sm = lo + 1usize;
+    while sm < sample_lim {
+        invariant sm <= sample_lim
+        decreases sample_lim - sm
+        if ((ds_rec_get_prefix(arr, sm) >> u64_from_u32(sh)) & 255u64) != b0_sh {
+            varies_at_sh = true;
+            break;
+        }
+        sm = sm + 1usize;
+    }
+
+    if !varies_at_sh {
+        // Full common-prefix skip scan (only when first 32 elements share byte `sh`)
+        var diff_or = 0u64;
+        var si = lo + 1usize;
+        while si < hi {
+            invariant si <= hi
+            decreases hi - si
+            diff_or = diff_or | (ds_rec_get_prefix(arr, si) ^ p0);
+            si = si + 1usize;
+        }
+        if diff_or == 0u64 {
+            // All 8-byte prefixes for `key_idx` are identical!
+            // If multi-key `-k` has another prefix-eligible key AND all lines match on `key_idx`, chain to `key_idx + 1`!
+            let next_k = key_idx + 1usize;
+            let nk_kind = ds_key_prefix_kind(next_k);
+            if nk_kind != 0u64 && sp < DS_RSTACK_CAP && ds_all_key_equal(arr, lo, hi, key_idx) {
+                ds_rekey_range(arr, lo, hi, next_k, nk_kind);
+                let nsp = ds_rstack_push(sp, lo, hi, (u32_from_usize_trunc(next_k) << 8u32) | 56u32);
+                return if nsp <= DS_RSTACK_CAP { nsp } else { DS_RSTACK_CAP };
+            }
+            ds_mergesort_range(arr, aux, lo, hi, true);
+            return sp;
+        }
+        var adv_g = 0u32;
+        while sh <= 56u32 && adv_g < 8u32 {
+            invariant adv_g <= 8u32
+            decreases 8u32 - adv_g
+            adv_g = adv_g + 1u32;
+            if ((diff_or >> u64_from_u32(sh)) & 255u64) != 0u64 { break; }
+            if sh >= 8u32 { sh = sh - 8u32; } else { sh = 64u32; break; }
+        }
+        if sh > 56u32 {
+            ds_mergesort_range(arr, aux, lo, hi, true);
+            return sp;
+        }
+    }
+
+    let cnts_p = addr_of_mut(DS_RCOUNTS);
+    let offs_p = addr_of_mut(DS_ROFFSETS);
+    prove sh <= 56u32;
+    // SAFETY:
+    // Validity/Bounds: DS_RCOUNTS is [U64; 256] (2048 bytes).
+    // Alignment: #align(64) static array.
+    // Aliasing: Single-threaded radix histogram.
+    // Context: Resetting 256-bucket radix counts.
+    // Proof: 2048 == 256 * 8.
+    unsafe { raw_mem_set(cnts_p, 0u8, 2048usize); }
+
+    let sh64 = u64_from_u32(sh);
+    var ci = lo;
+    while ci < hi {
+        invariant ci <= hi
+        decreases hi - ci
+        let b = usize_from_u64((ds_rec_get_prefix(arr, ci) >> sh64) & 255u64);
+        if b < 256usize {
+            prove b < 256usize;
+            // SAFETY:
+            // Validity/Bounds: b < 256 == DS_RCOUNTS.len.
+            // Alignment: #align(64) [U64; 256].
+            // Aliasing: Single-threaded histogram.
+            // Context: Counting radix byte frequencies.
+            // Proof: b < 256 proved above.
+            unsafe {
+                let prev = raw_read::<U64>(cnts_p + (b << 3usize));
+                raw_write::<U64>(cnts_p + (b << 3usize), prev + 1u64);
+            }
+        }
+        ci = ci + 1usize;
+    }
+
+    var acc = u64_from_usize(lo);
+    var bi = 0usize;
+    while bi < 256usize {
+        invariant bi <= 256usize
+        decreases 256usize - bi
+        prove bi < 256usize;
+        // SAFETY:
+        // Validity/Bounds: bi < 256 == DS_RCOUNTS.len == DS_ROFFSETS.len.
+        // Alignment: #align(64) [U64; 256].
+        // Aliasing: Disjoint counts and offsets arrays.
+        // Context: Computing radix scatter offsets.
+        // Proof: bi < 256 proved above.
+        unsafe {
+            let c = raw_read::<U64>(cnts_p + (bi << 3usize));
+            raw_write::<U64>(offs_p + (bi << 3usize), acc);
+            acc = acc + c;
+        }
+        bi = bi + 1usize;
+    }
+
+    var sc = lo;
+    while sc < hi {
+        invariant sc <= hi
+        decreases hi - sc
+        let b = usize_from_u64((ds_rec_get_prefix(arr, sc) >> sh64) & 255u64);
+        if b < 256usize {
+            prove b < 256usize;
+            // SAFETY:
+            // Validity/Bounds: b < 256 == DS_ROFFSETS.len; destination slot dst_i < hi <= n.
+            // Alignment: #align(64) [U64; 256].
+            // Aliasing: Disjoint arr and aux.
+            // Context: Stable radix scatter pass.
+            // Proof: b < 256 proved above.
+            let dst_i = usize_from_u64(unsafe { raw_read::<U64>(offs_p + (b << 3usize)) });
+            unsafe { raw_write::<U64>(offs_p + (b << 3usize), u64_from_usize(dst_i + 1usize)); }
+            if dst_i < hi {
+                ds_rec_copy(aux, dst_i, arr, sc);
+            }
+        }
+        sc = sc + 1usize;
+    }
+
+    let bytes = len * DS_REC_SIZE;
+    prove arr != 0usize && aux != 0usize;
+    // SAFETY:
+    // Validity/Bounds: [lo, hi) within arena capacity.
+    // Alignment: 8-byte aligned LineRec arrays.
+    // Aliasing: Disjoint arr and aux.
+    // Context: Copying radix-partitioned bucket back to primary array.
+    // Proof: Non-null proved above.
+    unsafe { raw_mem_copy(arr + lo * DS_REC_SIZE, aux + lo * DS_REC_SIZE, bytes); }
+
+    let next_sh = if sh >= 8u32 { sh - 8u32 } else { 64u32 };
+    let next_meta = (u32_from_usize_trunc(key_idx) << 8u32) | next_sh;
+    let next_k = key_idx + 1usize;
+    let nk_kind = ds_key_prefix_kind(next_k);
+    var b_lo = lo;
+    var bk = 0usize;
+    while bk < 256usize {
+        invariant bk <= 256usize && sp <= DS_RSTACK_CAP
+        decreases 256usize - bk
+        prove bk < 256usize;
+        // SAFETY:
+        // Validity/Bounds: bk < 256 == DS_RCOUNTS.len.
+        // Alignment: #align(64) [U64; 256].
+        // Aliasing: Read-only counts after scatter.
+        // Context: Dispatching radix sub-buckets.
+        // Proof: bk < 256 proved above.
+        let c = usize_from_u64(unsafe { raw_read::<U64>(cnts_p + (bk << 3usize)) });
+        if b_lo < hi {
+            let avail = hi - b_lo;
+            let step = if c <= avail { c } else { avail };
+            let b_hi = b_lo + step;
+            if step > 1usize {
+                if step <= 24usize {
+                    ds_insertion_sort(arr, b_lo, b_hi, true);
+                } else if step <= 256usize || sp >= DS_RSTACK_CAP {
+                    ds_mergesort_range(arr, aux, b_lo, b_hi, true);
+                } else if next_sh > 56u32 {
+                    if nk_kind != 0u64 && ds_all_key_equal(arr, b_lo, b_hi, key_idx) {
+                        ds_rekey_range(arr, b_lo, b_hi, next_k, nk_kind);
+                        let nsp = ds_rstack_push(sp, b_lo, b_hi, (u32_from_usize_trunc(next_k) << 8u32) | 56u32);
+                        if nsp <= DS_RSTACK_CAP { sp = nsp; }
+                    } else {
+                        ds_mergesort_range(arr, aux, b_lo, b_hi, true);
+                    }
+                } else {
+                    let nsp = ds_rstack_push(sp, b_lo, b_hi, next_meta);
+                    if nsp <= DS_RSTACK_CAP { sp = nsp; }
+                }
+            }
+            b_lo = b_hi;
+        }
+        bk = bk + 1usize;
+    }
+    sp
+}
+
+pub fn ds_radix_hybrid_sort(arr: USize, aux: USize, n: USize) -> Unit {
+    returns(_ => true)
+    if arr == 0usize || aux == 0usize || n <= 1usize { return; }
+    if n <= 512usize {
+        ds_mergesort_range(arr, aux, 0usize, n, true);
+        return;
+    }
+
+    var sp = ds_rstack_push(0usize, 0usize, n, 56u32);
+    if sp > DS_RSTACK_CAP { sp = DS_RSTACK_CAP; }
+    var work_guard = 0u64;
+
+    while sp > 0usize && work_guard < 67108864u64 {
+        invariant sp <= DS_RSTACK_CAP && work_guard <= 67108864u64
+        decreases 67108864u64 - work_guard
+        work_guard = work_guard + 1u64;
+
+        sp = sp - 1usize;
+        prove sp < DS_RSTACK_CAP;
+        // SAFETY:
+        // Validity/Bounds: sp < 4096 == stack array lengths.
+        // Alignment: #align(16) static arrays.
+        // Aliasing: Single-threaded radix work stack.
+        // Context: Popping next radix sub-bucket frame.
+        // Proof: sp < 4096 proved above.
+        let lo = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_RSTACK_LO) + (sp << 3usize)) });
+        let hi = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_RSTACK_HI) + (sp << 3usize)) });
+        let sh = unsafe { raw_read::<U32>(addr_of(DS_RSTACK_SH) + (sp << 2usize)) };
+
+        if hi <= n && lo < hi {
+            let nsp = ds_radix_partition_step(arr, aux, lo, hi, sh, sp);
+            sp = if nsp <= DS_RSTACK_CAP { nsp } else { DS_RSTACK_CAP };
+        }
+    }
+    // Defensive fallback: if work_guard ever terminated with unvisited buckets, complete deterministically!
+    if sp > 0usize {
+        ds_mergesort_range(arr, aux, 0usize, n, false);
+    }
+}
+
+// ============================================================================
+// 6. Top-Level Sort Entry + Emit (with `-u` deduplication)
+// ============================================================================
+pub fn ds_sort_all(arr: USize, aux: USize, n: USize) -> Unit {
+    returns(_ => true)
+    if arr == 0usize || aux == 0usize || n <= 1usize { return; }
+    if gcfg_get(GC_FAST_MODE) != 0u64 {
+        ds_radix_hybrid_sort(arr, aux, n);
+    } else {
+        ds_mergesort_range(arr, aux, 0usize, n, false);
+    }
+}
+
+pub fn ds_emit_sorted(arr: USize, n: USize, delim: U8) -> Unit {
+    returns(_ => true)
+    if arr == 0usize || n == 0usize { return; }
+    let unique = gcfg_get(GC_UNIQUE) != 0u64;
+    let has_pref = gcfg_get(GC_NKEYS) == 0u64 && gcfg_get(GC_FAST_MODE) != 0u64;
+    var has_prev = false;
+    var prev_pref = 0u64;
+    var prev_ptr = 0usize;
+    var prev_len = 0usize;
+
+    var i = 0usize;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let ptr = ds_rec_get_ptr(arr, i);
+        let len = ds_rec_get_len(arr, i);
+        let pref = if has_pref { ds_rec_get_prefix(arr, i) } else { 0u64 };
+        if unique && has_prev {
+            if !has_pref || pref == prev_pref {
+                if ds_cmp_lines_keys(prev_ptr, prev_len, ptr, len) == 0i32 {
+                    i = i + 1usize;
+                    continue;
+                }
+            }
+        }
+        ds_out_line_fast(ptr, len, delim);
+        prev_pref = pref;
+        prev_ptr = ptr;
+        prev_len = len;
+        has_prev = true;
+        i = i + 1usize;
+    }
+}
+
+// ============================================================================
+// 7. Dynamic K-Way Stable Merge (`-m` / `--merge`) using Binary Min-Heap
+//    Dynamically mmap-allocated (supports unlimited input files, e.g. 4097+!).
+// ============================================================================
+// DS_MERGE_META: [0]=cur_ptr (U64*), [1]=end_ptr (U64*), [2]=heap_ptr (U32*), [3]=cap (streams), [4]=alloc_bytes
+#align(16)
+static mut DS_MERGE_META: [U64; 5] = zeroed
+
+pub fn ds_merge_prepare(nstreams: USize) -> Bool {
+    returns(_ => true)
+    if nstreams <= 1usize { return true; }
+    // Allocate a single contiguous anonymous mmap for cur[n], end[n], heap[n]:
+    // bytes = n * 8 + n * 8 + n * 4 = n * 20, page-aligned.
+    if nstreams > 67108864usize { return false; }
+    let cur_bytes = nstreams * 8usize;
+    let end_bytes = nstreams * 8usize;
+    let heap_bytes = nstreams * 4usize;
+    let total_raw = u64_from_usize(cur_bytes + end_bytes + heap_bytes);
+    let total_bytes = (total_raw + 4095u64) & (0u64 - 4096u64);
+    let base = ds_mmap_anon(total_bytes);
+    if base == 0usize { return false; }
+    let cur_p = base;
+    let end_p = base + cur_bytes;
+    let heap_p = end_p + end_bytes;
+    // SAFETY:
+    // Validity/Bounds: DS_MERGE_META is [U64; 5] (40 bytes); offsets 0..32 within bounds.
+    // Alignment: #align(16) static array.
+    // Aliasing: Single-threaded merge initializer.
+    // Context: Recording dynamically allocated K-way merge scratch BEFORE opening -o OUTPUT.
+    // Proof: Offsets 0..32 + 8 <= 40.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(DS_MERGE_META) + 0usize, u64_from_usize(cur_p));
+        raw_write::<U64>(addr_of_mut(DS_MERGE_META) + 8usize, u64_from_usize(end_p));
+        raw_write::<U64>(addr_of_mut(DS_MERGE_META) + 16usize, u64_from_usize(heap_p));
+        raw_write::<U64>(addr_of_mut(DS_MERGE_META) + 24usize, u64_from_usize(nstreams));
+        raw_write::<U64>(addr_of_mut(DS_MERGE_META) + 32usize, total_bytes);
+    }
+    true
+}
+
+#inline
+local fn ds_mheap_less(arr: USize, cur_p: USize, cap: USize, sa: U32, sb: U32) -> Bool {
+    returns(_ => true)
+    let ua = usize_from_u32(sa);
+    let ub = usize_from_u32(sb);
+    if cur_p == 0usize || ua >= cap || ub >= cap { return sa < sb; }
+    prove cur_p != 0usize && ua < cap && ub < cap;
+    // SAFETY:
+    // Validity/Bounds: ua, ub < cap inside mmap-allocated merge cursor array cur_p.
+    // Alignment: Page-aligned mmap + 8-byte U64 stride.
+    // Aliasing: Read-only access during heap comparison.
+    // Context: Comparing head elements of two merge streams.
+    // Proof: cur_p != 0 && ua, ub < cap proved above.
+    let ia = usize_from_u64(unsafe { raw_read::<U64>(cur_p + (ua << 3usize)) });
+    let ib = usize_from_u64(unsafe { raw_read::<U64>(cur_p + (ub << 3usize)) });
+    if gcfg_get(GC_FAST_MODE) != 0u64 {
+        let pa = ds_rec_get_prefix(arr, ia);
+        let pb = ds_rec_get_prefix(arr, ib);
+        if pa != pb { return pa < pb; }
+    }
+    let c = ds_cmp_lines_full(
+        ds_rec_get_ptr(arr, ia), ds_rec_get_len(arr, ia),
+        ds_rec_get_ptr(arr, ib), ds_rec_get_len(arr, ib)
+    );
+    if c != 0i32 { return c < 0i32; }
+    sa < sb // stream-index tie-break preserves exact stability!
+}
+
+local fn ds_mheap_sift_down(arr: USize, cur_p: USize, hp: USize, cap: USize, hsz: USize, start: USize) -> Unit {
+    returns(_ => true)
+    if cur_p == 0usize { return; }
+    if hp == 0usize { return; }
+    if hsz == 0usize { return; }
+    if start >= hsz { return; }
+    if hsz > cap { return; }
+    var idx = start;
+    var g = 0u32;
+    while g < 32u32 {
+        invariant g <= 32u32 && idx < hsz && hsz <= cap && hp != 0usize && cur_p != 0usize
+        decreases 32u32 - g
+        g = g + 1u32;
+        let left = idx * 2usize + 1usize;
+        if left >= hsz { break; }
+        let right = left + 1usize;
+        var best = idx;
+        prove best < hsz && left < hsz && hp != 0usize;
+        let s_best = unsafe { raw_read::<U32>(hp + (best << 2usize)) };
+        let s_left = unsafe { raw_read::<U32>(hp + (left << 2usize)) };
+        if ds_mheap_less(arr, cur_p, cap, s_left, s_best) { best = left; }
+        if right < hsz {
+            if best < hsz {
+                prove best < hsz && right < hsz && hp != 0usize;
+                let sb2 = unsafe { raw_read::<U32>(hp + (best << 2usize)) };
+                let s_right = unsafe { raw_read::<U32>(hp + (right << 2usize)) };
+                if ds_mheap_less(arr, cur_p, cap, s_right, sb2) { best = right; }
+            }
+        }
+        if best == idx || best >= hsz { break; }
+        prove idx < hsz && best < hsz && hp != 0usize;
+        unsafe {
+            let t = raw_read::<U32>(hp + (idx << 2usize));
+            raw_write::<U32>(hp + (idx << 2usize), raw_read::<U32>(hp + (best << 2usize)));
+            raw_write::<U32>(hp + (best << 2usize), t);
+        }
+        idx = best;
+    }
+}
+
+// `files_tbl` has stride 80 bytes per stream; stream_start at +64, stream_end at +72.
+pub fn ds_merge_streams_emit(
+    arr: USize,
+    files_tbl: USize,
+    nstreams: USize,
+    total_lines: USize,
+    delim: U8,
+) -> Unit {
+    returns(_ => true)
+    if arr == 0usize { return; }
+    if total_lines == 0usize { return; }
+    if nstreams == 0usize { return; }
+    if nstreams == 1usize {
+        ds_emit_sorted(arr, total_lines, delim);
+        return;
+    }
+    if files_tbl == 0usize { return; }
+    let cur_p = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_MERGE_META) + 0usize) });
+    let end_p = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_MERGE_META) + 8usize) });
+    let hp = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_MERGE_META) + 16usize) });
+    let cap = usize_from_u64(unsafe { raw_read::<U64>(addr_of(DS_MERGE_META) + 24usize) });
+    if cur_p == 0usize { return; }
+    if end_p == 0usize { return; }
+    if hp == 0usize { return; }
+    if nstreams > cap { return; }
+
+    var hsz = 0usize;
+    var i = 0usize;
+    while i < nstreams {
+        invariant i <= nstreams && hsz <= nstreams && nstreams <= cap && cur_p != 0usize && end_p != 0usize && hp != 0usize && files_tbl != 0usize
+        decreases nstreams - i
+        let fe = files_tbl + i * 80usize;
+        prove i < cap && cur_p != 0usize && end_p != 0usize && files_tbl != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < nstreams <= cap inside dynamic FileEntry table and merge scratch arrays.
+        // Alignment: 8-byte U64 alignment (stride 80, offsets 64 & 72).
+        // Aliasing: Disjoint tables.
+        // Context: Initializing dynamic K-way merge heap from per-file line ranges.
+        // Proof: i < cap and non-null proved above.
+        let s = unsafe { raw_read::<U64>(fe + 64usize) };
+        let e = unsafe { raw_read::<U64>(fe + 72usize) };
+        unsafe {
+            raw_write::<U64>(cur_p + (i << 3usize), s);
+            raw_write::<U64>(end_p + (i << 3usize), e);
+        }
+        if s < e && hsz < nstreams {
+            prove hsz < cap && hp != 0usize;
+            unsafe { raw_write::<U32>(hp + (hsz << 2usize), u32_from_usize_trunc(i)); }
+            hsz = hsz + 1usize;
+        }
+        i = i + 1usize;
+    }
+
+    if hsz == 0usize || hsz > cap { return; }
+
+    // Heapify bottom-up
+    var hi = hsz >> 1usize;
+    while hi > 0usize {
+        invariant hi <= hsz
+        decreases hi
+        hi = hi - 1usize;
+        ds_mheap_sift_down(arr, cur_p, hp, cap, hsz, hi);
+    }
+
+    let unique = gcfg_get(GC_UNIQUE) != 0u64;
+    var has_prev = false;
+    var prev_ptr = 0usize;
+    var prev_len = 0usize;
+    var emitted = 0usize;
+
+    while hsz > 0usize && emitted < total_lines {
+        invariant hsz <= cap && emitted <= total_lines && cur_p != 0usize && end_p != 0usize && hp != 0usize
+        decreases total_lines - emitted
+        emitted = emitted + 1usize;
+
+        prove hsz > 0usize && hp != 0usize;
+        let top_s = usize_from_u32(unsafe { raw_read::<U32>(hp) });
+        if top_s >= cap { break; }
+        prove top_s < cap && cur_p != 0usize && end_p != 0usize;
+        let cur_idx = usize_from_u64(unsafe { raw_read::<U64>(cur_p + (top_s << 3usize)) });
+        let end_idx = usize_from_u64(unsafe { raw_read::<U64>(end_p + (top_s << 3usize)) });
+
+        let ptr = ds_rec_get_ptr(arr, cur_idx);
+        let len = ds_rec_get_len(arr, cur_idx);
+        var skip = false;
+        if unique && has_prev {
+            if ds_cmp_lines_keys(prev_ptr, prev_len, ptr, len) == 0i32 {
+                skip = true;
+            }
+        }
+        if !skip {
+            ds_out_line_fast(ptr, len, delim);
+            prev_ptr = ptr;
+            prev_len = len;
+            has_prev = true;
+        }
+
+        let next_idx = cur_idx + 1usize;
+        if next_idx < end_idx {
+            unsafe { raw_write::<U64>(cur_p + (top_s << 3usize), u64_from_usize(next_idx)); }
+            ds_mheap_sift_down(arr, cur_p, hp, cap, hsz, 0usize);
+        } else {
+            hsz = hsz - 1usize;
+            if hsz > 0usize {
+                prove hsz < cap && hp != 0usize;
+                unsafe { raw_write::<U32>(hp, raw_read::<U32>(hp + (hsz << 2usize))); }
+                ds_mheap_sift_down(arr, cur_p, hp, cap, hsz, 0usize);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. Check Mode (`-c` / `-C`): Verify Sorted Order Without Sorting!
+//    Matches GNU sort: uses last-resort tie-breaker unless -s or -u!
+//    Returns 0 if sorted, 1 if out-of-order.
+// ============================================================================
+pub fn ds_check_buffer_direct(
+    buf: USize,
+    buflen: USize,
+    delim: U8,
+    fname: USize,
+    fname_len: USize,
+    quiet: Bool,
+) -> U32 {
+    returns(_ => true)
+    if buf == 0usize { return 0u32; }
+    if buflen == 0usize { return 0u32; }
+    let end = buf + buflen;
+    if end <= buf { return 0u32; }
+    let unique = gcfg_get(GC_UNIQUE) != 0u64;
+    let plain_lex = gcfg_get(GC_NKEYS) == 0u64 && gcfg_get(GC_FLAGS) == 0u64;
+    var cur = buf;
+    var has_prev = false;
+    var prev_ptr = buf;
+    var prev_len = 0usize;
+    var line_no = 0u64;
+
+    while cur < end {
+        invariant cur <= end && buf != 0usize
+        decreases end - cur
+        let raw_le = ds_memchr_avx2(cur, end, delim);
+        let le = if raw_le >= cur && raw_le <= end { raw_le } else { end };
+        let llen = le - cur;
+        let next_cur = if le < end { le + 1usize } else { end };
+        if next_cur <= cur || next_cur > end { break; }
+        line_no = line_no + 1u64;
+
+        if has_prev {
+            var bad = false;
+            if plain_lex {
+                let c = ds_memcmp_avx2(prev_ptr, prev_len, cur, llen);
+                bad = if unique { c >= 0i32 } else { c > 0i32 };
+            } else if unique {
+                bad = ds_cmp_lines_keys(prev_ptr, prev_len, cur, llen) >= 0i32;
+            } else {
+                bad = ds_cmp_lines_full(prev_ptr, prev_len, cur, llen) > 0i32;
+            }
+            if bad {
+                if !quiet {
+                    ds_err_lit(bytes_ptr(b"dewsort: "), 9usize);
+                    if fname != 0usize && fname_len > 0usize {
+                        let _ = ds_write_all_fd(2i64, fname, fname_len);
+                    } else {
+                        ds_err_lit(bytes_ptr(b"-"), 1usize);
+                    }
+                    ds_err_lit(bytes_ptr(b":"), 1usize);
+                    ds_err_u64(line_no);
+                    ds_err_lit(bytes_ptr(b": disorder: "), 12usize);
+                    if llen > 0usize {
+                        let _ = ds_write_all_fd(2i64, cur, llen);
+                    }
+                    var dch = delim;
+                    let _ = ds_write_all_fd(2i64, addr_of(dch), 1usize);
+                }
+                return 1u32;
+            }
+        }
+        prev_ptr = cur;
+        prev_len = llen;
+        has_prev = true;
+        cur = next_cur;
+    }
+    0u32
+}
+
+pub fn ds_check_sorted(
+    arr: USize,
+    n: USize,
+    fname: USize,
+    fname_len: USize,
+    quiet: Bool,
+) -> U32 {
+    returns(_ => true)
+    if arr == 0usize || n <= 1usize { return 0u32; }
+    let unique = gcfg_get(GC_UNIQUE) != 0u64;
+    let delim = if gcfg_get(GC_ZERO) != 0u64 { 0u8 } else { b'\n' };
+    var prev_ptr = ds_rec_get_ptr(arr, 0usize);
+    var prev_len = ds_rec_get_len(arr, 0usize);
+    var i = 1usize;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        let ptr = ds_rec_get_ptr(arr, i);
+        let len = ds_rec_get_len(arr, i);
+        let bad = if unique {
+            ds_cmp_lines_keys(prev_ptr, prev_len, ptr, len) >= 0i32
+        } else {
+            ds_cmp_lines_full(prev_ptr, prev_len, ptr, len) > 0i32
+        };
+        if bad {
+            if !quiet {
+                ds_err_lit(bytes_ptr(b"dewsort: "), 9usize);
+                if fname != 0usize && fname_len > 0usize {
+                    let _ = ds_write_all_fd(2i64, fname, fname_len);
+                } else {
+                    ds_err_lit(bytes_ptr(b"-"), 1usize);
+                }
+                ds_err_lit(bytes_ptr(b":"), 1usize);
+                ds_err_u64(u64_from_usize(i + 1usize));
+                ds_err_lit(bytes_ptr(b": disorder: "), 12usize);
+                if len > 0usize {
+                    let _ = ds_write_all_fd(2i64, ptr, len);
+                }
+                var dch = delim;
+                let _ = ds_write_all_fd(2i64, addr_of(dch), 1usize);
+            }
+            return 1u32;
+        }
+        prev_ptr = ptr;
+        prev_len = len;
+        i = i + 1usize;
+    }
+    0u32
+}
