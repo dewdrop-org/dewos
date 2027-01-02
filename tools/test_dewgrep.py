@@ -356,18 +356,40 @@ def main() -> None:
         # R5 P1: alternating short/long (>16 KiB) lines must not reuse stale static dead-cache gen!
         alt_lines = b"x\nx\n" + (b"x" * 16385) + b"\na\n" + (b"y" * 20000) + b"\naa\n"
         assert_same("R5 P1: alternating short/long -Eno a+", ["-Eno", "a+"], ["-no", "a+"], stdin_bytes=alt_lines)
-        # R5 P2.2: 4,000+ byte directory path under -r
+        # R5 P2.2: 4,020B and >4,096B (exceeding Linux PATH_MAX!) directory paths under -r (TMPDIR-length independent!)
         long_root = tdir / "long_dir_root"
         cur_ld = long_root
-        while len(str(cur_ld)) < 4020:
+        while len(str(cur_ld)) + 201 < 4020:
             cur_ld = cur_ld / ("d" * 200)
+        rem_len = max(1, 4020 - len(str(cur_ld)) - 1)
+        cur_ld = cur_ld / ("e" * min(rem_len, 200))
         cur_ld.mkdir(parents=True)
         (cur_ld / "hit.txt").write_bytes(b"LONG_DIR_MATCH_4020\n")
         d_rc, d_out, d_err = run_cmd([str(DEWGREP), "-r", "LONG_DIR_MATCH_4020", str(long_root)])
         g_rc, g_out, _ = run_cmd(["grep", "-Er", "LONG_DIR_MATCH_4020", str(long_root)])
         assert d_rc == g_rc == 0 and d_out == g_out and d_err == b"", f"R5 P2.2 long dir mismatch: rc={d_rc}/{g_rc}, err={d_err!r}"
         TEST_COUNT += 1
-        print("  [ok] R5 P2.2: 4,020+ byte directory path searched cleanly under -r")
+        print("  [ok] R5 P2.2: 4,020-byte directory path searched cleanly under -r")
+
+        # R6 P2.1: >4,096B path (past Linux PATH_MAX) via component-wise openat fallback!
+        # Create deeper directory using dir_fd relative mkdir/open so Python doesn't hit PATH_MAX either.
+        pfd = os.open(str(cur_ld), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for seg in ["p" * 150, "q" * 150]:
+                os.mkdir(seg, dir_fd=pfd)
+                nfd = os.open(seg, os.O_RDONLY | os.O_DIRECTORY, dir_fd=pfd)
+                os.close(pfd)
+                pfd = nfd
+            ffd = os.open("deep.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644, dir_fd=pfd)
+            os.write(ffd, b"DEEP_PATH_MAX_4320\n")
+            os.close(ffd)
+        finally:
+            os.close(pfd)
+        d_rc, d_out, d_err = run_cmd([str(DEWGREP), "-rh", "DEEP_PATH_MAX_4320", str(long_root)])
+        g_rc, g_out, _ = run_cmd(["grep", "-Erh", "DEEP_PATH_MAX_4320", str(long_root)])
+        assert d_rc == g_rc == 0 and d_out == g_out and d_err == b"", f"R6 P2.1 >4096B dir mismatch: rc={d_rc}/{g_rc}, out={d_out!r}, err={d_err!r}"
+        TEST_COUNT += 1
+        print("  [ok] R6 P2.1: >4,096-byte (past PATH_MAX) directory path matched cleanly via openat")
 
         # Recursive directory walk test (compare sorted output lines vs grep -rn)
         d_rc, d_out, _ = run_cmd([str(DEWGREP), "-rn", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])
