@@ -1,0 +1,288 @@
+// DewCrypto Constant-Time & Spectre-v1 Hardening Primitives (`userspace/dewcrypto/ct.dew`).
+// 100% pure Dew, zero libc, zero heap allocations, 0 assume, --prove-strict verified.
+//
+// Security properties mechanically audited by `tools/audit_ct_asm.py` and `dudect`:
+//   1. All secret-dependent selection/comparison uses bitwise masking gated by `black_box`
+//      (`OP_BLACK_BOX`) to prevent optimizer branch-conversion or constant-folding.
+//   2. Zero hardware division (`div`/`idiv`) or secret-dependent table indexing.
+//   3. Spectre v1 array-index clamping uses branchless data-dependency masking.
+//   4. Key/state zeroization uses `raw_write_volatile` + full `compiler_fence(4)` + `memory_fence(4)`
+//      so dead-store elimination cannot strip secret wipes.
+
+// Compiler secret-value barrier: prevents optimizer from reasoning across secret masks.
+#inline
+#constant_time
+pub fn ct_barrier_u64(x: U64) -> U64 {
+    returns(_ => true)
+    black_box(x)
+}
+
+#inline
+#constant_time
+pub fn ct_barrier_u32(x: U32) -> U32 {
+    returns(_ => true)
+    black_box(x)
+}
+
+// Expand bit `b & 1` into all-0s (0) or all-1s (0xFFFF_FFFF_FFFF_FFFF) without branching.
+#inline
+#constant_time
+pub fn ct_mask_from_bit_u64(bit: U64) -> U64 {
+    returns(_ => true)
+    ct_barrier_u64(0u64 - (bit & 1u64))
+}
+
+// Return 0xFFFF_FFFF_FFFF_FFFF iff x == 0, else 0 (100% branchless, no flags/cmps).
+#inline
+#constant_time
+pub fn ct_is_zero_mask_u64(x: U64) -> U64 {
+    returns(_ => true)
+    let v = ct_barrier_u64(x);
+    let nz = (v | (0u64 - v)) >> 63u64;
+    ct_barrier_u64(nz - 1u64)
+}
+
+// Return 0xFFFF_FFFF_FFFF_FFFF iff a == b, else 0 (100% branchless).
+#inline
+#constant_time
+pub fn ct_eq_mask_u64(a: U64, b: U64) -> U64 {
+    returns(_ => true)
+    ct_is_zero_mask_u64(a ^ b)
+}
+
+// Constant-time unsigned carry bit: returns 1u64 iff sum < addend (hardware cmove / csel).
+#inline
+#constant_time
+pub fn ct_add_carry_u64(sum: U64, addend: U64) -> U64 {
+    returns(r => r <= 1u64)
+    let c = ct_select(sum < addend, 1u64, 0u64);
+    c & 1u64
+}
+
+// Return 1u64 iff unsigned a < b, else 0u64 (hardware cmove / csel).
+#inline
+#constant_time
+pub fn ct_lt_u64(a: U64, b: U64) -> U64 {
+    returns(r => r <= 1u64)
+    let v = ct_select(a < b, 1u64, 0u64);
+    v & 1u64
+}
+
+// Return 0xFFFF_FFFF_FFFF_FFFF iff unsigned a < b, else 0 (100% branchless).
+#inline
+#constant_time
+pub fn ct_lt_mask_u64(a: U64, b: U64) -> U64 {
+    returns(_ => true)
+    ct_mask_from_bit_u64(ct_lt_u64(a, b))
+}
+
+// Return `a` if mask != 0 (all-1s), `b` if mask == 0 (hardware cmove / csel via Dewdrop ct_select!).
+#inline
+#constant_time
+pub fn ct_select_u64(mask: U64, a: U64, b: U64) -> U64 {
+    returns(_ => true)
+    let m = ct_barrier_u64(mask);
+    ct_select(m != 0u64, a, b)
+}
+
+// Spectre v1 branchless index clamp + hardware speculation_barrier() (`lfence` / `csdb` / `fence rw, rw`).
+#inline
+#constant_time
+pub fn ct_index_nospec_u32(idx: U32, bound: U32) -> U32 {
+    returns(r => r <= idx)
+    let m64 = ct_lt_mask_u64(u64_from_u32(idx), u64_from_u32(bound));
+    let m32 = u32_from_u64_trunc(m64);
+    let safe_idx = idx & m32;
+    speculation_barrier();
+    safe_idx
+}
+
+// Constant-time byte-slice equality over `[a, a+len)` and `[b, b+len)`.
+// Always scans all `len` bytes without early exit; returns 1u32 if equal, 0u32 otherwise.
+#constant_time
+#zeroed
+pub fn ct_mem_eq(a: USize, b: USize, len: U32) -> U32 {
+    returns(r => r <= 1u32)
+    if len == 0u32 { return 1u32; }
+    if a == 0usize || b == 0usize { return 0u32; }
+    var diff = 0u64;
+    var i = 0u32;
+    while i < len {
+        invariant i <= len && a != 0usize && b != 0usize
+        decreases len - i
+        prove i < len && a != 0usize && b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees [a, a+len) and [b, b+len) are readable; i < len proved above.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only byte slices.
+        // Context: Constant-time MAC/tag verification.
+        // Proof: i < len && a != 0usize && b != 0usize proved above.
+        let ba = unsafe { raw_read::<U8>(a + usize_from_u32(i)) };
+        let bb = unsafe { raw_read::<U8>(b + usize_from_u32(i)) };
+        diff = diff | u64_from_u8(ba ^ bb);
+        i = i + 1u32;
+    }
+    let m = ct_is_zero_mask_u64(diff);
+    u32_from_u64_trunc(m & 1u64)
+}
+
+// Dead-store-elimination-proof memory zeroization using volatile stores + full fences.
+#constant_time
+pub fn ct_secure_zero(ptr: USize, len: U32) -> Unit {
+    returns(_ => true)
+    if ptr == 0usize || len == 0u32 { return; }
+    var rem = len;
+    while rem >= 8u32 {
+        invariant rem <= len && ptr != 0usize
+        decreases rem
+        let off = len - rem;
+        prove rem >= 8u32 && rem <= len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides writable [ptr, ptr+len); off = len - rem with rem >= 8 => off + 8 <= len.
+        // Alignment: Volatile 8-byte write.
+        // Aliasing: Exclusive write to secret buffer being wiped.
+        // Context: Cryptographic secret zeroization.
+        // Proof: off + 8 <= len && ptr != 0usize proved above.
+        unsafe { raw_write_volatile::<U64>(ptr + usize_from_u32(off), 0u64); }
+        rem = rem - 8u32;
+    }
+    if rem <= len {
+        while rem > 0u32 {
+            invariant rem <= len && ptr != 0usize
+            decreases rem
+            let off = len - rem;
+            prove rem > 0u32 && rem <= len && ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: off = len - rem with 0 < rem <= len => off < len.
+            // Alignment: 1-byte U8 volatile store.
+            // Aliasing: Exclusive write to secret buffer being wiped.
+            // Context: Cryptographic secret zeroization tail.
+            // Proof: rem > 0 && rem <= len && ptr != 0usize proved above.
+            unsafe { raw_write_volatile::<U8>(ptr + usize_from_u32(off), 0u8); }
+            rem = rem - 1u32;
+        }
+    }
+    // SAFETY:
+    // Validity/Bounds: No memory operands; pure ordering barriers.
+    // Alignment: N/A.
+    // Aliasing: Prevents compiler reordering and drains store visibility.
+    // Context: Post-zeroization barrier.
+    // Proof: Trivial barrier invocation.
+    unsafe {
+        compiler_fence(4u32);
+        memory_fence(4u32);
+    }
+}
+
+// High 64 bits of unsigned 64x64 -> 128-bit product (first-class Dewdrop intrinsic: BMI2 `mulx` on v3, `mul` on v1/v2, `umulh` on AArch64, `mulhu` on RV64).
+#inline
+#constant_time
+pub fn ct_u64_mul_hi(a: U64, b: U64) -> U64 {
+    returns(_ => true)
+    u64_mul_hi(a, b)
+}
+
+// Little-endian & big-endian unaligned word helpers (zero UB, constant-time).
+#inline
+#constant_time
+pub fn ct_load_le32(p: USize) -> U32 {
+    returns(_ => true)
+    if p == 0usize { return 0u32; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller ensures >= 4 readable bytes at p.
+    // Alignment: Unaligned 32-bit load on little-endian x86_64.
+    // Aliasing: Read-only access.
+    // Context: Crypto block word load.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_read_unaligned::<U32>(p) }
+}
+
+#inline
+#constant_time
+pub fn ct_store_le32(p: USize, v: U32) -> Unit {
+    returns(_ => true)
+    if p == 0usize { return; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller ensures >= 4 writable bytes at p.
+    // Alignment: Unaligned 32-bit store.
+    // Aliasing: Exclusive destination write.
+    // Context: Crypto block word store.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_write_unaligned::<U32>(p, v); }
+}
+
+#inline
+#constant_time
+pub fn ct_load_le64(p: USize) -> U64 {
+    returns(_ => true)
+    if p == 0usize { return 0u64; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller ensures >= 8 readable bytes at p.
+    // Alignment: Unaligned 64-bit load on little-endian x86_64.
+    // Aliasing: Read-only access.
+    // Context: Crypto limb/block load.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_read_unaligned::<U64>(p) }
+}
+
+#inline
+#constant_time
+pub fn ct_store_le64(p: USize, v: U64) -> Unit {
+    returns(_ => true)
+    if p == 0usize { return; }
+    prove p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller ensures >= 8 writable bytes at p.
+    // Alignment: Unaligned 64-bit store.
+    // Aliasing: Exclusive destination write.
+    // Context: Crypto limb/block store.
+    // Proof: p != 0usize proved above.
+    unsafe { raw_write_unaligned::<U64>(p, v); }
+}
+
+#inline
+#constant_time
+pub fn ct_bswap32(x: U32) -> U32 {
+    returns(_ => true)
+    u32_bswap(x)
+}
+
+#inline
+#constant_time
+pub fn ct_load_be32(p: USize) -> U32 {
+    returns(_ => true)
+    ct_bswap32(ct_load_le32(p))
+}
+
+#inline
+#constant_time
+pub fn ct_bswap64(x: U64) -> U64 {
+    returns(_ => true)
+    u64_bswap(x)
+}
+
+#inline
+#constant_time
+pub fn ct_load_be64(p: USize) -> U64 {
+    returns(_ => true)
+    if p == 0usize { return 0u64; }
+    ct_bswap64(ct_load_le64(p))
+}
+
+#inline
+#constant_time
+pub fn ct_store_be32(p: USize, v: U32) -> Unit {
+    returns(_ => true)
+    ct_store_le32(p, ct_bswap32(v));
+}
+
+#inline
+#constant_time
+pub fn ct_store_be64(p: USize, v: U64) -> Unit {
+    returns(_ => true)
+    if p == 0usize { return; }
+    ct_store_le64(p, u64_bswap(v));
+}
