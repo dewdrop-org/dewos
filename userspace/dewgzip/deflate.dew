@@ -1,0 +1,2641 @@
+// DewGzip RFC 1951 DEFLATE Compressor + RFC 1952 GZIP Framing
+// (`userspace/dewgzip/deflate.dew`).
+// Features:
+//  - Levels -1 (--fast) through -9 (--best), default -6
+//  - 32 KiB sliding-window hash-chain LZ77 with absolute-position indexing (zero per-slide clear!)
+//  - Lazy matching for levels >= 4, end-of-match fast rejection, fused AVX2+SWAR `gz_match_len_avx2`
+//  - Kraft-exact length-limited canonical Huffman builder (<= 15b LitLen/Dist, <= 7b CodeLen)
+//  - Per-block optimal selection among Dynamic Huffman, Fixed Huffman, and Stored blocks
+//  - 64-bit fast bit-writer (32-bit unaligned flushes), streaming >4 GiB support (ISIZE mod 2^32)
+// Pure Dew, zero libc, --prove-strict verified, 0 assume.
+
+// Deflate return codes
+pub const GZ_DEF_OK: I32 = 0i32
+pub const GZ_DEF_ERR_READ: I32 = -1i32
+pub const GZ_DEF_ERR_WRITE: I32 = -2i32
+pub const GZ_DEF_ERR_SPACE: I32 = -3i32
+
+// Window & hash parameters
+local const DEF_HIST: USize = 32768usize
+local const DEF_BLOCK_MAX_BYTES: USize = 65535usize
+local const DEF_WIN_CAP: USize = 262144usize // 32K history + 192K active + 32K lookahead
+local const DEF_WIN_SLIDE_POS: USize = 229376usize
+local const DEF_HASH_SIZE: USize = 32768usize
+local const DEF_HASH_MASK: U32 = 32767u32
+local const DEF_MAX_TOKS: USize = 32768usize
+local const DEF_MIN_MATCH: USize = 3usize
+local const DEF_MAX_MATCH: USize = 258usize
+local const DEF_OUTBUF_CAP: USize = 65536usize
+
+// Bit-writer & stream state slots in GZ_DEF_ST: [U64; 16]
+local const DS_BW_BUF: USize = 0usize
+local const DS_BW_CNT: USize = 1usize
+local const DS_OUT_POS: USize = 2usize
+local const DS_OUT_ERR: USize = 3usize
+local const DS_MEM_OUT_PTR: USize = 4usize
+local const DS_MEM_OUT_CAP: USize = 5usize
+local const DS_MEM_OUT_LEN: USize = 6usize
+local const DS_TOTAL_IN: USize = 7usize
+local const DS_TOTAL_OUT: USize = 8usize
+local const DS_CRC32: USize = 9usize
+local const DS_BASE_ABS: USize = 10usize
+local const DS_MIN_ABS: USize = 11usize
+local const DS_OVERHEAD: USize = 12usize
+
+#align(16)
+static mut GZ_DEF_ST: [U64; 16] = zeroed
+#align(64)
+static mut GZ_DEF_WIN: [U8; 262144] = zeroed
+#align(64)
+static mut GZ_DEF_HEAD: [U32; 32768] = zeroed
+#align(64)
+static mut GZ_DEF_PREV: [U32; 32768] = zeroed
+#align(64)
+static mut GZ_DEF_TOKS: [U32; 32768] = zeroed
+#align(64)
+static mut GZ_DEF_OUTBUF: [U8; 65536] = zeroed
+
+// Per-block Huffman frequencies, lengths, and canonical codes
+#align(16)
+static mut GZ_DEF_LIT_FREQ: [U32; 286] = zeroed
+#align(16)
+static mut GZ_DEF_DIST_FREQ: [U32; 30] = zeroed
+#align(16)
+static mut GZ_DEF_LIT_LEN: [U8; 286] = zeroed
+#align(16)
+static mut GZ_DEF_LIT_CODE: [U16; 286] = zeroed
+#align(16)
+static mut GZ_DEF_DIST_LEN: [U8; 30] = zeroed
+#align(16)
+static mut GZ_DEF_DIST_CODE: [U16; 30] = zeroed
+#align(16)
+static mut GZ_DEF_CL_FREQ: [U32; 19] = zeroed
+#align(16)
+static mut GZ_DEF_CL_LEN: [U8; 19] = zeroed
+#align(16)
+static mut GZ_DEF_CL_CODE: [U16; 19] = zeroed
+#align(16)
+static mut GZ_DEF_COMB_LENS: [U8; 320] = zeroed
+#align(16)
+static mut GZ_DEF_RLE_SYM: [U8; 320] = zeroed
+#align(16)
+static mut GZ_DEF_RLE_EX: [U8; 320] = zeroed
+
+// Scratch arrays for Huffman tree construction (max 286 leaves -> 572 nodes)
+#align(16)
+static mut GZ_HB_SYM: [U16; 288] = zeroed
+#align(16)
+static mut GZ_HB_FREQ: [U32; 288] = zeroed
+#align(16)
+static mut GZ_HB_HEAP_W: [U64; 576] = zeroed
+#align(16)
+static mut GZ_HB_HEAP_ID: [U16; 576] = zeroed
+#align(16)
+static mut GZ_HB_PARENT: [U16; 576] = zeroed
+#align(16)
+static mut GZ_HB_DEPTH: [U16; 576] = zeroed
+
+// One-time precomputed encoder lookup tables
+#align(16)
+static mut GZ_ENC_FIX_LEN: [U8; 286] = zeroed
+#align(16)
+static mut GZ_ENC_FIX_CODE: [U16; 286] = zeroed
+#align(16)
+static mut GZ_ENC_LEN_SYM: [U16; 256] = zeroed
+#align(16)
+static mut GZ_ENC_LEN_EXB: [U8; 256] = zeroed
+#align(16)
+static mut GZ_ENC_LEN_EXV: [U8; 256] = zeroed
+#align(16)
+static mut GZ_ENC_DIST_LO: [U8; 256] = zeroed
+#align(16)
+static mut GZ_ENC_DIST_HI: [U8; 256] = zeroed
+#align(16)
+static mut GZ_ENC_DBASE: [U16; 30] = zeroed
+#align(16)
+static mut GZ_ENC_DEXTR: [U8; 30] = zeroed
+#align(16)
+static mut GZ_ENC_CL_ORD: [U8; 19] = zeroed
+#align(8)
+static mut GZ_ENC_READY: [U64; 1] = zeroed
+
+#inline
+local fn dst_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= 16usize { return 0u64; }
+    prove idx < 16usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 16 == GZ_DEF_ST.len.
+    // Alignment: #align(16) [U64; 16].
+    // Aliasing: Single-threaded deflate state.
+    // Context: Reading deflate state slot.
+    // Proof: idx < 16 proved above.
+    unsafe { raw_read::<U64>(addr_of(GZ_DEF_ST) + (idx << 3usize)) }
+}
+
+#inline
+local fn dst_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= 16usize { return; }
+    prove idx < 16usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 16 == GZ_DEF_ST.len.
+    // Alignment: #align(16) [U64; 16].
+    // Aliasing: Single-threaded deflate state.
+    // Context: Writing deflate state slot.
+    // Proof: idx < 16 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(GZ_DEF_ST) + (idx << 3usize), val); }
+}
+
+pub fn gz_def_get_total_in() -> U64 {
+    returns(_ => true)
+    dst_get(DS_TOTAL_IN)
+}
+
+pub fn gz_def_get_total_out() -> U64 {
+    returns(_ => true)
+    dst_get(DS_TOTAL_OUT)
+}
+
+pub fn gz_def_get_overhead() -> U64 {
+    returns(_ => true)
+    dst_get(DS_OVERHEAD)
+}
+
+// ============================================================================
+// One-time Encoder Lookup Table Initialization
+// ============================================================================
+pub fn gz_enc_tables_init() -> Unit {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 8 inside GZ_ENC_READY.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded one-time table init.
+    // Context: Checking deflate encoder table readiness.
+    // Proof: 0 + 8 <= 8.
+    if unsafe { raw_read::<U64>(addr_of(GZ_ENC_READY)) } != 0u64 { return; }
+
+    let fl = addr_of_mut(GZ_ENC_FIX_LEN);
+    let fc = addr_of_mut(GZ_ENC_FIX_CODE);
+    let ls = addr_of_mut(GZ_ENC_LEN_SYM);
+    let leb = addr_of_mut(GZ_ENC_LEN_EXB);
+    let lev = addr_of_mut(GZ_ENC_LEN_EXV);
+    let dlo = addr_of_mut(GZ_ENC_DIST_LO);
+    let dhi = addr_of_mut(GZ_ENC_DIST_HI);
+    let db = addr_of_mut(GZ_ENC_DBASE);
+    let de = addr_of_mut(GZ_ENC_DEXTR);
+    let co = addr_of_mut(GZ_ENC_CL_ORD);
+
+    // SAFETY:
+    // Validity/Bounds: All loops and indices stay strictly within exact static array sizes.
+    // Alignment: #align(16) static arrays with natural element alignment.
+    // Aliasing: Single-threaded one-time initialization.
+    // Context: Precomputing RFC 1951 fixed Huffman codes and O(1) length/distance encoder maps.
+    // Proof: Loop bounds match array capacities (286, 256, 30, 19).
+    unsafe {
+        // Fixed Huffman code lengths & bit-reversed codes (RFC 1951 §3.2.6)
+        var i = 0u32;
+        while i < 286u32 {
+            invariant i <= 286u32
+            decreases 286u32 - i
+            var bits = 8u8;
+            var code = 0u32;
+            if i < 144u32 {
+                bits = 8u8;
+                code = 0x30u32 + i;
+            } else if i < 256u32 {
+                bits = 9u8;
+                code = 0x190u32 + (i - 144u32);
+            } else if i < 280u32 {
+                bits = 7u8;
+                code = i - 256u32;
+            } else {
+                bits = 8u8;
+                code = 0xC0u32 + (i - 280u32);
+            }
+            let idx = usize_from_u32(i);
+            prove idx < 286usize;
+            raw_write::<U8>(fl + idx, bits);
+            raw_write::<U16>(fc + (idx << 1usize), u16_from_u32_trunc(gz_bitrev16(code, u32_from_u8(bits))));
+            i = i + 1u32;
+        }
+
+        // Length encoder tables for len - 3 in 0..255 (lengths 3..258)
+        var lbase = 3u32;
+        var li = 0u32;
+        while li < 28u32 {
+            invariant li <= 28u32
+            decreases 28u32 - li
+            let ex = if li >= 8u32 { (li - 4u32) >> 2u32 } else { 0u32 };
+            let span = 1u32 << ex;
+            var k = 0u32;
+            while k < span {
+                invariant k <= span
+                decreases span - k
+                let len = lbase + k;
+                if len >= 3u32 && len <= 257u32 {
+                    let off = usize_from_u32(len - 3u32);
+                    prove off < 256usize;
+                    raw_write::<U16>(ls + (off << 1usize), u16_from_u32_trunc(257u32 + li));
+                    raw_write::<U8>(leb + off, u8_from_u32_trunc(ex));
+                    raw_write::<U8>(lev + off, u8_from_u32_trunc(k));
+                }
+                k = k + 1u32;
+            }
+            lbase = lbase + span;
+            li = li + 1u32;
+        }
+        // Special symbol 285 -> length 258 (off = 255), 0 extra bits!
+        raw_write::<U16>(ls + (255usize << 1usize), 285u16);
+        raw_write::<U8>(leb + 255usize, 0u8);
+        raw_write::<U8>(lev + 255usize, 0u8);
+
+        // Distance base, extra bits, and O(1) encoder tables (d = dist - 1 in 0..32767)
+        var dbase = 1u32;
+        var di = 0u32;
+        while di < 30u32 {
+            invariant di <= 30u32
+            decreases 30u32 - di
+            let dex = if di >= 4u32 { (di - 2u32) >> 1u32 } else { 0u32 };
+            let dspan = 1u32 << dex;
+            let du = usize_from_u32(di);
+            prove du < 30usize;
+            raw_write::<U16>(db + (du << 1usize), u16_from_u32_trunc(dbase));
+            raw_write::<U8>(de + du, u8_from_u32_trunc(dex));
+            if dbase <= 256u32 {
+                var k = 0u32;
+                while k < dspan {
+                    invariant k <= dspan
+                    decreases dspan - k
+                    let d0 = dbase - 1u32 + k;
+                    if d0 < 256u32 {
+                        let off = usize_from_u32(d0);
+                        prove off < 256usize;
+                        raw_write::<U8>(dlo + off, u8_from_u32_trunc(di));
+                    }
+                    k = k + 1u32;
+                }
+            } else {
+                let start_hi = (dbase - 1u32) >> 7u32;
+                let end_hi = (dbase - 1u32 + dspan) >> 7u32;
+                var h = if start_hi <= 256u32 { start_hi } else { 256u32 };
+                while h < end_hi && h < 256u32 {
+                    invariant h <= 256u32
+                    decreases 256u32 - h
+                    let ho = usize_from_u32(h);
+                    prove ho < 256usize;
+                    raw_write::<U8>(dhi + ho, u8_from_u32_trunc(di));
+                    h = h + 1u32;
+                }
+            }
+            dbase = dbase + dspan;
+            di = di + 1u32;
+        }
+
+        raw_write::<U8>(co + 0usize, 16u8);
+        raw_write::<U8>(co + 1usize, 17u8);
+        raw_write::<U8>(co + 2usize, 18u8);
+        raw_write::<U8>(co + 3usize, 0u8);
+        raw_write::<U8>(co + 4usize, 8u8);
+        raw_write::<U8>(co + 5usize, 7u8);
+        raw_write::<U8>(co + 6usize, 9u8);
+        raw_write::<U8>(co + 7usize, 6u8);
+        raw_write::<U8>(co + 8usize, 10u8);
+        raw_write::<U8>(co + 9usize, 5u8);
+        raw_write::<U8>(co + 10usize, 11u8);
+        raw_write::<U8>(co + 11usize, 4u8);
+        raw_write::<U8>(co + 12usize, 12u8);
+        raw_write::<U8>(co + 13usize, 3u8);
+        raw_write::<U8>(co + 14usize, 13u8);
+        raw_write::<U8>(co + 15usize, 2u8);
+        raw_write::<U8>(co + 16usize, 14u8);
+        raw_write::<U8>(co + 17usize, 1u8);
+        raw_write::<U8>(co + 18usize, 15u8);
+
+        raw_write::<U64>(addr_of_mut(GZ_ENC_READY), 1u64);
+    }
+}
+
+#inline
+local fn enc_dist_sym(dist_m1: U32) -> U32 {
+    returns(r => r < 30u32)
+    let sym = if dist_m1 < 256u32 {
+        let idx = usize_from_u32(dist_m1);
+        prove idx < 256usize;
+        // SAFETY:
+        // Validity/Bounds: idx < 256 == GZ_ENC_DIST_LO.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Immutable initialized table.
+        // Context: O(1) distance symbol lookup for d < 256.
+        // Proof: idx < 256 proved above.
+        u32_from_u8(unsafe { raw_read::<U8>(addr_of(GZ_ENC_DIST_LO) + idx) })
+    } else {
+        let hi = (dist_m1 >> 7u32) & 255u32;
+        let idx = usize_from_u32(hi);
+        prove idx < 256usize;
+        // SAFETY:
+        // Validity/Bounds: idx < 256 == GZ_ENC_DIST_HI.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Immutable initialized table.
+        // Context: O(1) distance symbol lookup for d >= 256.
+        // Proof: idx < 256 proved above.
+        u32_from_u8(unsafe { raw_read::<U8>(addr_of(GZ_ENC_DIST_HI) + idx) })
+    };
+    if sym < 30u32 { sym } else { 29u32 }
+}
+
+// ============================================================================
+// Fast 64-bit Bit-Writer & Output Buffer
+// ============================================================================
+local fn def_out_flush_buf() -> Bool {
+    returns(_ => true)
+    let opos = usize_from_u64(dst_get(DS_OUT_POS));
+    if opos == 0usize { return dst_get(DS_OUT_ERR) == 0u64; }
+    let eff = if opos <= DEF_OUTBUF_CAP { opos } else { DEF_OUTBUF_CAP };
+    let buf = addr_of(GZ_DEF_OUTBUF);
+    dst_set(DS_TOTAL_OUT, dst_get(DS_TOTAL_OUT) + u64_from_usize(eff));
+    let mem_ptr = usize_from_u64(dst_get(DS_MEM_OUT_PTR));
+    if mem_ptr != 0usize {
+        let mem_cap = usize_from_u64(dst_get(DS_MEM_OUT_CAP));
+        let mem_len = usize_from_u64(dst_get(DS_MEM_OUT_LEN));
+        if mem_len > mem_cap {
+            dst_set(DS_OUT_POS, 0u64);
+            dst_set(DS_OUT_ERR, 1u64);
+            return false;
+        }
+        let rem_cap = mem_cap - mem_len;
+        if eff > rem_cap {
+            dst_set(DS_OUT_POS, 0u64);
+            dst_set(DS_OUT_ERR, 1u64);
+            return false;
+        }
+        prove mem_len <= mem_cap && eff <= rem_cap;
+        // SAFETY:
+        // Validity/Bounds: mem_len + eff <= mem_cap inside caller output memory buffer.
+        // Alignment: Byte copy via raw_mem_copy.
+        // Aliasing: Disjoint deflate outbuf and caller memory buffer.
+        // Context: Flushing compressed bytes to memory buffer (unit tests).
+        // Proof: mem_len + eff <= mem_cap proved above.
+        unsafe { raw_mem_copy(mem_ptr + mem_len, buf, eff); }
+        dst_set(DS_MEM_OUT_LEN, u64_from_usize(mem_len + eff));
+    } else {
+        if !gz_out_bytes(buf, eff) {
+            dst_set(DS_OUT_POS, 0u64);
+            dst_set(DS_OUT_ERR, 1u64);
+            return false;
+        }
+    }
+    dst_set(DS_OUT_POS, 0u64);
+    dst_get(DS_OUT_ERR) == 0u64
+}
+
+local fn def_emit_raw_bytes(src: USize, len: USize) -> Bool {
+    returns(_ => true)
+    if src == 0usize || len == 0usize { return dst_get(DS_OUT_ERR) == 0u64; }
+    let opos = usize_from_u64(dst_get(DS_OUT_POS));
+    if opos <= DEF_OUTBUF_CAP {
+        let avail = DEF_OUTBUF_CAP - opos;
+        if len <= avail {
+            prove opos <= DEF_OUTBUF_CAP && len <= avail;
+            // SAFETY:
+            // Validity/Bounds: opos + len <= DEF_OUTBUF_CAP == GZ_DEF_OUTBUF.len.
+            // Alignment: Byte copy via raw_mem_copy.
+            // Aliasing: Disjoint source and deflate output buffer.
+            // Context: Appending raw header/stored/trailer bytes to deflate output buffer.
+            // Proof: opos <= DEF_OUTBUF_CAP && len <= avail proved above.
+            unsafe { raw_mem_copy(addr_of_mut(GZ_DEF_OUTBUF) + opos, src, len); }
+            dst_set(DS_OUT_POS, u64_from_usize(opos + len));
+            return dst_get(DS_OUT_ERR) == 0u64;
+        }
+    }
+    if !def_out_flush_buf() { return false; }
+    if len <= DEF_OUTBUF_CAP {
+        prove len <= DEF_OUTBUF_CAP;
+        // SAFETY:
+        // Validity/Bounds: len <= DEF_OUTBUF_CAP == GZ_DEF_OUTBUF.len.
+        // Alignment: Byte copy via raw_mem_copy.
+        // Aliasing: Disjoint source and deflate output buffer.
+        // Context: Copying raw bytes into freshly flushed deflate output buffer.
+        // Proof: len <= DEF_OUTBUF_CAP proved above.
+        unsafe { raw_mem_copy(addr_of_mut(GZ_DEF_OUTBUF), src, len); }
+        dst_set(DS_OUT_POS, u64_from_usize(len));
+        return dst_get(DS_OUT_ERR) == 0u64;
+    }
+    // Larger than 64 KiB -> write directly
+    dst_set(DS_TOTAL_OUT, dst_get(DS_TOTAL_OUT) + u64_from_usize(len));
+    let mem_ptr = usize_from_u64(dst_get(DS_MEM_OUT_PTR));
+    if mem_ptr != 0usize {
+        let mem_cap = usize_from_u64(dst_get(DS_MEM_OUT_CAP));
+        let mem_len = usize_from_u64(dst_get(DS_MEM_OUT_LEN));
+        if mem_len > mem_cap {
+            dst_set(DS_OUT_ERR, 1u64);
+            return false;
+        }
+        let rem_cap = mem_cap - mem_len;
+        if len > rem_cap {
+            dst_set(DS_OUT_ERR, 1u64);
+            return false;
+        }
+        prove mem_len <= mem_cap && len <= rem_cap;
+        // SAFETY:
+        // Validity/Bounds: mem_len + len <= mem_cap inside caller output memory buffer.
+        // Alignment: Byte copy via raw_mem_copy.
+        // Aliasing: Disjoint source and caller memory buffer.
+        // Context: Direct copy of >64 KiB raw chunk into caller memory buffer.
+        // Proof: mem_len <= mem_cap && len <= rem_cap proved above.
+        unsafe { raw_mem_copy(mem_ptr + mem_len, src, len); }
+        dst_set(DS_MEM_OUT_LEN, u64_from_usize(mem_len + len));
+        return true;
+    }
+    if !gz_out_bytes(src, len) {
+        dst_set(DS_OUT_ERR, 1u64);
+        return false;
+    }
+    true
+}
+
+local fn def_emit_byte(b: U8) -> Bool {
+    returns(_ => true)
+    var opos = usize_from_u64(dst_get(DS_OUT_POS));
+    if opos >= DEF_OUTBUF_CAP {
+        if !def_out_flush_buf() { return false; }
+        opos = 0usize;
+    }
+    if opos >= DEF_OUTBUF_CAP { return false; }
+    prove opos < DEF_OUTBUF_CAP;
+    // SAFETY:
+    // Validity/Bounds: opos < DEF_OUTBUF_CAP == GZ_DEF_OUTBUF.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded deflate output buffer.
+    // Context: Appending one byte to deflate output buffer.
+    // Proof: opos < DEF_OUTBUF_CAP proved above.
+    unsafe { raw_write::<U8>(addr_of_mut(GZ_DEF_OUTBUF) + opos, b); }
+    dst_set(DS_OUT_POS, u64_from_usize(opos + 1usize));
+    true
+}
+
+#inline
+local fn bw_put(bits: U64, nbits: U32) -> Unit {
+    returns(_ => true)
+    if nbits == 0u32 || nbits > 32u32 { return; }
+    var bb = dst_get(DS_BW_BUF);
+    var bc = u32_from_u64_trunc(dst_get(DS_BW_CNT));
+    if bc > 32u32 { bc = 32u32; }
+    bb = bb | (bits << u64_from_u32(bc));
+    bc = bc + nbits;
+    if bc >= 32u32 {
+        var opos = usize_from_u64(dst_get(DS_OUT_POS));
+        if opos + 4usize > DEF_OUTBUF_CAP {
+            let _ = def_out_flush_buf();
+            opos = usize_from_u64(dst_get(DS_OUT_POS));
+        }
+        if opos <= DEF_OUTBUF_CAP - 4usize {
+            prove opos <= DEF_OUTBUF_CAP - 4usize;
+            // SAFETY:
+            // Validity/Bounds: opos + 4 <= DEF_OUTBUF_CAP == GZ_DEF_OUTBUF.len.
+            // Alignment: Unaligned 4-byte U32 store.
+            // Aliasing: Single-threaded deflate output buffer.
+            // Context: Flushing 32 bits from 64-bit bit-writer accumulator.
+            // Proof: opos + 4 <= DEF_OUTBUF_CAP proved above.
+            unsafe { raw_write_unaligned::<U32>(addr_of_mut(GZ_DEF_OUTBUF) + opos, u32_from_u64_trunc(bb)); }
+            dst_set(DS_OUT_POS, u64_from_usize(opos + 4usize));
+        }
+        bb = bb >> 32u64;
+        bc = bc - 32u32;
+    }
+    dst_set(DS_BW_BUF, bb);
+    dst_set(DS_BW_CNT, u64_from_u32(bc));
+}
+
+local fn bw_flush_byte_align() -> Unit {
+    returns(_ => true)
+    var bb = dst_get(DS_BW_BUF);
+    var bc = u32_from_u64_trunc(dst_get(DS_BW_CNT));
+    var steps = 0u32;
+    while bc > 0u32 && steps < 8u32 {
+        invariant steps <= 8u32
+        decreases 8u32 - steps
+        steps = steps + 1u32;
+        let _ = def_emit_byte(u8_from_u32_trunc(u32_from_u64_trunc(bb & 255u64)));
+        bb = bb >> 8u64;
+        if bc >= 8u32 {
+            bc = bc - 8u32;
+        } else {
+            bc = 0u32;
+        }
+    }
+    dst_set(DS_BW_BUF, 0u64);
+    dst_set(DS_BW_CNT, 0u64);
+}
+
+// ============================================================================
+// Kraft-Exact Length-Limited Canonical Huffman Encoder Tree Builder
+// Guarantees:
+//  - Every active symbol gets 1 <= len <= max_bits
+//  - Exact Kraft equality: sum 2^(max_bits - len[i]) == 2^max_bits (100% complete!)
+//  - Canonical bit-reversed codes per RFC 1951 Section 3.2.2
+// ============================================================================
+local fn hb_heap_push(sz: USize, w: U64, id: U16) -> USize {
+    returns(r => r <= 576usize)
+    if sz >= 575usize { return 575usize; }
+    let hw = addr_of_mut(GZ_HB_HEAP_W);
+    let hi = addr_of_mut(GZ_HB_HEAP_ID);
+    var idx = sz;
+    prove idx < 576usize;
+    // SAFETY:
+    // Validity/Bounds: idx < 575 < 576 == GZ_HB_HEAP_W/ID.len.
+    // Alignment: #align(16) static arrays with natural U64/U16 alignment.
+    // Aliasing: Single-threaded Huffman builder.
+    // Context: Min-heap push for Huffman tree construction.
+    // Proof: idx < 576 proved above.
+    unsafe {
+        raw_write::<U64>(hw + (idx << 3usize), w);
+        raw_write::<U16>(hi + (idx << 1usize), id);
+    }
+    while idx > 0usize {
+        invariant idx < 576usize
+        decreases idx
+        let p = (idx - 1usize) >> 1usize;
+        prove p < 576usize && idx < 576usize;
+        var swapped = false;
+        // SAFETY:
+        // Validity/Bounds: p < idx < 576 == GZ_HB_HEAP_W/ID.len.
+        // Alignment: #align(16) static arrays with natural U64/U16 alignment.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Sift-up comparison and swap in Huffman min-heap.
+        // Proof: p < 576 && idx < 576 proved above.
+        unsafe {
+            let pw = raw_read::<U64>(hw + (p << 3usize));
+            let cw = raw_read::<U64>(hw + (idx << 3usize));
+            if pw > cw {
+                let pid = raw_read::<U16>(hi + (p << 1usize));
+                let cid = raw_read::<U16>(hi + (idx << 1usize));
+                raw_write::<U64>(hw + (p << 3usize), cw);
+                raw_write::<U16>(hi + (p << 1usize), cid);
+                raw_write::<U64>(hw + (idx << 3usize), pw);
+                raw_write::<U16>(hi + (idx << 1usize), pid);
+                swapped = true;
+            }
+        }
+        if !swapped { break; }
+        idx = p;
+    }
+    sz + 1usize
+}
+
+local fn hb_heap_pop(sz: USize, out_w: USize, out_id: USize) -> USize {
+    returns(r => r <= sz)
+    if sz == 0usize || sz > 576usize || out_w == 0usize || out_id == 0usize { return 0usize; }
+    let hw = addr_of_mut(GZ_HB_HEAP_W);
+    let hi = addr_of_mut(GZ_HB_HEAP_ID);
+    let new_sz = sz - 1usize;
+    prove new_sz < 576usize && out_w != 0usize && out_id != 0usize;
+    // SAFETY:
+    // Validity/Bounds: 0 and new_sz are < 576 == GZ_HB_HEAP_W/ID.len.
+    // Alignment: Natural U64/U16 alignments.
+    // Aliasing: Single-threaded Huffman builder.
+    // Context: Min-heap pop for Huffman tree construction.
+    // Proof: new_sz < 576 proved above.
+    unsafe {
+        raw_write::<U64>(out_w, raw_read::<U64>(hw));
+        raw_write::<U16>(out_id, raw_read::<U16>(hi));
+        if new_sz > 0usize {
+            raw_write::<U64>(hw, raw_read::<U64>(hw + (new_sz << 3usize)));
+            raw_write::<U16>(hi, raw_read::<U16>(hi + (new_sz << 1usize)));
+        }
+    }
+    var idx = 0usize;
+    var guard_n = 0u32;
+    while guard_n < 32u32 {
+        invariant idx < 576usize && guard_n <= 32u32
+        decreases 32u32 - guard_n
+        guard_n = guard_n + 1u32;
+        let left = (idx << 1usize) + 1usize;
+        if left >= new_sz { break; }
+        let right = left + 1usize;
+        var sm = left;
+        if right < new_sz && right < 576usize && left < 576usize {
+            prove right < 576usize && left < 576usize;
+            // SAFETY:
+            // Validity/Bounds: left and right are < 576 == GZ_HB_HEAP_W.len.
+            // Alignment: Natural U64 alignment.
+            // Aliasing: Single-threaded Huffman builder.
+            // Context: Comparing left and right children during min-heap sift-down.
+            // Proof: right < 576 && left < 576 proved above.
+            if unsafe { raw_read::<U64>(hw + (right << 3usize)) < raw_read::<U64>(hw + (left << 3usize)) } {
+                sm = right;
+            }
+        }
+        if sm >= 576usize { break; }
+        prove sm < 576usize && idx < 576usize;
+        var swapped = false;
+        // SAFETY:
+        // Validity/Bounds: idx and sm are < 576 == GZ_HB_HEAP_W/ID.len.
+        // Alignment: Natural U64/U16 alignments.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Swapping parent with smaller child in min-heap sift-down.
+        // Proof: sm < 576 && idx < 576 proved above.
+        unsafe {
+            let iw = raw_read::<U64>(hw + (idx << 3usize));
+            let sw = raw_read::<U64>(hw + (sm << 3usize));
+            if iw > sw {
+                let iid = raw_read::<U16>(hi + (idx << 1usize));
+                let sid = raw_read::<U16>(hi + (sm << 1usize));
+                raw_write::<U64>(hw + (idx << 3usize), sw);
+                raw_write::<U16>(hi + (idx << 1usize), sid);
+                raw_write::<U64>(hw + (sm << 3usize), iw);
+                raw_write::<U16>(hi + (sm << 1usize), iid);
+                swapped = true;
+            }
+        }
+        if !swapped { break; }
+        idx = sm;
+    }
+    new_sz
+}
+
+local fn hb_build_depths(n_act: USize, max_b: USize, blp: USize) -> Unit {
+    returns(_ => true)
+    if n_act < 2usize || n_act > 286usize || max_b < 2usize || max_b > 15usize || blp == 0usize { return; }
+    let frq_p = addr_of(GZ_HB_FREQ);
+    let par_p = addr_of_mut(GZ_HB_PARENT);
+    let dep_p = addr_of_mut(GZ_HB_DEPTH);
+    var hsz = 0usize;
+    var i = 0usize;
+    while i < n_act {
+        invariant i <= n_act
+        decreases n_act - i
+        prove i < 288usize;
+        // SAFETY:
+        // Validity/Bounds: i < n_act <= 286 < 288 == GZ_HB_FREQ.len.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Pushing leaf into Huffman min-heap.
+        // Proof: i < 288 proved above.
+        let f = unsafe { raw_read::<U32>(frq_p + (i << 2usize)) };
+        let w = u64_from_u32(f) << 16u64;
+        hsz = hb_heap_push(hsz, w, u16_from_usize_trunc(i));
+        i = i + 1usize;
+    }
+
+    var next_node = n_act;
+    var merges = 0usize;
+    let total_merges = n_act - 1usize;
+    while merges < total_merges && hsz >= 2usize && next_node < 576usize {
+        invariant merges <= total_merges && next_node <= 576usize
+        decreases total_merges - merges
+        var wa = 0u64;
+        var wb = 0u64;
+        var ia = 0u16;
+        var ib = 0u16;
+        hsz = hb_heap_pop(hsz, addr_of_mut(wa), addr_of_mut(ia));
+        hsz = hb_heap_pop(hsz, addr_of_mut(wb), addr_of_mut(ib));
+        let u_a = usize_from_u16(ia);
+        let u_b = usize_from_u16(ib);
+        if u_a < 576usize && u_b < 576usize {
+            prove u_a < 576usize && u_b < 576usize;
+            // SAFETY:
+            // Validity/Bounds: u_a < 576 and u_b < 576 == GZ_HB_PARENT.len.
+            // Alignment: Natural U16 alignment.
+            // Aliasing: Single-threaded Huffman builder.
+            // Context: Recording internal parent links in Huffman tree.
+            // Proof: u_a < 576 && u_b < 576 proved above.
+            unsafe {
+                raw_write::<U16>(par_p + (u_a << 1usize), u16_from_usize_trunc(next_node));
+                raw_write::<U16>(par_p + (u_b << 1usize), u16_from_usize_trunc(next_node));
+            }
+        }
+        let d_a = wa & 0xFFFFu64;
+        let d_b = wb & 0xFFFFu64;
+        let d_max = if d_a >= d_b { d_a } else { d_b };
+        let w_sum = ((wa >> 16u64) + (wb >> 16u64)) << 16u64;
+        let w_new = w_sum | (if d_max < 65535u64 { d_max + 1u64 } else { 65535u64 });
+        hsz = hb_heap_push(hsz, w_new, u16_from_usize_trunc(next_node));
+        next_node = next_node + 1usize;
+        merges = merges + 1usize;
+    }
+
+    let root = if next_node > 0usize && next_node <= 576usize { next_node - 1usize } else { 0usize };
+    if root < 576usize {
+        prove root < 576usize;
+        // SAFETY:
+        // Validity/Bounds: root < 576 == GZ_HB_DEPTH.len.
+        // Alignment: Natural U16 alignment.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Setting Huffman tree root depth to 0.
+        // Proof: root < 576 proved above.
+        unsafe { raw_write::<U16>(dep_p + (root << 1usize), 0u16); }
+        var node = root;
+        while node > 0usize {
+            invariant node <= root && node < 576usize
+            decreases node
+            node = node - 1usize;
+            prove node < 576usize;
+            // SAFETY:
+            // Validity/Bounds: node < root < 576 == GZ_HB_PARENT/DEPTH.len; par < 576 checked inside.
+            // Alignment: Natural U16 alignment.
+            // Aliasing: Single-threaded Huffman builder.
+            // Context: Top-down O(n) Huffman depth calculation.
+            // Proof: node < 576 proved above; par < 576 checked before indexing.
+            unsafe {
+                let par = usize_from_u16(raw_read::<U16>(par_p + (node << 1usize)));
+                if par < 576usize {
+                    let pd = raw_read::<U16>(dep_p + (par << 1usize));
+                    raw_write::<U16>(dep_p + (node << 1usize), pd + 1u16);
+                }
+            }
+        }
+    }
+
+    i = 0usize;
+    while i < n_act {
+        invariant i <= n_act
+        decreases n_act - i
+        prove i < 576usize;
+        // SAFETY:
+        // Validity/Bounds: i < n_act <= 286 < 576; di clamped to 1..max_b <= 15 < 16 == bl_count.len.
+        // Alignment: Natural U16/U32 alignment.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Histogramming clamped leaf depths into bl_count.
+        // Proof: i < 576 proved above and di < 16 checked inside.
+        unsafe {
+            var di = usize_from_u16(raw_read::<U16>(dep_p + (i << 1usize)));
+            if di == 0usize { di = 1usize; }
+            if di > max_b { di = max_b; }
+            if di < 16usize {
+                let old = raw_read::<U32>(blp + (di << 2usize));
+                raw_write::<U32>(blp + (di << 2usize), old + 1u32);
+            }
+        }
+        i = i + 1usize;
+    }
+}
+
+local fn hb_kraft_fix(max_b: USize, blp: USize) -> Unit {
+    returns(_ => true)
+    if max_b < 2usize || max_b > 15usize || blp == 0usize { return; }
+    let max_b1 = max_b + 1usize;
+    let target_k = 1u32 << u32_from_usize_trunc(max_b);
+    var kraft = 0u32;
+    var b = 1usize;
+    while b < max_b1 && b < 16usize {
+        invariant b >= 1usize && b <= max_b1 && b <= 16usize
+        decreases max_b1 - b
+        prove b < 16usize;
+        // SAFETY:
+        // Validity/Bounds: b <= max_b <= 15 < 16 == bl_count.len.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Computing initial clamped Kraft sum.
+        // Proof: b < 16 proved above.
+        let cnt = unsafe { raw_read::<U32>(blp + (b << 2usize)) };
+        kraft = kraft + (cnt << u32_from_usize_trunc(max_b - b));
+        b = b + 1usize;
+    }
+
+    // Phase 1: Reduce K until K <= T by lengthening deepest available leaf (< max_b)
+    var p1_guard = 0u32;
+    while kraft > target_k && p1_guard < 8192u32 {
+        invariant p1_guard <= 8192u32
+        decreases 8192u32 - p1_guard
+        p1_guard = p1_guard + 1u32;
+        var pick = max_b - 1usize;
+        var found = false;
+        while pick >= 1usize {
+            invariant pick <= 15usize
+            decreases pick
+            prove pick < 16usize;
+            // SAFETY:
+            // Validity/Bounds: pick <= 15 < 16 == bl_count.len.
+            // Alignment: Natural U32 alignment.
+            // Aliasing: Single-threaded Huffman builder.
+            // Context: Finding deepest code length < max_b with non-zero count.
+            // Proof: pick < 16 proved above.
+            if unsafe { raw_read::<U32>(blp + (pick << 2usize)) } > 0u32 {
+                found = true;
+                break;
+            }
+            pick = pick - 1usize;
+        }
+        if !found { break; }
+        if pick < max_b && pick + 1usize < 16usize {
+            let p1 = pick + 1usize;
+            prove pick < 16usize && p1 < 16usize;
+            // SAFETY:
+            // Validity/Bounds: pick and p1 are < 16 == bl_count.len.
+            // Alignment: Natural U32 alignment.
+            // Aliasing: Single-threaded Huffman builder.
+            // Context: Moving one leaf from length pick to pick+1 to reduce Kraft sum.
+            // Proof: pick < 16 && p1 < 16 proved above.
+            unsafe {
+                let c0 = raw_read::<U32>(blp + (pick << 2usize));
+                let c1 = raw_read::<U32>(blp + (p1 << 2usize));
+                raw_write::<U32>(blp + (pick << 2usize), c0 - 1u32);
+                raw_write::<U32>(blp + (p1 << 2usize), c1 + 1u32);
+            }
+            let step = 1u32 << u32_from_usize_trunc(max_b - p1);
+            kraft = if kraft >= step { kraft - step } else { 0u32 };
+        }
+    }
+
+    // Phase 2: Raise K to exact T by shortening highest-frequency eligible leaf (guaranteed to hit K == T!)
+    var p2_guard = 0u32;
+    while kraft < target_k && p2_guard < 8192u32 {
+        invariant p2_guard <= 8192u32
+        decreases 8192u32 - p2_guard
+        p2_guard = p2_guard + 1u32;
+        let deficit = target_k - kraft;
+        var pick = 2usize;
+        var found = false;
+        while pick < max_b1 && pick < 16usize {
+            invariant pick >= 2usize && pick <= max_b1 && pick <= 16usize
+            decreases max_b1 - pick
+            prove pick < 16usize;
+            // SAFETY:
+            // Validity/Bounds: pick < 16 == bl_count.len.
+            // Alignment: Natural U32 alignment.
+            // Aliasing: Single-threaded Huffman builder.
+            // Context: Finding eligible code length to shorten for exact Kraft completion.
+            // Proof: pick < 16 proved above.
+            let cnt = unsafe { raw_read::<U32>(blp + (pick << 2usize)) };
+            let gain = 1u32 << u32_from_usize_trunc(max_b - pick);
+            if cnt > 0u32 && gain <= deficit {
+                found = true;
+                break;
+            }
+            pick = pick + 1usize;
+        }
+        if !found { break; }
+        if pick >= 2usize && pick <= max_b {
+            let pm1 = pick - 1usize;
+            prove pick < 16usize && pm1 < 16usize;
+            // SAFETY:
+            // Validity/Bounds: pick and pm1 are < 16 == bl_count.len.
+            // Alignment: Natural U32 alignment.
+            // Aliasing: Single-threaded Huffman builder.
+            // Context: Moving one leaf from length pick to pick-1 to restore Kraft equality.
+            // Proof: pick < 16 && pm1 < 16 proved above.
+            unsafe {
+                let c0 = raw_read::<U32>(blp + (pick << 2usize));
+                let cm = raw_read::<U32>(blp + (pm1 << 2usize));
+                raw_write::<U32>(blp + (pick << 2usize), c0 - 1u32);
+                raw_write::<U32>(blp + (pm1 << 2usize), cm + 1u32);
+            }
+            kraft = kraft + (1u32 << u32_from_usize_trunc(max_b - pick));
+        }
+    }
+}
+
+local fn hb_sort_and_assign(
+    n_act: USize,
+    ns: USize,
+    max_b: USize,
+    blp: USize,
+    out_lens: USize,
+    out_codes: USize
+) -> Unit {
+    returns(_ => true)
+    if n_act < 2usize || n_act > 286usize || ns > 286usize || max_b < 2usize || max_b > 15usize || blp == 0usize || out_lens == 0usize || out_codes == 0usize {
+        return;
+    }
+    let sym_p = addr_of_mut(GZ_HB_SYM);
+    let frq_p = addr_of_mut(GZ_HB_FREQ);
+
+    // Sort active symbols by descending frequency (shell sort with Knuth gaps: 121, 40, 13, 4, 1)
+    var stage = 0u32;
+    while stage < 5u32 {
+        invariant stage <= 5u32
+        decreases 5u32 - stage
+        let cur_gap = if stage == 0u32 { 121usize }
+            else if stage == 1u32 { 40usize }
+            else if stage == 2u32 { 13usize }
+            else if stage == 3u32 { 4usize }
+            else { 1usize };
+        var gi = if cur_gap <= n_act { cur_gap } else { n_act };
+        while gi < n_act {
+            invariant gi <= n_act
+            decreases n_act - gi
+            let gi_cur = gi;
+            prove gi_cur < 288usize;
+            var key_f = 0u32;
+            var key_s = 0u16;
+            // SAFETY:
+            // Validity/Bounds: gi_cur < n_act <= 286 < 288 == GZ_HB_SYM/FREQ.len.
+            // Alignment: Natural U32/U16 alignment.
+            // Aliasing: Single-threaded Huffman builder.
+            // Context: Reading shell-sort pivot frequency and symbol.
+            // Proof: gi_cur < 288 proved above.
+            unsafe {
+                key_f = raw_read::<U32>(frq_p + (gi_cur << 2usize));
+                key_s = raw_read::<U16>(sym_p + (gi_cur << 1usize));
+            }
+            var gj = gi_cur;
+            while gj >= cur_gap {
+                invariant gj <= gi_cur && gj < 288usize
+                decreases gj
+                let prev_j = gj - cur_gap;
+                if prev_j >= 288usize { break; }
+                prove prev_j < 288usize && gj < 288usize;
+                var moved = false;
+                // SAFETY:
+                // Validity/Bounds: prev_j and gj are < 288 == GZ_HB_SYM/FREQ.len.
+                // Alignment: Natural U32/U16 alignment.
+                // Aliasing: Single-threaded Huffman builder.
+                // Context: Shifting shell-sort entry during descending frequency sort.
+                // Proof: prev_j < 288 && gj < 288 proved above.
+                unsafe {
+                    let pf = raw_read::<U32>(frq_p + (prev_j << 2usize));
+                    if pf < key_f {
+                        let ps = raw_read::<U16>(sym_p + (prev_j << 1usize));
+                        raw_write::<U32>(frq_p + (gj << 2usize), pf);
+                        raw_write::<U16>(sym_p + (gj << 1usize), ps);
+                        moved = true;
+                    }
+                }
+                if !moved { break; }
+                gj = prev_j;
+            }
+            prove gj < 288usize;
+            // SAFETY:
+            // Validity/Bounds: gj < 288 == GZ_HB_SYM/FREQ.len.
+            // Alignment: Natural U32/U16 alignment.
+            // Aliasing: Single-threaded Huffman builder.
+            // Context: Placing shell-sort pivot into sorted slot.
+            // Proof: gj < 288 proved above.
+            unsafe {
+                raw_write::<U32>(frq_p + (gj << 2usize), key_f);
+                raw_write::<U16>(sym_p + (gj << 1usize), key_s);
+            }
+            gi = gi + 1usize;
+        }
+        stage = stage + 1u32;
+    }
+
+    // Assign shortest lengths to highest-frequency symbols
+    let max_b1 = max_b + 1usize;
+    var pos = 0usize;
+    var b = 1usize;
+    while b < max_b1 && b < 16usize {
+        invariant b >= 1usize && b <= max_b1 && b <= 16usize
+        decreases max_b1 - b
+        prove b < 16usize;
+        // SAFETY:
+        // Validity/Bounds: b < 16 == bl_count.len.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Reading count of symbols at bit-length b.
+        // Proof: b < 16 proved above.
+        var cnt = unsafe { raw_read::<U32>(blp + (b << 2usize)) };
+        let b_byte = u8_from_u32_trunc(u32_from_usize_trunc(b));
+        if pos < n_act {
+            while cnt > 0u32 && pos < n_act {
+                invariant pos <= n_act
+                decreases cnt
+                if pos >= 288usize { break; }
+                prove pos < 288usize;
+                // SAFETY:
+                // Validity/Bounds: pos < 288 == GZ_HB_SYM.len; sym_u < ns checked before writing out_lens.
+                // Alignment: Natural U16/U8 alignment.
+                // Aliasing: Single-threaded Huffman builder.
+                // Context: Assigning canonical bit-length b to active symbol.
+                // Proof: pos < 288 proved above; sym_u < ns checked inside.
+                unsafe {
+                    let sym_u = usize_from_u16(raw_read::<U16>(sym_p + (pos << 1usize)));
+                    if sym_u < ns {
+                        raw_write::<U8>(out_lens + sym_u, b_byte);
+                    }
+                }
+                pos = pos + 1usize;
+                cnt = cnt - 1u32;
+            }
+        }
+        b = b + 1usize;
+    }
+
+    // Generate RFC 1951 canonical bit-reversed codes from bl_count & out_lens
+    var next_code: [U32; 16] = zeroed;
+    let ncp = addr_of_mut(next_code);
+    var code = 0u32;
+    var k = 1usize;
+    while k <= 15usize {
+        invariant k >= 1usize && k <= 16usize
+        decreases 16usize - k
+        prove k >= 1usize && k < 16usize;
+        // SAFETY:
+        // Validity/Bounds: k-1 and k are < 16 == bl_count/next_code len.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Computing canonical starting code per bit length.
+        // Proof: k >= 1 && k < 16 proved above.
+        unsafe {
+            let prev_c = raw_read::<U32>(blp + ((k - 1usize) << 2usize));
+            code = (code + prev_c) << 1u32;
+            raw_write::<U32>(ncp + (k << 2usize), code);
+        }
+        k = k + 1usize;
+    }
+
+    var su = 0usize;
+    while su < ns {
+        invariant su <= ns
+        decreases ns - su
+        prove su < ns;
+        // SAFETY:
+        // Validity/Bounds: su < ns inside caller out_lens/out_codes; li < 16 == next_code.len.
+        // Alignment: Natural U8/U16/U32 alignments.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Assigning canonical bit-reversed code for symbol su.
+        // Proof: su < ns proved above; li < 16 checked inside.
+        unsafe {
+            let l = u32_from_u8(raw_read::<U8>(out_lens + su));
+            if l > 0u32 && l <= 15u32 {
+                let li = usize_from_u32(l);
+                if li < 16usize {
+                    let c = raw_read::<U32>(ncp + (li << 2usize));
+                    raw_write::<U32>(ncp + (li << 2usize), c + 1u32);
+                    let rev = gz_bitrev16(c, l);
+                    raw_write::<U16>(out_codes + (su << 1usize), u16_from_u32_trunc(rev));
+                }
+            }
+        }
+        su = su + 1usize;
+    }
+}
+
+pub fn gz_huff_build_encode(
+    freq_ptr: USize,
+    num_syms: U32,
+    max_bits: U32,
+    out_lens: USize,
+    out_codes: USize
+) -> Unit {
+    returns(_ => true)
+    if freq_ptr == 0usize || out_lens == 0usize || out_codes == 0usize || num_syms < 2u32 || num_syms > 286u32 || max_bits < 2u32 || max_bits > 15u32 {
+        return;
+    }
+    let ns_raw = usize_from_u32(num_syms);
+    if ns_raw < 2usize || ns_raw > 286usize { return; }
+    let ns = ns_raw;
+    prove ns <= 286usize;
+    // SAFETY:
+    // Validity/Bounds: Caller provides out_lens of num_syms U8s and out_codes of num_syms U16s.
+    // Alignment: Byte memset.
+    // Aliasing: Single-threaded Huffman builder.
+    // Context: Clearing output length and code arrays.
+    // Proof: ns == num_syms <= 286.
+    unsafe {
+        raw_mem_set(out_lens, 0u8, ns);
+        raw_mem_set(out_codes, 0u8, ns << 1usize);
+    }
+
+    let sym_p = addr_of_mut(GZ_HB_SYM);
+    let frq_p = addr_of_mut(GZ_HB_FREQ);
+
+    // Gather active symbols (freq > 0)
+    var n = 0usize;
+    var su = 0usize;
+    while su < ns {
+        invariant su <= ns && n <= 286usize
+        decreases ns - su
+        prove su < ns;
+        // SAFETY:
+        // Validity/Bounds: su < ns inside caller freq_ptr; n < 286 < 288 == GZ_HB_SYM/FREQ.len.
+        // Alignment: Natural U32/U16 alignments.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Collecting non-zero frequency symbols.
+        // Proof: su < ns proved above; n < 286 checked inside.
+        unsafe {
+            let f = raw_read::<U32>(freq_ptr + (su << 2usize));
+            if f > 0u32 && n < 286usize {
+                raw_write::<U16>(sym_p + (n << 1usize), u16_from_usize_trunc(su));
+                raw_write::<U32>(frq_p + (n << 2usize), f);
+                n = n + 1usize;
+            }
+        }
+        su = su + 1usize;
+    }
+
+    // Ensure at least 2 active symbols so the canonical Huffman tree is ALWAYS 100% complete!
+    if n == 0usize {
+        // SAFETY:
+        // Validity/Bounds: ns >= 2 checked at entry.
+        // Alignment: Natural U8/U16 alignment.
+        // Aliasing: Exclusive output arrays.
+        // Context: Complete 2-symbol dummy tree for empty alphabet.
+        // Proof: ns >= 2 checked above.
+        unsafe {
+            raw_write::<U8>(out_lens + 0usize, 1u8);
+            raw_write::<U8>(out_lens + 1usize, 1u8);
+            raw_write::<U16>(out_codes + 0usize, 0u16);
+            raw_write::<U16>(out_codes + 2usize, 1u16);
+        }
+        return;
+    }
+    if n == 1usize {
+        prove 0usize < 288usize;
+        // SAFETY:
+        // Validity/Bounds: Index 0 < 288 == GZ_HB_SYM.len.
+        // Alignment: Natural U16 alignment.
+        // Aliasing: Single-threaded Huffman builder.
+        // Context: Reading single active symbol from GZ_HB_SYM.
+        // Proof: 0 < 288 proved above.
+        let s0 = usize_from_u16(unsafe { raw_read::<U16>(sym_p) });
+        let s1 = if s0 == 0usize { 1usize } else { 0usize };
+        if s0 < ns && s1 < ns {
+            prove s0 < ns && s1 < ns;
+            // SAFETY:
+            // Validity/Bounds: s0 < ns and s1 < ns proved above.
+            // Alignment: Natural U8/U16 alignment.
+            // Aliasing: Exclusive output arrays.
+            // Context: Complete 2-symbol canonical tree for 1-symbol alphabet.
+            // Proof: s0 < ns && s1 < ns proved above.
+            unsafe {
+                raw_write::<U8>(out_lens + s0, 1u8);
+                raw_write::<U8>(out_lens + s1, 1u8);
+                if s0 < s1 {
+                    raw_write::<U16>(out_codes + (s0 << 1usize), 0u16);
+                    raw_write::<U16>(out_codes + (s1 << 1usize), 1u16);
+                } else {
+                    raw_write::<U16>(out_codes + (s1 << 1usize), 0u16);
+                    raw_write::<U16>(out_codes + (s0 << 1usize), 1u16);
+                }
+            }
+        }
+        return;
+    }
+
+    let n_act = if n <= 286usize { n } else { 286usize };
+    let max_b_raw = usize_from_u32(max_bits);
+    let max_b = if max_b_raw >= 2usize && max_b_raw <= 15usize { max_b_raw } else { 15usize };
+
+    var bl_count: [U32; 16] = zeroed;
+    let blp = addr_of_mut(bl_count);
+    hb_build_depths(n_act, max_b, blp);
+    hb_kraft_fix(max_b, blp);
+    hb_sort_and_assign(n_act, ns, max_b, blp, out_lens, out_codes);
+}
+
+// ============================================================================
+// Block Emission: Optimal Dynamic vs Fixed vs Stored Selection
+// ============================================================================
+local fn def_rle_scan_run(comb: USize, start: USize, total: USize, max_run: USize, cur: U8) -> USize {
+    requires max_run >= 1usize
+    returns(r => r >= 1usize && r <= max_run)
+    if start >= total || total > 320usize { return 1usize; }
+    var run = 1usize;
+    while run < max_run && start + run < total {
+        invariant run >= 1usize && run <= max_run
+        decreases max_run - run
+        let nx = start + run;
+        if nx >= 320usize { break; }
+        prove nx < 320usize;
+        // SAFETY:
+        // Validity/Bounds: nx < 320 == GZ_DEF_COMB_LENS.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only combined lengths buffer.
+        // Context: Measuring identical code-length run length for RLE header encoding.
+        // Proof: nx < 320 proved above.
+        if unsafe { raw_read::<U8>(comb + nx) } != cur { break; }
+        run = run + 1usize;
+    }
+    run
+}
+
+local fn def_rle_encode_trees(hlit: U32, hdist: U32) -> U32 {
+    returns(r => r <= 320u32)
+    let comb = addr_of_mut(GZ_DEF_COMB_LENS);
+    let ll = addr_of(GZ_DEF_LIT_LEN);
+    let dl = addr_of(GZ_DEF_DIST_LEN);
+    let rs = addr_of_mut(GZ_DEF_RLE_SYM);
+    let re = addr_of_mut(GZ_DEF_RLE_EX);
+    let cf = addr_of_mut(GZ_DEF_CL_FREQ);
+
+    let raw_hl = usize_from_u32(hlit);
+    let raw_hd = usize_from_u32(hdist);
+    let hl_u = if raw_hl <= 286usize { raw_hl } else { 286usize };
+    let hd_u = if raw_hd <= 30usize { raw_hd } else { 30usize };
+    prove hl_u <= 286usize && hd_u <= 30usize;
+    // SAFETY:
+    // Validity/Bounds: 19*4 == GZ_DEF_CL_FREQ byte size; hl_u <= 286, hd_u <= 30 -> hl_u+hd_u <= 316 < 320.
+    // Alignment: Byte memset/memcpy.
+    // Aliasing: Single-threaded deflate block flush.
+    // Context: Zeroing CL frequencies and combining LitLen + Dist code lengths.
+    // Proof: hl_u <= 286 && hd_u <= 30 proved above.
+    unsafe {
+        raw_mem_set(cf, 0u8, 19usize << 2usize);
+        raw_mem_copy(comb, ll, hl_u);
+        raw_mem_copy(comb + hl_u, dl, hd_u);
+    }
+    let raw_total = hl_u + hd_u;
+    let total = if raw_total <= 316usize { raw_total } else { 316usize };
+
+    var out_n = 0usize;
+    var i = 0usize;
+    var prev_len = 255u8;
+    var steps = 0usize;
+    while i < total && out_n < 320usize && steps < 320usize {
+        invariant i <= total && out_n <= 320usize && steps <= 320usize
+        decreases 320usize - steps
+        steps = steps + 1usize;
+        prove i < 320usize;
+        // SAFETY:
+        // Validity/Bounds: i < total <= 316 < 320 == GZ_DEF_COMB_LENS.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only combined lengths buffer.
+        // Context: Reading current code length for RLE header encoding.
+        // Proof: i < 320 proved above.
+        let cur = unsafe { raw_read::<U8>(comb + i) };
+        let max_run_raw = if cur == 0u8 { 138usize } else { 6usize };
+        let rem_tot = total - i;
+        let max_run = if max_run_raw <= rem_tot { max_run_raw } else { rem_tot };
+        let run = def_rle_scan_run(comb, i, total, max_run, cur);
+        let run_end_raw = i + run;
+        let run_end = if run_end_raw <= total { run_end_raw } else { total };
+        prove out_n < 320usize;
+        if cur == 0u8 {
+            if run >= 11usize {
+                // SAFETY:
+                // Validity/Bounds: out_n < 320 == rs/re len; 18 < 19 == cf len.
+                // Alignment: Natural U8/U32 alignments.
+                // Aliasing: Single-threaded RLE encoder.
+                // Context: Emitting RLE code 18 (repeat zero 11..138 times).
+                // Proof: out_n < 320 proved above.
+                unsafe {
+                    raw_write::<U8>(rs + out_n, 18u8);
+                    raw_write::<U8>(re + out_n, u8_from_u32_trunc(u32_from_usize_trunc(run - 11usize)));
+                    raw_write::<U32>(cf + (18usize << 2usize), raw_read::<U32>(cf + (18usize << 2usize)) + 1u32);
+                }
+                out_n = out_n + 1usize;
+                i = run_end;
+            } else if run >= 3usize {
+                // SAFETY:
+                // Validity/Bounds: out_n < 320 == rs/re len; 17 < 19 == cf len.
+                // Alignment: Natural U8/U32 alignments.
+                // Aliasing: Single-threaded RLE encoder.
+                // Context: Emitting RLE code 17 (repeat zero 3..10 times).
+                // Proof: out_n < 320 proved above.
+                unsafe {
+                    raw_write::<U8>(rs + out_n, 17u8);
+                    raw_write::<U8>(re + out_n, u8_from_u32_trunc(u32_from_usize_trunc(run - 3usize)));
+                    raw_write::<U32>(cf + (17usize << 2usize), raw_read::<U32>(cf + (17usize << 2usize)) + 1u32);
+                }
+                out_n = out_n + 1usize;
+                i = run_end;
+            } else {
+                // SAFETY:
+                // Validity/Bounds: out_n < 320 == rs/re len; 0 < 19 == cf len.
+                // Alignment: Natural U8/U32 alignments.
+                // Aliasing: Single-threaded RLE encoder.
+                // Context: Emitting literal zero code length.
+                // Proof: out_n < 320 proved above.
+                unsafe {
+                    raw_write::<U8>(rs + out_n, 0u8);
+                    raw_write::<U8>(re + out_n, 0u8);
+                    raw_write::<U32>(cf, raw_read::<U32>(cf) + 1u32);
+                }
+                out_n = out_n + 1usize;
+                i = i + 1usize;
+            }
+            prev_len = 0u8;
+        } else if cur == prev_len && run >= 3usize {
+            // SAFETY:
+            // Validity/Bounds: out_n < 320 == rs/re len; 16 < 19 == cf len.
+            // Alignment: Natural U8/U32 alignments.
+            // Aliasing: Single-threaded RLE encoder.
+            // Context: Emitting RLE code 16 (repeat previous length 3..6 times).
+            // Proof: out_n < 320 proved above.
+            unsafe {
+                raw_write::<U8>(rs + out_n, 16u8);
+                raw_write::<U8>(re + out_n, u8_from_u32_trunc(u32_from_usize_trunc(run - 3usize)));
+                raw_write::<U32>(cf + (16usize << 2usize), raw_read::<U32>(cf + (16usize << 2usize)) + 1u32);
+            }
+            out_n = out_n + 1usize;
+            i = run_end;
+        } else {
+            let cu = usize_from_u8(cur);
+            if cu < 16usize {
+                prove cu < 19usize;
+                // SAFETY:
+                // Validity/Bounds: out_n < 320 == rs/re len; cu < 16 < 19 == cf len.
+                // Alignment: Natural U8/U32 alignments.
+                // Aliasing: Single-threaded RLE encoder.
+                // Context: Emitting literal non-zero code length 1..15.
+                // Proof: out_n < 320 and cu < 19 proved above.
+                unsafe {
+                    raw_write::<U8>(rs + out_n, cur);
+                    raw_write::<U8>(re + out_n, 0u8);
+                    raw_write::<U32>(cf + (cu << 2usize), raw_read::<U32>(cf + (cu << 2usize)) + 1u32);
+                }
+                out_n = out_n + 1usize;
+            }
+            prev_len = cur;
+            i = i + 1usize;
+        }
+    }
+    let res32 = u32_from_usize_trunc(out_n);
+    if res32 <= 320u32 { res32 } else { 320u32 }
+}
+
+local fn def_emit_tokens(tok_cnt: USize, lit_len_p: USize, lit_code_p: USize, dist_len_p: USize, dist_code_p: USize) -> Unit {
+    returns(_ => true)
+    let toks = addr_of(GZ_DEF_TOKS);
+    let ls = addr_of(GZ_ENC_LEN_SYM);
+    let leb = addr_of(GZ_ENC_LEN_EXB);
+    let lev = addr_of(GZ_ENC_LEN_EXV);
+    let db = addr_of(GZ_ENC_DBASE);
+    let de = addr_of(GZ_ENC_DEXTR);
+    let outbuf = addr_of_mut(GZ_DEF_OUTBUF);
+    let use_fixed_dist = dist_len_p == 0usize;
+
+    // Keep bit-writer accumulator & output cursor in CPU registers for the entire block!
+    var bb = dst_get(DS_BW_BUF);
+    var bc = u32_from_u64_trunc(dst_get(DS_BW_CNT));
+    if bc > 32u32 { bc = 32u32; }
+    var opos = usize_from_u64(dst_get(DS_OUT_POS));
+
+    var ti = 0usize;
+    while ti < tok_cnt && ti < DEF_MAX_TOKS {
+        invariant ti <= tok_cnt && ti <= DEF_MAX_TOKS
+        decreases DEF_MAX_TOKS - ti
+        if opos > 65520usize {
+            dst_set(DS_OUT_POS, u64_from_usize(opos));
+            let _ = def_out_flush_buf();
+            opos = usize_from_u64(dst_get(DS_OUT_POS));
+            if opos > 65520usize { opos = 0usize; }
+        }
+        if opos > 65520usize { break; }
+        prove ti < DEF_MAX_TOKS && opos <= 65520usize;
+        // SAFETY:
+        // Validity/Bounds: ti < DEF_MAX_TOKS == GZ_DEF_TOKS.len; opos <= DEF_OUTBUF_CAP - 16 (at most 8B written);
+        //   all symbol/length/distance indices masked or checked strictly in-bounds.
+        // Alignment: Natural U32/U16/U8 alignments; unaligned U32 stores to outbuf.
+        // Aliasing: Read-only tokens/tables and exclusive deflate outbuf.
+        // Context: Register-resident 64-bit bit-writer emitting Huffman tokens.
+        // Proof: ti < DEF_MAX_TOKS && opos <= DEF_OUTBUF_CAP - 16 proved above.
+        unsafe {
+            let tok = raw_read::<U32>(toks + (ti << 2usize));
+            if (tok & 0x8000_0000u32) == 0u32 {
+                // Literal byte 0..255
+                let sym = usize_from_u32(tok & 255u32);
+                let code = u64_from_u32(u32_from_u16(raw_read::<U16>(lit_code_p + (sym << 1usize))));
+                let bits = u32_from_u8(raw_read::<U8>(lit_len_p + sym));
+                bb = bb | (code << u64_from_u32(bc));
+                bc = bc + bits;
+                if bc >= 32u32 {
+                    if opos <= DEF_OUTBUF_CAP - 4usize {
+                        raw_write_unaligned::<U32>(outbuf + opos, u32_from_u64_trunc(bb));
+                        opos = opos + 4usize;
+                    }
+                    bb = bb >> 32u64;
+                    bc = bc - 32u32;
+                }
+            } else {
+                // Match token: len_m3 = (tok >> 16) & 255, dist_m1 = tok & 32767
+                let lm3 = usize_from_u32((tok >> 16u32) & 255u32);
+                let dm1 = tok & 32767u32;
+                let lsym = usize_from_u16(raw_read::<U16>(ls + (lm3 << 1usize)));
+                let lex_b = u32_from_u8(raw_read::<U8>(leb + lm3));
+                let lex_v = u64_from_u32(u32_from_u8(raw_read::<U8>(lev + lm3)));
+                if lsym < 286usize {
+                    let lcode = u64_from_u32(u32_from_u16(raw_read::<U16>(lit_code_p + (lsym << 1usize))));
+                    let lbits = u32_from_u8(raw_read::<U8>(lit_len_p + lsym));
+                    bb = bb | ((lcode | (lex_v << u64_from_u32(lbits))) << u64_from_u32(bc));
+                    bc = bc + lbits + lex_b;
+                    if bc >= 32u32 {
+                        if opos <= DEF_OUTBUF_CAP - 4usize {
+                            raw_write_unaligned::<U32>(outbuf + opos, u32_from_u64_trunc(bb));
+                            opos = opos + 4usize;
+                        }
+                        bb = bb >> 32u64;
+                        bc = bc - 32u32;
+                    }
+                }
+                let dsym = enc_dist_sym(dm1);
+                let du = usize_from_u32(dsym);
+                let dbase = u32_from_u16(raw_read::<U16>(db + (du << 1usize)));
+                let dex_b = u32_from_u8(raw_read::<U8>(de + du));
+                let dist = dm1 + 1u32;
+                let dex_v = if dist >= dbase { u64_from_u32(dist - dbase) } else { 0u64 };
+                if use_fixed_dist {
+                    let dcode = u64_from_u32(gz_bitrev16(dsym, 5u32));
+                    bb = bb | ((dcode | (dex_v << 5u64)) << u64_from_u32(bc));
+                    bc = bc + 5u32 + dex_b;
+                } else {
+                    let dcode = u64_from_u32(u32_from_u16(raw_read::<U16>(dist_code_p + (du << 1usize))));
+                    let dbits = u32_from_u8(raw_read::<U8>(dist_len_p + du));
+                    bb = bb | ((dcode | (dex_v << u64_from_u32(dbits))) << u64_from_u32(bc));
+                    bc = bc + dbits + dex_b;
+                }
+                if bc >= 32u32 {
+                    if opos <= DEF_OUTBUF_CAP - 4usize {
+                        raw_write_unaligned::<U32>(outbuf + opos, u32_from_u64_trunc(bb));
+                        opos = opos + 4usize;
+                    }
+                    bb = bb >> 32u64;
+                    bc = bc - 32u32;
+                }
+            }
+        }
+        ti = ti + 1usize;
+    }
+
+    // Write back bit-writer registers and emit EOB symbol 256
+    dst_set(DS_BW_BUF, bb);
+    dst_set(DS_BW_CNT, u64_from_u32(bc));
+    dst_set(DS_OUT_POS, u64_from_usize(opos));
+
+    prove 256usize < 286usize;
+    var eob_c = 0u64;
+    var eob_b = 0u32;
+    // SAFETY:
+    // Validity/Bounds: 256 < 286 == lit_len/lit_code len.
+    // Alignment: Natural U16/U8 alignment.
+    // Aliasing: Immutable Huffman encode table.
+    // Context: Reading end-of-block symbol 256 code and length.
+    // Proof: 256 < 286 proved above.
+    unsafe {
+        eob_c = u64_from_u32(u32_from_u16(raw_read::<U16>(lit_code_p + (256usize << 1usize))));
+        eob_b = u32_from_u8(raw_read::<U8>(lit_len_p + 256usize));
+    }
+    bw_put(eob_c, eob_b);
+}
+
+local fn def_flush_block(raw_ptr: USize, raw_len: USize, tok_cnt: USize, is_final: Bool) -> Bool {
+    returns(_ => true)
+    let bfinal_bit = if is_final { 1u64 } else { 0u64 };
+
+    // Empty final block (e.g. 0-byte input): emit minimal 10-bit fixed empty block!
+    if raw_len == 0usize {
+        bw_put(bfinal_bit | (1u64 << 1u64), 3u32); // BFINAL + BTYPE=01 (fixed)
+        bw_put(0u64, 7u32); // EOB (symbol 256 in fixed = 7 zero bits)
+        return dst_get(DS_OUT_ERR) == 0u64;
+    }
+
+    let lf = addr_of_mut(GZ_DEF_LIT_FREQ);
+    let df = addr_of_mut(GZ_DEF_DIST_FREQ);
+    let fl = addr_of(GZ_ENC_FIX_LEN);
+    let de = addr_of(GZ_ENC_DEXTR);
+
+    // Ensure EOB symbol 256 has freq 1
+    // SAFETY:
+    // Validity/Bounds: 256 < 286 == GZ_DEF_LIT_FREQ.len.
+    // Alignment: Natural U32 alignment.
+    // Aliasing: Single-threaded block flush.
+    // Context: Setting EOB symbol 256 frequency to 1.
+    // Proof: 256 < 286.
+    unsafe { raw_write::<U32>(lf + (256usize << 2usize), 1u32); }
+
+    // 1. Compute Stored block bit cost (valid whenever raw_len <= 65535)
+    let cur_bc = u32_from_u64_trunc(dst_get(DS_BW_CNT));
+    let pad_bits = (8u32 - ((cur_bc + 3u32) & 7u32)) & 7u32;
+    let stored_bits = if raw_len <= 65535usize {
+        3u64 + u64_from_u32(pad_bits) + 32u64 + (u64_from_usize(raw_len) << 3u64)
+    } else {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    };
+
+    // 2. Build dynamic Huffman trees & compute exact Fixed vs Dynamic bit costs
+    let ll = addr_of_mut(GZ_DEF_LIT_LEN);
+    let lc = addr_of_mut(GZ_DEF_LIT_CODE);
+    let dl = addr_of_mut(GZ_DEF_DIST_LEN);
+    let dc = addr_of_mut(GZ_DEF_DIST_CODE);
+    gz_huff_build_encode(lf, 286u32, 15u32, ll, lc);
+    gz_huff_build_encode(df, 30u32, 15u32, dl, dc);
+
+    var fix_bits = 3u64;
+    var dyn_data_bits = 0u64;
+    var s = 0usize;
+    while s < 286usize {
+        invariant s <= 286usize
+        decreases 286usize - s
+        prove s < 286usize;
+        // SAFETY:
+        // Validity/Bounds: s < 286 == GZ_DEF_LIT_FREQ / GZ_DEF_LIT_LEN / GZ_ENC_FIX_LEN len.
+        // Alignment: Natural U32/U8 alignment.
+        // Aliasing: Single-threaded block flush.
+        // Context: Accumulating exact Fixed and Dynamic literal/length bit costs.
+        // Proof: s < 286 proved above.
+        unsafe {
+            let freq = u64_from_u32(raw_read::<U32>(lf + (s << 2usize)));
+            if freq > 0u64 {
+                let ex = if s >= 265usize && s <= 284usize {
+                    u64_from_usize((s - 261usize) >> 2usize)
+                } else {
+                    0u64
+                };
+                let fb = u64_from_u32(u32_from_u8(raw_read::<U8>(fl + s))) + ex;
+                let db_b = u64_from_u32(u32_from_u8(raw_read::<U8>(ll + s))) + ex;
+                fix_bits = fix_bits + freq * fb;
+                dyn_data_bits = dyn_data_bits + freq * db_b;
+            }
+        }
+        s = s + 1usize;
+    }
+    var d = 0usize;
+    while d < 30usize {
+        invariant d <= 30usize
+        decreases 30usize - d
+        prove d < 30usize;
+        // SAFETY:
+        // Validity/Bounds: d < 30 == GZ_DEF_DIST_FREQ / GZ_DEF_DIST_LEN / GZ_ENC_DEXTR len.
+        // Alignment: Natural U32/U8 alignment.
+        // Aliasing: Single-threaded block flush.
+        // Context: Accumulating exact Fixed and Dynamic distance bit costs.
+        // Proof: d < 30 proved above.
+        unsafe {
+            let freq = u64_from_u32(raw_read::<U32>(df + (d << 2usize)));
+            if freq > 0u64 {
+                let ex = u64_from_u32(u32_from_u8(raw_read::<U8>(de + d)));
+                let db_b = u64_from_u32(u32_from_u8(raw_read::<U8>(dl + d))) + ex;
+                fix_bits = fix_bits + freq * (5u64 + ex);
+                dyn_data_bits = dyn_data_bits + freq * db_b;
+            }
+        }
+        d = d + 1usize;
+    }
+
+    // Trim HLIT and HDIST and RLE-encode dynamic header
+    var hlit_u = 286usize;
+    while hlit_u > 257usize {
+        invariant hlit_u >= 257usize && hlit_u <= 286usize
+        decreases hlit_u
+        let idx = hlit_u - 1usize;
+        prove idx < 286usize;
+        // SAFETY:
+        // Validity/Bounds: idx < 286 == GZ_DEF_LIT_LEN.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded block flush.
+        // Context: Trimming trailing zero lengths from HLIT.
+        // Proof: idx < 286 proved above.
+        if unsafe { raw_read::<U8>(ll + idx) } != 0u8 { break; }
+        hlit_u = hlit_u - 1usize;
+    }
+    var hdist_u = 30usize;
+    while hdist_u > 1usize {
+        invariant hdist_u >= 1usize && hdist_u <= 30usize
+        decreases hdist_u
+        let idx = hdist_u - 1usize;
+        prove idx < 30usize;
+        // SAFETY:
+        // Validity/Bounds: idx < 30 == GZ_DEF_DIST_LEN.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded block flush.
+        // Context: Trimming trailing zero lengths from HDIST.
+        // Proof: idx < 30 proved above.
+        if unsafe { raw_read::<U8>(dl + idx) } != 0u8 { break; }
+        hdist_u = hdist_u - 1usize;
+    }
+    let hlit = u32_from_usize_trunc(hlit_u);
+    let hdist = u32_from_usize_trunc(hdist_u);
+
+    let rle_cnt = def_rle_encode_trees(hlit, hdist);
+    let cl_len = addr_of_mut(GZ_DEF_CL_LEN);
+    let cl_code = addr_of_mut(GZ_DEF_CL_CODE);
+    gz_huff_build_encode(addr_of(GZ_DEF_CL_FREQ), 19u32, 7u32, cl_len, cl_code);
+
+    let cl_ord = addr_of(GZ_ENC_CL_ORD);
+    var hclen_u = 19usize;
+    while hclen_u > 4usize {
+        invariant hclen_u >= 4usize && hclen_u <= 19usize
+        decreases hclen_u
+        let idx = hclen_u - 1usize;
+        prove idx < 19usize;
+        var nonzero = false;
+        // SAFETY:
+        // Validity/Bounds: idx < 19 == GZ_ENC_CL_ORD.len; ord < 19 checked before reading GZ_DEF_CL_LEN.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Single-threaded block flush.
+        // Context: Trimming trailing zero lengths from HCLEN.
+        // Proof: idx < 19 proved above; ord < 19 checked inside.
+        unsafe {
+            let ord = usize_from_u8(raw_read::<U8>(cl_ord + idx));
+            if ord < 19usize && raw_read::<U8>(cl_len + ord) != 0u8 {
+                nonzero = true;
+            }
+        }
+        if nonzero { break; }
+        hclen_u = hclen_u - 1usize;
+    }
+    let hclen = u32_from_usize_trunc(hclen_u);
+
+    // Exact Dynamic header bit cost
+    var dyn_hdr_bits = 3u64 + 5u64 + 5u64 + 4u64 + u64_from_u32(hclen) * 3u64;
+    let rs = addr_of(GZ_DEF_RLE_SYM);
+    let rle_u_raw = usize_from_u32(rle_cnt);
+    let rle_u = if rle_u_raw <= 320usize { rle_u_raw } else { 320usize };
+    var ru = 0usize;
+    while ru < rle_u {
+        invariant ru <= rle_u
+        decreases rle_u - ru
+        prove ru < 320usize;
+        // SAFETY:
+        // Validity/Bounds: ru < rle_u <= 320 == GZ_DEF_RLE_SYM.len; rsym < 19 checked before reading GZ_DEF_CL_LEN.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Single-threaded block flush.
+        // Context: Computing exact Dynamic Huffman header bit cost.
+        // Proof: ru < 320 proved above; rsym < 19 checked inside.
+        unsafe {
+            let rsym = usize_from_u8(raw_read::<U8>(rs + ru));
+            if rsym < 19usize {
+                let cb = u64_from_u32(u32_from_u8(raw_read::<U8>(cl_len + rsym)));
+                let ex = if rsym == 16usize { 2u64 } else if rsym == 17usize { 3u64 } else if rsym == 18usize { 7u64 } else { 0u64 };
+                dyn_hdr_bits = dyn_hdr_bits + cb + ex;
+            }
+        }
+        ru = ru + 1usize;
+    }
+    let dyn_bits = dyn_hdr_bits + dyn_data_bits;
+
+    // Select smallest block encoding: Stored vs Fixed vs Dynamic!
+    if stored_bits <= fix_bits && stored_bits <= dyn_bits && raw_len <= 65535usize {
+        // BTYPE = 00 (Stored)
+        bw_put(bfinal_bit, 3u32);
+        bw_flush_byte_align();
+        let l16 = u32_from_usize_trunc(raw_len);
+        let nl16 = (l16 ^ 0xFFFFu32) & 0xFFFFu32;
+        var shdr: [U8; 4] = zeroed;
+        let sp = addr_of_mut(shdr);
+        // SAFETY:
+        // Validity/Bounds: Offsets 0..3 within [U8; 4] shdr.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Writing RFC 1951 Stored block LEN and NLEN header.
+        // Proof: Constant offsets 0..3 < 4.
+        unsafe {
+            raw_write::<U8>(sp + 0usize, u8_from_u32_trunc(l16 & 255u32));
+            raw_write::<U8>(sp + 1usize, u8_from_u32_trunc((l16 >> 8u32) & 255u32));
+            raw_write::<U8>(sp + 2usize, u8_from_u32_trunc(nl16 & 255u32));
+            raw_write::<U8>(sp + 3usize, u8_from_u32_trunc((nl16 >> 8u32) & 255u32));
+        }
+        if !def_emit_raw_bytes(sp, 4usize) { return false; }
+        if !def_emit_raw_bytes(raw_ptr, raw_len) { return false; }
+    } else if fix_bits <= dyn_bits {
+        // BTYPE = 01 (Fixed Huffman)
+        bw_put(bfinal_bit | (1u64 << 1u64), 3u32);
+        def_emit_tokens(tok_cnt, fl, addr_of(GZ_ENC_FIX_CODE), 0usize, 0usize);
+    } else {
+        // BTYPE = 10 (Dynamic Huffman)
+        bw_put(bfinal_bit | (2u64 << 1u64), 3u32);
+        bw_put(u64_from_u32(hlit - 257u32), 5u32);
+        bw_put(u64_from_u32(hdist - 1u32), 5u32);
+        bw_put(u64_from_u32(hclen - 4u32), 4u32);
+        let hclen_lim = if hclen_u <= 19usize { hclen_u } else { 19usize };
+        var cu = 0usize;
+        while cu < hclen_lim {
+            invariant cu <= hclen_lim
+            decreases hclen_lim - cu
+            prove cu < 19usize;
+            var clb = 0u64;
+            // SAFETY:
+            // Validity/Bounds: cu < 19 == GZ_ENC_CL_ORD.len; ord < 19 checked before reading GZ_DEF_CL_LEN.
+            // Alignment: 1-byte U8 loads.
+            // Aliasing: Single-threaded block flush.
+            // Context: Reading 3-bit code-length alphabet entry for dynamic header.
+            // Proof: cu < 19 proved above; ord < 19 checked inside.
+            unsafe {
+                let ord = usize_from_u8(raw_read::<U8>(cl_ord + cu));
+                if ord < 19usize {
+                    clb = u64_from_u32(u32_from_u8(raw_read::<U8>(cl_len + ord)));
+                }
+            }
+            bw_put(clb, 3u32);
+            cu = cu + 1usize;
+        }
+        let re = addr_of(GZ_DEF_RLE_EX);
+        ru = 0usize;
+        while ru < rle_u {
+            invariant ru <= rle_u
+            decreases rle_u - ru
+            prove ru < 320usize;
+            var rsym = 0usize;
+            var rex = 0u64;
+            var cc = 0u64;
+            var cb = 0u32;
+            // SAFETY:
+            // Validity/Bounds: ru < rle_u <= 320 == GZ_DEF_RLE_SYM/EX len; rsym < 19 checked before reading CL tables.
+            // Alignment: Natural U8/U16 alignments.
+            // Aliasing: Single-threaded block flush.
+            // Context: Reading RLE symbol, extra bits, and code-length Huffman code.
+            // Proof: ru < 320 proved above; rsym < 19 checked inside.
+            unsafe {
+                rsym = usize_from_u8(raw_read::<U8>(rs + ru));
+                rex = u64_from_u32(u32_from_u8(raw_read::<U8>(re + ru)));
+                if rsym < 19usize {
+                    cc = u64_from_u32(u32_from_u16(raw_read::<U16>(cl_code + (rsym << 1usize))));
+                    cb = u32_from_u8(raw_read::<U8>(cl_len + rsym));
+                }
+            }
+            if rsym < 19usize {
+                if rsym == 16usize {
+                    bw_put(cc | (rex << u64_from_u32(cb)), cb + 2u32);
+                } else if rsym == 17usize {
+                    bw_put(cc | (rex << u64_from_u32(cb)), cb + 3u32);
+                } else if rsym == 18usize {
+                    bw_put(cc | (rex << u64_from_u32(cb)), cb + 7u32);
+                } else {
+                    bw_put(cc, cb);
+                }
+            }
+            ru = ru + 1usize;
+        }
+        def_emit_tokens(tok_cnt, ll, lc, dl, dc);
+    }
+
+    dst_get(DS_OUT_ERR) == 0u64
+}
+
+// ============================================================================
+// Hash-Chain LZ77 Match Finder with AVX2+SWAR Match-Length Comparator
+// ============================================================================
+#inline
+local fn def_hash3(ptr: USize) -> USize {
+    returns(r => r < DEF_HASH_SIZE)
+    // SAFETY:
+    // Validity/Bounds: Caller guarantees [ptr, ptr+4) is within GZ_DEF_WIN (at least 4B ahead).
+    // Alignment: Unaligned U32 load.
+    // Aliasing: Read-only sliding window.
+    // Context: 3-byte multiplicative LZ77 hash into 32768-entry head table.
+    // Proof: Result masked with DEF_HASH_MASK (32767 < 32768).
+    let v = unsafe { raw_read_unaligned::<U32>(ptr) } & 0x00FF_FFFFu32;
+    let h = ((v * 0x1E35_A7BDu32) >> 17u32) & DEF_HASH_MASK;
+    usize_from_u32(h)
+}
+
+#inline
+local fn def_insert_hash(win: USize, pos: USize, base_abs: U32) -> U32 {
+    returns(_ => true)
+    let h = def_hash3(win + pos);
+    let abs_pos = base_abs + u32_from_usize_trunc(pos);
+    let head_p = addr_of_mut(GZ_DEF_HEAD);
+    let prev_p = addr_of_mut(GZ_DEF_PREV);
+    let p_idx = usize_from_u32(abs_pos & DEF_HASH_MASK);
+    prove h < DEF_HASH_SIZE && p_idx < DEF_HASH_SIZE;
+    var old = 0u32;
+    // SAFETY:
+    // Validity/Bounds: h < 32768 and p_idx < 32768 == GZ_DEF_HEAD/PREV.len.
+    // Alignment: 4-byte aligned U32 loads/stores.
+    // Aliasing: Single-threaded LZ77 encoder.
+    // Context: Inserting current position into LZ77 hash chain.
+    // Proof: h < 32768 && p_idx < 32768 proved above.
+    unsafe {
+        old = raw_read::<U32>(head_p + (h << 2usize));
+        raw_write::<U32>(prev_p + (p_idx << 2usize), old);
+        raw_write::<U32>(head_p + (h << 2usize), abs_pos);
+    }
+    old
+}
+
+// Finds longest match at `win + pos` walking hash chain starting at `cand_abs`.
+// `abs_pack` = (min_abs << 32) | base_abs; `lim_pack` = (nice_len << 32) | max_chain.
+// Returns `(best_len << 16) | best_dist` (or 0 if no match >= 3).
+#noinline
+local fn def_find_match(
+    win: USize,
+    pos: USize,
+    max_len: USize,
+    cand_start: U32,
+    abs_pack: U64,
+    lim_pack: U64
+) -> U32 {
+    returns(_ => true)
+    if max_len < DEF_MIN_MATCH || cand_start == 0u32 || pos > DEF_WIN_CAP - 3usize { return 0u32; }
+    let base_abs = u32_from_u64_trunc(abs_pack);
+    let min_abs = u32_from_u64_trunc(abs_pack >> 32u64);
+    let max_chain = u32_from_u64_trunc(lim_pack);
+    let nice_len = usize_from_u64(lim_pack >> 32u64);
+    let cur_abs = base_abs + u32_from_usize_trunc(pos);
+    let prev_p = addr_of(GZ_DEF_PREV);
+    let cur_p = win + pos;
+
+    // Preload first 2 bytes + tail bytes of current position for fast candidate rejection
+    prove pos <= DEF_WIN_CAP - 3usize;
+    var cur_w0 = 0u16;
+    var scan_end_b0 = 0u8;
+    var scan_end_b1 = 0u8;
+    // SAFETY:
+    // Validity/Bounds: pos <= DEF_WIN_CAP - 3 guarantees [cur_p, cur_p+3) is within GZ_DEF_WIN.
+    // Alignment: Unaligned U16 load and 1-byte U8 loads.
+    // Aliasing: Read-only sliding window.
+    // Context: Preloading prefix and end-of-match bytes for fast LZ77 chain filtering.
+    // Proof: pos <= DEF_WIN_CAP - 3 proved above.
+    unsafe {
+        cur_w0 = raw_read_unaligned::<U16>(cur_p);
+        scan_end_b0 = raw_read::<U8>(cur_p + 2usize);
+        scan_end_b1 = raw_read::<U8>(cur_p + 1usize);
+    }
+
+    var best_len = 2usize; // only accept matches >= 3
+    var best_dist = 0usize;
+
+    var cand = cand_start;
+    var steps = 0u32;
+    while steps < max_chain && cand >= min_abs && cand < cur_abs {
+        invariant steps <= max_chain && best_len <= max_len
+        decreases max_chain - steps
+        let dist_u32 = cur_abs - cand;
+        if dist_u32 > 32768u32 { break; }
+        let dist = usize_from_u32(dist_u32);
+        if dist > pos { break; }
+        let cand_off = pos - dist;
+        let cand_p = win + cand_off;
+
+        // Ultra-fast end-of-best-match + prefix-2-byte filter (rejects >95% of non-improving links!)
+        let cand_end = cand_off + best_len;
+        if cand_end < DEF_WIN_CAP && cand_off + 2usize <= DEF_WIN_CAP {
+            prove cand_end < DEF_WIN_CAP;
+            // SAFETY:
+            // Validity/Bounds: cand_off < pos and best_len <= max_len <= DEF_WIN_CAP - pos.
+            // Alignment: 1-byte U8 and unaligned U16 loads.
+            // Aliasing: Read-only sliding window.
+            // Context: Fast end-byte + prefix filter before AVX2/SWAR match length scan.
+            // Proof: cand_end < DEF_WIN_CAP proved above.
+            let end_ok = unsafe {
+                raw_read::<U8>(cand_p + best_len) == scan_end_b0 &&
+                raw_read::<U8>(cand_p + best_len - 1usize) == scan_end_b1 &&
+                raw_read_unaligned::<U16>(cand_p) == cur_w0
+            };
+            if end_ok {
+                let mlen = gz_match_len_avx2(cur_p, cand_p, max_len);
+                if mlen > best_len {
+                    best_len = mlen;
+                    best_dist = dist;
+                    if best_len >= nice_len || best_len >= max_len { break; }
+                    let pos_end = pos + best_len;
+                    if pos_end < DEF_WIN_CAP {
+                        prove pos_end < DEF_WIN_CAP;
+                        // SAFETY:
+                        // Validity/Bounds: pos + best_len < DEF_WIN_CAP inside GZ_DEF_WIN.
+                        // Alignment: 1-byte U8 loads.
+                        // Aliasing: Read-only sliding window.
+                        // Context: Updating end-of-best-match filter bytes after finding longer match.
+                        // Proof: pos_end < DEF_WIN_CAP proved above.
+                        unsafe {
+                            scan_end_b0 = raw_read::<U8>(cur_p + best_len);
+                            scan_end_b1 = raw_read::<U8>(cur_p + best_len - 1usize);
+                        }
+                    }
+                }
+            }
+        }
+
+        let p_idx = usize_from_u32(cand & DEF_HASH_MASK);
+        prove p_idx < DEF_HASH_SIZE;
+        // SAFETY:
+        // Validity/Bounds: p_idx < 32768 == GZ_DEF_PREV.len.
+        // Alignment: 4-byte aligned U32 load.
+        // Aliasing: Read-only hash chain.
+        // Context: Advancing to previous hash-chain entry.
+        // Proof: p_idx < 32768 proved above.
+        let nxt = unsafe { raw_read::<U32>(prev_p + (p_idx << 2usize)) };
+        if nxt >= cand { break; }
+        cand = nxt;
+        steps = steps + 1u32;
+    }
+
+    if best_len < DEF_MIN_MATCH || best_dist == 0usize { return 0u32; }
+    (u32_from_usize_trunc(best_len) << 16u32) | u32_from_usize_trunc(best_dist)
+}
+
+// ============================================================================
+// Core Streaming DEFLATE Engine (handles fd, mmap, or memory input, >4 GiB!)
+// ============================================================================
+local fn def_reset_block_freqs() -> Unit {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: 286*4 and 30*4 match GZ_DEF_LIT_FREQ and GZ_DEF_DIST_FREQ byte sizes.
+    // Alignment: Byte memset.
+    // Aliasing: Single-threaded deflate encoder.
+    // Context: Resetting per-block frequency histograms.
+    // Proof: Exact array capacities.
+    unsafe {
+        raw_mem_set(addr_of_mut(GZ_DEF_LIT_FREQ), 0u8, 286usize << 2usize);
+        raw_mem_set(addr_of_mut(GZ_DEF_DIST_FREQ), 0u8, 30usize << 2usize);
+    }
+}
+
+#inline
+local fn def_record_lit(tok_cnt: USize, b: U8) -> USize {
+    returns(r => r <= DEF_MAX_TOKS)
+    if tok_cnt >= DEF_MAX_TOKS { return DEF_MAX_TOKS; }
+    let bi = usize_from_u8(b);
+    prove tok_cnt < DEF_MAX_TOKS && bi < 286usize;
+    // SAFETY:
+    // Validity/Bounds: tok_cnt < 32768 == GZ_DEF_TOKS.len; bi < 256 < 286 == GZ_DEF_LIT_FREQ.len.
+    // Alignment: 4-byte aligned U32 store/load.
+    // Aliasing: Single-threaded deflate encoder.
+    // Context: Recording literal token and incrementing frequency.
+    // Proof: tok_cnt < DEF_MAX_TOKS && bi < 286 proved above.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(GZ_DEF_TOKS) + (tok_cnt << 2usize), u32_from_u8(b));
+        let p = addr_of_mut(GZ_DEF_LIT_FREQ) + (bi << 2usize);
+        raw_write::<U32>(p, raw_read::<U32>(p) + 1u32);
+    }
+    tok_cnt + 1usize
+}
+
+#inline
+local fn def_record_match(tok_cnt: USize, mlen: USize, mdist: USize) -> USize {
+    returns(r => r <= DEF_MAX_TOKS)
+    if tok_cnt >= DEF_MAX_TOKS { return DEF_MAX_TOKS; }
+    if mlen < 3usize || mlen > 258usize || mdist == 0usize || mdist > 32768usize {
+        return tok_cnt;
+    }
+    let lm3 = mlen - 3usize;
+    let dm1 = u32_from_usize_trunc(mdist - 1usize);
+    let tok = 0x8000_0000u32 | (u32_from_usize_trunc(lm3) << 16u32) | dm1;
+    let dsym = usize_from_u32(enc_dist_sym(dm1));
+    prove tok_cnt < DEF_MAX_TOKS && lm3 < 256usize && dsym < 30usize;
+    // SAFETY:
+    // Validity/Bounds: tok_cnt < 32768, lm3 < 256, dsym < 30 inside respective static arrays.
+    // Alignment: Natural U32/U16 alignments.
+    // Aliasing: Single-threaded deflate encoder.
+    // Context: Recording LZ77 match token and incrementing LitLen/Dist frequencies.
+    // Proof: Bounds proved above; lsym < 286 checked below.
+    unsafe {
+        raw_write::<U32>(addr_of_mut(GZ_DEF_TOKS) + (tok_cnt << 2usize), tok);
+        let lsym = usize_from_u16(raw_read::<U16>(addr_of(GZ_ENC_LEN_SYM) + (lm3 << 1usize)));
+        if lsym < 286usize {
+            prove lsym < 286usize;
+            let lp = addr_of_mut(GZ_DEF_LIT_FREQ) + (lsym << 2usize);
+            raw_write::<U32>(lp, raw_read::<U32>(lp) + 1u32);
+        }
+        let dp = addr_of_mut(GZ_DEF_DIST_FREQ) + (dsym << 2usize);
+        raw_write::<U32>(dp, raw_read::<U32>(dp) + 1u32);
+    }
+    tok_cnt + 1usize
+}
+
+// Tuned per-level LZ77 parameters packed in [max_chain, good_len, nice_len, max_lazy, insert_limit]
+local fn def_level_params(level: U32, out_p: USize) -> Unit {
+    returns(_ => true)
+    if out_p == 0usize { return; }
+    var max_chain = 64u32;
+    var good_len = 16u32;
+    var nice_len = 128u32;
+    var max_lazy = 32u32;
+    var ins_limit = 258u32;
+    if level <= 1u32 {
+        max_chain = 4u32; good_len = 4u32; nice_len = 16u32; max_lazy = 0u32; ins_limit = 4u32;
+    } else if level == 2u32 {
+        max_chain = 8u32; good_len = 4u32; nice_len = 32u32; max_lazy = 0u32; ins_limit = 8u32;
+    } else if level == 3u32 {
+        max_chain = 16u32; good_len = 6u32; nice_len = 64u32; max_lazy = 0u32; ins_limit = 16u32;
+    } else if level == 4u32 {
+        max_chain = 16u32; good_len = 8u32; nice_len = 64u32; max_lazy = 8u32; ins_limit = 32u32;
+    } else if level == 5u32 {
+        max_chain = 32u32; good_len = 8u32; nice_len = 128u32; max_lazy = 16u32; ins_limit = 64u32;
+    } else if level == 6u32 {
+        max_chain = 48u32; good_len = 8u32; nice_len = 128u32; max_lazy = 16u32; ins_limit = 64u32;
+    } else if level == 7u32 {
+        max_chain = 128u32; good_len = 16u32; nice_len = 192u32; max_lazy = 64u32; ins_limit = 258u32;
+    } else if level == 8u32 {
+        max_chain = 256u32; good_len = 32u32; nice_len = 258u32; max_lazy = 128u32; ins_limit = 258u32;
+    } else {
+        max_chain = 1024u32; good_len = 32u32; nice_len = 258u32; max_lazy = 258u32; ins_limit = 258u32;
+    }
+    prove out_p != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Caller passes [U32; 5] (20 bytes) at out_p.
+    // Alignment: Natural U32 alignment.
+    // Aliasing: Exclusive local stack array.
+    // Context: Writing per-level LZ77 search parameters.
+    // Proof: out_p != 0usize proved above.
+    unsafe {
+        raw_write::<U32>(out_p + 0usize, max_chain);
+        raw_write::<U32>(out_p + 4usize, good_len);
+        raw_write::<U32>(out_p + 8usize, nice_len);
+        raw_write::<U32>(out_p + 12usize, max_lazy);
+        raw_write::<U32>(out_p + 16usize, ins_limit);
+    }
+}
+
+// Emits RFC 1952 GZIP header.
+local fn def_write_gzip_header(level: U32, mtime: U32, fname_ptr: USize, fname_len: USize, write_name: Bool) -> Bool {
+    returns(_ => true)
+    var hdr: [U8; 10] = zeroed;
+    let hp = addr_of_mut(hdr);
+    let has_fn = write_name && fname_ptr != 0usize && fname_len > 0usize;
+    let flg = if has_fn { 0x08u8 } else { 0x00u8 };
+    let mt = if write_name { mtime } else { 0u32 };
+    let xfl = if level >= 9u32 { 2u8 } else if level <= 1u32 { 4u8 } else { 0u8 };
+    // SAFETY:
+    // Validity/Bounds: Offsets 0..9 within [U8; 10] hdr.
+    // Alignment: 1-byte U8 stores.
+    // Aliasing: Exclusive local stack buffer.
+    // Context: Constructing 10-byte RFC 1952 GZIP header.
+    // Proof: Constant offsets 0..9 < 10.
+    unsafe {
+        raw_write::<U8>(hp + 0usize, 0x1fu8);
+        raw_write::<U8>(hp + 1usize, 0x8bu8);
+        raw_write::<U8>(hp + 2usize, 8u8);
+        raw_write::<U8>(hp + 3usize, flg);
+        raw_write::<U8>(hp + 4usize, u8_from_u32_trunc(mt & 255u32));
+        raw_write::<U8>(hp + 5usize, u8_from_u32_trunc((mt >> 8u32) & 255u32));
+        raw_write::<U8>(hp + 6usize, u8_from_u32_trunc((mt >> 16u32) & 255u32));
+        raw_write::<U8>(hp + 7usize, u8_from_u32_trunc((mt >> 24u32) & 255u32));
+        raw_write::<U8>(hp + 8usize, xfl);
+        raw_write::<U8>(hp + 9usize, 3u8); // Unix OS
+    }
+    if !def_emit_raw_bytes(hp, 10usize) { return false; }
+    var oh = 10u64;
+    if has_fn {
+        if !def_emit_raw_bytes(fname_ptr, fname_len) { return false; }
+        if !def_emit_byte(0u8) { return false; }
+        oh = oh + u64_from_usize(fname_len) + 1u64;
+    }
+    dst_set(DS_OVERHEAD, dst_get(DS_OVERHEAD) + oh);
+    true
+}
+
+local fn def_write_gzip_trailer() -> Bool {
+    returns(_ => true)
+    let crc = u32_from_u64_trunc(dst_get(DS_CRC32));
+    let isize = u32_from_u64_trunc(dst_get(DS_TOTAL_IN)); // mod 2^32 per RFC 1952!
+    var tr: [U8; 8] = zeroed;
+    let tp = addr_of_mut(tr);
+    // SAFETY:
+    // Validity/Bounds: Offsets 0..7 within [U8; 8] tr.
+    // Alignment: 1-byte U8 stores.
+    // Aliasing: Exclusive local stack buffer.
+    // Context: Writing 8-byte RFC 1952 GZIP trailer (CRC32 + ISIZE).
+    // Proof: Constant offsets 0..7 < 8.
+    unsafe {
+        raw_write::<U8>(tp + 0usize, u8_from_u32_trunc(crc & 255u32));
+        raw_write::<U8>(tp + 1usize, u8_from_u32_trunc((crc >> 8u32) & 255u32));
+        raw_write::<U8>(tp + 2usize, u8_from_u32_trunc((crc >> 16u32) & 255u32));
+        raw_write::<U8>(tp + 3usize, u8_from_u32_trunc((crc >> 24u32) & 255u32));
+        raw_write::<U8>(tp + 4usize, u8_from_u32_trunc(isize & 255u32));
+        raw_write::<U8>(tp + 5usize, u8_from_u32_trunc((isize >> 8u32) & 255u32));
+        raw_write::<U8>(tp + 6usize, u8_from_u32_trunc((isize >> 16u32) & 255u32));
+        raw_write::<U8>(tp + 7usize, u8_from_u32_trunc((isize >> 24u32) & 255u32));
+    }
+    dst_set(DS_OVERHEAD, dst_get(DS_OVERHEAD) + 8u64);
+    def_emit_raw_bytes(tp, 8usize)
+}
+
+// Ultra-fast dedicated greedy LZ77 kernel for level 1 (--fast):
+// 4-byte multiplicative hash + 2-probe chain + inline AVX2/SWAR match length -> zero register spills!
+// Returns packed `(new_pos << 32) | new_tok_cnt`.
+#noinline
+local fn def_greedy_fast_l1(
+    win: USize,
+    pos_in: USize,
+    win_end: USize,
+    tok_in: USize,
+    abs_pack: U64
+) -> U64 {
+    returns(_ => true)
+    if win == 0usize || win_end > DEF_WIN_CAP || pos_in >= win_end || tok_in >= DEF_MAX_TOKS {
+        return (u64_from_usize(pos_in) << 32u64) | u64_from_usize(tok_in);
+    }
+    let base_abs = u32_from_u64_trunc(abs_pack);
+    let min_abs = u32_from_u64_trunc(abs_pack >> 32u64);
+    let head_p = addr_of_mut(GZ_DEF_HEAD);
+    let prev_p = addr_of_mut(GZ_DEF_PREV);
+    let limit = if win_end > 4usize { win_end - 4usize } else { 0usize };
+    var pos = pos_in;
+    var tok_cnt = tok_in;
+
+    var guard_n = 0u32;
+    while pos < limit && tok_cnt < DEF_MAX_TOKS && guard_n < 262144u32 {
+        invariant guard_n <= 262144u32
+        decreases 262144u32 - guard_n
+        guard_n = guard_n + 1u32;
+        if pos > DEF_WIN_CAP - 4usize { break; }
+        let cur_abs = base_abs + u32_from_usize_trunc(pos);
+        let p_idx = usize_from_u32(cur_abs & DEF_HASH_MASK);
+        prove pos <= DEF_WIN_CAP - 4usize && p_idx < DEF_HASH_SIZE;
+        var cur4 = 0u32;
+        var cand0 = 0u32;
+        // SAFETY:
+        // Validity/Bounds: pos <= DEF_WIN_CAP - 4 guarantees [win+pos, win+pos+4) is live;
+        //   h and p_idx masked to < 32768 == GZ_DEF_HEAD/PREV.len.
+        // Alignment: Unaligned U32 load; 4-byte aligned U32 table accesses.
+        // Aliasing: Single-threaded deflate encoder.
+        // Context: Fast 4-byte hash insert and head fetch for level 1 (--fast).
+        // Proof: pos <= DEF_WIN_CAP - 4 && p_idx < 32768 proved above; h masked < 32768.
+        unsafe {
+            cur4 = raw_read_unaligned::<U32>(win + pos);
+            let h = usize_from_u32(((cur4 * 0x1E35_A7BDu32) >> 17u32) & DEF_HASH_MASK);
+            cand0 = raw_read::<U32>(head_p + (h << 2usize));
+            raw_write::<U32>(prev_p + (p_idx << 2usize), cand0);
+            raw_write::<U32>(head_p + (h << 2usize), cur_abs);
+        }
+
+        var best_len = 0usize;
+        var best_dist = 0usize;
+        var cand = cand0;
+        var probes = 0u32;
+        while probes < 3u32 && cand >= min_abs && cand < cur_abs {
+            invariant probes <= 3u32
+            decreases 3u32 - probes
+            let dist_u32 = cur_abs - cand;
+            if dist_u32 > 32768u32 { break; }
+            let dist = usize_from_u32(dist_u32);
+            if dist > pos { break; }
+            let cand_off = pos - dist;
+            if cand_off <= DEF_WIN_CAP - 4usize {
+                prove cand_off <= DEF_WIN_CAP - 4usize;
+                // SAFETY:
+                // Validity/Bounds: cand_off <= DEF_WIN_CAP - 4 inside GZ_DEF_WIN.
+                // Alignment: Unaligned U32 load.
+                // Aliasing: Read-only sliding window.
+                // Context: 4-byte prefix match filter for level 1 greedy probe.
+                // Proof: cand_off <= DEF_WIN_CAP - 4 proved above.
+                if unsafe { raw_read_unaligned::<U32>(win + cand_off) } == cur4 {
+                    let rem = win_end - pos;
+                    let max_m = if rem < DEF_MAX_MATCH { rem } else { DEF_MAX_MATCH };
+                    let mlen = gz_match_len_avx2(win + pos, win + cand_off, max_m);
+                    if mlen > best_len {
+                        best_len = mlen;
+                        best_dist = dist;
+                        if best_len >= 16usize { break; }
+                    }
+                }
+            }
+            let c_idx = usize_from_u32(cand & DEF_HASH_MASK);
+            prove c_idx < DEF_HASH_SIZE;
+            // SAFETY:
+            // Validity/Bounds: c_idx < 32768 == GZ_DEF_PREV.len.
+            // Alignment: 4-byte aligned U32 load.
+            // Aliasing: Read-only hash chain.
+            // Context: Following hash chain link during level 1 greedy probe.
+            // Proof: c_idx < 32768 proved above.
+            let nxt = unsafe { raw_read::<U32>(prev_p + (c_idx << 2usize)) };
+            if nxt >= cand { break; }
+            cand = nxt;
+            probes = probes + 1u32;
+        }
+
+        if best_len >= 4usize {
+            tok_cnt = def_record_match(tok_cnt, best_len, best_dist);
+            let next_pos = pos + best_len;
+            // Hash 1 tail byte before advancing so RLE runs keep dist=1!
+            if next_pos <= win_end && next_pos >= 1usize && next_pos <= limit {
+                let tp = next_pos - 1usize;
+                if tp <= DEF_WIN_CAP - 4usize {
+                    let t_abs = base_abs + u32_from_usize_trunc(tp);
+                    let t_idx = usize_from_u32(t_abs & DEF_HASH_MASK);
+                    prove tp <= DEF_WIN_CAP - 4usize && t_idx < DEF_HASH_SIZE;
+                    // SAFETY:
+                    // Validity/Bounds: tp <= DEF_WIN_CAP - 4 inside GZ_DEF_WIN; th/t_idx < 32768.
+                    // Alignment: Unaligned U32 load; aligned U32 hash table accesses.
+                    // Aliasing: Single-threaded deflate encoder.
+                    // Context: Inserting match tail position into hash chain to preserve dist=1 RLE.
+                    // Proof: tp <= DEF_WIN_CAP - 4 && t_idx < 32768 proved above.
+                    unsafe {
+                        let t4 = raw_read_unaligned::<U32>(win + tp);
+                        let th = usize_from_u32(((t4 * 0x1E35_A7BDu32) >> 17u32) & DEF_HASH_MASK);
+                        let told = raw_read::<U32>(head_p + (th << 2usize));
+                        raw_write::<U32>(prev_p + (t_idx << 2usize), told);
+                        raw_write::<U32>(head_p + (th << 2usize), t_abs);
+                    }
+                }
+            }
+            pos = if next_pos <= win_end { next_pos } else { win_end };
+        } else {
+            tok_cnt = def_record_lit(tok_cnt, u8_from_u32_trunc(cur4 & 255u32));
+            pos = pos + 1usize;
+        }
+    }
+    (u64_from_usize(pos) << 32u64) | u64_from_usize(tok_cnt)
+}
+
+// Core streaming DEFLATE compression loop (reads from fd if in_fd >= 0, else from [mem_in, mem_in+mem_in_len)).
+local fn def_compress_core(in_fd: I64, mem_in: USize, mem_in_len: USize, level: U32) -> I32 {
+    returns(_ => true)
+    gz_enc_tables_init();
+    gz_crc32_init();
+
+    // Clear hash head table once per stream; start abs_pos at 32768 so 0 is always empty sentinel!
+    // SAFETY:
+    // Validity/Bounds: 32768*4 == GZ_DEF_HEAD byte size.
+    // Alignment: Byte memset.
+    // Aliasing: Single-threaded deflate stream init.
+    // Context: Clearing LZ77 hash table at start of stream.
+    // Proof: Exact array capacity.
+    unsafe { raw_mem_set(addr_of_mut(GZ_DEF_HEAD), 0u8, DEF_HASH_SIZE << 2usize); }
+    dst_set(DS_BASE_ABS, 32768u64);
+    dst_set(DS_MIN_ABS, 32768u64);
+
+    var params: [U32; 5] = zeroed;
+    def_level_params(level, addr_of_mut(params));
+    let pp = addr_of(params);
+    var max_chain = 0u32;
+    var good_len = 0usize;
+    var nice_len = 0usize;
+    var max_lazy = 0usize;
+    var ins_limit = 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offsets 0, 4, 8, 12, 16 inside [U32; 5] params (20 bytes).
+    // Alignment: Natural U32 alignment.
+    // Aliasing: Exclusive local stack array.
+    // Context: Loading tuned LZ77 level parameters.
+    // Proof: 16 + 4 <= 20.
+    unsafe {
+        max_chain = raw_read::<U32>(pp + 0usize);
+        good_len = usize_from_u32(raw_read::<U32>(pp + 4usize));
+        nice_len = usize_from_u32(raw_read::<U32>(pp + 8usize));
+        max_lazy = usize_from_u32(raw_read::<U32>(pp + 12usize));
+        ins_limit = usize_from_u32(raw_read::<U32>(pp + 16usize));
+    }
+
+    let win = addr_of_mut(GZ_DEF_WIN);
+    var win_end = 0usize;
+    var pos = 0usize;
+    var block_start = 0usize;
+    var tok_cnt = 0usize;
+    var mem_pos = 0usize;
+    var eof = false;
+    var finished = false;
+    var base_abs = 32768u32;
+    var abs_pack = (32768u64 << 32u64) | 32768u64;
+    let lim_pack = (u64_from_usize(nice_len) << 32u64) | u64_from_u32(max_chain);
+    let chain1_base = if (max_chain >> 2u32) > 0u32 { max_chain >> 2u32 } else { 1u32 };
+    let lim1_good = (u64_from_usize(nice_len) << 32u64) | u64_from_u32(chain1_base);
+
+    def_reset_block_freqs();
+
+    // Outer streaming loop: fills window, runs LZ77 + lazy matching, flushes blocks
+    var outer_guard = 0u64;
+    while outer_guard < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant outer_guard <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - outer_guard
+        outer_guard = outer_guard + 1u64;
+        if pos > win_end || win_end > DEF_WIN_CAP || block_start > pos {
+            return GZ_DEF_ERR_WRITE;
+        }
+
+        // Refill sliding window when lookahead drops below 1024 bytes (or at start)
+        if !eof && win_end - pos < 1024usize {
+            // If window is past 224 KiB, flush any open block first and slide last 32 KiB down to 0
+            if pos >= DEF_WIN_SLIDE_POS {
+                if pos > block_start {
+                    if !def_flush_block(win + block_start, pos - block_start, tok_cnt, false) {
+                        return GZ_DEF_ERR_WRITE;
+                    }
+                    tok_cnt = 0usize;
+                    def_reset_block_freqs();
+                    block_start = pos;
+                }
+                let slide = pos - DEF_HIST;
+                let keep = win_end - slide;
+                if slide > 0usize && keep <= DEF_WIN_CAP {
+                    let rem_w = DEF_WIN_CAP - keep;
+                    if slide <= rem_w {
+                        prove keep <= DEF_WIN_CAP && slide <= rem_w;
+                        // SAFETY:
+                        // Validity/Bounds: [win+slide, win+slide+keep) and [win, win+keep) inside GZ_DEF_WIN.
+                        // Alignment: Byte move via raw_mem_move.
+                        // Aliasing: Single-threaded sliding window compaction.
+                        // Context: Sliding 32 KiB LZ77 history + lookahead to front of window.
+                        // Proof: keep <= DEF_WIN_CAP && slide <= rem_w proved above.
+                        unsafe { raw_mem_move(win, win + slide, keep); }
+                        pos = DEF_HIST;
+                        block_start = DEF_HIST;
+                        win_end = keep;
+                        let new_base = dst_get(DS_BASE_ABS) + u64_from_usize(slide);
+                        if new_base >= 0x7000_0000u64 {
+                            // Every ~1.8 GiB, safely reset absolute position base to prevent U32 wrap!
+                            // SAFETY:
+                            // Validity/Bounds: DEF_HASH_SIZE*4 == GZ_DEF_HEAD byte size.
+                            // Alignment: Byte memset.
+                            // Aliasing: Single-threaded deflate stream.
+                            // Context: Clearing hash head table on 1.8 GiB absolute-offset wrap reset.
+                            // Proof: Exact array capacity.
+                            unsafe { raw_mem_set(addr_of_mut(GZ_DEF_HEAD), 0u8, DEF_HASH_SIZE << 2usize); }
+                            dst_set(DS_BASE_ABS, 32768u64);
+                            dst_set(DS_MIN_ABS, 32768u64 + u64_from_usize(DEF_HIST));
+                            base_abs = 32768u32;
+                            abs_pack = ((32768u64 + u64_from_usize(DEF_HIST)) << 32u64) | 32768u64;
+                        } else {
+                            dst_set(DS_BASE_ABS, new_base);
+                            base_abs = u32_from_u64_trunc(new_base);
+                            abs_pack = (dst_get(DS_MIN_ABS) << 32u64) | u64_from_u32(base_abs);
+                        }
+                    }
+                }
+            }
+
+            // Read more input bytes into [win + win_end .. win + DEF_WIN_CAP)
+            if win_end <= DEF_WIN_CAP {
+                var r_steps = 0u32;
+                while !eof && win_end < DEF_WIN_CAP - 4usize && r_steps < 262144u32 {
+                    invariant win_end <= DEF_WIN_CAP && r_steps <= 262144u32
+                    decreases 262144u32 - r_steps
+                    r_steps = r_steps + 1u32;
+                    let space = (DEF_WIN_CAP - 4usize) - win_end;
+                    if in_fd < 0i64 {
+                        if mem_pos >= mem_in_len {
+                            eof = true;
+                            break;
+                        }
+                        let rem_m = mem_in_len - mem_pos;
+                        let take = if rem_m < space { rem_m } else { space };
+                        if take == 0usize { break; }
+                        let w_rem = DEF_WIN_CAP - win_end;
+                        if take > w_rem { break; }
+                        prove take <= w_rem;
+                        // SAFETY:
+                        // Validity/Bounds: mem_pos + take <= mem_in_len and win_end + take <= DEF_WIN_CAP.
+                        // Alignment: Byte copy via raw_mem_copy.
+                        // Aliasing: Disjoint input memory/mmap and deflate window.
+                        // Context: Copying input chunk into deflate sliding window.
+                        // Proof: take <= w_rem proved above.
+                        unsafe { raw_mem_copy(win + win_end, mem_in + mem_pos, take); }
+                        let new_crc = gz_crc32_update(u32_from_u64_trunc(dst_get(DS_CRC32)), win + win_end, take);
+                        dst_set(DS_CRC32, u64_from_u32(new_crc));
+                        dst_set(DS_TOTAL_IN, dst_get(DS_TOTAL_IN) + u64_from_usize(take));
+                        mem_pos = mem_pos + take;
+                        let nw = win_end + take;
+                        win_end = if nw <= DEF_WIN_CAP { nw } else { DEF_WIN_CAP };
+                        if mem_pos >= mem_in_len { eof = true; }
+                    } else {
+                        let rc = gz_read_retry(in_fd, win + win_end, space);
+                        if rc > 0i64 {
+                            let got = usize_from_u64(u64_from_i64_bits(rc));
+                            let eff = if got <= space { got } else { space };
+                            let new_crc = gz_crc32_update(u32_from_u64_trunc(dst_get(DS_CRC32)), win + win_end, eff);
+                            dst_set(DS_CRC32, u64_from_u32(new_crc));
+                            dst_set(DS_TOTAL_IN, dst_get(DS_TOTAL_IN) + u64_from_usize(eff));
+                            let nw = win_end + eff;
+                            win_end = if nw <= DEF_WIN_CAP { nw } else { DEF_WIN_CAP };
+                        } else if rc == 0i64 {
+                            eof = true;
+                        } else {
+                            return GZ_DEF_ERR_READ;
+                        }
+                    }
+                }
+            }
+            // Zero 4 trailing sentinel bytes past win_end so 4-byte unaligned hash reads are always defined!
+            if win_end <= DEF_WIN_CAP - 4usize {
+                prove win_end <= DEF_WIN_CAP - 4usize;
+                // SAFETY:
+                // Validity/Bounds: win_end + 4 <= DEF_WIN_CAP == GZ_DEF_WIN.len.
+                // Alignment: Unaligned U32 store.
+                // Aliasing: Single-threaded deflate window.
+                // Context: Zeroing 4-byte sentinel past valid input for safe U32 hash loads.
+                // Proof: win_end + 4 <= DEF_WIN_CAP proved above.
+                unsafe { raw_write_unaligned::<U32>(win + win_end, 0u32); }
+            }
+        }
+
+        // Check if we finished all input!
+        if pos >= win_end {
+            if eof {
+                if !def_flush_block(win + block_start, pos - block_start, tok_cnt, true) {
+                    return GZ_DEF_ERR_WRITE;
+                }
+                finished = true;
+                break;
+            }
+            continue;
+        }
+
+        // Fast-path level 1 (--fast): dispatch entire buffered chunk into tiny zero-spill greedy kernel!
+        if level <= 1u32 && win_end - pos > 4usize && tok_cnt < DEF_MAX_TOKS {
+            let chunk_end = if eof { win_end } else if win_end > 1024usize { win_end - 1024usize } else { pos };
+            if chunk_end > pos + 4usize {
+                let packed = def_greedy_fast_l1(win, pos, chunk_end, tok_cnt, abs_pack);
+                let npos = usize_from_u64(packed >> 32u64);
+                let ntok = usize_from_u64(packed & 0xFFFF_FFFFu64);
+                if npos >= pos && npos <= win_end && ntok <= DEF_MAX_TOKS {
+                    pos = npos;
+                    tok_cnt = ntok;
+                    if tok_cnt >= DEF_MAX_TOKS {
+                        let is_fin = eof && pos >= win_end;
+                        if !def_flush_block(win + block_start, pos - block_start, tok_cnt, is_fin) {
+                            return GZ_DEF_ERR_WRITE;
+                        }
+                        tok_cnt = 0usize;
+                        def_reset_block_freqs();
+                        block_start = pos;
+                        if is_fin {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Process one LZ77 step (literal or match, with optional lazy evaluation)
+        let lookahead = win_end - pos;
+        var mlen = 0usize;
+        var mdist = 0usize;
+
+        if lookahead >= DEF_MIN_MATCH {
+            let max_m = if lookahead < DEF_MAX_MATCH { lookahead } else { DEF_MAX_MATCH };
+            let cand = def_insert_hash(win, pos, base_abs);
+            let res = def_find_match(win, pos, max_m, cand, abs_pack, lim_pack);
+            mlen = usize_from_u32(res >> 16u32);
+            mdist = usize_from_u32(res & 0xFFFFu32);
+
+            // Discard distant 3-byte matches (> 4096 bytes away) which usually cost more bits than 3 literals!
+            if mlen == 3usize && mdist > 4096usize {
+                mlen = 0usize;
+                mdist = 0usize;
+            }
+        }
+
+        // Lazy matching (for levels >= 4): check if pos+1 has a strictly longer match!
+        if mlen >= DEF_MIN_MATCH && mlen < max_lazy && lookahead > mlen + 1usize {
+            let la1 = win_end - (pos + 1usize);
+            let max_m1 = if la1 < DEF_MAX_MATCH { la1 } else { DEF_MAX_MATCH };
+            let lim1 = if mlen >= good_len { lim1_good } else { lim_pack };
+            let cand1 = def_insert_hash(win, pos + 1usize, base_abs);
+            let res1 = def_find_match(win, pos + 1usize, max_m1, cand1, abs_pack, lim1);
+            let mlen1 = usize_from_u32(res1 >> 16u32);
+            let mdist1 = usize_from_u32(res1 & 0xFFFFu32);
+            if mlen1 > mlen + 1usize || (mlen1 == mlen + 1usize && mdist1 < mdist) {
+                // Emit current byte as literal, switch to the better match at pos+1!
+                if pos >= DEF_WIN_CAP { return GZ_DEF_ERR_WRITE; }
+                prove pos < DEF_WIN_CAP;
+                // SAFETY:
+                // Validity/Bounds: pos < win_end <= DEF_WIN_CAP.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Read-only sliding window.
+                // Context: Emitting skipped literal during lazy matching.
+                // Proof: pos < DEF_WIN_CAP proved above.
+                let b0 = unsafe { raw_read::<U8>(win + pos) };
+                tok_cnt = def_record_lit(tok_cnt, b0);
+                pos = pos + 1usize;
+                mlen = mlen1;
+                mdist = mdist1;
+                // Check block flush BEFORE recording the match if token buffer is full!
+                if tok_cnt >= DEF_MAX_TOKS {
+                    if !def_flush_block(win + block_start, pos - block_start, tok_cnt, false) {
+                        return GZ_DEF_ERR_WRITE;
+                    }
+                    tok_cnt = 0usize;
+                    def_reset_block_freqs();
+                    block_start = pos;
+                }
+            } else {
+                // Keep original match at pos! Note we ALREADY inserted pos+1 into hash table.
+                if mlen >= DEF_MIN_MATCH {
+                    tok_cnt = def_record_match(tok_cnt, mlen, mdist);
+                    // Insert remaining interior positions (pos+2 .. pos+mlen-1) if mlen <= ins_limit
+                    if mlen <= ins_limit && mlen >= 2usize {
+                        let mlen_lim = mlen;
+                        var k = 2usize;
+                        while k < mlen_lim && pos + k + 3usize <= win_end {
+                            invariant k <= mlen_lim
+                            decreases mlen_lim - k
+                            let _ = def_insert_hash(win, pos + k, base_abs);
+                            k = k + 1usize;
+                        }
+                    } else if mlen >= 2usize && pos + mlen + 2usize <= win_end {
+                        let _ = def_insert_hash(win, pos + mlen - 1usize, base_abs);
+                    }
+                    pos = pos + mlen;
+                    if tok_cnt >= DEF_MAX_TOKS {
+                        let is_fin = eof && pos >= win_end;
+                        if !def_flush_block(win + block_start, pos - block_start, tok_cnt, is_fin) {
+                            return GZ_DEF_ERR_WRITE;
+                        }
+                        tok_cnt = 0usize;
+                        def_reset_block_freqs();
+                        block_start = pos;
+                        if is_fin {
+                            finished = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if mlen >= DEF_MIN_MATCH {
+            tok_cnt = def_record_match(tok_cnt, mlen, mdist);
+            if mlen <= ins_limit && mlen >= 1usize {
+                let mlen_lim = mlen;
+                var k = 1usize;
+                while k < mlen_lim && pos + k + 3usize <= win_end {
+                    invariant k <= mlen_lim
+                    decreases mlen_lim - k
+                    let _ = def_insert_hash(win, pos + k, base_abs);
+                    k = k + 1usize;
+                }
+            } else if mlen >= 1usize && pos + mlen + 2usize <= win_end {
+                let _ = def_insert_hash(win, pos + mlen - 1usize, base_abs);
+            }
+            pos = pos + mlen;
+        } else {
+            if pos >= DEF_WIN_CAP { return GZ_DEF_ERR_WRITE; }
+            prove pos < DEF_WIN_CAP;
+            // SAFETY:
+            // Validity/Bounds: pos < win_end <= DEF_WIN_CAP.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only sliding window.
+            // Context: Emitting unmatched literal byte.
+            // Proof: pos < DEF_WIN_CAP proved above.
+            let b = unsafe { raw_read::<U8>(win + pos) };
+            tok_cnt = def_record_lit(tok_cnt, b);
+            pos = pos + 1usize;
+        }
+
+        if tok_cnt >= DEF_MAX_TOKS {
+            let is_fin = eof && pos >= win_end;
+            if !def_flush_block(win + block_start, pos - block_start, tok_cnt, is_fin) {
+                return GZ_DEF_ERR_WRITE;
+            }
+            tok_cnt = 0usize;
+            def_reset_block_freqs();
+            block_start = pos;
+            if is_fin {
+                finished = true;
+                break;
+            }
+        }
+    }
+
+    if !finished { return GZ_DEF_ERR_WRITE; }
+    bw_flush_byte_align();
+    if dst_get(DS_OUT_ERR) != 0u64 { return GZ_DEF_ERR_WRITE; }
+    GZ_DEF_OK
+}
+
+local fn def_reset_state(mem_out: USize, mem_out_cap: USize) -> Unit {
+    returns(_ => true)
+    var i = 0usize;
+    while i < 16usize {
+        invariant i <= 16usize
+        decreases 16usize - i
+        dst_set(i, 0u64);
+        i = i + 1usize;
+    }
+    dst_set(DS_MEM_OUT_PTR, u64_from_usize(mem_out));
+    dst_set(DS_MEM_OUT_CAP, u64_from_usize(mem_out_cap));
+}
+
+// Public streaming GZIP compress from file descriptor (writes to `gz_out_*`).
+pub fn gz_deflate_fd(
+    in_fd: I64,
+    level: U32,
+    mtime: U32,
+    fname_ptr: USize,
+    fname_len: USize,
+    write_name: Bool,
+) -> I32 {
+    returns(_ => true)
+    def_reset_state(0usize, 0usize);
+    if !def_write_gzip_header(level, mtime, fname_ptr, fname_len, write_name) { return GZ_DEF_ERR_WRITE; }
+    let rc = def_compress_core(in_fd, 0usize, 0usize, level);
+    if rc != GZ_DEF_OK { return rc; }
+    if !def_write_gzip_trailer() { return GZ_DEF_ERR_WRITE; }
+    if !def_out_flush_buf() { return GZ_DEF_ERR_WRITE; }
+    GZ_DEF_OK
+}
+
+// Public zero-copy mmap GZIP compress (writes to `gz_out_*`).
+pub fn gz_deflate_mmap(
+    in_ptr: USize,
+    in_len: USize,
+    level: U32,
+    mtime: U32,
+    fname_ptr: USize,
+    fname_len: USize,
+) -> I32 {
+    returns(_ => true)
+    def_reset_state(0usize, 0usize);
+    let write_name = fname_ptr != 0usize || mtime != 0u32;
+    if !def_write_gzip_header(level, mtime, fname_ptr, fname_len, write_name) { return GZ_DEF_ERR_WRITE; }
+    let rc = def_compress_core(-1i64, in_ptr, in_len, level);
+    if rc != GZ_DEF_OK { return rc; }
+    if !def_write_gzip_trailer() { return GZ_DEF_ERR_WRITE; }
+    if !def_out_flush_buf() { return GZ_DEF_ERR_WRITE; }
+    GZ_DEF_OK
+}
+
+// Pure memory-to-memory GZIP compress (for Tier-0 unit tests).
+pub fn gz_deflate_gzip_mem(
+    in_ptr: USize,
+    in_len: USize,
+    level: U32,
+    out_ptr: USize,
+    out_cap: USize,
+    out_len_slot: USize,
+) -> I32 {
+    returns(_ => true)
+    def_reset_state(out_ptr, out_cap);
+    if !def_write_gzip_header(level, 0u32, 0usize, 0usize, false) { return GZ_DEF_ERR_SPACE; }
+    let rc = def_compress_core(-1i64, in_ptr, in_len, level);
+    if rc != GZ_DEF_OK { return rc; }
+    if !def_write_gzip_trailer() { return GZ_DEF_ERR_SPACE; }
+    if !def_out_flush_buf() { return GZ_DEF_ERR_SPACE; }
+    if out_len_slot != 0usize {
+        prove out_len_slot != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid USize output length slot.
+        // Alignment: Natural USize alignment.
+        // Aliasing: Exclusive caller slot.
+        // Context: Returning compressed byte count for memory deflate API.
+        // Proof: out_len_slot != 0usize proved above.
+        unsafe { raw_write::<USize>(out_len_slot, usize_from_u64(dst_get(DS_MEM_OUT_LEN))); }
+    }
+    GZ_DEF_OK
+}

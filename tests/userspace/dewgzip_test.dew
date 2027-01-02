@@ -1,0 +1,505 @@
+// Tier-0 Pure-Dew Unit Tests for DewGzip (`tests/userspace/dewgzip_test.dew`).
+// Run with:
+//   dew test --cpu=x86-64-v3 --prove-strict \
+//       userspace/dewgzip/sys.dew userspace/dewgzip/crc32.dew \
+//       userspace/dewgzip/inflate.dew userspace/dewgzip/deflate.dew \
+//       tests/userspace/dewgzip_test.dew
+
+#align(64)
+static mut GZT_BUF_A: [U8; 70000] = zeroed
+#align(64)
+static mut GZT_BUF_B: [U8; 70000] = zeroed
+#align(64)
+static mut GZT_COMP: [U8; 80000] = zeroed
+#align(64)
+static mut GZT_DECOMP: [U8; 70000] = zeroed
+#align(16)
+static mut GZT_FREQ: [U32; 286] = zeroed
+#align(16)
+static mut GZT_LENS: [U8; 286] = zeroed
+#align(16)
+static mut GZT_CODES: [U16; 286] = zeroed
+#align(64)
+static mut GZT_HTAB: [U32; 2048] = zeroed
+
+local fn gzt_write_str(dst: USize, s: StrView) -> USize {
+    returns(r => r == usize_from_u32(s.len))
+    let n = usize_from_u32(s.len);
+    var i = 0u32;
+    while i < s.len {
+        invariant i <= s.len
+        decreases s.len - i
+        let ch = s[i];
+        let off = usize_from_u32(i);
+        prove i < s.len;
+        // SAFETY:
+        // Validity/Bounds: Caller provides destination buffer with >= s.len bytes; i < s.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Disjoint string literal and static test buffer.
+        // Context: Copying ASCII test vector into static test buffer.
+        // Proof: i < s.len proved above.
+        unsafe { raw_write::<U8>(dst + off, ch); }
+        i = i + 1u32;
+    }
+    n
+}
+
+test "dewgzip bitops and bitrev16" {
+    let c0 = gz_ctz32(1u32);
+    let c31 = gz_ctz32(0x8000_0000u32);
+    let c32 = gz_ctz32(0u32);
+    prove c0 <= 32u32 && c31 <= 32u32 && c32 <= 32u32;
+    assert(c0 == 0u32);
+    assert(c31 == 31u32);
+    assert(c32 == 32u32);
+    let c64_0 = gz_ctz64(1u64);
+    let c64_40 = gz_ctz64(0x0000_0100_0000_0000u64);
+    let c64_64 = gz_ctz64(0u64);
+    prove c64_0 <= 64u64 && c64_40 <= 64u64 && c64_64 <= 64u64;
+    assert(c64_0 == 0u64);
+    assert(c64_40 == 40u64);
+    assert(c64_64 == 64u64);
+    let br1 = gz_bitrev16(0x0001u32, 5u32);
+    let br2 = gz_bitrev16(0x0019u32, 5u32);
+    let br3 = gz_bitrev16(0x0003u32, 8u32);
+    prove br1 < 65536u32 && br2 < 65536u32 && br3 < 65536u32;
+    assert(br1 == 0x0010u32);
+    assert(br2 == 0x0013u32); // 11001 -> 10011
+    assert(br3 == 0x00C0u32);
+}
+
+test "dewgzip slicing-by-8 CRC32 IEEE 802.3 test vectors" {
+    let buf = addr_of_mut(GZT_BUF_A);
+    // Empty input -> 0
+    assert(gz_crc32_update(0u32, buf, 0usize) == 0u32);
+    // Standard IEEE 802.3 check value: "123456789" -> 0xCBF43926
+    let n = gzt_write_str(buf, "123456789");
+    assert(n == 9usize);
+    assert(gz_crc32_update(0u32, buf, n) == 0xCBF4_3926u32);
+    // Streaming incremental update byte-by-byte and unaligned chunks must match!
+    var c_inc = 0u32;
+    var i = 0usize;
+    while i < n {
+        invariant i <= n
+        decreases n - i
+        c_inc = gz_crc32_update(c_inc, buf + i, 1usize);
+        i = i + 1usize;
+    }
+    assert(c_inc == 0xCBF4_3926u32);
+    // Split 3 + 6 and 4 + 5
+    let c3 = gz_crc32_update(0u32, buf, 3usize);
+    assert(gz_crc32_update(c3, buf + 3usize, 6usize) == 0xCBF4_3926u32);
+    // Large 1000-byte buffer: whole vs split at 17, 137, 500
+    var k = 0usize;
+    while k < 1000usize {
+        invariant k <= 1000usize
+        decreases 1000usize - k
+        prove k < 70000usize;
+        // SAFETY:
+        // Validity/Bounds: k < 1000 < 70000 == GZT_BUF_A.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded unit test buffer.
+        // Context: Filling 1000-byte pseudo-random test vector for CRC32 split check.
+        // Proof: k < 70000 proved above.
+        unsafe { raw_write::<U8>(buf + k, u8_from_u32_trunc(u32_from_usize_trunc((k * 131usize + 17usize) & 255usize))); }
+        k = k + 1usize;
+    }
+    let full_crc = gz_crc32_update(0u32, buf, 1000usize);
+    var sc = gz_crc32_update(0u32, buf, 17usize);
+    sc = gz_crc32_update(sc, buf + 17usize, 120usize);
+    sc = gz_crc32_update(sc, buf + 137usize, 363usize);
+    sc = gz_crc32_update(sc, buf + 500usize, 500usize);
+    assert(sc == full_crc);
+}
+
+test "dewgzip fused AVX2+SWAR match_len_avx2 at all boundary offsets" {
+    let a = addr_of_mut(GZT_BUF_A);
+    let b = addr_of_mut(GZT_BUF_B);
+    let positions: Array<U32> = [0u32, 1u32, 3u32, 7u32, 8u32, 9u32, 15u32, 31u32, 32u32, 39u32, 40u32, 71u32, 72u32, 127u32, 257u32, 258u32];
+    let np = positions.len;
+    var pi = 0u32;
+    while pi < 16u32 && pi < np {
+        invariant pi <= 16u32 && pi <= np
+        decreases 16u32 - pi
+        let pos = usize_from_u32(positions[pi]);
+        // SAFETY:
+        // Validity/Bounds: 300 < 70000 == GZT_BUF_A/B len; pos < 258 < 70000 checked inside.
+        // Alignment: Byte memset and 1-byte U8 store.
+        // Aliasing: Disjoint static test buffers GZT_BUF_A and GZT_BUF_B.
+        // Context: Preparing mismatch at exact boundary offset pos.
+        // Proof: 300 < 70000 and pos < 258 checked before store.
+        unsafe {
+            raw_mem_set(a, b'Q', 300usize);
+            raw_mem_set(b, b'Q', 300usize);
+            if pos < 258usize {
+                raw_write::<U8>(b + pos, b'Z');
+            }
+        }
+        assert(gz_match_len_avx2(a, b, 258usize) == pos);
+        pi = pi + 1u32;
+    }
+    // Also test short max_len < 8
+    // SAFETY:
+    // Validity/Bounds: 16 < 70000 == GZT_BUF_A/B len; offset 4 < 16.
+    // Alignment: Byte memset and 1-byte U8 store.
+    // Aliasing: Disjoint static test buffers.
+    // Context: Testing short match_len_avx2 (< 8 bytes).
+    // Proof: Constant 16 < 70000.
+    unsafe {
+        raw_mem_set(a, b'A', 16usize);
+        raw_mem_set(b, b'A', 16usize);
+        raw_write::<U8>(b + 4usize, b'B');
+    }
+    assert(gz_match_len_avx2(a, b, 5usize) == 4usize);
+    assert(gz_match_len_avx2(a, b, 3usize) == 3usize);
+}
+
+test "dewgzip LZ77 copy overlapping and non-overlapping distances 1..32768" {
+    let win = addr_of_mut(GZT_BUF_A);
+    let dists: Array<U32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 15u32, 16u32, 31u32, 32u32, 64u32, 32768u32];
+    let nd = dists.len;
+    var di = 0u32;
+    while di < 14u32 && di < nd {
+        invariant di <= 14u32 && di <= nd
+        decreases 14u32 - di
+        let dist_raw = usize_from_u32(dists[di]);
+        if dist_raw == 0usize || dist_raw > 32768usize { break; }
+        let dist = dist_raw;
+        // Seed prefix [0..dist) with distinct pattern bytes
+        var i = 0usize;
+        while i < dist {
+            invariant i <= dist && dist <= 32768usize
+            decreases dist - i
+            prove i < 70000usize;
+            // SAFETY:
+            // Validity/Bounds: i < dist <= 32768 < 70000 == GZT_BUF_A.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Single-threaded unit test buffer.
+            // Context: Seeding LZ77 history prefix for overlap/non-overlap copy verification.
+            // Proof: i < 70000 proved above.
+            unsafe { raw_write::<U8>(win + i, u8_from_u32_trunc(u32_from_usize_trunc((i * 37usize + 11usize) & 255usize))); }
+            i = i + 1usize;
+        }
+        let mlen = 258usize;
+        gz_lz_copy(win + dist, dist, mlen);
+        // Verify exact recurrence: win[dist + k] == win[k] for all k in 0..mlen
+        var k = 0usize;
+        while k < mlen {
+            invariant k <= mlen && dist <= 32768usize
+            decreases mlen - k
+            let dst_off = dist + k;
+            prove k < 70000usize && dst_off < 70000usize;
+            var got = 0u8;
+            var exp = 0u8;
+            // SAFETY:
+            // Validity/Bounds: k < 258 and dist + k <= 33025 < 70000 == GZT_BUF_A.len.
+            // Alignment: 1-byte U8 loads.
+            // Aliasing: Read-only comparison in single-threaded unit test.
+            // Context: Verifying exact LZ77 copy recurrence win[dist + k] == win[k].
+            // Proof: k < 70000 && dst_off < 70000 proved above.
+            unsafe {
+                got = raw_read::<U8>(win + dst_off);
+                exp = raw_read::<U8>(win + k);
+            }
+            assert(got == exp);
+            k = k + 1usize;
+        }
+        di = di + 1u32;
+    }
+}
+
+test "dewgzip Kraft-exact length-limited canonical Huffman builder & validator" {
+    gz_rfc_tables_init();
+    let fp = addr_of_mut(GZT_FREQ);
+    let lp = addr_of_mut(GZT_LENS);
+    let cp = addr_of_mut(GZT_CODES);
+    let tab = addr_of_mut(GZT_HTAB);
+
+    // Fibonacci-like skewed frequencies on 30 symbols (unconstrained Huffman depth > 15!)
+    // SAFETY:
+    // Validity/Bounds: 286*4 == GZT_FREQ byte size.
+    // Alignment: Byte memset.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Zeroing frequency array before Huffman builder test.
+    // Proof: Exact capacity 286 * 4.
+    unsafe { raw_mem_set(fp, 0u8, 286usize << 2usize); }
+    var a = 1u32;
+    var b = 1u32;
+    var i = 0usize;
+    while i < 30usize {
+        invariant i <= 30usize
+        decreases 30usize - i
+        prove i < 286usize;
+        // SAFETY:
+        // Validity/Bounds: i < 30 < 286 == GZT_FREQ.len.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Single-threaded unit test buffer.
+        // Context: Seeding Fibonacci-skewed symbol frequencies.
+        // Proof: i < 286 proved above.
+        unsafe { raw_write::<U32>(fp + (i << 2usize), a); }
+        let nxt = if a < 100000000u32 { a + b } else { a };
+        a = b;
+        b = nxt;
+        i = i + 1usize;
+    }
+    gz_huff_build_encode(fp, 30u32, 15u32, lp, cp);
+    // Verify Kraft sum == 2^15 and every active symbol has 1 <= len <= 15
+    var ksum = 0u32;
+    i = 0usize;
+    while i < 30usize {
+        invariant i <= 30usize
+        decreases 30usize - i
+        prove i < 286usize;
+        // SAFETY:
+        // Validity/Bounds: i < 30 < 286 == GZT_LENS.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded unit test buffer.
+        // Context: Reading generated Huffman code length for Kraft sum check.
+        // Proof: i < 286 proved above.
+        let l = u32_from_u8(unsafe { raw_read::<U8>(lp + i) });
+        assert(l >= 1u32 && l <= 15u32);
+        if l >= 1u32 && l <= 15u32 {
+            ksum = ksum + (1u32 << (15u32 - l));
+        }
+        i = i + 1usize;
+    }
+    assert(ksum == 32768u32);
+    // Decoder MUST accept this generated canonical tree!
+    assert(gz_huff_build_decode(lp, 30u32, 9u32, tab, 1024usize, 2u32));
+
+    // Also test 7-bit max limit on 19 code-length symbols
+    gz_huff_build_encode(fp, 19u32, 7u32, lp, cp);
+    var ksum7 = 0u32;
+    i = 0usize;
+    while i < 19usize {
+        invariant i <= 19usize
+        decreases 19usize - i
+        prove i < 286usize;
+        // SAFETY:
+        // Validity/Bounds: i < 19 < 286 == GZT_LENS.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded unit test buffer.
+        // Context: Reading generated 7-bit CL Huffman length for Kraft sum check.
+        // Proof: i < 286 proved above.
+        let l = u32_from_u8(unsafe { raw_read::<U8>(lp + i) });
+        assert(l >= 1u32 && l <= 7u32);
+        if l >= 1u32 && l <= 7u32 {
+            ksum7 = ksum7 + (1u32 << (7u32 - l));
+        }
+        i = i + 1usize;
+    }
+    assert(ksum7 == 128u32);
+    assert(gz_huff_build_decode(lp, 19u32, 7u32, tab, 128usize, 0u32));
+
+    // Oversubscribed tree (three 1-bit codes) MUST be rejected!
+    // SAFETY:
+    // Validity/Bounds: 19 < 286 == GZT_LENS.len.
+    // Alignment: Byte memset and 1-byte U8 stores.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Constructing invalid oversubscribed Huffman tree test vector.
+    // Proof: Constant 19 < 286.
+    unsafe {
+        raw_mem_set(lp, 0u8, 19usize);
+        raw_write::<U8>(lp + 0usize, 1u8);
+        raw_write::<U8>(lp + 1usize, 1u8);
+        raw_write::<U8>(lp + 2usize, 1u8);
+    }
+    assert(!gz_huff_build_decode(lp, 19u32, 7u32, tab, 128usize, 0u32));
+
+    // Incomplete code-length tree (single 1-bit code) MUST be rejected!
+    // SAFETY:
+    // Validity/Bounds: 19 < 286 == GZT_LENS.len.
+    // Alignment: Byte memset and 1-byte U8 store.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Constructing invalid incomplete Huffman tree test vector.
+    // Proof: Constant 19 < 286.
+    unsafe {
+        raw_mem_set(lp, 0u8, 19usize);
+        raw_write::<U8>(lp + 0usize, 1u8);
+    }
+    assert(!gz_huff_build_decode(lp, 19u32, 7u32, tab, 128usize, 0u32));
+}
+
+test "dewgzip raw RFC 1951 stored, fixed, and invalid block checks" {
+    let inp = addr_of_mut(GZT_COMP);
+    let out = addr_of_mut(GZT_DECOMP);
+    let cap = 70000usize;
+    var out_len = 0usize;
+    prove cap >= 10usize;
+
+    // 1. Valid raw Stored block (BFINAL=1, BTYPE=00, LEN=5, NLEN=0xFFFA, "hello")
+    // SAFETY:
+    // Validity/Bounds: Offsets 0..9 < 80000 == GZT_COMP.len.
+    // Alignment: 1-byte U8 stores.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Writing raw RFC 1951 Stored block test vector.
+    // Proof: Constant 9 < 80000.
+    unsafe {
+        raw_write::<U8>(inp + 0usize, 0x01u8);
+        raw_write::<U8>(inp + 1usize, 0x05u8);
+        raw_write::<U8>(inp + 2usize, 0x00u8);
+        raw_write::<U8>(inp + 3usize, 0xFAu8);
+        raw_write::<U8>(inp + 4usize, 0xFFu8);
+        raw_write::<U8>(inp + 5usize, b'h');
+        raw_write::<U8>(inp + 6usize, b'e');
+        raw_write::<U8>(inp + 7usize, b'l');
+        raw_write::<U8>(inp + 8usize, b'l');
+        raw_write::<U8>(inp + 9usize, b'o');
+    }
+    assert(gz_inflate_raw_mem(inp, 10usize, out, 70000usize, addr_of_mut(out_len)) == GZ_INF_OK);
+    assert(out_len == 5usize);
+    // SAFETY:
+    // Validity/Bounds: Offsets 0 and 4 < 70000 == GZT_DECOMP.len.
+    // Alignment: 1-byte U8 loads.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Verifying decoded Stored block bytes.
+    // Proof: Constant 4 < 70000.
+    assert(unsafe { raw_read::<U8>(out) == b'h' && raw_read::<U8>(out + 4usize) == b'o' });
+
+    // 2. Corrupted Stored NLEN -> MUST reject with GZ_INF_ERR_BAD_STORED
+    // SAFETY:
+    // Validity/Bounds: Offset 3 < 80000 == GZT_COMP.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Corrupting Stored NLEN byte for rejection check.
+    // Proof: Constant 3 < 80000.
+    unsafe { raw_write::<U8>(inp + 3usize, 0xFBu8); }
+    assert(gz_inflate_raw_mem(inp, 10usize, out, 70000usize, addr_of_mut(out_len)) == GZ_INF_ERR_BAD_STORED);
+
+    // 3. Invalid block type BTYPE=11 -> MUST reject with GZ_INF_ERR_BAD_BTYPE
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 80000 == GZT_COMP.len.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Writing reserved BTYPE=11 header for rejection check.
+    // Proof: Constant 0 < 80000.
+    unsafe { raw_write::<U8>(inp + 0usize, 0x07u8); }
+    assert(gz_inflate_raw_mem(inp, 2usize, out, 70000usize, addr_of_mut(out_len)) == GZ_INF_ERR_BAD_BTYPE);
+
+    // 4. Valid empty Fixed block (BFINAL=1, BTYPE=01, EOB=0000000 -> 0x03, 0x00)
+    // SAFETY:
+    // Validity/Bounds: Offsets 0 and 1 < 80000 == GZT_COMP.len.
+    // Alignment: 1-byte U8 stores.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Writing empty Fixed Huffman block test vector.
+    // Proof: Constant 1 < 80000.
+    unsafe {
+        raw_write::<U8>(inp + 0usize, 0x03u8);
+        raw_write::<U8>(inp + 1usize, 0x00u8);
+    }
+    assert(gz_inflate_raw_mem(inp, 2usize, out, 70000usize, addr_of_mut(out_len)) == GZ_INF_OK);
+    assert(out_len == 0usize);
+}
+
+test "dewgzip GZIP deflate/inflate round-trip across levels 1, 6, 9 and trailing rules" {
+    let src = addr_of_mut(GZT_BUF_A);
+    let cmp = addr_of_mut(GZT_COMP);
+    let dec = addr_of_mut(GZT_DECOMP);
+    var clen = 0usize;
+    var dlen = 0usize;
+
+    // 1. Empty payload + GNU trailing-byte rules (NUL -> OK, 1 nonzero -> EOF, 2 nonzero -> WARN_TRAILING)
+    assert(gz_deflate_gzip_mem(src, 0usize, 6u32, cmp, 80000usize, addr_of_mut(clen)) == GZ_DEF_OK);
+    assert(clen == 20usize);
+    assert(gz_inflate_gzip_mem(cmp, clen, dec, 70000usize, addr_of_mut(dlen)) == GZ_INF_OK);
+    assert(dlen == 0usize);
+    let clen_v = clen;
+    if clen_v <= 79998usize {
+        prove clen_v <= 79998usize;
+        // SAFETY:
+        // Validity/Bounds: clen_v <= 79998 guarantees clen_v + 2 <= 80000 == GZT_COMP.len.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Single-threaded unit test buffer.
+        // Context: Appending 1 NUL byte after valid gzip member (returns GZ_INF_WARN_TRAILING_Z).
+        // Proof: clen_v <= 79998 proved above.
+        unsafe { raw_write::<U8>(cmp + clen_v, 0u8); }
+        assert(gz_inflate_gzip_mem(cmp, clen_v + 1usize, dec, 70000usize, addr_of_mut(dlen)) == GZ_INF_WARN_TRAILING_Z);
+        // SAFETY:
+        // Validity/Bounds: clen_v <= 79998 guarantees clen_v + 2 <= 80000 == GZT_COMP.len.
+        // Alignment: 1-byte U8 stores.
+        // Aliasing: Single-threaded unit test buffer.
+        // Context: Appending 1 nonzero byte 'Z' (must reject with GZ_INF_ERR_EOF per GNU gzip 1.15).
+        // Proof: clen_v <= 79998 proved above.
+        unsafe { raw_write::<U8>(cmp + clen_v, b'Z'); }
+        assert(gz_inflate_gzip_mem(cmp, clen_v + 1usize, dec, 70000usize, addr_of_mut(dlen)) == GZ_INF_ERR_EOF);
+        // SAFETY:
+        // Validity/Bounds: clen_v <= 79998 guarantees clen_v + 2 <= 80000 == GZT_COMP.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded unit test buffer.
+        // Context: Appending 2nd nonzero byte 'Z' (must return GZ_INF_WARN_TRAILING).
+        // Proof: clen_v <= 79998 proved above.
+        unsafe { raw_write::<U8>(cmp + clen_v + 1usize, b'Z'); }
+        assert(gz_inflate_gzip_mem(cmp, clen_v + 2usize, dec, 70000usize, addr_of_mut(dlen)) == GZ_INF_WARN_TRAILING);
+    }
+
+    // 2. Highly repetitive payload (RLE max-match 258 + dynamic Huffman)
+    // SAFETY:
+    // Validity/Bounds: 40000 < 70000 == GZT_BUF_A.len.
+    // Alignment: Byte memset.
+    // Aliasing: Single-threaded unit test buffer.
+    // Context: Filling repetitive 40 KiB payload for RLE round-trip test.
+    // Proof: Constant 40000 < 70000.
+    unsafe { raw_mem_set(src, b'A', 40000usize); }
+    assert(gz_deflate_gzip_mem(src, 40000usize, 6u32, cmp, 80000usize, addr_of_mut(clen)) == GZ_DEF_OK);
+    assert(clen < 200usize);
+    assert(gz_inflate_gzip_mem(cmp, clen, dec, 70000usize, addr_of_mut(dlen)) == GZ_INF_OK);
+    assert(dlen == 40000usize);
+    assert(gz_match_len_avx2(src, dec, 40000usize) == 40000usize);
+
+    // 3. Incompressible pseudo-random payload (triggers Stored block selection!)
+    var rng = 0x1234_5678_9ABC_DEF1u64;
+    var i = 0usize;
+    while i < 20000usize {
+        invariant i <= 20000usize
+        decreases 20000usize - i
+        rng = rng ^ (rng << 13u64);
+        rng = rng ^ (rng >> 7u64);
+        rng = rng ^ (rng << 17u64);
+        prove i < 70000usize;
+        // SAFETY:
+        // Validity/Bounds: i < 20000 < 70000 == GZT_BUF_A.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded unit test buffer.
+        // Context: Generating incompressible pseudo-random test payload.
+        // Proof: i < 70000 proved above.
+        unsafe { raw_write::<U8>(src + i, u8_from_u32_trunc(u32_from_u64_trunc(rng & 255u64))); }
+        i = i + 1usize;
+    }
+    assert(gz_deflate_gzip_mem(src, 20000usize, 6u32, cmp, 80000usize, addr_of_mut(clen)) == GZ_DEF_OK);
+    assert(clen <= 20040usize); // Stored block overhead is tiny!
+    assert(gz_inflate_gzip_mem(cmp, clen, dec, 70000usize, addr_of_mut(dlen)) == GZ_INF_OK);
+    assert(dlen == 20000usize);
+    assert(gz_match_len_avx2(src, dec, 20000usize) == 20000usize);
+
+    // 4. Structured repeating text across levels 1, 6, 9 (exercises lazy matching + multi-block!)
+    var pos = 0usize;
+    while pos + 32usize <= 68000usize {
+        invariant pos <= 68000usize
+        decreases 68000usize - pos
+        let _ = gzt_write_str(src + pos, "kernel::vmm: map page 0xffff8000");
+        let tail_off = pos + 31usize;
+        prove tail_off < 70000usize;
+        // SAFETY:
+        // Validity/Bounds: pos + 31 < 68000 < 70000 == GZT_BUF_A.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded unit test buffer.
+        // Context: Varying trailing digit across structured 32-byte records.
+        // Proof: tail_off < 70000 proved above.
+        unsafe { raw_write::<U8>(src + tail_off, u8_from_u32_trunc(u32_from_usize_trunc(48usize + ((pos >> 5usize) & 7usize)))); }
+        pos = pos + 32usize;
+    }
+    let levels: Array<U32> = [1u32, 6u32, 9u32];
+    let nl = levels.len;
+    var li = 0u32;
+    while li < 3u32 && li < nl {
+        invariant li <= 3u32 && li <= nl
+        decreases 3u32 - li
+        let lvl = levels[li];
+        assert(gz_deflate_gzip_mem(src, pos, lvl, cmp, 80000usize, addr_of_mut(clen)) == GZ_DEF_OK);
+        assert(clen < pos / 10usize);
+        assert(gz_inflate_gzip_mem(cmp, clen, dec, 70000usize, addr_of_mut(dlen)) == GZ_INF_OK);
+        assert(dlen == pos);
+        assert(gz_match_len_avx2(src, dec, pos) == pos);
+        li = li + 1u32;
+    }
+}

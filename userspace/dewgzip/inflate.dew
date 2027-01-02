@@ -1,0 +1,3241 @@
+// DewGzip RFC 1951 DEFLATE Decompressor + RFC 1952 GZIP Framing
+// (`userspace/dewgzip/inflate.dew`).
+// Features:
+//  - 64-bit LSB-first branchless bit-buffer refill
+//  - 11-bit LitLen root + subtable & 9-bit Dist root + subtable with pre-decoded base/extra
+//  - Strict RFC 1951 canonical Huffman validation (oversubscribed, incomplete, RLE, sym 286/287/30/31)
+//  - 64 KiB + 32 KiB zero-wraparound sliding window with AVX2/SWAR LZ77 copy & slicing-by-8 CRC32
+//  - Full RFC 1952 header (FEXTRA, FNAME, FCOMMENT, FHCRC), concatenated members, trailing-garbage handling
+// Pure Dew, zero libc, --prove-strict verified, 0 assume.
+
+// Inflate return codes
+pub const GZ_INF_OK: I32 = 0i32
+pub const GZ_INF_WARN_TRAILING: I32 = 1i32
+pub const GZ_INF_WARN_TRAILING_Z: I32 = 2i32
+pub const GZ_INF_ERR_BAD_MAGIC: I32 = -1i32
+pub const GZ_INF_ERR_BAD_METHOD: I32 = -2i32
+pub const GZ_INF_ERR_BAD_FLAGS: I32 = -3i32
+pub const GZ_INF_ERR_HDR_CRC: I32 = -4i32
+pub const GZ_INF_ERR_EOF: I32 = -5i32
+pub const GZ_INF_ERR_BAD_BTYPE: I32 = -6i32
+pub const GZ_INF_ERR_BAD_STORED: I32 = -7i32
+pub const GZ_INF_ERR_BAD_TREE: I32 = -8i32
+pub const GZ_INF_ERR_BAD_SYM: I32 = -9i32
+pub const GZ_INF_ERR_BAD_DIST: I32 = -10i32
+pub const GZ_INF_ERR_CRC: I32 = -11i32
+pub const GZ_INF_ERR_ISIZE: I32 = -12i32
+pub const GZ_INF_ERR_WRITE: I32 = -13i32
+pub const GZ_INF_ERR_READ: I32 = -14i32
+pub const GZ_INF_ERR_FNAME_TOO_LARGE: I32 = -15i32
+
+// Huffman table dimensions (11-bit LitLen root = 99.5%+ single-lookup hit rate!)
+local const LL_ROOT_BITS: U32 = 11u32
+local const LL_ROOT_SIZE: USize = 2048usize
+local const LL_TAB_CAP: USize = 4096usize
+local const DIST_ROOT_BITS: U32 = 9u32
+local const DIST_ROOT_SIZE: USize = 512usize
+local const DIST_TAB_CAP: USize = 1024usize
+local const CL_ROOT_BITS: U32 = 7u32
+local const CL_TAB_CAP: USize = 128usize
+
+// Sliding window dimensions: 64 KiB L2-hot flush chunk + 32 KiB history + 320B headroom
+local const INF_INBUF_CAP: USize = 262144usize
+local const INF_WIN_CAP: USize = 98624usize
+local const INF_WIN_FLUSH: USize = 65536usize
+local const INF_HIST_SIZE: USize = 32768usize
+
+// State slots in GZ_INF_ST: [U64; 22]
+local const IS_IN_FD: USize = 0usize
+local const IS_IN_BASE: USize = 1usize
+local const IS_IN_POS: USize = 2usize
+local const IS_IN_END: USize = 3usize
+local const IS_IN_EOF: USize = 4usize
+local const IS_IN_ERR: USize = 5usize
+local const IS_BITBUF: USize = 6usize
+local const IS_BITCNT: USize = 7usize
+local const IS_BYTES_FED: USize = 8usize
+local const IS_TOTAL_OUT: USize = 9usize
+local const IS_LAST_CRC: USize = 10usize
+local const IS_LAST_MTIME: USize = 11usize
+local const IS_HAS_FNAME: USize = 12usize
+local const IS_FNAME_LEN: USize = 13usize
+local const IS_MEM_OUT_PTR: USize = 14usize
+local const IS_MEM_OUT_CAP: USize = 15usize
+local const IS_MEM_OUT_LEN: USize = 16usize
+local const IS_MEMBER_CNT: USize = 17usize
+local const IS_WIN_POS: USize = 18usize
+local const IS_WIN_FLUSHED: USize = 19usize
+local const IS_OVERHEAD: USize = 20usize
+local const IS_FNAME_RAW_LEN: USize = 21usize
+local const IS_ST_LEN: USize = 22usize
+
+#align(16)
+static mut GZ_INF_ST: [U64; 22] = zeroed
+#align(64)
+static mut GZ_INF_INBUF: [U8; 262144] = zeroed
+#align(64)
+static mut GZ_INF_WIN: [U8; 98624] = zeroed
+#align(64)
+static mut GZ_INF_LL_TAB: [U32; 4096] = zeroed
+#align(64)
+static mut GZ_INF_DIST_TAB: [U32; 1024] = zeroed
+#align(64)
+static mut GZ_INF_CL_TAB: [U32; 128] = zeroed
+#align(16)
+static mut GZ_INF_LENS: [U8; 320] = zeroed
+#align(16)
+static mut GZ_INF_CL_LENS: [U8; 19] = zeroed
+#align(16)
+static mut GZ_INF_SUB_MAX: [U8; 2048] = zeroed
+#align(16)
+static mut GZ_INF_FNAME: [U8; 4096] = zeroed
+#align(8)
+static mut GZ_INF_MEMBER_META: [U64; 2] = zeroed // [0] = member_crc (U32), [1] = member_out (U64)
+#align(8)
+static mut GZ_INF_FNAME_LIM: [U64; 5] = zeroed // [0]=enforce_limit, [1]=dir_len, [2]=force2, [3]=saw_ff_err, [4]=unused
+#align(8)
+static mut GZ_INF_DIAG_NAME: [U64; 2] = zeroed // [0]=name_ptr, [1]=name_len for immediate `-ff` per-member diagnostics
+#align(8)
+static mut GZ_INF_NEED_BITS: [U32; 2] = zeroed // [0]=ll_need_bits (<=9), [1]=dist_need_bits (<=6) for GNU NEEDBITS parity on EOF
+#align(8)
+static mut GZ_INF_BAD_FLG: [U8; 8] = zeroed // [0]=last offending RFC 1952 FLG byte for exact hex diagnostics
+#align(8)
+static mut GZ_INF_BAD_HCRC: [U32; 2] = zeroed // [0]=stored FHCRC, [1]=computed FHCRC for exact hex diagnostics
+#align(8)
+static mut GZ_INF_PEEK_WARN: [U32; 5] = zeroed // [0]=warn_flags, [1]=flg, [2]=warn_hcrc, [3]=got_hcrc, [4]=exp_hcrc
+
+// RFC 1951 static lookup tables (initialized once)
+#align(16)
+static mut GZ_LEN_BASE: [U16; 29] = zeroed
+#align(16)
+static mut GZ_LEN_EXTRA: [U8; 29] = zeroed
+#align(16)
+static mut GZ_DIST_BASE: [U16; 30] = zeroed
+#align(16)
+static mut GZ_DIST_EXTRA: [U8; 30] = zeroed
+#align(16)
+static mut GZ_CL_ORDER: [U8; 19] = zeroed
+#align(8)
+static mut GZ_RFC_READY: [U64; 1] = zeroed
+
+#inline
+local fn ist_get(idx: USize) -> U64 {
+    returns(_ => true)
+    if idx >= IS_ST_LEN { return 0u64; }
+    prove idx < IS_ST_LEN;
+    // SAFETY:
+    // Validity/Bounds: idx < 22 == GZ_INF_ST.len.
+    // Alignment: #align(16) [U64; 22]; idx << 3 preserves 8-byte alignment.
+    // Aliasing: Single-threaded inflate state.
+    // Context: Reading inflate state slot.
+    // Proof: idx < 22 proved above.
+    unsafe { raw_read::<U64>(addr_of(GZ_INF_ST) + (idx << 3usize)) }
+}
+
+#inline
+local fn ist_set(idx: USize, val: U64) -> Unit {
+    returns(_ => true)
+    if idx >= IS_ST_LEN { return; }
+    prove idx < IS_ST_LEN;
+    // SAFETY:
+    // Validity/Bounds: idx < 22 == GZ_INF_ST.len.
+    // Alignment: #align(16) [U64; 22].
+    // Aliasing: Single-threaded inflate state.
+    // Context: Writing inflate state slot.
+    // Proof: idx < 22 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(GZ_INF_ST) + (idx << 3usize), val); }
+}
+
+pub fn gz_inf_set_fname_limit(enable: Bool, dir_len: USize) -> Unit {
+    returns(_ => true)
+    let p = addr_of_mut(GZ_INF_FNAME_LIM);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_FNAME_LIM is [U64; 4] (32 bytes); offsets 0 and 8 are in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate configuration.
+    // Context: Configuring GNU MAX_PATH_LEN (1024) header FNAME enforcement for `-lN`/`-dN`.
+    // Proof: 8 + 8 <= 32.
+    unsafe {
+        raw_write::<U64>(p, if enable { 1u64 } else { 0u64 });
+        raw_write::<U64>(p + 8usize, u64_from_usize(dir_len));
+    }
+}
+
+pub fn gz_inf_set_diag_name(name_p: USize, name_len: USize) -> Unit {
+    returns(_ => true)
+    let p = addr_of_mut(GZ_INF_DIAG_NAME);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_DIAG_NAME is [U64; 2] (16 bytes); offsets 0 and 8 are in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate configuration.
+    // Context: Recording active filename for immediate per-member `-ff` diagnostics.
+    // Proof: 8 + 8 <= 16.
+    unsafe {
+        raw_write::<U64>(p, u64_from_usize(name_p));
+        raw_write::<U64>(p + 8usize, u64_from_usize(name_len));
+    }
+}
+
+local fn inf_hex_nibble(n: U8) -> U8 {
+    returns(r => r >= 48u8 && r <= 102u8)
+    let lo = n & 15u8;
+    if lo < 10u8 { 48u8 + lo } else { 87u8 + lo }
+}
+
+local fn inf_set_bad_flags_byte(flg: U8) -> Unit {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_BAD_FLG is [U8; 8]; offset 0 is in-bounds.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Single-threaded inflate header parser.
+    // Context: Recording offending RFC 1952 FLG byte for exact hex diagnostic.
+    // Proof: 0 < 8.
+    unsafe { raw_write::<U8>(addr_of_mut(GZ_INF_BAD_FLG), flg); }
+}
+
+pub fn gz_inf_get_bad_flags() -> U8 {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_BAD_FLG is [U8; 8]; offset 0 is in-bounds.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Single-threaded inflate error reporter.
+    // Context: Reading offending RFC 1952 FLG byte for exact hex diagnostic.
+    // Proof: 0 < 8.
+    unsafe { raw_read::<U8>(addr_of(GZ_INF_BAD_FLG)) }
+}
+
+local fn inf_set_bad_hcrc(got_v: U32, exp_v: U32) -> Unit {
+    returns(_ => true)
+    let p = addr_of_mut(GZ_INF_BAD_HCRC);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_BAD_HCRC is [U32; 2] (8 bytes); offsets 0 and 4 are in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate header parser.
+    // Context: Recording stored and computed FHCRC values for exact GNU hex diagnostics.
+    // Proof: 4 + 4 <= 8.
+    unsafe {
+        raw_write::<U32>(p, got_v & 0xFFFFu32);
+        raw_write::<U32>(p + 4usize, exp_v & 0xFFFFu32);
+    }
+}
+
+pub fn gz_inf_get_bad_hcrc_got() -> U32 {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_BAD_HCRC is [U32; 2] (8 bytes); offset 0 is in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate error reporter.
+    // Context: Reading stored FHCRC checksum value for diagnostic output.
+    // Proof: 0 + 4 <= 8.
+    unsafe { raw_read::<U32>(addr_of(GZ_INF_BAD_HCRC)) }
+}
+
+pub fn gz_inf_get_bad_hcrc_exp() -> U32 {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_BAD_HCRC is [U32; 2] (8 bytes); offset 4 is in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate error reporter.
+    // Context: Reading computed FHCRC checksum value for diagnostic output.
+    // Proof: 4 + 4 <= 8.
+    unsafe { raw_read::<U32>(addr_of(GZ_INF_BAD_HCRC) + 4usize) }
+}
+
+local fn inf_emit_ff_hcrc_diag(got_v: U32, exp_v: U32) -> Unit {
+    returns(_ => true)
+    var msg: [U8; 52] = zeroed;
+    let mp = addr_of_mut(msg);
+    let g0 = inf_hex_nibble(u8_from_u32_trunc((got_v >> 12u32) & 15u32));
+    let g1 = inf_hex_nibble(u8_from_u32_trunc((got_v >> 8u32) & 15u32));
+    let g2 = inf_hex_nibble(u8_from_u32_trunc((got_v >> 4u32) & 15u32));
+    let g3 = inf_hex_nibble(u8_from_u32_trunc(got_v & 15u32));
+    let e0 = inf_hex_nibble(u8_from_u32_trunc((exp_v >> 12u32) & 15u32));
+    let e1 = inf_hex_nibble(u8_from_u32_trunc((exp_v >> 8u32) & 15u32));
+    let e2 = inf_hex_nibble(u8_from_u32_trunc((exp_v >> 4u32) & 15u32));
+    let e3 = inf_hex_nibble(u8_from_u32_trunc(exp_v & 15u32));
+    // SAFETY:
+    // Validity/Bounds: ": header checksum 0xXXXX != computed checksum 0xYYYY" is 52 bytes == [U8; 52].
+    // Alignment: Byte copies and U8 stores into local stack buffer.
+    // Aliasing: Exclusive local stack buffer.
+    // Context: Formatting exact GNU gzip 1.15 FHCRC hex checksum diagnostic under `-ff`.
+    // Proof: 20 + 4 + 24 + 4 == 52 <= 52.
+    unsafe {
+        raw_mem_copy(mp, bytes_ptr(b": header checksum 0x"), 20usize);
+        raw_write::<U8>(mp + 20usize, g0);
+        raw_write::<U8>(mp + 21usize, g1);
+        raw_write::<U8>(mp + 22usize, g2);
+        raw_write::<U8>(mp + 23usize, g3);
+        raw_mem_copy(mp + 24usize, bytes_ptr(b" != computed checksum 0x"), 24usize);
+        raw_write::<U8>(mp + 48usize, e0);
+        raw_write::<U8>(mp + 49usize, e1);
+        raw_write::<U8>(mp + 50usize, e2);
+        raw_write::<U8>(mp + 51usize, e3);
+    }
+    inf_emit_ff_diag(mp, 52usize);
+}
+
+local fn inf_save_peek_warns(wflg: Bool, flg: U8, whc: Bool, got_v: U32, exp_v: U32) -> Unit {
+    returns(_ => true)
+    let p = addr_of_mut(GZ_INF_PEEK_WARN);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_PEEK_WARN is [U32; 5] (20 bytes); offsets 0, 4, 8, 12, 16 are in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate header peek.
+    // Context: Saving pending `-ff` header warnings in case destination-directory check fails before inflate.
+    // Proof: 16 + 4 <= 20.
+    unsafe {
+        raw_write::<U32>(p + 0usize, if wflg { 1u32 } else { 0u32 });
+        raw_write::<U32>(p + 4usize, u32_from_u8(flg));
+        raw_write::<U32>(p + 8usize, if whc { 1u32 } else { 0u32 });
+        raw_write::<U32>(p + 12usize, got_v & 0xFFFFu32);
+        raw_write::<U32>(p + 16usize, exp_v & 0xFFFFu32);
+    }
+}
+
+pub fn gz_inf_emit_peek_warns(name_p: USize, name_len: USize) -> Unit {
+    returns(_ => true)
+    let p = addr_of(GZ_INF_PEEK_WARN);
+    var wflg = 0u32;
+    var flg_u = 0u32;
+    var whc = 0u32;
+    var got_v = 0u32;
+    var exp_v = 0u32;
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_PEEK_WARN is [U32; 5] (20 bytes); offsets 0..16 are in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate error reporter.
+    // Context: Emitting deferred `-ff` header warnings on early destination-directory failure.
+    // Proof: 16 + 4 <= 20.
+    unsafe {
+        wflg = raw_read::<U32>(p + 0usize);
+        flg_u = raw_read::<U32>(p + 4usize);
+        whc = raw_read::<U32>(p + 8usize);
+        got_v = raw_read::<U32>(p + 12usize);
+        exp_v = raw_read::<U32>(p + 16usize);
+    }
+    gz_inf_set_diag_name(name_p, name_len);
+    if wflg != 0u32 { inf_emit_ff_flags_diag(u8_from_u32_trunc(flg_u)); }
+    if whc != 0u32 { inf_emit_ff_hcrc_diag(got_v, exp_v); }
+    gz_inf_set_diag_name(0usize, 0usize);
+}
+
+local fn inf_emit_ff_diag(msg_p: USize, msg_len: USize) -> Unit {
+    returns(_ => true)
+    let p = addr_of(GZ_INF_DIAG_NAME);
+    var np = 0usize;
+    var nlen = 0usize;
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_DIAG_NAME is [U64; 2] (16 bytes); offsets 0 and 8 are in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate header parser.
+    // Context: Reading active filename for immediate per-member `-ff` diagnostic emission.
+    // Proof: 8 + 8 <= 16.
+    unsafe {
+        np = usize_from_u64(raw_read::<U64>(p));
+        nlen = usize_from_u64(raw_read::<U64>(p + 8usize));
+    }
+    if np != 0usize && nlen > 0usize {
+        let _ = gz_write_all_fd(2i64, bytes_ptr(b"dewgzip: "), 9usize);
+        let _ = gz_write_all_fd(2i64, np, nlen);
+        let _ = gz_write_all_fd(2i64, msg_p, msg_len);
+        let _ = gz_write_all_fd(2i64, bytes_ptr(b"\n"), 1usize);
+    }
+    let fp = addr_of_mut(GZ_INF_FNAME_LIM);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_FNAME_LIM is [U64; 5] (40 bytes); offset 24 is in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate header parser.
+    // Context: Marking that `-ff` encountered a header warning/error requiring exit code 1.
+    // Proof: 24 + 8 <= 40.
+    unsafe { raw_write::<U64>(fp + 24usize, 1u64); }
+}
+
+local fn inf_emit_ff_flags_diag(flg: U8) -> Unit {
+    returns(_ => true)
+    var msg: [U8; 32] = zeroed;
+    let mp = addr_of_mut(msg);
+    let hi_ch = inf_hex_nibble(flg >> 4u8);
+    let lo_ch = inf_hex_nibble(flg & 15u8);
+    // SAFETY:
+    // Validity/Bounds: " has flags 0xXX -- not supported" is exactly 32 bytes, matching [U8; 32].
+    // Alignment: Byte copies and U8 stores into stack array.
+    // Aliasing: Exclusive local stack buffer.
+    // Context: Formatting exact GNU gzip 1.15 reserved-flag hex diagnostic under `-ff`.
+    // Proof: 13 + 2 + 17 == 32 <= 32.
+    unsafe {
+        raw_mem_copy(mp, bytes_ptr(b" has flags 0x"), 13usize);
+        raw_write::<U8>(mp + 13usize, hi_ch);
+        raw_write::<U8>(mp + 14usize, lo_ch);
+        raw_mem_copy(mp + 15usize, bytes_ptr(b" -- not supported"), 17usize);
+    }
+    inf_emit_ff_diag(mp, 32usize);
+}
+
+local fn inf_set_need_bits(ll_nb: U32, dist_nb: U32) -> Unit {
+    returns(_ => true)
+    let p = addr_of_mut(GZ_INF_NEED_BITS);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_NEED_BITS is [U32; 2] (8 bytes); offsets 0 and 4 are in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate table setup.
+    // Context: Storing GNU-matching NEEDBITS root widths for EOF boundary parity.
+    // Proof: 4 + 4 <= 8.
+    unsafe {
+        raw_write::<U32>(p, ll_nb);
+        raw_write::<U32>(p + 4usize, dist_nb);
+    }
+}
+
+local fn inf_get_ll_need_bits() -> U32 {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_NEED_BITS is [U32; 2] (8 bytes); offset 0 is in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate decode loop.
+    // Context: Reading LitLen NEEDBITS width on EOF boundary.
+    // Proof: 0 + 4 <= 8.
+    unsafe { raw_read::<U32>(addr_of(GZ_INF_NEED_BITS)) }
+}
+
+local fn inf_get_dist_need_bits() -> U32 {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_NEED_BITS is [U32; 2] (8 bytes); offset 4 is in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate decode loop.
+    // Context: Reading Dist NEEDBITS width on EOF boundary.
+    // Proof: 4 + 4 <= 8.
+    unsafe { raw_read::<U32>(addr_of(GZ_INF_NEED_BITS) + 4usize) }
+}
+
+pub fn gz_inf_set_ignore_hcrc(enable: Bool) -> Unit {
+    returns(_ => true)
+    let p = addr_of_mut(GZ_INF_FNAME_LIM);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_FNAME_LIM is [U64; 5] (40 bytes); offsets 16, 24, 32 are in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate configuration.
+    // Context: Configuring `-ff` (force >= 2) FHCRC/reserved-flag continuation and clearing counters.
+    // Proof: 32 + 8 <= 40.
+    unsafe {
+        raw_write::<U64>(p + 16usize, if enable { 1u64 } else { 0u64 });
+        raw_write::<U64>(p + 24usize, 0u64);
+        raw_write::<U64>(p + 32usize, 0u64);
+    }
+}
+
+pub fn gz_inf_bad_hcrc_count() -> U64 {
+    returns(_ => true)
+    let p = addr_of(GZ_INF_FNAME_LIM);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_FNAME_LIM is [U64; 5] (40 bytes); offset 24 is in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate status read.
+    // Context: Reading count of mismatched FHCRC members skipped under `-ff`.
+    // Proof: 24 + 8 <= 40.
+    unsafe { raw_read::<U64>(p + 24usize) }
+}
+
+pub fn gz_inf_bad_flags_count() -> U64 {
+    returns(_ => true)
+    let p = addr_of(GZ_INF_FNAME_LIM);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_FNAME_LIM is [U64; 5] (40 bytes); offset 32 is in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate status read.
+    // Context: Reading count of reserved-flag (0x40/0x80) members skipped under `-ff`.
+    // Proof: 32 + 8 <= 40.
+    unsafe { raw_read::<U64>(p + 32usize) }
+}
+
+local fn inf_ignore_hcrc() -> Bool {
+    returns(_ => true)
+    let p = addr_of(GZ_INF_FNAME_LIM);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_FNAME_LIM is [U64; 5] (40 bytes); offset 16 is in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded header parser.
+    // Context: Checking whether `-ff` allows continuing past mismatched FHCRC / reserved flags.
+    // Proof: 16 + 8 <= 40.
+    unsafe { raw_read::<U64>(p + 16usize) != 0u64 }
+}
+
+local fn inf_mark_bad_hcrc() -> Unit {
+    returns(_ => true)
+    let p = addr_of_mut(GZ_INF_FNAME_LIM);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_FNAME_LIM is [U64; 5] (40 bytes); offset 24 is in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded header parser.
+    // Context: Counting mismatched FHCRC members encountered under `-ff`.
+    // Proof: 24 + 8 <= 40.
+    unsafe { raw_write::<U64>(p + 24usize, raw_read::<U64>(p + 24usize) + 1u64); }
+}
+
+local fn inf_mark_bad_flags() -> Unit {
+    returns(_ => true)
+    let p = addr_of_mut(GZ_INF_FNAME_LIM);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_FNAME_LIM is [U64; 5] (40 bytes); offset 32 is in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded header parser.
+    // Context: Counting reserved-flag (0x40/0x80) members encountered under `-ff`.
+    // Proof: 32 + 8 <= 40.
+    unsafe { raw_write::<U64>(p + 32usize, raw_read::<U64>(p + 32usize) + 1u64); }
+}
+
+local fn inf_fname_limit_exceeded(raw_fn_len: U64) -> Bool {
+    returns(_ => true)
+    let p = addr_of(GZ_INF_FNAME_LIM);
+    var en = 0u64;
+    var dlen = 0u64;
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_FNAME_LIM is [U64; 2] (16 bytes); offsets 0 and 8 are in-bounds.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded header parser.
+    // Context: Checking GNU MAX_PATH_LEN (1024) FNAME limit during header parsing.
+    // Proof: 8 + 8 <= 16.
+    unsafe {
+        en = raw_read::<U64>(p);
+        dlen = raw_read::<U64>(p + 8usize);
+    }
+    if en == 0u64 { return false; }
+    if dlen >= 1024u64 || raw_fn_len >= 1024u64 { return true; }
+    dlen + raw_fn_len >= 1024u64
+}
+
+pub fn gz_inf_get_total_in() -> U64 {
+    returns(_ => true)
+    let fed = ist_get(IS_BYTES_FED);
+    let pos = ist_get(IS_IN_POS);
+    let end = ist_get(IS_IN_END);
+    let rem_buf = if end >= pos { end - pos } else { 0u64 };
+    let rem_bits_bytes = ist_get(IS_BITCNT) >> 3u64;
+    let unconsumed = rem_buf + rem_bits_bytes;
+    if fed >= unconsumed { fed - unconsumed } else { 0u64 }
+}
+
+pub fn gz_inf_get_total_out() -> U64 {
+    returns(_ => true)
+    ist_get(IS_TOTAL_OUT)
+}
+
+pub fn gz_inf_get_last_crc() -> U32 {
+    returns(_ => true)
+    u32_from_u64_trunc(ist_get(IS_LAST_CRC))
+}
+
+pub fn gz_inf_get_mtime() -> U32 {
+    returns(_ => true)
+    u32_from_u64_trunc(ist_get(IS_LAST_MTIME))
+}
+
+pub fn gz_inf_get_overhead() -> U64 {
+    returns(_ => true)
+    ist_get(IS_OVERHEAD)
+}
+
+pub fn gz_inf_get_member_count() -> U64 {
+    returns(_ => true)
+    ist_get(IS_MEMBER_CNT)
+}
+
+pub fn gz_inf_has_fname() -> Bool {
+    returns(_ => true)
+    ist_get(IS_HAS_FNAME) != 0u64
+}
+
+pub fn gz_inf_fname_ptr() -> USize {
+    returns(_ => true)
+    addr_of(GZ_INF_FNAME)
+}
+
+pub fn gz_inf_fname_len() -> USize {
+    returns(r => r <= 4095usize)
+    let n = usize_from_u64(ist_get(IS_FNAME_LEN));
+    if n <= 4095usize { n } else { 4095usize }
+}
+
+pub fn gz_inf_fname_raw_len() -> U64 {
+    returns(_ => true)
+    ist_get(IS_FNAME_RAW_LEN)
+}
+
+pub fn gz_rfc_tables_init() -> Unit {
+    returns(_ => true)
+    // SAFETY:
+    // Validity/Bounds: Offset 0 < 8 inside GZ_RFC_READY.
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded one-time table init.
+    // Context: Checking RFC 1951 table readiness.
+    // Proof: 0 + 8 <= 8.
+    if unsafe { raw_read::<U64>(addr_of(GZ_RFC_READY)) } != 0u64 { return; }
+
+    let lb = addr_of_mut(GZ_LEN_BASE);
+    let le = addr_of_mut(GZ_LEN_EXTRA);
+    let db = addr_of_mut(GZ_DIST_BASE);
+    let de = addr_of_mut(GZ_DIST_EXTRA);
+    let co = addr_of_mut(GZ_CL_ORDER);
+
+    // SAFETY:
+    // Validity/Bounds: Exact constant indices 0..28 for len tables, 0..29 for dist tables, 0..18 for cl_order.
+    // Alignment: #align(16) static arrays with natural U16/U8 alignment.
+    // Aliasing: Single-threaded one-time initialization.
+    // Context: Initializing RFC 1951 length, distance, and code-length order tables.
+    // Proof: All constant offsets strictly within array capacities (29, 30, 19).
+    unsafe {
+        // Length base & extra bits (symbols 257..285)
+        var cur = 3u16;
+        var i = 0usize;
+        while i < 29usize {
+            invariant i <= 29usize
+            decreases 29usize - i
+            var ex = 0u8;
+            if i >= 8usize && i < 28usize {
+                ex = u8_from_u32_trunc(u32_from_usize_trunc((i - 4usize) >> 2usize));
+            }
+            if i == 28usize {
+                raw_write::<U16>(lb + (i << 1usize), 258u16);
+                raw_write::<U8>(le + i, 0u8);
+            } else {
+                raw_write::<U16>(lb + (i << 1usize), cur);
+                raw_write::<U8>(le + i, ex);
+                let step = 1u32 << u32_from_u8(ex);
+                cur = cur + u16_from_u32_trunc(step);
+            }
+            i = i + 1usize;
+        }
+
+        // Distance base & extra bits (symbols 0..29)
+        var dcur = 1u16;
+        var j = 0usize;
+        while j < 30usize {
+            invariant j <= 30usize
+            decreases 30usize - j
+            var dex = 0u8;
+            if j >= 4usize {
+                dex = u8_from_u32_trunc(u32_from_usize_trunc((j - 2usize) >> 1usize));
+            }
+            raw_write::<U16>(db + (j << 1usize), dcur);
+            raw_write::<U8>(de + j, dex);
+            let dstep = 1u32 << u32_from_u8(dex);
+            dcur = dcur + u16_from_u32_trunc(dstep);
+            j = j + 1usize;
+        }
+
+        // RFC 1951 Section 3.2.7 code-length alphabet permutation order
+        raw_write::<U8>(co + 0usize, 16u8);
+        raw_write::<U8>(co + 1usize, 17u8);
+        raw_write::<U8>(co + 2usize, 18u8);
+        raw_write::<U8>(co + 3usize, 0u8);
+        raw_write::<U8>(co + 4usize, 8u8);
+        raw_write::<U8>(co + 5usize, 7u8);
+        raw_write::<U8>(co + 6usize, 9u8);
+        raw_write::<U8>(co + 7usize, 6u8);
+        raw_write::<U8>(co + 8usize, 10u8);
+        raw_write::<U8>(co + 9usize, 5u8);
+        raw_write::<U8>(co + 10usize, 11u8);
+        raw_write::<U8>(co + 11usize, 4u8);
+        raw_write::<U8>(co + 12usize, 12u8);
+        raw_write::<U8>(co + 13usize, 3u8);
+        raw_write::<U8>(co + 14usize, 13u8);
+        raw_write::<U8>(co + 15usize, 2u8);
+        raw_write::<U8>(co + 16usize, 14u8);
+        raw_write::<U8>(co + 17usize, 1u8);
+        raw_write::<U8>(co + 18usize, 15u8);
+
+        raw_write::<U64>(addr_of_mut(GZ_RFC_READY), 1u64);
+    }
+}
+
+// ============================================================================
+// Streaming Input Refill & Bit-Reader Helpers
+// ============================================================================
+local fn inf_refill_inbuf() -> Bool {
+    returns(_ => true)
+    let fd = i64_from_u64_bits(ist_get(IS_IN_FD));
+    if fd < 0i64 || ist_get(IS_IN_EOF) != 0u64 || ist_get(IS_IN_ERR) != 0u64 {
+        return false;
+    }
+    let inbuf = addr_of_mut(GZ_INF_INBUF);
+    let pos = usize_from_u64(ist_get(IS_IN_POS));
+    let end = usize_from_u64(ist_get(IS_IN_END));
+    let rem = if end >= pos && end <= inbuf + INF_INBUF_CAP && pos >= inbuf {
+        end - pos
+    } else {
+        0usize
+    };
+    if rem > 0usize && rem <= INF_INBUF_CAP && pos != inbuf {
+        prove rem <= INF_INBUF_CAP;
+        // SAFETY:
+        // Validity/Bounds: [pos, pos+rem) and [inbuf, inbuf+rem) are inside GZ_INF_INBUF.
+        // Alignment: Byte move via raw_mem_move (overlap-safe).
+        // Aliasing: Single-threaded input stream buffer.
+        // Context: Compressing tail bytes to start of streaming read buffer before read().
+        // Proof: rem <= INF_INBUF_CAP proved above.
+        unsafe { raw_mem_move(inbuf, pos, rem); }
+    }
+    let avail = if rem < INF_INBUF_CAP { INF_INBUF_CAP - rem } else { 0usize };
+    if avail == 0usize {
+        ist_set(IS_IN_POS, u64_from_usize(inbuf));
+        ist_set(IS_IN_END, u64_from_usize(inbuf + rem));
+        return true;
+    }
+    let rc = gz_read_retry(fd, inbuf + rem, avail);
+    if rc > 0i64 {
+        let got = usize_from_u64(u64_from_i64_bits(rc));
+        let eff = if got <= avail { got } else { avail };
+        ist_set(IS_IN_POS, u64_from_usize(inbuf));
+        ist_set(IS_IN_END, u64_from_usize(inbuf + rem + eff));
+        ist_set(IS_BYTES_FED, ist_get(IS_BYTES_FED) + u64_from_usize(eff));
+        return true;
+    }
+    ist_set(IS_IN_POS, u64_from_usize(inbuf));
+    ist_set(IS_IN_END, u64_from_usize(inbuf + rem));
+    if rc == 0i64 {
+        ist_set(IS_IN_EOF, 1u64);
+    } else {
+        ist_set(IS_IN_ERR, 1u64);
+    }
+    false
+}
+
+local fn inf_ensure_bits(need: U32) -> Bool {
+    returns(_ => true)
+    var bb = ist_get(IS_BITBUF);
+    var bc = u32_from_u64_trunc(ist_get(IS_BITCNT));
+    var pos = usize_from_u64(ist_get(IS_IN_POS));
+    var end = usize_from_u64(ist_get(IS_IN_END));
+    var steps = 0u32;
+    while bc < need && steps < 16u32 {
+        invariant steps <= 16u32
+        decreases 16u32 - steps
+        steps = steps + 1u32;
+        if pos >= end {
+            ist_set(IS_IN_POS, u64_from_usize(pos));
+            ist_set(IS_IN_END, u64_from_usize(end));
+            if !inf_refill_inbuf() { break; }
+            pos = usize_from_u64(ist_get(IS_IN_POS));
+            end = usize_from_u64(ist_get(IS_IN_END));
+        }
+        if pos >= end || bc > 56u32 { break; }
+        prove pos < end && bc <= 56u32;
+        // SAFETY:
+        // Validity/Bounds: pos < end inside live input buffer (either mmap or GZ_INF_INBUF).
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only input stream.
+        // Context: Filling 64-bit LSB-first bit buffer.
+        // Proof: pos < end && bc <= 56 proved above.
+        let b = u64_from_u32(u32_from_u8(unsafe { raw_read::<U8>(pos) }));
+        bb = bb | (b << u64_from_u32(bc));
+        bc = bc + 8u32;
+        pos = pos + 1usize;
+    }
+    ist_set(IS_BITBUF, bb);
+    ist_set(IS_BITCNT, u64_from_u32(bc));
+    ist_set(IS_IN_POS, u64_from_usize(pos));
+    ist_set(IS_IN_END, u64_from_usize(end));
+    bc >= need
+}
+
+local fn inf_read_bits(need: U32, out_val: USize) -> Bool {
+    returns(_ => true)
+    if need == 0u32 {
+        if out_val != 0usize {
+            prove out_val != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller provides valid U32 output slot.
+            // Alignment: Natural U32 alignment.
+            // Aliasing: Exclusive local slot.
+            // Context: Zero-bit read returns 0.
+            // Proof: out_val != 0usize proved above.
+            unsafe { raw_write::<U32>(out_val, 0u32); }
+        }
+        return true;
+    }
+    if need > 32u32 || !inf_ensure_bits(need) { return false; }
+    let bb = ist_get(IS_BITBUF);
+    let bc = u32_from_u64_trunc(ist_get(IS_BITCNT));
+    let mask = if need == 32u32 { 0xFFFF_FFFFu64 } else { (1u64 << u64_from_u32(need)) - 1u64 };
+    let v = u32_from_u64_trunc(bb & mask);
+    let new_bb = if need == 64u32 { 0u64 } else { bb >> u64_from_u32(need) };
+    ist_set(IS_BITBUF, new_bb);
+    ist_set(IS_BITCNT, u64_from_u32(if bc >= need { bc - need } else { 0u32 }));
+    if out_val != 0usize {
+        prove out_val != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid U32 output slot.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Exclusive local slot.
+        // Context: Returning decoded bitfield value.
+        // Proof: out_val != 0usize proved above.
+        unsafe { raw_write::<U32>(out_val, v); }
+    }
+    true
+}
+
+local fn inf_align_byte() -> Unit {
+    returns(_ => true)
+    let bb = ist_get(IS_BITBUF);
+    let bc = u32_from_u64_trunc(ist_get(IS_BITCNT));
+    let drop = bc & 7u32;
+    if drop > 0u32 {
+        ist_set(IS_BITBUF, bb >> u64_from_u32(drop));
+        ist_set(IS_BITCNT, u64_from_u32(bc - drop));
+    }
+}
+
+// Reads one byte, draining byte-aligned bytes from bitbuf first, then from input buffer.
+local fn inf_read_u8(out_b: USize) -> Bool {
+    returns(_ => true)
+    let bc = u32_from_u64_trunc(ist_get(IS_BITCNT));
+    if bc >= 8u32 {
+        let bb = ist_get(IS_BITBUF);
+        let b = u8_from_u32_trunc(u32_from_u64_trunc(bb & 255u64));
+        ist_set(IS_BITBUF, bb >> 8u64);
+        ist_set(IS_BITCNT, u64_from_u32(bc - 8u32));
+        if out_b != 0usize {
+            prove out_b != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Caller provides valid U8 output slot.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive local slot.
+            // Context: Reading byte from bit buffer.
+            // Proof: out_b != 0usize proved above.
+            unsafe { raw_write::<U8>(out_b, b); }
+        }
+        return true;
+    }
+    var pos = usize_from_u64(ist_get(IS_IN_POS));
+    var end = usize_from_u64(ist_get(IS_IN_END));
+    if pos >= end {
+        if !inf_refill_inbuf() { return false; }
+        pos = usize_from_u64(ist_get(IS_IN_POS));
+        end = usize_from_u64(ist_get(IS_IN_END));
+    }
+    if pos >= end { return false; }
+    prove pos < end;
+    // SAFETY:
+    // Validity/Bounds: pos < end inside live input buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only input stream.
+    // Context: Reading raw byte from input stream.
+    // Proof: pos < end proved above.
+    let b = unsafe { raw_read::<U8>(pos) };
+    ist_set(IS_IN_POS, u64_from_usize(pos + 1usize));
+    if out_b != 0usize {
+        prove out_b != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid U8 output slot.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive caller output slot.
+        // Context: Returning read byte to caller.
+        // Proof: out_b != 0usize proved above.
+        unsafe { raw_write::<U8>(out_b, b); }
+    }
+    true
+}
+
+local fn inf_read_u16_le(out_v: USize) -> Bool {
+    returns(_ => true)
+    var b0 = 0u8;
+    var b1 = 0u8;
+    if !inf_read_u8(addr_of_mut(b0)) { return false; }
+    if !inf_read_u8(addr_of_mut(b1)) { return false; }
+    let v = u32_from_u8(b0) | (u32_from_u8(b1) << 8u32);
+    if out_v != 0usize {
+        prove out_v != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid U32 output slot.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Exclusive local slot.
+        // Context: Returning little-endian 16-bit integer.
+        // Proof: out_v != 0usize proved above.
+        unsafe { raw_write::<U32>(out_v, v); }
+    }
+    true
+}
+
+local fn inf_read_u32_le(out_v: USize) -> Bool {
+    returns(_ => true)
+    var lo = 0u32;
+    var hi = 0u32;
+    if !inf_read_u16_le(addr_of_mut(lo)) { return false; }
+    if !inf_read_u16_le(addr_of_mut(hi)) { return false; }
+    let v = lo | (hi << 16u32);
+    if out_v != 0usize {
+        prove out_v != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid U32 output slot.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Exclusive local slot.
+        // Context: Returning little-endian 32-bit integer.
+        // Proof: out_v != 0usize proved above.
+        unsafe { raw_write::<U32>(out_v, v); }
+    }
+    true
+}
+
+// ============================================================================
+// Output Sliding Window Flush (CRC32 + fd/memory sink + 32 KiB slide)
+// ============================================================================
+// mode == 0: flush all unflushed bytes, no slide (end of member or EOF)
+// mode == 1: flush full 32 KiB multiples and slide (mid-stream WSIZE=32768 parity with GNU gzip)
+// mode == 2: flush full 32 KiB multiples, no slide (corrupt-stream error WSIZE=32768 parity with GNU gzip)
+local fn inf_flush_window_mode(mode: U32) -> Bool {
+    returns(_ => true)
+    let win = addr_of_mut(GZ_INF_WIN);
+    let wpos = usize_from_u64(ist_get(IS_WIN_POS));
+    let wfl = usize_from_u64(ist_get(IS_WIN_FLUSHED));
+    let mem_ptr = usize_from_u64(ist_get(IS_MEM_OUT_PTR));
+    var new_fl = wfl;
+    if wpos > wfl && wpos <= INF_WIN_CAP {
+        let raw_len = wpos - wfl;
+        let chunk_len = if mem_ptr == 0usize && mode != 0u32 {
+            (raw_len >> 15usize) << 15usize
+        } else {
+            raw_len
+        };
+        if chunk_len > 0usize {
+            let chunk_ptr = win + wfl;
+            // Update member CRC32 and member output length
+            var old_crc = 0u32;
+            var old_mout = 0u64;
+            // SAFETY:
+            // Validity/Bounds: GZ_INF_MEMBER_META is [U64; 2] (16 bytes); offsets 0 and 8 are in-bounds.
+            // Alignment: #align(8) static array.
+            // Aliasing: Single-threaded inflate state.
+            // Context: Reading previous member CRC32 and output byte counter before CRC update.
+            // Proof: 8 + 8 <= 16.
+            unsafe {
+                old_crc = u32_from_u64_trunc(raw_read::<U64>(addr_of(GZ_INF_MEMBER_META)));
+                old_mout = raw_read::<U64>(addr_of(GZ_INF_MEMBER_META) + 8usize);
+            }
+            let new_crc = gz_crc32_update(old_crc, chunk_ptr, chunk_len);
+            // SAFETY:
+            // Validity/Bounds: GZ_INF_MEMBER_META is [U64; 2] (16 bytes); offsets 0 and 8 are in-bounds.
+            // Alignment: #align(8) static array.
+            // Aliasing: Single-threaded inflate state.
+            // Context: Storing updated member CRC32 and output byte counter on window flush.
+            // Proof: 8 + 8 <= 16.
+            unsafe {
+                raw_write::<U64>(addr_of_mut(GZ_INF_MEMBER_META), u64_from_u32(new_crc));
+                raw_write::<U64>(addr_of_mut(GZ_INF_MEMBER_META) + 8usize, old_mout + u64_from_usize(chunk_len));
+            }
+            ist_set(IS_TOTAL_OUT, ist_get(IS_TOTAL_OUT) + u64_from_usize(chunk_len));
+
+            if mem_ptr != 0usize {
+                let mem_cap = usize_from_u64(ist_get(IS_MEM_OUT_CAP));
+                let mem_len = usize_from_u64(ist_get(IS_MEM_OUT_LEN));
+                if mem_len > mem_cap {
+                    return false;
+                }
+                let rem_cap = mem_cap - mem_len;
+                if chunk_len > rem_cap {
+                    return false;
+                }
+                prove mem_len <= mem_cap && chunk_len <= rem_cap;
+                // SAFETY:
+                // Validity/Bounds: mem_len + chunk_len <= mem_cap inside caller memory output buffer.
+                // Alignment: Byte copy via raw_mem_copy.
+                // Aliasing: Disjoint inflate window and caller output buffer.
+                // Context: Copying decompressed bytes to memory buffer (unit test API).
+                // Proof: mem_len + chunk_len <= mem_cap proved above.
+                unsafe { raw_mem_copy(mem_ptr + mem_len, chunk_ptr, chunk_len); }
+                ist_set(IS_MEM_OUT_LEN, u64_from_usize(mem_len + chunk_len));
+            } else {
+                let out_fd = gz_out_get_fd();
+                if out_fd >= 0i64 {
+                    if !gz_write_all_fd(out_fd, chunk_ptr, chunk_len) {
+                        gz_out_set_err();
+                        return false;
+                    }
+                }
+            }
+            new_fl = wfl + chunk_len;
+            ist_set(IS_WIN_FLUSHED, u64_from_usize(new_fl));
+        }
+    }
+
+    if mode == 1u32 && wpos >= INF_HIST_SIZE && wpos <= INF_WIN_CAP {
+        if mem_ptr == 0usize && new_fl >= INF_HIST_SIZE && new_fl <= wpos {
+            let keep_start = new_fl - INF_HIST_SIZE;
+            let keep_len = wpos - keep_start;
+            if keep_len <= INF_WIN_CAP {
+                prove keep_start <= wpos && keep_len <= INF_WIN_CAP;
+                // SAFETY:
+                // Validity/Bounds: [win + keep_start, win + wpos) and [win, win + keep_len) are inside GZ_INF_WIN.
+                // Alignment: Byte move via raw_mem_move (overlap-safe).
+                // Aliasing: Single-threaded sliding window compaction.
+                // Context: Preserving 32 KiB LZ77 history plus <32 KiB unflushed tail at start of inflate window.
+                // Proof: keep_start + keep_len == wpos <= INF_WIN_CAP proved above.
+                unsafe { raw_mem_move(win, win + keep_start, keep_len); }
+                ist_set(IS_WIN_POS, u64_from_usize(keep_len));
+                ist_set(IS_WIN_FLUSHED, u64_from_usize(INF_HIST_SIZE));
+            }
+        } else {
+            let hist_src = win + (wpos - INF_HIST_SIZE);
+            prove wpos >= INF_HIST_SIZE && wpos <= INF_WIN_CAP;
+            // SAFETY:
+            // Validity/Bounds: [hist_src, hist_src + 32768) and [win, win + 32768) are inside GZ_INF_WIN.
+            // Alignment: Byte move via raw_mem_move (overlap-safe).
+            // Aliasing: Single-threaded sliding window compaction.
+            // Context: Preserving last 32 KiB LZ77 history at start of inflate window.
+            // Proof: wpos >= 32768 && wpos <= INF_WIN_CAP proved above.
+            unsafe { raw_mem_move(win, hist_src, INF_HIST_SIZE); }
+            ist_set(IS_WIN_POS, u64_from_usize(INF_HIST_SIZE));
+            ist_set(IS_WIN_FLUSHED, u64_from_usize(INF_HIST_SIZE));
+        }
+    }
+    true
+}
+
+local fn inf_flush_window(slide: Bool) -> Bool {
+    returns(_ => true)
+    inf_flush_window_mode(if slide { 1u32 } else { 0u32 })
+}
+
+// ============================================================================
+// RFC 1951 Canonical Huffman Decoder Table Builder (Root + Subtables)
+// ============================================================================
+local fn huff_make_entry(kind: U32, sym: U32, bits: U32) -> U32 {
+    returns(_ => true)
+    if bits == 0u32 || bits > 15u32 { return 0u32; }
+    if kind == 0u32 {
+        // Code-length alphabet (0..18)
+        if sym >= 19u32 { return 0u32; }
+        return (sym << 8u32) | bits;
+    }
+    if kind == 1u32 {
+        // LitLen alphabet
+        if sym < 256u32 {
+            // type 0: literal
+            return (sym << 8u32) | bits;
+        }
+        if sym == 256u32 {
+            // type 1: EOB
+            return (1u32 << 30u32) | bits;
+        }
+        if sym <= 285u32 {
+            // type 2: match length -> pre-decoded base (16..27) + extra (8..11) + bits (0..7)
+            let li = usize_from_u32(sym - 257u32);
+            prove li < 29usize;
+            // SAFETY:
+            // Validity/Bounds: li < 29 == GZ_LEN_BASE.len == GZ_LEN_EXTRA.len.
+            // Alignment: #align(16) static arrays.
+            // Aliasing: Immutable initialized RFC 1951 tables.
+            // Context: Pre-decoding length base and extra bits into Huffman table entry.
+            // Proof: li < 29 proved above.
+            return unsafe {
+                let base = u32_from_u16(raw_read::<U16>(addr_of(GZ_LEN_BASE) + (li << 1usize)));
+                let extra = u32_from_u8(raw_read::<U8>(addr_of(GZ_LEN_EXTRA) + li));
+                (2u32 << 30u32) | (base << 16u32) | (extra << 8u32) | bits
+            };
+        }
+        // Symbols 286, 287 are invalid if ever decoded!
+        return 0u32;
+    }
+    // kind == 2: Distance alphabet
+    if sym < 30u32 {
+        let di = usize_from_u32(sym);
+        prove di < 30usize;
+        // SAFETY:
+        // Validity/Bounds: di < 30 == GZ_DIST_BASE.len == GZ_DIST_EXTRA.len.
+        // Alignment: #align(16) static arrays.
+        // Aliasing: Immutable initialized RFC 1951 tables.
+        // Context: Pre-decoding distance base and extra bits into Huffman table entry.
+        // Proof: di < 30 proved above.
+        return unsafe {
+            let base = u32_from_u16(raw_read::<U16>(addr_of(GZ_DIST_BASE) + (di << 1usize)));
+            let extra = u32_from_u8(raw_read::<U8>(addr_of(GZ_DIST_EXTRA) + di));
+            (base << 12u32) | (extra << 8u32) | bits
+        };
+    }
+    // Distance symbols 30, 31 are invalid if ever decoded!
+    0u32
+}
+
+// Strict RFC 1951 canonical Huffman decode table builder.
+// `kind`: 0 = codelen (max 7b, must be complete), 1 = litlen (max 15b), 2 = dist (max 15b).
+pub fn gz_huff_build_decode(
+    lens_ptr: USize,
+    num_syms: U32,
+    root_bits: U32,
+    tab_ptr: USize,
+    tab_cap: USize,
+    kind: U32,
+) -> Bool {
+    returns(_ => true)
+    if lens_ptr == 0usize || tab_ptr == 0usize || num_syms > 320u32 || root_bits == 0u32 || root_bits > 11u32 {
+        return false;
+    }
+    let root_sz = 1usize << usize_from_u32(root_bits);
+    if root_sz > tab_cap || root_sz > 2048usize { return false; }
+    let max_allowed = if kind == 0u32 { 7u32 } else { 15u32 };
+
+    var bl_count: [U32; 16] = zeroed;
+    var next_code: [U32; 16] = zeroed;
+    var nc_copy: [U32; 16] = zeroed;
+    let blp = addr_of_mut(bl_count);
+    let ncp = addr_of_mut(next_code);
+    let ncc = addr_of_mut(nc_copy);
+
+    var max_len = 0u32;
+    var total_active = 0u32;
+    var s = 0u32;
+    while s < num_syms {
+        invariant s <= num_syms && num_syms <= 320u32
+        decreases num_syms - s
+        prove s < num_syms;
+        // SAFETY:
+        // Validity/Bounds: s < num_syms within caller lens array.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only code-length array.
+        // Context: Counting Huffman code-length histogram.
+        // Proof: s < num_syms proved above.
+        let l = u32_from_u8(unsafe { raw_read::<U8>(lens_ptr + usize_from_u32(s)) });
+        if l > max_allowed { return false; }
+        if l > 0u32 {
+            let li = usize_from_u32(l);
+            prove li < 16usize;
+            // SAFETY:
+            // Validity/Bounds: li <= max_allowed <= 15 < 16 == bl_count.len.
+            // Alignment: Natural U32 alignment on local stack array.
+            // Aliasing: Exclusive local histogram.
+            // Context: Incrementing code-length bucket count.
+            // Proof: li < 16 proved above.
+            unsafe {
+                let c = raw_read::<U32>(blp + (li << 2usize));
+                raw_write::<U32>(blp + (li << 2usize), c + 1u32);
+            }
+            if l > max_len { max_len = l; }
+            total_active = total_active + 1u32;
+        }
+        s = s + 1u32;
+    }
+
+    // Zero root table entries (0u32 = invalid sentinel)
+    prove root_sz <= tab_cap;
+    // SAFETY:
+    // Validity/Bounds: root_sz * 4 bytes <= tab_cap * 4 bytes inside tab_ptr.
+    // Alignment: Byte memset.
+    // Aliasing: Exclusive decode table construction.
+    // Context: Clearing Huffman root table before population.
+    // Proof: root_sz <= tab_cap proved above.
+    unsafe { raw_mem_set(tab_ptr, 0u8, root_sz << 2usize); }
+
+    // Empty tree: valid ONLY for distance tree (literal-only block)!
+    if total_active == 0u32 {
+        return kind == 2u32;
+    }
+
+    // Kraft inequality validation: check oversubscribed / incomplete
+    var left = 1i32;
+    var bl = 1u32;
+    while bl <= max_len && bl <= 15u32 {
+        invariant bl >= 1u32 && bl <= 16u32
+        decreases 16u32 - bl
+        left = left << 1i32;
+        let bi = usize_from_u32(bl);
+        prove bi < 16usize;
+        // SAFETY:
+        // Validity/Bounds: bi <= 15 < 16 == bl_count.len.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Exclusive local histogram.
+        // Context: Checking Kraft sum for canonical Huffman validity.
+        // Proof: bi < 16 proved above.
+        let cnt = i32_from_u32_bits(unsafe { raw_read::<U32>(blp + (bi << 2usize)) });
+        if left < cnt { return false; } // oversubscribed!
+        left = left - cnt;
+        bl = bl + 1u32;
+    }
+    if left > 0i32 {
+        // Incomplete tree: ONLY valid for litlen/dist with a single 1-bit code (RFC 1951 §3.2.7)
+        if kind == 0u32 { return false; }
+        if total_active != 1u32 || max_len != 1u32 { return false; }
+    }
+
+    // Compute canonical starting codes next_code[1..15]
+    var code = 0u32;
+    var k = 1usize;
+    while k <= 15usize {
+        invariant k >= 1usize && k <= 16usize
+        decreases 16usize - k
+        prove k >= 1usize && k < 16usize;
+        // SAFETY:
+        // Validity/Bounds: k-1 and k are < 16 inside local stack arrays.
+        // Alignment: Natural U32 alignment.
+        // Aliasing: Exclusive local stack arrays.
+        // Context: Computing RFC 1951 canonical Huffman starting codes.
+        // Proof: k >= 1 && k < 16 proved above.
+        unsafe {
+            let prev_cnt = raw_read::<U32>(blp + ((k - 1usize) << 2usize));
+            code = (code + prev_cnt) << 1u32;
+            raw_write::<U32>(ncp + (k << 2usize), code);
+            raw_write::<U32>(ncc + (k << 2usize), code);
+        }
+        k = k + 1usize;
+    }
+
+    // Pass 1: Fill direct root entries (len <= root_bits) and measure subtable widths (len > root_bits)
+    let sub_max_p = addr_of_mut(GZ_INF_SUB_MAX);
+    prove root_sz <= 2048usize;
+    // SAFETY:
+    // Validity/Bounds: root_sz <= 2048 == GZ_INF_SUB_MAX.len.
+    // Alignment: Byte memset.
+    // Aliasing: Single-threaded table builder.
+    // Context: Clearing subtable width scratch array.
+    // Proof: root_sz <= 2048 proved above.
+    unsafe { raw_mem_set(sub_max_p, 0u8, root_sz); }
+
+    let root_mask = u32_from_usize_trunc(root_sz - 1usize);
+    var has_sub = false;
+    s = 0u32;
+    while s < num_syms {
+        invariant s <= num_syms && num_syms <= 320u32
+        decreases num_syms - s
+        prove s < num_syms;
+        // SAFETY:
+        // Validity/Bounds: s < num_syms inside caller lens array.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only lens array.
+        // Context: Reading symbol code length for root/subtable pass 1.
+        // Proof: s < num_syms proved above.
+        let l = u32_from_u8(unsafe { raw_read::<U8>(lens_ptr + usize_from_u32(s)) });
+        if l > 0u32 && l <= 15u32 {
+            let li = usize_from_u32(l);
+            prove li < 16usize;
+            // SAFETY:
+            // Validity/Bounds: li <= 15 < 16 == nc_copy.len.
+            // Alignment: Natural U32 alignment on local stack array.
+            // Aliasing: Exclusive local table builder state.
+            // Context: Fetching and incrementing next canonical code for length l.
+            // Proof: li < 16 proved above.
+            let c = unsafe {
+                let cv = raw_read::<U32>(ncc + (li << 2usize));
+                raw_write::<U32>(ncc + (li << 2usize), cv + 1u32);
+                cv
+            };
+            let rev = gz_bitrev16(c, l);
+            if l <= root_bits {
+                let entry = huff_make_entry(kind, s, l);
+                let step = 1usize << usize_from_u32(l);
+                var idx = usize_from_u32(rev);
+                var rep = 0usize;
+                while idx < root_sz && rep < 2048usize {
+                    invariant rep <= 2048usize
+                    decreases 2048usize - rep
+                    prove idx < tab_cap;
+                    // SAFETY:
+                    // Validity/Bounds: idx < root_sz <= tab_cap inside tab_ptr.
+                    // Alignment: 4-byte aligned U32 table store.
+                    // Aliasing: Exclusive decode table construction.
+                    // Context: Replicating short Huffman code across root table entries.
+                    // Proof: idx < tab_cap proved above.
+                    unsafe { raw_write::<U32>(tab_ptr + (idx << 2usize), entry); }
+                    idx = idx + step;
+                    rep = rep + 1usize;
+                }
+            } else {
+                has_sub = true;
+                let r_idx = usize_from_u32(rev & root_mask);
+                let need_sub = u8_from_u32_trunc(l - root_bits);
+                if r_idx < 2048usize {
+                    prove r_idx < 2048usize;
+                    // SAFETY:
+                    // Validity/Bounds: r_idx < root_sz <= 2048 == GZ_INF_SUB_MAX.len.
+                    // Alignment: 1-byte U8 load/store.
+                    // Aliasing: Single-threaded table builder.
+                    // Context: Recording max subtable bit width for root slot.
+                    // Proof: r_idx < 2048 proved above.
+                    unsafe {
+                        let cur_sub = raw_read::<U8>(sub_max_p + r_idx);
+                        if need_sub > cur_sub {
+                            raw_write::<U8>(sub_max_p + r_idx, need_sub);
+                        }
+                    }
+                }
+            }
+        }
+        s = s + 1u32;
+    }
+
+    if !has_sub { return true; }
+
+    // Allocate subtables sequentially after root_sz
+    var sub_cur = root_sz;
+    var r = 0usize;
+    while r < root_sz {
+        invariant r <= root_sz && sub_cur <= tab_cap
+        decreases root_sz - r
+        prove r < 2048usize && r < tab_cap;
+        // SAFETY:
+        // Validity/Bounds: r < root_sz <= 2048 == GZ_INF_SUB_MAX.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded table builder.
+        // Context: Reading required subtable bit width for root slot r.
+        // Proof: r < 2048 proved above.
+        let sb = u32_from_u8(unsafe { raw_read::<U8>(sub_max_p + r) });
+        if sb > 0u32 && sb <= 6u32 {
+            let sz = 1usize << usize_from_u32(sb);
+            let rem_tab = tab_cap - sub_cur;
+            if sz > rem_tab { return false; }
+            prove sz <= rem_tab && sub_cur <= tab_cap && r < tab_cap;
+            let ptr_tag = if kind == 1u32 { 3u32 << 30u32 } else { 1u32 << 31u32 };
+            let ptr_entry = ptr_tag | (u32_from_usize_trunc(sub_cur) << 8u32) | sb;
+            // SAFETY:
+            // Validity/Bounds: sub_cur + sz <= tab_cap and r < tab_cap inside tab_ptr.
+            // Alignment: 4-byte aligned U32 table zeroing and root pointer store.
+            // Aliasing: Single-threaded table builder.
+            // Context: Allocating and linking 2nd-level Huffman subtable for root slot r.
+            // Proof: sz <= rem_tab && sub_cur <= tab_cap && r < tab_cap proved above.
+            unsafe {
+                raw_mem_set(tab_ptr + (sub_cur << 2usize), 0u8, sz << 2usize);
+                raw_write::<U32>(tab_ptr + (r << 2usize), ptr_entry);
+            }
+            sub_cur = sub_cur + sz;
+        }
+        r = r + 1usize;
+    }
+
+    // Pass 2: Populate 2nd-level subtables for len > root_bits
+    s = 0u32;
+    while s < num_syms {
+        invariant s <= num_syms && num_syms <= 320u32
+        decreases num_syms - s
+        prove s < num_syms;
+        // SAFETY:
+        // Validity/Bounds: s < num_syms inside caller lens array.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only lens array.
+        // Context: Reading symbol code length for subtable population pass 2.
+        // Proof: s < num_syms proved above.
+        let l = u32_from_u8(unsafe { raw_read::<U8>(lens_ptr + usize_from_u32(s)) });
+        if l > 0u32 && l <= 15u32 {
+            let li = usize_from_u32(l);
+            prove li < 16usize;
+            // SAFETY:
+            // Validity/Bounds: li <= 15 < 16 == next_code.len.
+            // Alignment: Natural U32 alignment on local stack array.
+            // Aliasing: Exclusive local table builder state.
+            // Context: Fetching and incrementing next canonical code in pass 2.
+            // Proof: li < 16 proved above.
+            let c = unsafe {
+                let cv = raw_read::<U32>(ncp + (li << 2usize));
+                raw_write::<U32>(ncp + (li << 2usize), cv + 1u32);
+                cv
+            };
+            if l > root_bits {
+                let rev = gz_bitrev16(c, l);
+                let r_idx = usize_from_u32(rev & root_mask);
+                if r_idx < tab_cap {
+                    prove r_idx < tab_cap;
+                    // SAFETY:
+                    // Validity/Bounds: r_idx < root_sz <= tab_cap inside tab_ptr.
+                    // Alignment: 4-byte aligned U32 table read.
+                    // Aliasing: Single-threaded table builder.
+                    // Context: Reading root subtable pointer for slot r_idx.
+                    // Proof: r_idx < tab_cap proved above.
+                    let root_e = unsafe { raw_read::<U32>(tab_ptr + (r_idx << 2usize)) };
+                    let sb = root_e & 255u32;
+                    let soff = usize_from_u32((root_e >> 8u32) & 0x3F_FFFFu32);
+                    let sub_sz = if sb > 0u32 && sb <= 6u32 { 1usize << usize_from_u32(sb) } else { 0usize };
+                    let sub_len = l - root_bits;
+                    let sub_code = usize_from_u32(rev >> root_bits);
+                    let step = 1usize << usize_from_u32(sub_len);
+                    let entry = huff_make_entry(kind, s, sub_len);
+                    var idx = sub_code;
+                    var rep = 0usize;
+                    while idx < sub_sz && rep < 64usize {
+                        invariant rep <= 64usize
+                        decreases 64usize - rep
+                        if soff <= tab_cap && idx < tab_cap - soff {
+                            let slot = soff + idx;
+                            prove slot < tab_cap;
+                            // SAFETY:
+                            // Validity/Bounds: slot == soff + idx < tab_cap inside tab_ptr.
+                            // Alignment: 4-byte aligned U32 table store.
+                            // Aliasing: Single-threaded table builder.
+                            // Context: Writing 2nd-level Huffman subtable entry.
+                            // Proof: slot < tab_cap proved above.
+                            unsafe { raw_write::<U32>(tab_ptr + (slot << 2usize), entry); }
+                        }
+                        idx = idx + step;
+                        rep = rep + 1usize;
+                    }
+                }
+            }
+        }
+        s = s + 1u32;
+    }
+
+    true
+}
+
+// ============================================================================
+// Block Decoders: Stored (00), Fixed (01), Dynamic (10)
+// ============================================================================
+local fn inf_decode_stored_block() -> I32 {
+    returns(_ => true)
+    inf_align_byte();
+    var len_u = 0u32;
+    var nlen_u = 0u32;
+    if !inf_read_u16_le(addr_of_mut(len_u)) { return GZ_INF_ERR_EOF; }
+    if !inf_read_u16_le(addr_of_mut(nlen_u)) { return GZ_INF_ERR_EOF; }
+    if ((len_u ^ 0xFFFFu32) & 0xFFFFu32) != (nlen_u & 0xFFFFu32) {
+        return GZ_INF_ERR_BAD_STORED;
+    }
+    var rem = usize_from_u32(len_u & 0xFFFFu32);
+    let win = addr_of_mut(GZ_INF_WIN);
+    var wpos = usize_from_u64(ist_get(IS_WIN_POS));
+    if rem > 65535usize || wpos > INF_WIN_CAP { return GZ_INF_ERR_BAD_STORED; }
+
+    while rem > 0usize {
+        invariant rem <= 65535usize
+        decreases rem
+        if wpos >= INF_WIN_FLUSH {
+            ist_set(IS_WIN_POS, u64_from_usize(wpos));
+            if !inf_flush_window(true) { return GZ_INF_ERR_WRITE; }
+            wpos = usize_from_u64(ist_get(IS_WIN_POS));
+        }
+        if wpos > INF_WIN_CAP { return GZ_INF_ERR_WRITE; }
+        // Drain any remaining byte-aligned bytes from bitbuf first
+        if ist_get(IS_BITCNT) >= 8u64 {
+            var b = 0u8;
+            if !inf_read_u8(addr_of_mut(b)) {
+                ist_set(IS_WIN_POS, u64_from_usize(wpos));
+                return GZ_INF_ERR_EOF;
+            }
+            if wpos < INF_WIN_CAP {
+                prove wpos < INF_WIN_CAP;
+                // SAFETY:
+                // Validity/Bounds: wpos < INF_WIN_CAP == GZ_INF_WIN.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive inflate window.
+                // Context: Copying stored-block byte from bit buffer.
+                // Proof: wpos < INF_WIN_CAP proved above.
+                unsafe { raw_write::<U8>(win + wpos, b); }
+                wpos = wpos + 1usize;
+            }
+            rem = rem - 1usize;
+        } else {
+            var pos = usize_from_u64(ist_get(IS_IN_POS));
+            var end = usize_from_u64(ist_get(IS_IN_END));
+            if pos >= end {
+                if !inf_refill_inbuf() {
+                    ist_set(IS_WIN_POS, u64_from_usize(wpos));
+                    return if ist_get(IS_IN_ERR) != 0u64 { GZ_INF_ERR_READ } else { GZ_INF_ERR_EOF };
+                }
+                pos = usize_from_u64(ist_get(IS_IN_POS));
+                end = usize_from_u64(ist_get(IS_IN_END));
+                if pos >= end {
+                    ist_set(IS_WIN_POS, u64_from_usize(wpos));
+                    return GZ_INF_ERR_EOF;
+                }
+            }
+            let in_avail = end - pos;
+            let win_avail = if wpos < INF_WIN_FLUSH { INF_WIN_FLUSH - wpos } else { INF_WIN_CAP - wpos };
+            var take = rem;
+            if in_avail < take { take = in_avail; }
+            if win_avail < take { take = win_avail; }
+            if take == 0usize || take > rem { return GZ_INF_ERR_WRITE; }
+            let win_rem = INF_WIN_CAP - wpos;
+            if take > win_rem || take > in_avail { return GZ_INF_ERR_WRITE; }
+            prove take <= win_rem && take <= in_avail;
+            // SAFETY:
+            // Validity/Bounds: [pos, pos+take) <= end and [wpos, wpos+take) <= INF_WIN_CAP.
+            // Alignment: Bulk raw_mem_copy.
+            // Aliasing: Disjoint input buffer and inflate window.
+            // Context: Bulk copy of uncompressed stored block payload.
+            // Proof: wpos + take <= INF_WIN_CAP && pos + take <= end proved above.
+            unsafe { raw_mem_copy(win + wpos, pos, take); }
+            ist_set(IS_IN_POS, u64_from_usize(pos + take));
+            let nw = wpos + take;
+            wpos = if nw <= INF_WIN_CAP { nw } else { INF_WIN_CAP };
+            rem = rem - take;
+        }
+    }
+    ist_set(IS_WIN_POS, u64_from_usize(wpos));
+    GZ_INF_OK
+}
+
+local fn inf_build_fixed_tables() -> Bool {
+    returns(_ => true)
+    let lp = addr_of_mut(GZ_INF_LENS);
+    var i = 0usize;
+    while i < 288usize {
+        invariant i <= 288usize
+        decreases 288usize - i
+        let bits = if i < 144usize { 8u8 }
+            else if i < 256usize { 9u8 }
+            else if i < 280usize { 7u8 }
+            else { 8u8 };
+        prove i < 320usize;
+        // SAFETY:
+        // Validity/Bounds: i < 288 < 320 == GZ_INF_LENS.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded table setup.
+        // Context: Filling RFC 1951 Section 3.2.6 fixed literal/length code lengths.
+        // Proof: i < 320 proved above.
+        unsafe { raw_write::<U8>(lp + i, bits); }
+        i = i + 1usize;
+    }
+    if !gz_huff_build_decode(lp, 288u32, LL_ROOT_BITS, addr_of_mut(GZ_INF_LL_TAB), LL_TAB_CAP, 1u32) {
+        return false;
+    }
+    var j = 0usize;
+    while j < 32usize {
+        invariant j <= 32usize
+        decreases 32usize - j
+        prove j < 320usize;
+        // SAFETY:
+        // Validity/Bounds: j < 32 < 320 == GZ_INF_LENS.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Single-threaded table setup.
+        // Context: Filling RFC 1951 fixed distance code lengths (all 5 bits).
+        // Proof: j < 320 proved above.
+        unsafe { raw_write::<U8>(lp + j, 5u8); }
+        j = j + 1usize;
+    }
+    // GNU gzip inflate_fixed() uses bl = 7, bd = 5!
+    inf_set_need_bits(7u32, 5u32);
+    gz_huff_build_decode(lp, 32u32, DIST_ROOT_BITS, addr_of_mut(GZ_INF_DIST_TAB), DIST_TAB_CAP, 2u32)
+}
+
+local fn inf_read_dynamic_tables() -> I32 {
+    returns(_ => true)
+    var hlit_raw = 0u32;
+    var hdist_raw = 0u32;
+    var hclen_raw = 0u32;
+    if !inf_read_bits(5u32, addr_of_mut(hlit_raw)) { return GZ_INF_ERR_EOF; }
+    if !inf_read_bits(5u32, addr_of_mut(hdist_raw)) { return GZ_INF_ERR_EOF; }
+    if !inf_read_bits(4u32, addr_of_mut(hclen_raw)) { return GZ_INF_ERR_EOF; }
+
+    let hlit = hlit_raw + 257u32;
+    let hdist = hdist_raw + 1u32;
+    let hclen = hclen_raw + 4u32;
+    if hlit > 286u32 || hdist > 30u32 {
+        // Note: RFC 1951 §3.2.7: HLIT is 257..286; HDIST is 1..32 (dist 30/31 never occur, allow up to 32)
+        if hlit > 286u32 || hdist > 32u32 { return GZ_INF_ERR_BAD_TREE; }
+    }
+
+    let clp = addr_of_mut(GZ_INF_CL_LENS);
+    // SAFETY:
+    // Validity/Bounds: 19 == GZ_INF_CL_LENS.len.
+    // Alignment: Byte memset.
+    // Aliasing: Single-threaded header decode.
+    // Context: Zeroing code-length alphabet lengths.
+    // Proof: Constant 19 == array len.
+    unsafe { raw_mem_set(clp, 0u8, 19usize); }
+
+    let order_p = addr_of(GZ_CL_ORDER);
+    var i = 0u32;
+    while i < hclen && i < 19u32 {
+        invariant i <= hclen && i <= 19u32
+        decreases 19u32 - i
+        var v = 0u32;
+        if !inf_read_bits(3u32, addr_of_mut(v)) { return GZ_INF_ERR_EOF; }
+        let idx_i = usize_from_u32(i);
+        prove idx_i < 19usize;
+        // SAFETY:
+        // Validity/Bounds: idx_i < 19 == GZ_CL_ORDER.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Immutable order table.
+        // Context: Looking up code-length alphabet permutation index.
+        // Proof: idx_i < 19 proved above.
+        let ord = usize_from_u8(unsafe { raw_read::<U8>(order_p + idx_i) });
+        if ord < 19usize {
+            prove ord < 19usize;
+            // SAFETY:
+            // Validity/Bounds: ord < 19 == GZ_INF_CL_LENS.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive code-length array.
+            // Context: Storing 3-bit code-length alphabet entry.
+            // Proof: ord < 19 proved above.
+            unsafe { raw_write::<U8>(clp + ord, u8_from_u32_trunc(v)); }
+        }
+        i = i + 1u32;
+    }
+
+    if !gz_huff_build_decode(clp, 19u32, CL_ROOT_BITS, addr_of_mut(GZ_INF_CL_TAB), CL_TAB_CAP, 0u32) {
+        return GZ_INF_ERR_BAD_TREE;
+    }
+
+    // Decode HLIT + HDIST lengths with RLE symbols 16, 17, 18
+    let total_lens_raw = usize_from_u32(hlit + hdist);
+    if total_lens_raw > 318usize { return GZ_INF_ERR_BAD_TREE; }
+    let total_lens = total_lens_raw;
+    let lp = addr_of_mut(GZ_INF_LENS);
+    let cl_tab = addr_of(GZ_INF_CL_TAB);
+    var pos = 0usize;
+    var steps = 0u32;
+    while pos < total_lens && steps < 320u32 {
+        invariant pos <= total_lens && steps <= 320u32
+        decreases 320u32 - steps
+        steps = steps + 1u32;
+        // Refill up to 16 bits for code-length symbol + extra bits
+        let _ = inf_ensure_bits(16u32);
+        let bb = ist_get(IS_BITBUF);
+        let bc = u32_from_u64_trunc(ist_get(IS_BITCNT));
+        let idx = usize_from_u64(bb) & 127usize;
+        prove idx < CL_TAB_CAP;
+        // SAFETY:
+        // Validity/Bounds: idx < 128 == CL_TAB_CAP == GZ_INF_CL_TAB.len.
+        // Alignment: 4-byte aligned U32 load.
+        // Aliasing: Immutable decoded CL table.
+        // Context: Decoding code-length symbol via 7-bit lookup table.
+        // Proof: idx < CL_TAB_CAP proved above.
+        let e = unsafe { raw_read::<U32>(cl_tab + (idx << 2usize)) };
+        let bits = e & 255u32;
+        if bits == 0u32 { return GZ_INF_ERR_BAD_TREE; }
+        if bits > bc { return GZ_INF_ERR_EOF; }
+        ist_set(IS_BITBUF, bb >> u64_from_u32(bits));
+        ist_set(IS_BITCNT, u64_from_u32(bc - bits));
+        let sym = (e >> 8u32) & 255u32;
+
+        if sym < 16u32 {
+            prove pos < 320usize;
+            // SAFETY:
+            // Validity/Bounds: pos < total_lens <= 318 < 320 == GZ_INF_LENS.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Single-threaded header decode.
+            // Context: Storing literal code length 0..15.
+            // Proof: pos < 320 proved above.
+            unsafe { raw_write::<U8>(lp + pos, u8_from_u32_trunc(sym)); }
+            pos = pos + 1usize;
+        } else {
+            var fill_val = 0u8;
+            var rep = 0usize;
+            if sym == 16u32 {
+                if pos == 0usize { return GZ_INF_ERR_BAD_TREE; }
+                var ex = 0u32;
+                if !inf_read_bits(2u32, addr_of_mut(ex)) { return GZ_INF_ERR_EOF; }
+                rep = usize_from_u32(ex + 3u32);
+                let prev_idx = pos - 1usize;
+                prove prev_idx < 320usize;
+                // SAFETY:
+                // Validity/Bounds: prev_idx < pos < 318 < 320.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Exclusive GZ_INF_LENS.
+                // Context: Reading previous code length for RLE code 16.
+                // Proof: prev_idx < 320 proved above.
+                fill_val = unsafe { raw_read::<U8>(lp + prev_idx) };
+            } else if sym == 17u32 {
+                var ex = 0u32;
+                if !inf_read_bits(3u32, addr_of_mut(ex)) { return GZ_INF_ERR_EOF; }
+                rep = usize_from_u32(ex + 3u32);
+            } else if sym == 18u32 {
+                var ex = 0u32;
+                if !inf_read_bits(7u32, addr_of_mut(ex)) { return GZ_INF_ERR_EOF; }
+                rep = usize_from_u32(ex + 11u32);
+            } else {
+                return GZ_INF_ERR_BAD_TREE;
+            }
+            let rem_l = total_lens - pos;
+            if rep > rem_l { return GZ_INF_ERR_BAD_TREE; }
+            if rep > 0usize {
+                prove pos <= total_lens && rep <= rem_l;
+                // SAFETY:
+                // Validity/Bounds: pos + rep <= total_lens <= 318 < 320 == GZ_INF_LENS.len.
+                // Alignment: Byte memset.
+                // Aliasing: Exclusive GZ_INF_LENS.
+                // Context: Filling RLE-decoded code lengths (codes 16/17/18).
+                // Proof: pos <= total_lens && rep <= rem_l proved above.
+                unsafe { raw_mem_set(lp + pos, fill_val, rep); }
+            }
+            let next_p = pos + rep;
+            pos = if next_p <= total_lens { next_p } else { total_lens };
+        }
+    }
+
+    // EOB symbol 256 MUST have non-zero code length!
+    prove 256usize < 320usize;
+    // SAFETY:
+    // Validity/Bounds: 256 < 320 == GZ_INF_LENS.len.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Exclusive GZ_INF_LENS.
+    // Context: Verifying EOB symbol 256 is present in dynamic litlen tree.
+    // Proof: 256 < 320 proved above.
+    if unsafe { raw_read::<U8>(lp + 256usize) } == 0u8 {
+        return GZ_INF_ERR_BAD_TREE;
+    }
+
+    if !gz_huff_build_decode(lp, hlit, LL_ROOT_BITS, addr_of_mut(GZ_INF_LL_TAB), LL_TAB_CAP, 1u32) {
+        return GZ_INF_ERR_BAD_TREE;
+    }
+    if !gz_huff_build_decode(lp + usize_from_u32(hlit), hdist, DIST_ROOT_BITS, addr_of_mut(GZ_INF_DIST_TAB), DIST_TAB_CAP, 2u32) {
+        return GZ_INF_ERR_BAD_TREE;
+    }
+    // Record GNU inflate.c NEEDBITS root widths: bl = min(max_ll, 9), bd = min(max_dist, 6)
+    var max_ll = 0u32;
+    var mi = 0usize;
+    let hlit_sz = usize_from_u32(hlit);
+    while mi < hlit_sz && mi < 320usize {
+        invariant mi <= hlit_sz && mi <= 320usize
+        decreases 320usize - mi
+        prove mi < 320usize;
+        // SAFETY:
+        // Validity/Bounds: mi < 320 == GZ_INF_LENS.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Exclusive GZ_INF_LENS.
+        // Context: Computing max dynamic LitLen code length for GNU NEEDBITS parity.
+        // Proof: mi < 320 proved above.
+        let v = u32_from_u8(unsafe { raw_read::<U8>(lp + mi) });
+        if v > max_ll { max_ll = v; }
+        mi = mi + 1usize;
+    }
+    var max_dl = 0u32;
+    var di = 0usize;
+    let hdist_sz = usize_from_u32(hdist);
+    while di < hdist_sz && hlit_sz + di < 320usize {
+        invariant di <= hdist_sz
+        decreases hdist_sz - di
+        let idx_d = hlit_sz + di;
+        if idx_d >= 320usize { break; }
+        prove idx_d < 320usize;
+        // SAFETY:
+        // Validity/Bounds: idx_d < 320 == GZ_INF_LENS.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Exclusive GZ_INF_LENS.
+        // Context: Computing max dynamic Dist code length for GNU NEEDBITS parity.
+        // Proof: idx_d < 320 proved above.
+        let v = u32_from_u8(unsafe { raw_read::<U8>(lp + idx_d) });
+        if v > max_dl { max_dl = v; }
+        di = di + 1usize;
+    }
+    let ll_nb = if max_ll > 9u32 { 9u32 } else { max_ll };
+    let dl_nb = if max_dl > 6u32 { 6u32 } else { max_dl };
+    inf_set_need_bits(ll_nb, dl_nb);
+    GZ_INF_OK
+}
+
+// ============================================================================
+// Dedicated Tiny #noinline Inflate Fast-Path Kernel (zero cold-path spills!)
+// Returns:
+//   0 = EOB reached cleanly
+//   1 = Pause (need window flush, input refill, or rare >11-bit subtable)
+//  <0 = Inflate error code
+// ============================================================================
+#noinline
+local fn inf_fast_loop(ll_tab: USize, dist_tab: USize, win: USize, safe_in_end: USize) -> I32 {
+    returns(_ => true)
+    var bb = ist_get(IS_BITBUF);
+    var bc = u32_from_u64_trunc(ist_get(IS_BITCNT));
+    var in_pos = usize_from_u64(ist_get(IS_IN_POS));
+    var wpos = usize_from_u64(ist_get(IS_WIN_POS));
+    var rc = 1i32;
+
+    var fguard = 0u64;
+    while in_pos <= safe_in_end && wpos < INF_WIN_FLUSH && fguard < 0x0001_0000_0000_0000u64 {
+        invariant fguard <= 0x0001_0000_0000_0000u64
+        decreases 0x0001_0000_0000_0000u64 - fguard
+        fguard = fguard + 1u64;
+
+        // Zero-extending 32-bit refill (executes only once every 4 compressed bytes!)
+        if bc <= 32u32 {
+            prove in_pos <= safe_in_end && bc <= 32u32;
+            // SAFETY:
+            // Validity/Bounds: safe_in_end == in_end - 16 guarantees [in_pos, in_pos+4) is live.
+            // Alignment: Unaligned 4-byte U32 load.
+            // Aliasing: Read-only input stream.
+            // Context: Zero-extending 32-bit refill into 64-bit bit buffer.
+            // Proof: in_pos <= safe_in_end && bc <= 32 proved above.
+            bb = bb | (u64_from_u32(unsafe { raw_read_unaligned::<U32>(in_pos) }) << u64_from_u32(bc));
+            in_pos = in_pos + 4usize;
+            bc = bc + 32u32;
+        }
+
+        let ll_idx = usize_from_u64(bb) & 2047usize;
+        prove ll_idx < LL_TAB_CAP;
+        // SAFETY:
+        // Validity/Bounds: ll_idx < 2048 < 4096 == LL_TAB_CAP.
+        // Alignment: 4-byte aligned U32 load.
+        // Aliasing: Immutable LitLen decode table.
+        // Context: Fast-path 11-bit root LitLen lookup.
+        // Proof: ll_idx < LL_TAB_CAP proved above.
+        let e = unsafe { raw_read::<U32>(ll_tab + (ll_idx << 2usize)) };
+        let tag = e >> 30u32;
+
+        if tag == 0u32 {
+            let bits = e & 255u32;
+            if bits == 0u32 {
+                rc = GZ_INF_ERR_BAD_SYM;
+                break;
+            }
+            bb = bb >> u64_from_u32(bits);
+            bc = bc - bits;
+            prove wpos < INF_WIN_FLUSH;
+            // SAFETY:
+            // Validity/Bounds: wpos < INF_WIN_FLUSH < INF_WIN_CAP == GZ_INF_WIN.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Exclusive inflate output window.
+            // Context: Emitting fast-path decoded literal byte #1.
+            // Proof: wpos < INF_WIN_FLUSH proved above.
+            unsafe { raw_write::<U8>(win + wpos, u8_from_u32_trunc((e >> 8u32) & 255u32)); }
+            wpos = wpos + 1usize;
+
+            if bc >= 11u32 && wpos < INF_WIN_FLUSH {
+                let ll2 = usize_from_u64(bb) & 2047usize;
+                prove ll2 < LL_TAB_CAP && wpos < INF_WIN_FLUSH;
+                // SAFETY:
+                // Validity/Bounds: ll2 < 2048 < 4096 == LL_TAB_CAP; wpos < INF_WIN_FLUSH < INF_WIN_CAP.
+                // Alignment: 4-byte aligned U32 load and 1-byte U8 store.
+                // Aliasing: Immutable LitLen table and exclusive inflate window.
+                // Context: Speculative 2nd consecutive root literal decode & store.
+                // Proof: ll2 < LL_TAB_CAP && wpos < INF_WIN_FLUSH proved above.
+                unsafe {
+                    let e2 = raw_read::<U32>(ll_tab + (ll2 << 2usize));
+                    if (e2 >> 30u32) == 0u32 {
+                        let b2 = e2 & 255u32;
+                        if b2 != 0u32 {
+                            bb = bb >> u64_from_u32(b2);
+                            bc = bc - b2;
+                            raw_write::<U8>(win + wpos, u8_from_u32_trunc((e2 >> 8u32) & 255u32));
+                            wpos = wpos + 1usize;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if tag == 2u32 {
+            let lbits = e & 255u32;
+            let lextra = (e >> 8u32) & 15u32;
+            let lbase = (e >> 16u32) & 511u32;
+            let lex_val = u32_from_u64_trunc((bb >> u64_from_u32(lbits)) & ((1u64 << u64_from_u32(lextra)) - 1u64));
+            let match_len = usize_from_u32(lbase + lex_val);
+            let ltot = lbits + lextra;
+            bb = bb >> u64_from_u32(ltot);
+            bc = bc - ltot;
+
+            if bc < 28u32 {
+                // safe_in_end == in_end - 16, and in_pos advanced by at most 4 -> >= 12B left!
+                prove bc < 28u32;
+                // SAFETY:
+                // Validity/Bounds: in_pos <= safe_in_end + 4 == in_end - 12 guarantees [in_pos, in_pos+4) is live.
+                // Alignment: Unaligned 4-byte U32 load.
+                // Aliasing: Read-only input stream.
+                // Context: 32-bit zero-extending refill before distance decode.
+                // Proof: bc < 28 proved above; in_pos <= in_end - 12 by loop entry + single <=4B advance.
+                bb = bb | (u64_from_u32(unsafe { raw_read_unaligned::<U32>(in_pos) }) << u64_from_u32(bc));
+                in_pos = in_pos + 4usize;
+                bc = bc + 32u32;
+            }
+
+            let d_idx = usize_from_u64(bb) & 511usize;
+            prove d_idx < DIST_TAB_CAP;
+            // SAFETY:
+            // Validity/Bounds: d_idx < 512 < 1024 == DIST_TAB_CAP.
+            // Alignment: 4-byte aligned U32 load.
+            // Aliasing: Immutable Dist decode table.
+            // Context: Fast-path 9-bit root Dist lookup.
+            // Proof: d_idx < DIST_TAB_CAP proved above.
+            var de = unsafe { raw_read::<U32>(dist_tab + (d_idx << 2usize)) };
+            if (de & 0x8000_0000u32) != 0u32 {
+                bb = bb >> u64_from_u32(DIST_ROOT_BITS);
+                bc = bc - DIST_ROOT_BITS;
+                let sb = de & 255u32;
+                let soff = usize_from_u32((de >> 8u32) & 0x3F_FFFFu32);
+                let smask = if sb > 0u32 && sb <= 6u32 { (1u64 << u64_from_u32(sb)) - 1u64 } else { 0u64 };
+                let sidx = soff + usize_from_u64(bb & smask);
+                if sidx >= DIST_TAB_CAP {
+                    rc = GZ_INF_ERR_BAD_SYM;
+                    break;
+                }
+                prove sidx < DIST_TAB_CAP;
+                // SAFETY:
+                // Validity/Bounds: sidx < DIST_TAB_CAP == GZ_INF_DIST_TAB.len.
+                // Alignment: 4-byte aligned U32 table read.
+                // Aliasing: Immutable distance decode table.
+                // Context: 2nd-level distance subtable lookup in fast path.
+                // Proof: sidx < DIST_TAB_CAP proved above.
+                de = unsafe { raw_read::<U32>(dist_tab + (sidx << 2usize)) };
+            }
+            let dbits = de & 255u32;
+            let dextra = (de >> 8u32) & 15u32;
+            let dbase = (de >> 12u32) & 32767u32;
+            if dbits == 0u32 || dextra > 13u32 {
+                rc = GZ_INF_ERR_BAD_SYM;
+                break;
+            }
+            let dex_val = u32_from_u64_trunc((bb >> u64_from_u32(dbits)) & ((1u64 << u64_from_u32(dextra)) - 1u64));
+            let match_dist = usize_from_u32(dbase + dex_val);
+            let dtot = dbits + dextra;
+            bb = bb >> u64_from_u32(dtot);
+            bc = bc - dtot;
+
+            if match_dist == 0usize || match_dist > wpos {
+                rc = GZ_INF_ERR_BAD_DIST;
+                break;
+            }
+            gz_lz_copy_wild(win + wpos, match_dist, match_len);
+            wpos = wpos + match_len;
+            continue;
+        }
+
+        if tag == 1u32 {
+            let bits = e & 255u32;
+            if bits == 0u32 {
+                rc = GZ_INF_ERR_BAD_SYM;
+            } else {
+                bb = bb >> u64_from_u32(bits);
+                bc = bc - bits;
+                rc = GZ_INF_OK;
+            }
+            break;
+        }
+
+        // Rare >11-bit LitLen subtable: hand back to outer loop
+        break;
+    }
+
+    ist_set(IS_BITBUF, bb);
+    ist_set(IS_BITCNT, u64_from_u32(bc));
+    ist_set(IS_IN_POS, u64_from_usize(in_pos));
+    ist_set(IS_WIN_POS, u64_from_usize(wpos));
+    rc
+}
+
+// Computes GNU inflate.c's exact total bits required for a 9-bit dynamic LitLen subtable prefix
+// by scanning the 4 entries in our 11-bit root table sharing `prefix9`. Only called at true EOF!
+local fn inf_ll_gnu_sub_need(ll_tab: USize, prefix9: USize) -> U32 {
+    returns(r => r >= 9u32 && r <= 15u32)
+    let base = prefix9 & 511usize;
+    var max_b = 9u32;
+    var hi = 0usize;
+    while hi < 4usize {
+        invariant hi <= 4usize && max_b >= 9u32 && max_b <= 15u32
+        decreases 4usize - hi
+        let idx = base | (hi << 9usize);
+        prove idx < LL_TAB_CAP;
+        // SAFETY:
+        // Validity/Bounds: (base & 511) | (hi << 9) < 2048 < 4096 == LL_TAB_CAP.
+        // Alignment: 4-byte aligned U32 load.
+        // Aliasing: Immutable LitLen decode table.
+        // Context: Computing GNU 9-bit subtable width at EOF boundary.
+        // Proof: idx < LL_TAB_CAP proved above.
+        let ent = unsafe { raw_read::<U32>(ll_tab + (idx << 2usize)) };
+        let t = ent >> 30u32;
+        let b_raw = if t == 3u32 { 11u32 + (ent & 255u32) } else { ent & 255u32 };
+        let b = if b_raw > 15u32 { 15u32 } else { b_raw };
+        if b > max_b { max_b = b; }
+        hi = hi + 1usize;
+    }
+    max_b
+}
+
+// Computes GNU inflate.c's exact total bits required for a 6-bit dynamic Dist subtable prefix
+// by scanning the 8 entries in our 9-bit root table sharing `prefix6`. Only called at true EOF!
+// Note: GNU huft_build caps level-2 distance subtable width at bd=6 (total 12 bits); level-3
+// (13..15 bits) is checked by inf_dist_gnu_lvl3_need once bits 0..8 are shifted off.
+local fn inf_dist_gnu_sub_need(dist_tab: USize, prefix6: USize) -> U32 {
+    returns(r => r >= 6u32 && r <= 12u32)
+    let base = prefix6 & 63usize;
+    var max_b = 6u32;
+    var hi = 0usize;
+    while hi < 8usize {
+        invariant hi <= 8usize && max_b >= 6u32 && max_b <= 12u32
+        decreases 8usize - hi
+        let idx = base | (hi << 6usize);
+        prove idx < DIST_TAB_CAP;
+        // SAFETY:
+        // Validity/Bounds: (base & 63) | (hi << 6) < 512 < 1024 == DIST_TAB_CAP.
+        // Alignment: 4-byte aligned U32 load.
+        // Aliasing: Immutable Dist decode table.
+        // Context: Computing GNU 6-bit distance subtable width at EOF boundary.
+        // Proof: idx < DIST_TAB_CAP proved above.
+        let ent = unsafe { raw_read::<U32>(dist_tab + (idx << 2usize)) };
+        let b_raw = if (ent & 0x8000_0000u32) != 0u32 { 9u32 + (ent & 255u32) } else { ent & 255u32 };
+        let b = if b_raw > 12u32 { 12u32 } else { b_raw };
+        if b > max_b { max_b = b; }
+        hi = hi + 1usize;
+    }
+    max_b
+}
+
+// Computes GNU inflate.c's exact 3rd-level distance subtable bits required AFTER bits 0..8 are
+// consumed (i.e. total_need - 9, in 4..6 when a 12-bit prefix contains 13..15-bit codes, else 0).
+local fn inf_dist_gnu_lvl3_need(dist_tab: USize, soff: USize, sb: U32, sub_prefix3: USize) -> U32 {
+    returns(r => r <= 6u32)
+    if sb <= 3u32 || sb > 6u32 { return 0u32; }
+    let base3 = sub_prefix3 & 7usize;
+    let n_hi = 1usize << usize_from_u32(sb - 3u32);
+    var max_b = 0u32;
+    var hi = 0usize;
+    while hi < n_hi && hi < 8usize {
+        invariant hi <= 8usize && max_b <= 6u32
+        decreases 8usize - hi
+        let rel = base3 | (hi << 3usize);
+        if soff < DIST_TAB_CAP && rel < DIST_TAB_CAP - soff {
+            let idx = soff + rel;
+            prove idx < DIST_TAB_CAP;
+            // SAFETY:
+            // Validity/Bounds: idx == soff + rel < DIST_TAB_CAP == 1024.
+            // Alignment: 4-byte aligned U32 load.
+            // Aliasing: Immutable Dist decode subtable.
+            // Context: Computing GNU 3rd-level (13..15-bit) distance subtable width at EOF boundary.
+            // Proof: idx < DIST_TAB_CAP proved above.
+            let ent = unsafe { raw_read::<U32>(dist_tab + (idx << 2usize)) };
+            let b_raw = ent & 255u32;
+            let b = if b_raw > 6u32 { 6u32 } else { b_raw };
+            if b > max_b { max_b = b; }
+        }
+        hi = hi + 1usize;
+    }
+    if max_b > 3u32 { max_b } else { 0u32 }
+}
+
+// ============================================================================
+// Hot Huffman Block Decode Driver (dispatches to #noinline inf_fast_loop!)
+// ============================================================================
+#noinline
+local fn inf_decode_huffman_block() -> I32 {
+    returns(_ => true)
+    let ll_tab = addr_of(GZ_INF_LL_TAB);
+    let dist_tab = addr_of(GZ_INF_DIST_TAB);
+    let win = addr_of_mut(GZ_INF_WIN);
+
+    var bb = ist_get(IS_BITBUF);
+    var bc = u32_from_u64_trunc(ist_get(IS_BITCNT));
+    var in_pos = usize_from_u64(ist_get(IS_IN_POS));
+    var in_end = usize_from_u64(ist_get(IS_IN_END));
+    var wpos = usize_from_u64(ist_get(IS_WIN_POS));
+    if wpos > INF_WIN_CAP || bc > 64u32 { return GZ_INF_ERR_WRITE; }
+    var rc = GZ_INF_ERR_EOF;
+
+    // Outer bounded guard only for prover decreases; real termination is EOB/EOF/error.
+    // 2^63-1 iterations handles arbitrarily large DEFLATE blocks cleanly and never silently succeeds on exhaustion.
+    var iter_guard = 0u64;
+    while iter_guard < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant iter_guard <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - iter_guard
+        iter_guard = iter_guard + 1u64;
+
+        // Flush sliding window before headroom runs out
+        if wpos >= INF_WIN_FLUSH {
+            ist_set(IS_WIN_POS, u64_from_usize(wpos));
+            if !inf_flush_window(true) {
+                rc = GZ_INF_ERR_WRITE;
+                break;
+            }
+            wpos = usize_from_u64(ist_get(IS_WIN_POS));
+            if wpos > INF_WIN_CAP {
+                rc = GZ_INF_ERR_WRITE;
+                break;
+            }
+        }
+
+        // Dispatch into tiny zero-spill #noinline fast-path kernel whenever >= 16B input & window slack exist!
+        if in_pos <= in_end && in_end - in_pos >= 16usize && wpos < INF_WIN_FLUSH {
+            ist_set(IS_BITBUF, bb);
+            ist_set(IS_BITCNT, u64_from_u32(bc));
+            ist_set(IS_IN_POS, u64_from_usize(in_pos));
+            ist_set(IS_WIN_POS, u64_from_usize(wpos));
+            let frc = inf_fast_loop(ll_tab, dist_tab, win, in_end - 16usize);
+            bb = ist_get(IS_BITBUF);
+            bc = u32_from_u64_trunc(ist_get(IS_BITCNT));
+            in_pos = usize_from_u64(ist_get(IS_IN_POS));
+            wpos = usize_from_u64(ist_get(IS_WIN_POS));
+            if frc <= 0i32 {
+                rc = frc;
+                break;
+            }
+            if wpos >= INF_WIN_FLUSH { continue; }
+        }
+
+        // Slow / tail / subtable path (handles EOF boundaries, 1-byte streaming refills, and >11-bit LitLen codes)
+        if bc <= 56u32 {
+            if in_pos <= in_end {
+                let in_rem = in_end - in_pos;
+                if in_rem >= 8usize {
+                    let need_bytes = (64u32 - bc) >> 3u32; // 1..8
+                    let sh = (8u32 - need_bytes) << 3u32;  // 0..56 (strictly < 64!)
+                    if sh < 64u32 {
+                        prove in_rem >= 8usize && sh < 64u32 && bc <= 56u32;
+                        // SAFETY:
+                        // Validity/Bounds: in_rem >= 8 guarantees [in_pos, in_pos+8) is inside live input buffer.
+                        // Alignment: Unaligned 8-byte U64 load.
+                        // Aliasing: Read-only input stream.
+                        // Context: Branchless 64-bit bit-buffer refill (clears top garbage bits via shift pair).
+                        // Proof: in_rem >= 8 and sh < 64 proved above.
+                        let w = unsafe { raw_read_unaligned::<U64>(in_pos) };
+                        let w_clean = (w << u64_from_u32(sh)) >> u64_from_u32(sh);
+                        bb = bb | (w_clean << u64_from_u32(bc));
+                        in_pos = in_pos + usize_from_u32(need_bytes);
+                        bc = bc + (need_bytes << 3u32);
+                    }
+                } else {
+                    // Slow refill: delegates to inf_ensure_bits(24) which loops across short/1-byte reads
+                    // until bc >= 24 (covers max 15-bit LitLen + 5-bit extra = 20 bits) or true EOF / read error.
+                    ist_set(IS_BITBUF, bb);
+                    ist_set(IS_BITCNT, u64_from_u32(bc));
+                    ist_set(IS_IN_POS, u64_from_usize(in_pos));
+                    ist_set(IS_IN_END, u64_from_usize(in_end));
+                    let _ = inf_ensure_bits(24u32);
+                    bb = ist_get(IS_BITBUF);
+                    bc = u32_from_u64_trunc(ist_get(IS_BITCNT));
+                    in_pos = usize_from_u64(ist_get(IS_IN_POS));
+                    in_end = usize_from_u64(ist_get(IS_IN_END));
+                    if ist_get(IS_IN_ERR) != 0u64 {
+                        rc = GZ_INF_ERR_READ;
+                        break;
+                    }
+                    // GNU inflate.c NEEDBITS(bl) parity on truncated streaming GZIP EOF:
+                    // valid GZIP streams always have an 8-byte trailer so bc >= 24 >= bl;
+                    // if true EOF left fewer than bl bits, stop immediately without decoding partial tail!
+                    if ist_get(IS_MEM_OUT_PTR) == 0u64 && bc < inf_get_ll_need_bits() {
+                        rc = GZ_INF_ERR_EOF;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Decode LitLen symbol via 11-bit root table
+        let ll_idx = usize_from_u64(bb) & 2047usize;
+        prove ll_idx < LL_TAB_CAP;
+        // SAFETY:
+        // Validity/Bounds: ll_idx < 2048 < 4096 == LL_TAB_CAP.
+        // Alignment: 4-byte aligned U32 table read.
+        // Aliasing: Immutable Huffman decode table.
+        // Context: 11-bit root Huffman lookup for LitLen symbol.
+        // Proof: ll_idx < LL_TAB_CAP proved above.
+        var e = unsafe { raw_read::<U32>(ll_tab + (ll_idx << 2usize)) };
+        var tag = e >> 30u32;
+
+        // GNU inflate.c secondary subtable NEEDBITS parity at true EOF (when dynamic code > 9 bits):
+        if ist_get(IS_MEM_OUT_PTR) == 0u64 && in_pos >= in_end && inf_get_ll_need_bits() == 9u32 {
+            let need_b = if tag == 3u32 || (e & 255u32) > 9u32 {
+                inf_ll_gnu_sub_need(ll_tab, ll_idx)
+            } else {
+                0u32
+            };
+            if bc < need_b {
+                rc = GZ_INF_ERR_EOF;
+                break;
+            }
+        }
+
+        // Fast literal path (tag == 0): emits directly without extra branches!
+        if tag == 0u32 {
+            let bits = e & 255u32;
+            if bits == 0u32 {
+                rc = GZ_INF_ERR_BAD_SYM;
+                break;
+            }
+            if bits > bc {
+                rc = GZ_INF_ERR_EOF;
+                break;
+            }
+            bb = bb >> u64_from_u32(bits);
+            bc = bc - bits;
+            if wpos < INF_WIN_CAP {
+                prove wpos < INF_WIN_CAP;
+                // SAFETY:
+                // Validity/Bounds: wpos < INF_WIN_CAP == GZ_INF_WIN.len.
+                // Alignment: 1-byte U8 store.
+                // Aliasing: Exclusive inflate output window.
+                // Context: Emitting decoded literal byte.
+                // Proof: wpos < INF_WIN_CAP proved above.
+                unsafe { raw_write::<U8>(win + wpos, u8_from_u32_trunc((e >> 8u32) & 255u32)); }
+                wpos = wpos + 1usize;
+            }
+            continue;
+        }
+
+        // Subtable indirection (tag == 3)
+        if tag == 3u32 {
+            if bc < LL_ROOT_BITS {
+                rc = GZ_INF_ERR_EOF;
+                break;
+            }
+            bb = bb >> u64_from_u32(LL_ROOT_BITS);
+            bc = bc - LL_ROOT_BITS;
+            let sb = e & 255u32;
+            let soff = usize_from_u32((e >> 8u32) & 0x3F_FFFFu32);
+            let smask = if sb > 0u32 && sb <= 6u32 { (1u64 << u64_from_u32(sb)) - 1u64 } else { 0u64 };
+            let sidx = soff + usize_from_u64(bb & smask);
+            if sidx >= LL_TAB_CAP {
+                rc = GZ_INF_ERR_BAD_SYM;
+                break;
+            }
+            prove sidx < LL_TAB_CAP;
+            // SAFETY:
+            // Validity/Bounds: sidx < LL_TAB_CAP proved above.
+            // Alignment: 4-byte aligned U32 load.
+            // Aliasing: Immutable Huffman decode table.
+            // Context: 2nd-level LitLen subtable lookup.
+            // Proof: sidx < LL_TAB_CAP proved above.
+            e = unsafe { raw_read::<U32>(ll_tab + (sidx << 2usize)) };
+            tag = e >> 30u32;
+            if tag == 0u32 {
+                let bits = e & 255u32;
+                if bits == 0u32 {
+                    rc = GZ_INF_ERR_BAD_SYM;
+                    break;
+                }
+                if bits > bc {
+                    rc = GZ_INF_ERR_EOF;
+                    break;
+                }
+                bb = bb >> u64_from_u32(bits);
+                bc = bc - bits;
+                if wpos < INF_WIN_CAP {
+                    prove wpos < INF_WIN_CAP;
+                    // SAFETY:
+                    // Validity/Bounds: wpos < INF_WIN_CAP == GZ_INF_WIN.len.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Exclusive inflate output window.
+                    // Context: Emitting subtable-decoded literal byte.
+                    // Proof: wpos < INF_WIN_CAP proved above.
+                    unsafe { raw_write::<U8>(win + wpos, u8_from_u32_trunc((e >> 8u32) & 255u32)); }
+                    wpos = wpos + 1usize;
+                }
+                continue;
+            }
+        }
+
+        // End of block (tag == 1)
+        if tag == 1u32 {
+            let bits = e & 255u32;
+            if bits == 0u32 {
+                rc = GZ_INF_ERR_BAD_SYM;
+                break;
+            }
+            if bits > bc {
+                rc = GZ_INF_ERR_EOF;
+                break;
+            }
+            bb = bb >> u64_from_u32(bits);
+            bc = bc - bits;
+            rc = GZ_INF_OK;
+            break;
+        }
+
+        // Length match (tag == 2)
+        if tag != 2u32 {
+            rc = GZ_INF_ERR_BAD_SYM;
+            break;
+        }
+        let lbits = e & 255u32;
+        let lextra = (e >> 8u32) & 15u32;
+        let lbase = (e >> 16u32) & 511u32;
+        let ltot = lbits + lextra;
+        if lbits == 0u32 || lextra > 5u32 {
+            rc = GZ_INF_ERR_BAD_SYM;
+            break;
+        }
+        if ltot > bc {
+            rc = GZ_INF_ERR_EOF;
+            break;
+        }
+        let lex_val = if lextra > 0u32 {
+            u32_from_u64_trunc((bb >> u64_from_u32(lbits)) & ((1u64 << u64_from_u32(lextra)) - 1u64))
+        } else {
+            0u32
+        };
+        let match_len = usize_from_u32(lbase + lex_val);
+        bb = bb >> u64_from_u32(ltot);
+        bc = bc - ltot;
+
+        // Decode Distance symbol via 9-bit root table (+ optional subtable).
+        // Delegates to inf_ensure_bits(28) which loops on short/1-byte reads until bc >= 28 or true EOF / read error.
+        if bc < 28u32 {
+            ist_set(IS_BITBUF, bb);
+            ist_set(IS_BITCNT, u64_from_u32(bc));
+            ist_set(IS_IN_POS, u64_from_usize(in_pos));
+            ist_set(IS_IN_END, u64_from_usize(in_end));
+            let _ = inf_ensure_bits(28u32);
+            bb = ist_get(IS_BITBUF);
+            bc = u32_from_u64_trunc(ist_get(IS_BITCNT));
+            in_pos = usize_from_u64(ist_get(IS_IN_POS));
+            in_end = usize_from_u64(ist_get(IS_IN_END));
+            if ist_get(IS_IN_ERR) != 0u64 {
+                rc = GZ_INF_ERR_READ;
+                break;
+            }
+            if ist_get(IS_MEM_OUT_PTR) == 0u64 && bc < inf_get_dist_need_bits() {
+                rc = GZ_INF_ERR_EOF;
+                break;
+            }
+        }
+
+        let d_idx = usize_from_u64(bb) & 511usize;
+        prove d_idx < DIST_TAB_CAP;
+        // SAFETY:
+        // Validity/Bounds: d_idx < 512 < 1024 == DIST_TAB_CAP.
+        // Alignment: 4-byte aligned U32 load.
+        // Aliasing: Immutable distance decode table.
+        // Context: 9-bit root Huffman lookup for distance symbol.
+        // Proof: d_idx < DIST_TAB_CAP proved above.
+        var de = unsafe { raw_read::<U32>(dist_tab + (d_idx << 2usize)) };
+        // GNU inflate.c secondary distance subtable NEEDBITS parity at true EOF (when dynamic dist > 6 bits):
+        if ist_get(IS_MEM_OUT_PTR) == 0u64 && in_pos >= in_end && inf_get_dist_need_bits() == 6u32 {
+            let dneed_b = if (de & 0x8000_0000u32) != 0u32 || (de & 255u32) > 6u32 {
+                inf_dist_gnu_sub_need(dist_tab, d_idx)
+            } else {
+                0u32
+            };
+            if bc < dneed_b {
+                rc = GZ_INF_ERR_EOF;
+                break;
+            }
+        }
+        if (de & 0x8000_0000u32) != 0u32 {
+            // Distance subtable
+            if bc < DIST_ROOT_BITS {
+                rc = GZ_INF_ERR_EOF;
+                break;
+            }
+            bb = bb >> u64_from_u32(DIST_ROOT_BITS);
+            bc = bc - DIST_ROOT_BITS;
+            let sb = de & 255u32;
+            let soff = usize_from_u32((de >> 8u32) & 0x3F_FFFFu32);
+            // GNU inflate.c 3rd-level distance subtable (13..15-bit) NEEDBITS parity at true EOF:
+            if ist_get(IS_MEM_OUT_PTR) == 0u64 && in_pos >= in_end && inf_get_dist_need_bits() == 6u32 && sb > 3u32 {
+                let lvl3_need = inf_dist_gnu_lvl3_need(dist_tab, soff, sb, usize_from_u64(bb) & 7usize);
+                if bc < lvl3_need {
+                    rc = GZ_INF_ERR_EOF;
+                    break;
+                }
+            }
+            let smask = if sb > 0u32 && sb <= 6u32 { (1u64 << u64_from_u32(sb)) - 1u64 } else { 0u64 };
+            let sidx = soff + usize_from_u64(bb & smask);
+            if sidx >= DIST_TAB_CAP {
+                rc = GZ_INF_ERR_BAD_SYM;
+                break;
+            }
+            prove sidx < DIST_TAB_CAP;
+            // SAFETY:
+            // Validity/Bounds: sidx < DIST_TAB_CAP proved above.
+            // Alignment: 4-byte aligned U32 load.
+            // Aliasing: Immutable distance decode table.
+            // Context: 2nd-level distance subtable lookup.
+            // Proof: sidx < DIST_TAB_CAP proved above.
+            de = unsafe { raw_read::<U32>(dist_tab + (sidx << 2usize)) };
+        }
+        let dbits = de & 255u32;
+        let dextra = (de >> 8u32) & 15u32;
+        let dbase = (de >> 12u32) & 32767u32;
+        let dtot = dbits + dextra;
+        if dbits == 0u32 || dextra > 13u32 {
+            rc = GZ_INF_ERR_BAD_SYM;
+            break;
+        }
+        if dtot > bc {
+            rc = GZ_INF_ERR_EOF;
+            break;
+        }
+        let dex_val = if dextra > 0u32 {
+            u32_from_u64_trunc((bb >> u64_from_u32(dbits)) & ((1u64 << u64_from_u32(dextra)) - 1u64))
+        } else {
+            0u32
+        };
+        let match_dist = usize_from_u32(dbase + dex_val);
+        bb = bb >> u64_from_u32(dtot);
+        bc = bc - dtot;
+
+        // Validate back-reference distance against available window history!
+        if match_dist == 0usize || match_dist > wpos || wpos > INF_WIN_CAP || match_len > INF_WIN_CAP - wpos {
+            rc = GZ_INF_ERR_BAD_DIST;
+            break;
+        }
+        // Perform fast AVX2/SWAR/overlap LZ77 back-reference copy!
+        gz_lz_copy(win + wpos, match_dist, match_len);
+        wpos = wpos + match_len;
+    }
+
+    ist_set(IS_BITBUF, bb);
+    ist_set(IS_BITCNT, u64_from_u32(bc));
+    ist_set(IS_IN_POS, u64_from_usize(in_pos));
+    ist_set(IS_IN_END, u64_from_usize(in_end));
+    ist_set(IS_WIN_POS, u64_from_usize(wpos));
+    rc
+}
+
+// Decodes a complete raw RFC 1951 DEFLATE stream (one or more blocks until BFINAL=1).
+local fn inf_decode_deflate_stream() -> I32 {
+    returns(_ => true)
+    gz_rfc_tables_init();
+    gz_crc32_init();
+
+    // Reset per-member window & CRC32/output counters
+    ist_set(IS_WIN_POS, 0u64);
+    ist_set(IS_WIN_FLUSHED, 0u64);
+    // SAFETY:
+    // Validity/Bounds: GZ_INF_MEMBER_META is [U64; 2] (16 bytes).
+    // Alignment: #align(8) static array.
+    // Aliasing: Single-threaded inflate state.
+    // Context: Resetting per-member CRC32 and byte count before DEFLATE stream.
+    // Proof: 8 + 8 <= 16.
+    unsafe {
+        raw_write::<U64>(addr_of_mut(GZ_INF_MEMBER_META), 0u64);
+        raw_write::<U64>(addr_of_mut(GZ_INF_MEMBER_META) + 8usize, 0u64);
+    }
+
+    var blocks = 0u64;
+    var saw_final = false;
+    while blocks < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant blocks <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - blocks
+        blocks = blocks + 1u64;
+
+        var hdr = 0u32;
+        if !inf_read_bits(3u32, addr_of_mut(hdr)) {
+            if ist_get(IS_MEM_OUT_PTR) == 0u64 { let _ = inf_flush_window(false); }
+            return if ist_get(IS_IN_ERR) != 0u64 { GZ_INF_ERR_READ } else { GZ_INF_ERR_EOF };
+        }
+        let bfinal = hdr & 1u32;
+        let btype = (hdr >> 1u32) & 3u32;
+
+        var rc = GZ_INF_OK;
+        if btype == 0u32 {
+            rc = inf_decode_stored_block();
+        } else if btype == 1u32 {
+            if !inf_build_fixed_tables() { return GZ_INF_ERR_BAD_TREE; }
+            rc = inf_decode_huffman_block();
+        } else if btype == 2u32 {
+            rc = inf_read_dynamic_tables();
+            if rc == GZ_INF_OK {
+                rc = inf_decode_huffman_block();
+            }
+        } else {
+            // Match GNU gzip WSIZE=32768 flush boundary: emit any completed 32 KiB multiples before failing!
+            if ist_get(IS_MEM_OUT_PTR) == 0u64 { let _ = inf_flush_window_mode(2u32); }
+            return GZ_INF_ERR_BAD_BTYPE;
+        }
+        if rc != GZ_INF_OK {
+            // Match GNU gzip 1.15: flush full decoded prefix on premature EOF/read error;
+            // on corrupt block errors, flush only completed 32 KiB WSIZE multiples!
+            if ist_get(IS_MEM_OUT_PTR) == 0u64 {
+                if rc == GZ_INF_ERR_EOF || rc == GZ_INF_ERR_READ {
+                    let _ = inf_flush_window(false);
+                } else if rc != GZ_INF_ERR_WRITE {
+                    let _ = inf_flush_window_mode(2u32);
+                }
+            }
+            return rc;
+        }
+        if bfinal != 0u32 {
+            saw_final = true;
+            break;
+        }
+    }
+    if !saw_final { return GZ_INF_ERR_EOF; }
+
+    // Flush remaining output bytes in window
+    if !inf_flush_window(false) { return GZ_INF_ERR_WRITE; }
+    GZ_INF_OK
+}
+
+// ============================================================================
+// RFC 1952 GZIP Header + Member Loop + Concatenated Members + Trailing Check
+// ============================================================================
+local fn inf_read_gzip_header(first_member: Bool, pre_b0: U8, pre_b1: U8, has_pre: Bool) -> I32 {
+    returns(_ => true)
+    var b0 = pre_b0;
+    var b1 = pre_b1;
+    if !has_pre {
+        if !inf_read_u8(addr_of_mut(b0)) {
+            return if ist_get(IS_IN_ERR) != 0u64 { GZ_INF_ERR_READ } else { GZ_INF_ERR_EOF };
+        }
+        if !inf_read_u8(addr_of_mut(b1)) {
+            return if ist_get(IS_IN_ERR) != 0u64 { GZ_INF_ERR_READ } else { GZ_INF_ERR_EOF };
+        }
+    }
+    if b0 != 0x1fu8 || b1 != 0x8bu8 { return GZ_INF_ERR_BAD_MAGIC; }
+
+    var hdr_buf: [U8; 10] = zeroed;
+    let hp = addr_of_mut(hdr_buf);
+    var cm = 0u8;
+    var flg = 0u8;
+    if !inf_read_u8(addr_of_mut(cm)) { return GZ_INF_ERR_EOF; }
+    if cm != 8u8 { return GZ_INF_ERR_BAD_METHOD; }
+    if !inf_read_u8(addr_of_mut(flg)) { return GZ_INF_ERR_EOF; }
+    // Bit 0x20 (ENCRYPTED) is NEVER supported even under `-ff`;
+    // Bits 0xC0 (RESERVED: 0x40/0x80) fail unless `-ff` (`force >= 2`), which warns and continues!
+    if (flg & 0x20u8) != 0u8 {
+        inf_set_bad_flags_byte(flg);
+        return GZ_INF_ERR_BAD_FLAGS;
+    }
+    if (flg & 0xC0u8) != 0u8 {
+        if inf_ignore_hcrc() {
+            inf_emit_ff_flags_diag(flg);
+        } else {
+            inf_set_bad_flags_byte(flg);
+            return GZ_INF_ERR_BAD_FLAGS;
+        }
+    }
+
+    // SAFETY:
+    // Validity/Bounds: Indices 0..3 strictly within [U8; 10] hdr_buf.
+    // Alignment: 1-byte U8 stores.
+    // Aliasing: Exclusive local stack buffer.
+    // Context: Recording first 4 bytes of RFC 1952 fixed header for optional FHCRC check.
+    // Proof: Constant offsets 0..3 < 10.
+    unsafe {
+        raw_write::<U8>(hp + 0usize, b0);
+        raw_write::<U8>(hp + 1usize, b1);
+        raw_write::<U8>(hp + 2usize, cm);
+        raw_write::<U8>(hp + 3usize, flg);
+    }
+    var hi = 4usize;
+    while hi < 10usize {
+        invariant hi >= 4usize && hi <= 10usize
+        decreases 10usize - hi
+        var hb = 0u8;
+        if !inf_read_u8(addr_of_mut(hb)) { return GZ_INF_ERR_EOF; }
+        prove hi < 10usize;
+        // SAFETY:
+        // Validity/Bounds: hi < 10 == hdr_buf.len.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive local stack buffer.
+        // Context: Recording remaining 6 bytes of RFC 1952 fixed header.
+        // Proof: hi < 10 proved above.
+        unsafe { raw_write::<U8>(hp + hi, hb); }
+        hi = hi + 1usize;
+    }
+
+    // Record LAST nonzero member MTIME (GNU gzip -N: a final member with MTIME==0 must NOT discard an earlier nonzero timestamp!).
+    // SAFETY:
+    // Validity/Bounds: Offsets 4..7 within [U8; 10] hdr_buf.
+    // Alignment: Unaligned U32 load.
+    // Aliasing: Exclusive local stack buffer.
+    // Context: Extracting RFC 1952 MTIME from gzip member header.
+    // Proof: 4 + 4 <= 10.
+    let mtime = unsafe { raw_read_unaligned::<U32>(hp + 4usize) };
+    if mtime != 0u32 {
+        ist_set(IS_LAST_MTIME, u64_from_u32(mtime));
+    }
+
+    var hdr_bytes = 10u64;
+    let want_hcrc = (flg & 0x02u8) != 0u8;
+    var hcrc = 0u32;
+    if want_hcrc {
+        hcrc = gz_crc32_update(0u32, hp, 10usize);
+    }
+
+    // FEXTRA (0x04)
+    if (flg & 0x04u8) != 0u8 {
+        var xlen_lo = 0u8;
+        var xlen_hi = 0u8;
+        if !inf_read_u8(addr_of_mut(xlen_lo)) { return GZ_INF_ERR_EOF; }
+        if !inf_read_u8(addr_of_mut(xlen_hi)) { return GZ_INF_ERR_EOF; }
+        if want_hcrc {
+            hcrc = gz_crc32_update(hcrc, addr_of(xlen_lo), 1usize);
+            hcrc = gz_crc32_update(hcrc, addr_of(xlen_hi), 1usize);
+        }
+        let xlen = u32_from_u8(xlen_lo) | (u32_from_u8(xlen_hi) << 8u32);
+        hdr_bytes = hdr_bytes + 2u64 + u64_from_u32(xlen);
+        var xi = 0u32;
+        while xi < xlen {
+            invariant xi <= xlen
+            decreases xlen - xi
+            var xb = 0u8;
+            if !inf_read_u8(addr_of_mut(xb)) { return GZ_INF_ERR_EOF; }
+            if want_hcrc { hcrc = gz_crc32_update(hcrc, addr_of(xb), 1usize); }
+            xi = xi + 1u32;
+        }
+    }
+
+    // FNAME (0x08) — unbounded NUL-terminated string (must see actual NUL before EOF!)
+    if (flg & 0x08u8) != 0u8 {
+        let fn_p = addr_of_mut(GZ_INF_FNAME);
+        var fn_len = 0usize;
+        var raw_fn_len = 0u64;
+        var guard_n = 0u64;
+        var saw_nul = false;
+        while guard_n < 0x7FFF_FFFF_FFFF_FFFFu64 {
+            invariant guard_n <= 0x7FFF_FFFF_FFFF_FFFFu64
+            decreases 0x7FFF_FFFF_FFFF_FFFFu64 - guard_n
+            guard_n = guard_n + 1u64;
+            var fb = 0u8;
+            if !inf_read_u8(addr_of_mut(fb)) { return GZ_INF_ERR_EOF; }
+            hdr_bytes = hdr_bytes + 1u64;
+            if want_hcrc { hcrc = gz_crc32_update(hcrc, addr_of(fb), 1usize); }
+            if fb == 0u8 {
+                saw_nul = true;
+                break;
+            }
+            if first_member {
+                raw_fn_len = raw_fn_len + 1u64;
+                if inf_fname_limit_exceeded(raw_fn_len) {
+                    return GZ_INF_ERR_FNAME_TOO_LARGE;
+                }
+                if fn_len < 4095usize {
+                    prove fn_len < 4096usize;
+                    // SAFETY:
+                    // Validity/Bounds: fn_len < 4095 < 4096 == GZ_INF_FNAME.len.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Single-threaded header parser.
+                    // Context: Capturing original filename from RFC 1952 FNAME field.
+                    // Proof: fn_len < 4096 proved above.
+                    unsafe { raw_write::<U8>(fn_p + fn_len, fb); }
+                    fn_len = fn_len + 1usize;
+                }
+            }
+        }
+        if !saw_nul { return GZ_INF_ERR_EOF; }
+        if first_member {
+            if fn_len > 4095usize { fn_len = 4095usize; }
+            prove fn_len < 4096usize;
+            // SAFETY:
+            // Validity/Bounds: fn_len <= 4095 < 4096 == GZ_INF_FNAME.len.
+            // Alignment: 1-byte U8 store.
+            // Aliasing: Single-threaded header parser.
+            // Context: NUL-terminating captured FNAME string.
+            // Proof: fn_len < 4096 proved above.
+            unsafe { raw_write::<U8>(fn_p + fn_len, 0u8); }
+            ist_set(IS_HAS_FNAME, 1u64);
+            ist_set(IS_FNAME_LEN, u64_from_usize(fn_len));
+            ist_set(IS_FNAME_RAW_LEN, raw_fn_len);
+        }
+    }
+
+    // FCOMMENT (0x10) — unbounded NUL-terminated string (must see actual NUL before EOF!)
+    if (flg & 0x10u8) != 0u8 {
+        var guard_c = 0u64;
+        var saw_cnul = false;
+        while guard_c < 0x7FFF_FFFF_FFFF_FFFFu64 {
+            invariant guard_c <= 0x7FFF_FFFF_FFFF_FFFFu64
+            decreases 0x7FFF_FFFF_FFFF_FFFFu64 - guard_c
+            guard_c = guard_c + 1u64;
+            var cb = 0u8;
+            if !inf_read_u8(addr_of_mut(cb)) { return GZ_INF_ERR_EOF; }
+            hdr_bytes = hdr_bytes + 1u64;
+            if want_hcrc { hcrc = gz_crc32_update(hcrc, addr_of(cb), 1usize); }
+            if cb == 0u8 {
+                saw_cnul = true;
+                break;
+            }
+        }
+        if !saw_cnul { return GZ_INF_ERR_EOF; }
+    }
+
+    // FHCRC (0x02)
+    if want_hcrc {
+        var got_crc16 = 0u32;
+        if !inf_read_u16_le(addr_of_mut(got_crc16)) { return GZ_INF_ERR_EOF; }
+        hdr_bytes = hdr_bytes + 2u64;
+        let got_h = got_crc16 & 0xFFFFu32;
+        let exp_h = hcrc & 0xFFFFu32;
+        if got_h != exp_h {
+            if inf_ignore_hcrc() {
+                inf_emit_ff_hcrc_diag(got_h, exp_h);
+            } else {
+                inf_set_bad_hcrc(got_h, exp_h);
+                return GZ_INF_ERR_HDR_CRC;
+            }
+        }
+    }
+
+    if first_member {
+        ist_set(IS_OVERHEAD, hdr_bytes);
+    } else {
+        ist_set(IS_OVERHEAD, 0u64);
+    }
+    GZ_INF_OK
+}
+
+local fn inf_reset_common(in_fd: I64, mem_in: USize, mem_in_len: USize, mem_out: USize, mem_out_cap: USize) -> Unit {
+    returns(_ => true)
+    var i = 0usize;
+    while i < IS_ST_LEN {
+        invariant i <= IS_ST_LEN
+        decreases IS_ST_LEN - i
+        ist_set(i, 0u64);
+        i = i + 1usize;
+    }
+    ist_set(IS_IN_FD, u64_from_i64_bits(in_fd));
+    if in_fd < 0i64 {
+        ist_set(IS_IN_BASE, u64_from_usize(mem_in));
+        ist_set(IS_IN_POS, u64_from_usize(mem_in));
+        ist_set(IS_IN_END, u64_from_usize(mem_in + mem_in_len));
+        ist_set(IS_BYTES_FED, u64_from_usize(mem_in_len));
+        ist_set(IS_IN_EOF, 1u64);
+    } else {
+        let inbuf = addr_of_mut(GZ_INF_INBUF);
+        ist_set(IS_IN_BASE, u64_from_usize(inbuf));
+        ist_set(IS_IN_POS, u64_from_usize(inbuf));
+        ist_set(IS_IN_END, u64_from_usize(inbuf));
+    }
+    ist_set(IS_MEM_OUT_PTR, u64_from_usize(mem_out));
+    ist_set(IS_MEM_OUT_CAP, u64_from_usize(mem_out_cap));
+}
+
+// Passthrough helper for GNU `-dfc` on non-gzip input (streams remaining bytes verbatim to gz_out).
+local fn inf_passthrough_rest(b0: U8, has_b0: Bool, b1: U8, has_b1: Bool) -> I32 {
+    returns(_ => true)
+    ist_set(IS_OVERHEAD, 0u64);
+    if has_b0 {
+        if !gz_out_byte(b0) { return GZ_INF_ERR_WRITE; }
+        ist_set(IS_TOTAL_OUT, ist_get(IS_TOTAL_OUT) + 1u64);
+    }
+    if has_b1 {
+        if !gz_out_byte(b1) { return GZ_INF_ERR_WRITE; }
+        ist_set(IS_TOTAL_OUT, ist_get(IS_TOTAL_OUT) + 1u64);
+    }
+    var steps = 0u64;
+    var saw_eof = false;
+    while steps < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant steps <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - steps
+        steps = steps + 1u64;
+        var pos = usize_from_u64(ist_get(IS_IN_POS));
+        var end = usize_from_u64(ist_get(IS_IN_END));
+        if pos >= end {
+            if !inf_refill_inbuf() {
+                if ist_get(IS_IN_ERR) != 0u64 { return GZ_INF_ERR_READ; }
+                saw_eof = true;
+                break;
+            }
+            pos = usize_from_u64(ist_get(IS_IN_POS));
+            end = usize_from_u64(ist_get(IS_IN_END));
+            if pos >= end {
+                saw_eof = true;
+                break;
+            }
+        }
+        let chunk = end - pos;
+        if !gz_out_bytes(pos, chunk) { return GZ_INF_ERR_WRITE; }
+        ist_set(IS_IN_POS, u64_from_usize(end));
+        ist_set(IS_TOTAL_OUT, ist_get(IS_TOTAL_OUT) + u64_from_usize(chunk));
+    }
+    if !saw_eof { return GZ_INF_ERR_EOF; }
+    GZ_INF_OK
+}
+
+// Core GZIP multi-member decompression loop (used by both streaming CLI and memory tests).
+// When `allow_pass` is true (`-dfc`), non-gzip input is passed through verbatim with exit 0.
+local fn inf_run_gzip_members(allow_pass: Bool) -> I32 {
+    returns(_ => true)
+    var first = true;
+    var has_pre = false;
+    var pre0 = 0u8;
+    var pre1 = 0u8;
+    var members = 0u64;
+
+    while members < 0x7FFF_FFFF_FFFF_FFFFu64 {
+        invariant members <= 0x7FFF_FFFF_FFFF_FFFFu64
+        decreases 0x7FFF_FFFF_FFFF_FFFFu64 - members
+        members = members + 1u64;
+
+        if first && allow_pass {
+            var p0 = 0u8;
+            if !inf_read_u8(addr_of_mut(p0)) {
+                return if ist_get(IS_IN_ERR) != 0u64 { GZ_INF_ERR_READ } else { GZ_INF_OK };
+            }
+            var p1 = 0u8;
+            if !inf_read_u8(addr_of_mut(p1)) {
+                if ist_get(IS_IN_ERR) != 0u64 { return GZ_INF_ERR_READ; }
+                return inf_passthrough_rest(p0, true, 0u8, false);
+            }
+            if p0 != 0x1fu8 || p1 != 0x8bu8 {
+                return inf_passthrough_rest(p0, true, p1, true);
+            }
+            pre0 = p0;
+            pre1 = p1;
+            has_pre = true;
+        }
+
+        let hrc = inf_read_gzip_header(first, pre0, pre1, has_pre);
+        if hrc != GZ_INF_OK { return hrc; }
+        first = false;
+        has_pre = false;
+
+        let drc = inf_decode_deflate_stream();
+        if drc != GZ_INF_OK { return drc; }
+
+        // Align to byte boundary and read 8-byte RFC 1952 trailer (CRC32 + ISIZE)
+        inf_align_byte();
+        var exp_crc = 0u32;
+        var exp_isize = 0u32;
+        if !inf_read_u32_le(addr_of_mut(exp_crc)) { return GZ_INF_ERR_EOF; }
+        if !inf_read_u32_le(addr_of_mut(exp_isize)) { return GZ_INF_ERR_EOF; }
+        if members == 1u64 {
+            ist_set(IS_OVERHEAD, ist_get(IS_OVERHEAD) + 8u64);
+        } else {
+            ist_set(IS_OVERHEAD, 0u64);
+        }
+
+        var got_crc = 0u32;
+        var got_out = 0u64;
+        // SAFETY:
+        // Validity/Bounds: GZ_INF_MEMBER_META is [U64; 2] (16 bytes); offsets 0 and 8 are in-bounds.
+        // Alignment: #align(8) static array.
+        // Aliasing: Single-threaded inflate state.
+        // Context: Verifying member CRC32 and ISIZE (mod 2^32) against RFC 1952 trailer.
+        // Proof: 8 + 8 <= 16.
+        unsafe {
+            got_crc = u32_from_u64_trunc(raw_read::<U64>(addr_of(GZ_INF_MEMBER_META)));
+            got_out = raw_read::<U64>(addr_of(GZ_INF_MEMBER_META) + 8usize);
+        }
+        let got_isize = u32_from_u64_trunc(got_out);
+        ist_set(IS_LAST_CRC, u64_from_u32(got_crc));
+        ist_set(IS_MEMBER_CNT, members);
+
+        if got_crc != exp_crc { return GZ_INF_ERR_CRC; }
+        if got_isize != exp_isize { return GZ_INF_ERR_ISIZE; }
+
+        // Inspect bytes after member trailer (exact GNU gzip 1.15 rules):
+        //  - EOF -> OK (exit 0)
+        //  - Under -dfc (`allow_pass == true`):
+        //      - 0x1f 0x8b -> next concatenated gzip member
+        //      - ANY other trailing bytes (including 0x00, 'Z', 'junk', '\x1f'+EOF) -> pass through verbatim, exit 0!
+        //  - Under normal mode (`allow_pass == false`):
+        //      - 0x00* followed by EOF -> GZ_INF_WARN_TRAILING_Z (exit 0 quiet/default, exit 2 on -v, suppress -l row!)
+        //      - 0x00* followed by nonzero -> GZ_INF_WARN_TRAILING (exit 2)
+        //      - single trailing nonzero byte followed by EOF -> GZ_INF_ERR_EOF (exit 1, truncated 2nd header!)
+        //      - 0x1f 0x8b -> concatenated gzip member!
+        //      - 2+ trailing nonzero bytes (not 1f 8b) -> GZ_INF_WARN_TRAILING (exit 2)
+        var n0 = 0u8;
+        if !inf_read_u8(addr_of_mut(n0)) {
+            return if ist_get(IS_IN_ERR) != 0u64 { GZ_INF_ERR_READ } else { GZ_INF_OK };
+        }
+        // Any bytes after a member trailer (2nd member, NUL padding, garbage, or -dfc passthrough)
+        // zeroes wrapper overhead for GNU -l / -dv / -dfv ratio reporting!
+        ist_set(IS_OVERHEAD, 0u64);
+        if allow_pass {
+            if n0 == 0x1fu8 {
+                var n1 = 0u8;
+                if !inf_read_u8(addr_of_mut(n1)) {
+                    if ist_get(IS_IN_ERR) != 0u64 { return GZ_INF_ERR_READ; }
+                    return inf_passthrough_rest(n0, true, 0u8, false);
+                }
+                if n1 == 0x8bu8 {
+                    pre0 = n0;
+                    pre1 = n1;
+                    has_pre = true;
+                    continue;
+                }
+                return inf_passthrough_rest(n0, true, n1, true);
+            }
+            return inf_passthrough_rest(n0, true, 0u8, false);
+        }
+        if n0 == 0u8 {
+            var zguard = 0u64;
+            var saw_nonzero = false;
+            var saw_eof = false;
+            while zguard < 0x7FFF_FFFF_FFFF_FFFFu64 {
+                invariant zguard <= 0x7FFF_FFFF_FFFF_FFFFu64
+                decreases 0x7FFF_FFFF_FFFF_FFFFu64 - zguard
+                zguard = zguard + 1u64;
+                var zb = 0u8;
+                if !inf_read_u8(addr_of_mut(zb)) {
+                    saw_eof = true;
+                    break;
+                }
+                if zb != 0u8 {
+                    saw_nonzero = true;
+                    break;
+                }
+            }
+            if ist_get(IS_IN_ERR) != 0u64 { return GZ_INF_ERR_READ; }
+            if saw_nonzero { return GZ_INF_WARN_TRAILING; }
+            return if saw_eof { GZ_INF_WARN_TRAILING_Z } else { GZ_INF_ERR_EOF };
+        }
+        var n1 = 0u8;
+        if !inf_read_u8(addr_of_mut(n1)) {
+            return if ist_get(IS_IN_ERR) != 0u64 { GZ_INF_ERR_READ } else { GZ_INF_ERR_EOF };
+        }
+        if n0 == 0x1fu8 && n1 == 0x8bu8 {
+            pre0 = n0;
+            pre1 = n1;
+            has_pre = true;
+            continue;
+        }
+        return GZ_INF_WARN_TRAILING;
+    }
+    GZ_INF_ERR_EOF
+}
+
+// Streaming RFC 1952 header validation + optional FNAME peek on a seekable fd (streams past >512B FEXTRA up to 65535B,
+// FNAME, FCOMMENT, and verifies FHCRC before destination overwrite checks, matching GNU gzip 1.15 get_method() order!).
+// Validates combined `dir_len + raw_fname_len < 1024` BEFORE basename extraction (matching GNU MAX_PATH_LEN!).
+// Returns:
+//   0i64  -> valid RFC 1952 header without restored FNAME
+//  >0i64  -> valid sanitized basename length written & NUL-terminated in out_buf
+//  -1i64  -> FNAME present (NUL-terminated) but empty / slash-only (fatal, sets CF_ABORT)
+//  -2i64  -> FNAME present but dir_len + raw_fname_len >= 1024 (GNU MAX_PATH_LEN!, sets CF_ABORT)
+//  -3i64  -> unexpected EOF inside RFC 1952 header / FEXTRA / FNAME / FCOMMENT / FHCRC (sets CF_ABORT)
+//  -4i64  -> unsupported header flags (encrypted 0x20, or reserved 0xC0 without `-ff`)
+//  -5i64  -> not in gzip format (bad magic)
+//  -6i64  -> unknown compression method (cm != 8)
+//  -7i64  -> header CRC-16 (FHCRC) mismatch when force < 2
+//  -8i64  -> FNAME resolves to "."/"./"/".."/"../" (non-aborting directory collision; name in out_buf, len in IS_FNAME_LEN)
+//  -9i64  -> FNAME resolves to non-dot trailing-slash name like "a/" (fatal Is a directory, sets CF_ABORT; name in out_buf)
+pub fn gz_peek_gzip_fname_fd(fd: I64, out_buf: USize, cap: USize, dir_len: USize) -> I64 {
+    returns(_ => true)
+    inf_save_peek_warns(false, 0u8, false, 0u32, 0u32);
+    if fd < 0i64 { return 0i64; }
+    let want_name = out_buf != 0usize && cap >= 2usize;
+    inf_reset_common(fd, 0usize, 0usize, 0usize, 0usize);
+
+    var b0 = 0u8;
+    var b1 = 0u8;
+    if !inf_read_u8(addr_of_mut(b0)) || !inf_read_u8(addr_of_mut(b1)) {
+        let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+        return -3i64;
+    }
+    if b0 != 0x1fu8 || b1 != 0x8bu8 {
+        let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+        return -5i64;
+    }
+    var cm = 0u8;
+    if !inf_read_u8(addr_of_mut(cm)) {
+        let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+        return -3i64;
+    }
+    if cm != 8u8 {
+        let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+        return -6i64;
+    }
+    var flg = 0u8;
+    if !inf_read_u8(addr_of_mut(flg)) {
+        let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+        return -3i64;
+    }
+    if (flg & 0x20u8) != 0u8 || ((flg & 0xC0u8) != 0u8 && !inf_ignore_hcrc()) {
+        inf_set_bad_flags_byte(flg);
+        let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+        return -4i64;
+    }
+    let warn_flags = (flg & 0xC0u8) != 0u8 && inf_ignore_hcrc();
+    let want_hcrc = (flg & 0x02u8) != 0u8;
+    var hcrc = 0u32;
+    if want_hcrc {
+        gz_crc32_init();
+        hcrc = gz_crc32_update(hcrc, addr_of(b0), 1usize);
+        hcrc = gz_crc32_update(hcrc, addr_of(b1), 1usize);
+        hcrc = gz_crc32_update(hcrc, addr_of(cm), 1usize);
+        hcrc = gz_crc32_update(hcrc, addr_of(flg), 1usize);
+    }
+
+    // Skip MTIME(4) + XFL(1) + OS(1) = 6 bytes
+    var si = 0usize;
+    while si < 6usize {
+        invariant si <= 6usize
+        decreases 6usize - si
+        var tmp = 0u8;
+        if !inf_read_u8(addr_of_mut(tmp)) {
+            if warn_flags { inf_emit_ff_flags_diag(flg); }
+            let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+            return -3i64;
+        }
+        if want_hcrc { hcrc = gz_crc32_update(hcrc, addr_of(tmp), 1usize); }
+        si = si + 1usize;
+    }
+
+    // Skip FEXTRA if present (up to 65535 bytes!)
+    if (flg & 0x04u8) != 0u8 {
+        var xlo = 0u8;
+        var xhi = 0u8;
+        if !inf_read_u8(addr_of_mut(xlo)) || !inf_read_u8(addr_of_mut(xhi)) {
+            if warn_flags { inf_emit_ff_flags_diag(flg); }
+            let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+            return -3i64;
+        }
+        if want_hcrc {
+            hcrc = gz_crc32_update(hcrc, addr_of(xlo), 1usize);
+            hcrc = gz_crc32_update(hcrc, addr_of(xhi), 1usize);
+        }
+        let xlen = u32_from_u8(xlo) | (u32_from_u8(xhi) << 8u32);
+        var xi = 0u32;
+        while xi < xlen {
+            invariant xi <= xlen
+            decreases xlen - xi
+            var xb = 0u8;
+            if !inf_read_u8(addr_of_mut(xb)) {
+                if warn_flags { inf_emit_ff_flags_diag(flg); }
+                let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+                return -3i64;
+            }
+            if want_hcrc { hcrc = gz_crc32_update(hcrc, addr_of(xb), 1usize); }
+            xi = xi + 1u32;
+        }
+    }
+
+    // Parse FNAME if present (0x08)
+    let has_fname = (flg & 0x08u8) != 0u8;
+    var out_len = 0usize;
+    if has_fname {
+        if !want_name || cap < 2usize {
+            var saw_nul0 = false;
+            var g0 = 0u64;
+            while g0 < 0x7FFF_FFFF_FFFF_FFFFu64 {
+                invariant g0 <= 0x7FFF_FFFF_FFFF_FFFFu64
+                decreases 0x7FFF_FFFF_FFFF_FFFFu64 - g0
+                g0 = g0 + 1u64;
+                var fb0 = 0u8;
+                if !inf_read_u8(addr_of_mut(fb0)) { break; }
+                if want_hcrc { hcrc = gz_crc32_update(hcrc, addr_of(fb0), 1usize); }
+                if fb0 == 0u8 {
+                    saw_nul0 = true;
+                    break;
+                }
+            }
+            if !saw_nul0 {
+                if warn_flags { inf_emit_ff_flags_diag(flg); }
+                let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+                return -3i64;
+            }
+        } else {
+            let max_out = cap - 1usize;
+            var total_raw = 0u64;
+            var saw_nul = false;
+            var too_large = false;
+            var prev_was_slash = false;
+            var guard_f = 0u64;
+            while guard_f < 0x7FFF_FFFF_FFFF_FFFFu64 {
+                invariant guard_f <= 0x7FFF_FFFF_FFFF_FFFFu64 && out_len <= max_out
+                decreases 0x7FFF_FFFF_FFFF_FFFFu64 - guard_f
+                guard_f = guard_f + 1u64;
+                var fb = 0u8;
+                if !inf_read_u8(addr_of_mut(fb)) { break; }
+                if want_hcrc { hcrc = gz_crc32_update(hcrc, addr_of(fb), 1usize); }
+                if fb == 0u8 {
+                    saw_nul = true;
+                    break;
+                }
+                total_raw = total_raw + 1u64;
+                if u64_from_usize(dir_len) + total_raw >= 1024u64 {
+                    too_large = true;
+                    break;
+                }
+                // Match GNU gzip_base_name(): strip leading dirs, preserve trailing slashes on the final component!
+                if fb == 47u8 {
+                    if out_len > 0usize {
+                        if out_len < max_out {
+                            prove out_len < cap;
+                            // SAFETY:
+                            // Validity/Bounds: out_len < max_out == cap - 1 < cap inside caller out_buf.
+                            // Alignment: 1-byte U8 store.
+                            // Aliasing: Exclusive caller output buffer.
+                            // Context: Preserving trailing slash on final FNAME component.
+                            // Proof: out_len < cap proved above.
+                            unsafe { raw_write::<U8>(out_buf + out_len, fb); }
+                            out_len = out_len + 1usize;
+                        } else {
+                            too_large = true;
+                            break;
+                        }
+                        prev_was_slash = true;
+                    }
+                } else {
+                    if prev_was_slash {
+                        out_len = 0usize;
+                        prev_was_slash = false;
+                    }
+                    if out_len < max_out {
+                        prove out_len < cap;
+                        // SAFETY:
+                        // Validity/Bounds: out_len < max_out == cap - 1 < cap inside caller out_buf.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Exclusive caller output buffer.
+                        // Context: Extracting sanitized basename from gzip header FNAME.
+                        // Proof: out_len < cap proved above.
+                        unsafe { raw_write::<U8>(out_buf + out_len, fb); }
+                        out_len = out_len + 1usize;
+                    } else {
+                        too_large = true;
+                        break;
+                    }
+                }
+            }
+            if too_large {
+                if warn_flags { inf_emit_ff_flags_diag(flg); }
+                let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+                return -2i64;
+            }
+            if !saw_nul {
+                if warn_flags { inf_emit_ff_flags_diag(flg); }
+                let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+                return -3i64;
+            }
+        }
+    }
+
+    // Parse FCOMMENT if present (0x10) — must reach NUL before EOF!
+    if (flg & 0x10u8) != 0u8 {
+        var saw_cnul = false;
+        var gc = 0u64;
+        while gc < 0x7FFF_FFFF_FFFF_FFFFu64 {
+            invariant gc <= 0x7FFF_FFFF_FFFF_FFFFu64
+            decreases 0x7FFF_FFFF_FFFF_FFFFu64 - gc
+            gc = gc + 1u64;
+            var cb = 0u8;
+            if !inf_read_u8(addr_of_mut(cb)) { break; }
+            if want_hcrc { hcrc = gz_crc32_update(hcrc, addr_of(cb), 1usize); }
+            if cb == 0u8 {
+                saw_cnul = true;
+                break;
+            }
+        }
+        if !saw_cnul {
+            if warn_flags { inf_emit_ff_flags_diag(flg); }
+            let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+            return -3i64;
+        }
+    }
+
+    // Parse and verify FHCRC if present (0x02)
+    var warn_hcrc = false;
+    var warn_hcrc_got = 0u32;
+    var warn_hcrc_exp = 0u32;
+    if want_hcrc {
+        var clo = 0u8;
+        var chi = 0u8;
+        if !inf_read_u8(addr_of_mut(clo)) || !inf_read_u8(addr_of_mut(chi)) {
+            if warn_flags { inf_emit_ff_flags_diag(flg); }
+            let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+            return -3i64;
+        }
+        let got_hcrc = u32_from_u8(clo) | (u32_from_u8(chi) << 8u32);
+        let exp_hcrc = hcrc & 0xFFFFu32;
+        if got_hcrc != exp_hcrc {
+            if !inf_ignore_hcrc() {
+                inf_set_bad_hcrc(got_hcrc, exp_hcrc);
+                let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+                return -7i64;
+            }
+            warn_hcrc = true;
+            warn_hcrc_got = got_hcrc;
+            warn_hcrc_exp = exp_hcrc;
+        }
+    }
+
+    let _ = gz_lseek(fd, 0i64, GZ_SEEK_SET);
+    inf_save_peek_warns(warn_flags, flg, warn_hcrc, warn_hcrc_got, warn_hcrc_exp);
+    if !want_name || !has_fname || cap < 2usize { return 0i64; }
+
+    if out_len == 0usize {
+        if warn_flags { inf_emit_ff_flags_diag(flg); }
+        if warn_hcrc { inf_emit_ff_hcrc_diag(warn_hcrc_got, warn_hcrc_exp); }
+        ist_set(IS_FNAME_LEN, 0u64);
+        return -1i64;
+    }
+    if out_len >= cap { return -2i64; }
+    prove out_len < cap;
+    // SAFETY:
+    // Validity/Bounds: out_len < cap inside caller out_buf.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive caller output buffer.
+    // Context: NUL-terminating extracted FNAME basename.
+    // Proof: out_len < cap proved above.
+    unsafe { raw_write::<U8>(out_buf + out_len, 0u8); }
+    ist_set(IS_FNAME_LEN, u64_from_usize(out_len));
+
+    // Strip trailing slashes into stem_len to distinguish "."/"./"/".."/"../" (-8) vs "a/" (-9)
+    var stem_len = out_len;
+    while stem_len > 0usize {
+        invariant stem_len <= out_len && out_len < cap
+        decreases stem_len
+        let chk = stem_len - 1usize;
+        prove chk < cap;
+        // SAFETY:
+        // Validity/Bounds: chk == stem_len - 1 < out_len < cap inside caller out_buf.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Exclusive caller output buffer.
+        // Context: Checking trailing slashes on restored FNAME component.
+        // Proof: chk < cap proved above.
+        if unsafe { raw_read::<U8>(out_buf + chk) } != 47u8 { break; }
+        stem_len = stem_len - 1usize;
+    }
+    var is_dot = false;
+    if stem_len == 1usize {
+        // SAFETY:
+        // Validity/Bounds: 0 < cap >= 2.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Exclusive caller output buffer.
+        // Context: Checking for "." or "./" basename.
+        // Proof: cap >= 2 checked above.
+        if unsafe { raw_read::<U8>(out_buf) } == 46u8 { is_dot = true; }
+    } else if stem_len == 2usize && cap >= 3usize {
+        var c0 = 0u8;
+        var c1 = 0u8;
+        // SAFETY:
+        // Validity/Bounds: 0 and 1 < 3 <= cap.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Exclusive caller output buffer.
+        // Context: Checking for ".." or "../" basename.
+        // Proof: cap >= 3 checked above.
+        unsafe {
+            c0 = raw_read::<U8>(out_buf);
+            c1 = raw_read::<U8>(out_buf + 1usize);
+        }
+        if c0 == 46u8 && c1 == 46u8 { is_dot = true; }
+    }
+    if is_dot {
+        if warn_flags { inf_emit_ff_flags_diag(flg); }
+        if warn_hcrc { inf_emit_ff_hcrc_diag(warn_hcrc_got, warn_hcrc_exp); }
+        return -8i64;
+    }
+    if stem_len < out_len {
+        // Non-dot trailing-slash name (e.g. "a/", "a///"): fatal Is a directory (sets CF_ABORT)
+        if warn_flags { inf_emit_ff_flags_diag(flg); }
+        if warn_hcrc { inf_emit_ff_hcrc_diag(warn_hcrc_got, warn_hcrc_exp); }
+        return -9i64;
+    }
+    i64_from_u64_bits(u64_from_usize(out_len))
+}
+
+// Public streaming GZIP inflate from file descriptor (output goes to `gz_out_*`).
+pub fn gz_inflate_fd_ex(in_fd: I64, allow_pass: Bool) -> I32 {
+    returns(_ => true)
+    inf_reset_common(in_fd, 0usize, 0usize, 0usize, 0usize);
+    inf_run_gzip_members(allow_pass)
+}
+
+pub fn gz_inflate_fd(in_fd: I64) -> I32 {
+    returns(_ => true)
+    gz_inflate_fd_ex(in_fd, false)
+}
+
+// Public zero-copy mmap GZIP inflate (output goes to `gz_out_*`).
+pub fn gz_inflate_mmap_ex(in_ptr: USize, in_len: USize, allow_pass: Bool) -> I32 {
+    returns(_ => true)
+    inf_reset_common(-1i64, in_ptr, in_len, 0usize, 0usize);
+    inf_run_gzip_members(allow_pass)
+}
+
+pub fn gz_inflate_mmap(in_ptr: USize, in_len: USize) -> I32 {
+    returns(_ => true)
+    gz_inflate_mmap_ex(in_ptr, in_len, false)
+}
+
+// Pure memory-to-memory GZIP inflate (for Tier-0 unit tests).
+pub fn gz_inflate_gzip_mem(in_ptr: USize, in_len: USize, out_ptr: USize, out_cap: USize, out_len_slot: USize) -> I32 {
+    returns(_ => true)
+    inf_reset_common(-1i64, in_ptr, in_len, out_ptr, out_cap);
+    let rc = inf_run_gzip_members(false);
+    if out_len_slot != 0usize {
+        prove out_len_slot != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid USize output length slot.
+        // Alignment: Natural USize alignment.
+        // Aliasing: Exclusive caller slot.
+        // Context: Returning decompressed byte count for memory inflate API.
+        // Proof: out_len_slot != 0usize proved above.
+        unsafe { raw_write::<USize>(out_len_slot, usize_from_u64(ist_get(IS_MEM_OUT_LEN))); }
+    }
+    rc
+}
+
+// Pure memory-to-memory raw RFC 1951 DEFLATE inflate (for Tier-0 unit tests).
+pub fn gz_inflate_raw_mem(in_ptr: USize, in_len: USize, out_ptr: USize, out_cap: USize, out_len_slot: USize) -> I32 {
+    returns(_ => true)
+    inf_reset_common(-1i64, in_ptr, in_len, out_ptr, out_cap);
+    let rc = inf_decode_deflate_stream();
+    if out_len_slot != 0usize {
+        prove out_len_slot != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Caller provides valid USize output length slot.
+        // Alignment: Natural USize alignment.
+        // Aliasing: Exclusive caller slot.
+        // Context: Returning decompressed byte count for raw memory inflate API.
+        // Proof: out_len_slot != 0usize proved above.
+        unsafe { raw_write::<USize>(out_len_slot, usize_from_u64(ist_get(IS_MEM_OUT_LEN))); }
+    }
+    rc
+}
