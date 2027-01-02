@@ -1,0 +1,721 @@
+// DewOS Bash (`dash`) — Core Types, Scheduled Tape Format & Byte Helpers.
+// Data-oriented architecture: Parser compiles directly to a flat linear Scheduled Tape
+// (zero AST nodes, zero tree-walking, L1-cache sequential dispatch, O(1) backpatched jumps).
+// Pure-core module: compiles identically in host `dewtest`, `--os=none --emit-obj`, and `dash` ELF64.
+// 100% --prove-strict verified, 0 assume.
+
+// ============================================================================
+// Return / Error Codes
+// ============================================================================
+pub const DSH_OK: U32 = 0u32
+pub const DSH_ERR_SYNTAX: U32 = 2u32
+pub const DSH_ERR_OVERFLOW: U32 = 3u32
+pub const DSH_ERR_DIVZERO: U32 = 4u32
+pub const DSH_ERR_DEPTH: U32 = 5u32
+pub const DSH_ERR_UNBOUND: U32 = 6u32
+pub const DSH_ERR_READONLY: U32 = 7u32
+pub const DSH_ERR_BADSUB: U32 = 8u32
+pub const DSH_ERR_NOENT: U32 = 127u32
+pub const DSH_ERR_NOEXEC: U32 = 126u32
+
+// ============================================================================
+// Token Kinds (Lexer -> Tape Compiler)
+// ============================================================================
+pub const TOK_EOF: U32 = 0u32
+pub const TOK_NEWLINE: U32 = 1u32
+pub const TOK_WORD: U32 = 2u32
+pub const TOK_ASSIGN: U32 = 3u32     // NAME=VALUE, NAME+=VALUE, NAME[idx]=VALUE, NAME=(...)
+pub const TOK_IO_NUM: U32 = 4u32     // digits immediately before < or >
+pub const TOK_SEMI: U32 = 5u32       // ;
+pub const TOK_DSEMI: U32 = 6u32      // ;;
+pub const TOK_SEMI_AND: U32 = 7u32   // ;&
+pub const TOK_DSEMI_AND: U32 = 8u32  // ;;&
+pub const TOK_AMP: U32 = 9u32        // &
+pub const TOK_AND_IF: U32 = 10u32    // &&
+pub const TOK_PIPE: U32 = 11u32      // |
+pub const TOK_PIPE_AMP: U32 = 12u32  // |&
+pub const TOK_OR_IF: U32 = 13u32     // ||
+pub const TOK_LPAREN: U32 = 14u32    // (
+pub const TOK_RPAREN: U32 = 15u32    // )
+pub const TOK_DLPAREN: U32 = 16u32   // ((
+pub const TOK_DRPAREN: U32 = 17u32   // ))
+pub const TOK_LT: U32 = 18u32        // <
+pub const TOK_GT: U32 = 19u32        // >
+pub const TOK_DGT: U32 = 20u32       // >>
+pub const TOK_DLT: U32 = 21u32       // <<
+pub const TOK_DLT_DASH: U32 = 22u32  // <<-
+pub const TOK_TLT: U32 = 23u32       // <<<
+pub const TOK_LT_AND: U32 = 24u32    // <&
+pub const TOK_GT_AND: U32 = 25u32    // >&
+pub const TOK_LT_GT: U32 = 26u32     // <>
+pub const TOK_CLOBBER: U32 = 27u32   // >|
+pub const TOK_AMP_GT: U32 = 28u32    // &>
+pub const TOK_AMP_DGT: U32 = 29u32   // &>>
+pub const TOK_HEREDOC_BODY: U32 = 30u32
+pub const TOK_COND_START: U32 = 32u32 // [[
+pub const TOK_COND_END: U32 = 33u32   // ]]
+
+// Token flags (low 8 bits of token[3])
+pub const TOKF_QUOTED: U32 = 1u32
+pub const TOKF_EXPAND_HD: U32 = 2u32
+pub const TOKF_STRIP_TAB: U32 = 4u32
+pub const TOKF_PLUS_ASSIGN: U32 = 8u32
+pub const TOKF_ARRAY_ASSIGN: U32 = 16u32
+pub const TOKF_PROC_SUB: U32 = 32u32
+pub const TOKF_HAS_CONT: U32 = 64u32 // word contains backslash-newline continuation
+pub const TOKF_HD_UNCLOSED: U32 = 128u32 // heredoc body hit EOF without closing delimiter
+
+// Pattern / ERE status return codes (distinguishes match, mismatch, syntax error -> Bash status 2, resource limit)
+pub const DSH_PAT_NOMATCH: U32 = 0u32
+pub const DSH_PAT_MATCH: U32 = 1u32
+pub const DSH_PAT_ERR_SYNTAX: U32 = 2u32
+pub const DSH_PAT_ERR_LIMIT: U32 = 3u32
+
+pub const DSH_MAX_TOKENS: U32 = 8192u32
+
+// ============================================================================
+// Scheduled Execution Tape Opcodes (Flat Linear U32 Instruction Stream)
+// ============================================================================
+// Every instruction begins with 1 U32 opcode followed by fixed operand count.
+// Control flow uses direct PC indices into the `code` slice — ZERO AST nodes!
+pub const OP_HALT: U32 = 0u32            // [op]
+pub const OP_NOP: U32 = 1u32             // [op]
+pub const OP_SIMPLE: U32 = 2u32          // [op, w_start, w_cnt, a_start, a_cnt, r_start, r_cnt, line] (8 U32s)
+pub const OP_JMP: U32 = 3u32             // [op, target_pc] (2 U32s)
+pub const OP_JZ: U32 = 4u32              // [op, target_pc] jump if last_status == 0 (true) (2 U32s)
+pub const OP_JNZ: U32 = 5u32             // [op, target_pc] jump if last_status != 0 (false) (2 U32s)
+pub const OP_NEGATE: U32 = 6u32          // [op] last_status = (last_status == 0) ? 1 : 0 (1 U32)
+pub const OP_SET_STATUS: U32 = 7u32      // [op, status] (2 U32s)
+pub const OP_ERREXIT_PUSH: U32 = 8u32    // [op] suppress set -e inside cond/&&/||/! (1 U32)
+pub const OP_ERREXIT_POP: U32 = 9u32     // [op] restore set -e suppression depth (1 U32)
+pub const OP_REDIR_PUSH: U32 = 10u32     // [op, r_start, r_cnt, fail_pc] apply compound redirs; jump fail_pc on error (4 U32s)
+pub const OP_REDIR_POP: U32 = 11u32      // [op] restore saved fds from redir frame (1 U32)
+pub const OP_SUBSHELL: U32 = 12u32       // [op, end_pc, r_start, r_cnt] fork child on [pc..end_pc), parent jumps end_pc (4 U32s)
+pub const OP_ASYNC: U32 = 13u32          // [op, end_pc] fork bg job on [pc..end_pc), parent sets $! and jumps end_pc (2 U32s)
+pub const OP_PIPELINE: U32 = 14u32       // [op, p_start, p_cnt, stderr_mask, flags, end_pc] (6 U32s)
+                                         //   pipes[p_start + i] = (stage_start_pc, stage_end_pc)
+pub const OP_LOOP_ENTER: U32 = 15u32     // [op, break_pc, continue_pc] push loop target frame (3 U32s)
+pub const OP_LOOP_LEAVE: U32 = 16u32     // [op] pop loop target frame (1 U32)
+pub const OP_FOR_INIT: U32 = 17u32       // [op, voff, vlen_has_in, w_start, w_cnt, end_pc] expand word list & push iter (6 U32s)
+pub const OP_FOR_NEXT: U32 = 18u32       // [op, end_pc] assign next word to loop var or jump end_pc (2 U32s)
+pub const OP_FOR_POP: U32 = 19u32        // [op] pop for-iterator frame (1 U32)
+pub const OP_ARITH_CMD: U32 = 20u32      // [op, off, len, r_start, r_cnt, line] eval ((expr)), status=(val==0?1:0) (6 U32s)
+pub const OP_ARITH_EVAL: U32 = 21u32     // [op, off, len, mode] eval raw arith expr (for ((init;cond;step))) mode:0=ignore,1=test (4 U32s)
+pub const OP_CASE_PUSH: U32 = 22u32      // [op, woff, wlen_fl] expand case word & push onto case stack (3 U32s)
+pub const OP_CASE_TEST: U32 = 23u32      // [op, p_start, p_cnt, miss_pc] test patterns against top case word; jump miss_pc if no match (4 U32s)
+pub const OP_CASE_POP: U32 = 24u32       // [op] pop case word stack (1 U32)
+pub const OP_FUNC_DEF: U32 = 25u32       // [op, noff, nlen, body_start_pc, body_end_pc] register tape slice & jump body_end_pc (5 U32s)
+pub const OP_COND_UNARY: U32 = 26u32     // [op, cond_op, aoff, alen_fl] eval unary [[ op arg ]] -> status (4 U32s)
+pub const OP_COND_BINARY: U32 = 27u32    // [op, cond_op, loff, llf, roff, rlf] eval binary [[ l op r ]] -> status (6 U32s)
+pub const OP_TIME_BEGIN: U32 = 28u32     // [op, posix_fmt] record start timestamp (2 U32s)
+pub const OP_TIME_END: U32 = 29u32       // [op] print elapsed timing (1 U32)
+pub const OP_LOOP_BODY_OK: U32 = 30u32   // [op] save last_status into active loop frame (1 U32)
+pub const OP_CASE_NOMATCH: U32 = 31u32   // [op] if active case frame never matched, set status=0 (1 U32)
+pub const OP_CHECK_ERREXIT: U32 = 32u32  // [op] enforce set -e / ERR trap on current status (1 U32)
+
+// Redirection kinds (4 U32s per redir record: kind, fd, target_off, target_len_flags)
+pub const REDIR_IN: U32 = 1u32        // <
+pub const REDIR_OUT: U32 = 2u32       // >
+pub const REDIR_APPEND: U32 = 3u32    // >>
+pub const REDIR_CLOBBER: U32 = 4u32   // >|
+pub const REDIR_RDWR: U32 = 5u32      // <>
+pub const REDIR_DUP_IN: U32 = 6u32    // <&
+pub const REDIR_DUP_OUT: U32 = 7u32   // >&
+pub const REDIR_AMP_OUT: U32 = 8u32   // &>
+pub const REDIR_AMP_APP: U32 = 9u32   // &>>
+pub const REDIR_HEREDOC: U32 = 10u32  // << / <<-
+pub const REDIR_HERESTR: U32 = 11u32  // <<<
+
+// Conditional unary/binary operators for `[[ ... ]]` and `test`
+pub const COND_OP_NONEMPTY: U32 = 1u32
+pub const COND_OP_Z: U32 = 2u32
+pub const COND_OP_N: U32 = 3u32
+pub const COND_OP_E: U32 = 4u32
+pub const COND_OP_F: U32 = 5u32
+pub const COND_OP_D: U32 = 6u32
+pub const COND_OP_R: U32 = 7u32
+pub const COND_OP_W: U32 = 8u32
+pub const COND_OP_X: U32 = 9u32
+pub const COND_OP_S: U32 = 10u32
+pub const COND_OP_L: U32 = 11u32
+pub const COND_OP_P: U32 = 12u32
+pub const COND_OP_C: U32 = 13u32
+pub const COND_OP_B: U32 = 14u32
+pub const COND_OP_T: U32 = 15u32
+pub const COND_OP_V: U32 = 16u32
+pub const COND_OP_S_SOCK: U32 = 17u32
+pub const COND_OP_U_SUID: U32 = 18u32
+pub const COND_OP_G_SGID: U32 = 19u32
+pub const COND_OP_EQ_STR: U32 = 20u32
+pub const COND_OP_NE_STR: U32 = 21u32
+pub const COND_OP_LT_STR: U32 = 22u32
+pub const COND_OP_GT_STR: U32 = 23u32
+pub const COND_OP_REGEX: U32 = 24u32
+pub const COND_OP_EQ_NUM: U32 = 25u32
+pub const COND_OP_NE_NUM: U32 = 26u32
+pub const COND_OP_LT_NUM: U32 = 27u32
+pub const COND_OP_LE_NUM: U32 = 28u32
+pub const COND_OP_GT_NUM: U32 = 29u32
+pub const COND_OP_GE_NUM: U32 = 30u32
+pub const COND_OP_NT: U32 = 31u32
+pub const COND_OP_OT: U32 = 32u32
+pub const COND_OP_EF: U32 = 33u32
+pub const COND_OP_K_STICKY: U32 = 34u32
+pub const COND_OP_CAP_O: U32 = 35u32
+pub const COND_OP_CAP_G: U32 = 36u32
+
+// ============================================================================
+// Flat Scheduled Tape Buffer Layout (`[U32; DSH_TAPE_WORDS_LEN]`)
+// ============================================================================
+//   Header  [0 .. 8):
+//     [0] code_len    (max DSH_MAX_CODE_WORDS = 32768 U32s)
+//     [1] word_count  (max DSH_MAX_TAPE_WORDS = 8192 word spans x 2 U32s)
+//     [2] redir_count (max DSH_MAX_TAPE_REDIRS = 2048 redirs x 4 U32s)
+//     [3] pipe_count  (max DSH_MAX_TAPE_PIPES = 2048 stage pairs x 2 U32s)
+//     [4] entry_pc    (0)
+//     [5] err_code    (DSH_OK or DSH_ERR_*)
+//     [6] err_line    (1-based source line)
+//     [7] err_tok     (offending token index)
+//   Code    [8     .. 32776)  : 32,768 U32 tape instructions
+//   Words   [32776 .. 49160)  :  8,192 x 2 U32 (src_off, len_flags)
+//   Redirs  [49160 .. 57352)  :  2,048 x 4 U32 (kind, fd, toff, tlen_flags)
+//   Pipes   [57352 .. 61448)  :  2,048 x 2 U32 (stage_start_pc, stage_end_pc)
+//   Total: 61,448 U32 words = 245,792 bytes (~240 KiB, flat contiguous!)
+pub const DSH_MAX_CODE_WORDS: U32 = 32768u32
+pub const DSH_MAX_TAPE_WORDS: U32 = 8192u32
+pub const DSH_MAX_TAPE_REDIRS: U32 = 2048u32
+pub const DSH_MAX_TAPE_PIPES: U32 = 2048u32
+
+pub const TAPE_HDR_CODE: U32 = 0u32
+pub const TAPE_HDR_WORDS: U32 = 1u32
+pub const TAPE_HDR_REDIRS: U32 = 2u32
+pub const TAPE_HDR_PIPES: U32 = 3u32
+pub const TAPE_HDR_ENTRY: U32 = 4u32
+pub const TAPE_HDR_ERR: U32 = 5u32
+pub const TAPE_HDR_ERR_LINE: U32 = 6u32
+pub const TAPE_HDR_ERR_TOK: U32 = 7u32
+
+pub const TAPE_OFF_CODE: U32 = 8u32
+pub const TAPE_OFF_WORDS: U32 = 32776u32
+pub const TAPE_OFF_REDIRS: U32 = 49160u32
+pub const TAPE_OFF_PIPES: U32 = 57352u32
+pub const DSH_TAPE_WORDS_LEN: U32 = 61448u32
+
+// ============================================================================
+// Verified Raw Memory & Byte Slice Helpers
+// ============================================================================
+
+pub fn dsh_u8_at(base: USize, idx: U32, cap: U32) -> U8 {
+    returns(_ => true)
+    if base == 0usize || idx >= cap { return 0u8; }
+    prove idx < cap;
+    // SAFETY:
+    // Validity/Bounds: base != 0 and idx < cap checked and proved above; caller guarantees [base, base + cap) is live.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only byte access.
+    // Context: Pure-core bounds-checked byte read helper.
+    // Proof: idx < cap proved above.
+    unsafe { raw_read::<U8>(base + usize_from_u32(idx)) }
+}
+
+pub fn dsh_u8_set(base: USize, idx: U32, cap: U32, v: U8) -> Unit {
+    returns(_ => true)
+    if base == 0usize || idx >= cap { return; }
+    prove idx < cap;
+    // SAFETY:
+    // Validity/Bounds: base != 0 and idx < cap checked and proved above; caller guarantees [base, base + cap) is writable.
+    // Alignment: 1-byte U8 store.
+    // Aliasing: Exclusive mutable buffer access.
+    // Context: Pure-core bounds-checked byte store helper.
+    // Proof: idx < cap proved above.
+    unsafe { raw_write::<U8>(base + usize_from_u32(idx), v); }
+}
+
+pub fn dsh_u32_at(base: USize, idx: U32, cap_words: U32) -> U32 {
+    returns(_ => true)
+    if base == 0usize || idx >= cap_words || cap_words > 262144u32 { return 0u32; }
+    let boff = usize_from_u32(idx) * 4usize;
+    prove idx < cap_words && cap_words <= 262144u32;
+    // SAFETY:
+    // Validity/Bounds: base != 0 and idx < cap_words <= 262144 proved => boff + 4 <= cap_words * 4 without overflow.
+    // Alignment: Caller passes 4-byte aligned U32 array base.
+    // Aliasing: Read-only U32 word access.
+    // Context: Pure-core bounds-checked flat pool load.
+    // Proof: idx < cap_words && cap_words <= 262144u32 proved above.
+    unsafe { raw_read::<U32>(base + boff) }
+}
+
+pub fn dsh_u32_set(base: USize, idx: U32, cap_words: U32, v: U32) -> Unit {
+    returns(_ => true)
+    if base == 0usize || idx >= cap_words || cap_words > 262144u32 { return; }
+    let boff = usize_from_u32(idx) * 4usize;
+    prove idx < cap_words && cap_words <= 262144u32;
+    // SAFETY:
+    // Validity/Bounds: base != 0 and idx < cap_words <= 262144 proved => boff + 4 <= cap_words * 4 without overflow.
+    // Alignment: Caller passes 4-byte aligned U32 array base.
+    // Aliasing: Exclusive mutable pool access.
+    // Context: Pure-core bounds-checked flat pool store.
+    // Proof: idx < cap_words && cap_words <= 262144u32 proved above.
+    unsafe { raw_write::<U32>(base + boff, v); }
+}
+
+pub fn dsh_u64_at(base: USize, idx: U32, cap_qwords: U32) -> U64 {
+    returns(_ => true)
+    if base == 0usize || idx >= cap_qwords || cap_qwords > 131072u32 { return 0u64; }
+    let boff = usize_from_u32(idx) * 8usize;
+    prove idx < cap_qwords && cap_qwords <= 131072u32;
+    // SAFETY:
+    // Validity/Bounds: base != 0 and idx < cap_qwords <= 131072 proved => boff + 8 <= cap_qwords * 8 without overflow.
+    // Alignment: Caller passes 8-byte aligned U64 array base.
+    // Aliasing: Read-only U64 load.
+    // Context: Pure-core bounds-checked U64 pool load.
+    // Proof: idx < cap_qwords && cap_qwords <= 131072u32 proved above.
+    unsafe { raw_read::<U64>(base + boff) }
+}
+
+pub fn dsh_u64_set(base: USize, idx: U32, cap_qwords: U32, v: U64) -> Unit {
+    returns(_ => true)
+    if base == 0usize || idx >= cap_qwords || cap_qwords > 131072u32 { return; }
+    let boff = usize_from_u32(idx) * 8usize;
+    prove idx < cap_qwords && cap_qwords <= 131072u32;
+    // SAFETY:
+    // Validity/Bounds: base != 0 and idx < cap_qwords <= 131072 proved => boff + 8 <= cap_qwords * 8 without overflow.
+    // Alignment: Caller passes 8-byte aligned U64 array base.
+    // Aliasing: Exclusive mutable pool access.
+    // Context: Pure-core bounds-checked U64 pool store.
+    // Proof: idx < cap_qwords && cap_qwords <= 131072u32 proved above.
+    unsafe { raw_write::<U64>(base + boff, v); }
+}
+
+pub fn dsh_memcpy(dst: USize, src: USize, len: U32) -> Unit {
+    returns(_ => true)
+    if dst == 0usize || src == 0usize || len == 0u32 { return; }
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        prove i < len;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees dst[0..len) and src[0..len) are live; i < len proved.
+        // Alignment: 1-byte U8 copy.
+        // Aliasing: Disjoint buffers (or forward non-overlapping copy).
+        // Context: Pure-core byte copy.
+        // Proof: i < len proved above.
+        unsafe {
+            let b = raw_read::<U8>(src + usize_from_u32(i));
+            raw_write::<U8>(dst + usize_from_u32(i), b);
+        }
+        i = i + 1u32;
+    }
+}
+
+pub fn dsh_memset(dst: USize, v: U8, len: U32) -> Unit {
+    returns(_ => true)
+    if dst == 0usize || len == 0u32 { return; }
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        prove i < len;
+        // SAFETY:
+        // Validity/Bounds: Caller guarantees dst[0..len) is writable; i < len proved.
+        // Alignment: 1-byte U8 store.
+        // Aliasing: Exclusive buffer write.
+        // Context: Pure-core memset.
+        // Proof: i < len proved above.
+        unsafe { raw_write::<U8>(dst + usize_from_u32(i), v); }
+        i = i + 1u32;
+    }
+}
+
+// ============================================================================
+// Byte Slice Comparison, Hashing & Classification
+// ============================================================================
+
+pub fn dsh_bytes_eq(a: USize, a_len: U32, b: USize, b_len: U32) -> Bool {
+    returns(ok => !ok || a_len == b_len)
+    if a_len != b_len { return false; }
+    if a_len == 0u32 { return true; }
+    if a == 0usize || b == 0usize { return false; }
+    var i = 0u32;
+    while i < a_len {
+        invariant i <= a_len && a_len == b_len
+        decreases a_len - i
+        prove i < a_len && i < b_len;
+        // SAFETY:
+        // Validity/Bounds: i < a_len == b_len; both pointers non-null.
+        // Alignment: 1-byte U8 loads.
+        // Aliasing: Read-only comparison.
+        // Context: Byte slice equality.
+        // Proof: i < a_len && i < b_len proved above.
+        let diff = unsafe {
+            let ca = raw_read::<U8>(a + usize_from_u32(i));
+            let cb = raw_read::<U8>(b + usize_from_u32(i));
+            ca != cb
+        };
+        if diff { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+pub fn dsh_bytes_cmp(a: USize, a_len: U32, b: USize, b_len: U32) -> I32 {
+    returns(r => r >= -1i32 && r <= 1i32)
+    let min_len = if a_len < b_len { a_len } else { b_len };
+    if min_len > 0u32 && a != 0usize && b != 0usize {
+        var i = 0u32;
+        while i < min_len {
+            invariant i <= min_len && min_len <= a_len && min_len <= b_len
+            decreases min_len - i
+            prove i < a_len && i < b_len;
+            // SAFETY:
+            // Validity/Bounds: i < min_len <= a_len, b_len; pointers non-null.
+            // Alignment: 1-byte U8 loads.
+            // Aliasing: Read-only comparison.
+            // Context: Byte slice compare.
+            // Proof: i < a_len && i < b_len proved above.
+            let ord = unsafe {
+                let ca = raw_read::<U8>(a + usize_from_u32(i));
+                let cb = raw_read::<U8>(b + usize_from_u32(i));
+                if ca < cb { -1i32 } else if ca > cb { 1i32 } else { 0i32 }
+            };
+            if ord != 0i32 { return ord; }
+            i = i + 1u32;
+        }
+    }
+    if a_len < b_len { -1i32 } else if a_len > b_len { 1i32 } else { 0i32 }
+}
+
+pub fn dsh_fnv1a(ptr: USize, len: U32) -> U64 {
+    returns(h => h != 0u64)
+    var h = 0xCBF2_9CE4_8422_2325u64;
+    if ptr != 0usize {
+        var i = 0u32;
+        while i < len {
+            invariant i <= len
+            decreases len - i
+            prove i < len;
+            // SAFETY:
+            // Validity/Bounds: i < len and ptr != 0.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Read-only hash input.
+            // Context: FNV-1a symbol hashing.
+            // Proof: i < len proved above.
+            let b = unsafe { raw_read::<U8>(ptr + usize_from_u32(i)) };
+            h = h ^ u64_from_u8(b);
+            h = h * 0x0000_0100_0000_01B3u64;
+            i = i + 1u32;
+        }
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+pub fn dsh_is_space(c: U8) -> Bool {
+    returns(ok => !ok || (c == 32u8 || c == 9u8))
+    if c == 32u8 { return true; }
+    if c == 9u8 { return true; }
+    false
+}
+
+pub fn dsh_is_ws(c: U8) -> Bool {
+    returns(ok => !ok || (c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8))
+    if c == 32u8 { return true; }
+    if c == 9u8 { return true; }
+    if c == 10u8 { return true; }
+    if c == 13u8 { return true; }
+    false
+}
+
+pub fn dsh_is_digit(c: U8) -> Bool {
+    returns(ok => !ok || (c >= 48u8 && c <= 57u8))
+    if c >= 48u8 && c <= 57u8 { return true; }
+    false
+}
+
+pub fn dsh_is_alpha(c: U8) -> Bool {
+    returns(ok => !ok || ((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)))
+    if c >= 65u8 && c <= 90u8 { return true; }
+    if c >= 97u8 && c <= 122u8 { return true; }
+    false
+}
+
+pub fn dsh_is_name_start(c: U8) -> Bool {
+    returns(ok => !ok || (c == 95u8 || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)))
+    if c == 95u8 { return true; }
+    if c >= 65u8 && c <= 90u8 { return true; }
+    if c >= 97u8 && c <= 122u8 { return true; }
+    false
+}
+
+pub fn dsh_is_name_cont(c: U8) -> Bool {
+    returns(ok => !ok || (c == 95u8 || (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)))
+    if c == 95u8 { return true; }
+    if c >= 48u8 && c <= 57u8 { return true; }
+    if c >= 65u8 && c <= 90u8 { return true; }
+    if c >= 97u8 && c <= 122u8 { return true; }
+    false
+}
+
+pub fn dsh_is_valid_name(ptr: USize, len: U32) -> Bool {
+    returns(ok => !ok || len > 0u32)
+    if ptr == 0usize || len == 0u32 { return false; }
+    let c0 = dsh_u8_at(ptr, 0u32, len);
+    if !dsh_is_name_start(c0) { return false; }
+    var i = 1u32;
+    while i < len {
+        invariant i <= len && len > 0u32
+        decreases len - i
+        if !dsh_is_name_cont(dsh_u8_at(ptr, i, len)) { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+pub fn dsh_to_lower(c: U8) -> U8 {
+    returns(_ => true)
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+pub fn dsh_to_upper(c: U8) -> U8 {
+    returns(_ => true)
+    if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+}
+
+pub fn dsh_hex_val(c: U8) -> U32 {
+    returns(r => r <= 16u32)
+    if c >= 48u8 && c <= 57u8 { return u32_from_u8(c - 48u8); }
+    if c >= 65u8 && c <= 70u8 { return u32_from_u8(c - 55u8); }
+    if c >= 97u8 && c <= 102u8 { return u32_from_u8(c - 87u8); }
+    16u32
+}
+
+pub fn dsh_base_digit_val(c: U8, base: U32) -> U32 {
+    returns(r => r <= 64u32)
+    if c >= 48u8 && c <= 57u8 {
+        let v = u32_from_u8(c - 48u8);
+        return if v < base { v } else { 64u32 };
+    }
+    if c >= 97u8 && c <= 122u8 {
+        let v = u32_from_u8(c - 97u8) + 10u32;
+        return if v < base { v } else { 64u32 };
+    }
+    if c >= 65u8 && c <= 90u8 {
+        let v = if base <= 36u32 { u32_from_u8(c - 65u8) + 10u32 } else { u32_from_u8(c - 65u8) + 36u32 };
+        return if v < base { v } else { 64u32 };
+    }
+    if c == 64u8 { return if 62u32 < base { 62u32 } else { 64u32 }; }
+    if c == 95u8 { return if 63u32 < base { 63u32 } else { 64u32 }; }
+    64u32
+}
+
+pub fn dsh_fmt_i64(v: I64, dst: USize, cap: U32) -> U32 {
+    returns(n => n <= 20u32 && n <= cap)
+    if dst == 0usize || cap == 0u32 { return 0u32; }
+    var tmp: [U8; 24] = zeroed;
+    let tp = addr_of_mut(tmp);
+    var neg = false;
+    var uv = 0u64;
+    if v < 0i64 {
+        neg = true;
+        uv = 0u64 - u64_from_i64_bits(v);
+    } else {
+        uv = u64_from_i64_bits(v);
+    }
+    var n = 0u32;
+    if uv == 0u64 {
+        dsh_u8_set(tp, 0u32, 24u32, 48u8);
+        n = 1u32;
+    } else {
+        while uv > 0u64 && n < 20u32 {
+            invariant n <= 20u32
+            decreases 20u32 - n
+            let rem = uv % 10u64;
+            uv = uv / 10u64;
+            dsh_u8_set(tp, n, 24u32, u8_from_u32_trunc(48u32 + u32_from_u64_trunc(rem)));
+            n = n + 1u32;
+        }
+    }
+    let need = n + (if neg { 1u32 } else { 0u32 });
+    if need > cap || need > 20u32 { return 0u32; }
+    var out = 0u32;
+    if neg {
+        dsh_u8_set(dst, 0u32, cap, 45u8);
+        out = 1u32;
+    }
+    var k = n;
+    if k > 20u32 { k = 20u32; }
+    while k > 0u32 && out < 20u32 && out < cap {
+        invariant k <= 20u32 && out <= 20u32 && out <= cap
+        decreases k
+        let idx = k - 1u32;
+        k = idx;
+        let ch = if idx < 24u32 { dsh_u8_at(tp, idx, 24u32) } else { 48u8 };
+        dsh_u8_set(dst, out, cap, ch);
+        out = out + 1u32;
+    }
+    out
+}
+
+pub fn dsh_parse_i64_strict(ptr: USize, len: U32, out_ok: USize) -> I64 {
+    returns(_ => true)
+    if out_ok != 0usize {
+        dsh_u32_set(out_ok, 0u32, 1u32, 0u32);
+    }
+    if ptr == 0usize || len == 0u32 { return 0i64; }
+    var i = 0u32;
+    if i > len { i = len; }
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        if !dsh_is_ws(dsh_u8_at(ptr, i, len)) { break; }
+        i = i + 1u32;
+    }
+    if i >= len { return 0i64; }
+    var neg = false;
+    let c0 = dsh_u8_at(ptr, i, len);
+    if c0 == 45u8 { neg = true; i = i + 1u32; }
+    else if c0 == 43u8 { i = i + 1u32; }
+    if i >= len { return 0i64; }
+    if !dsh_is_digit(dsh_u8_at(ptr, i, len)) { return 0i64; }
+    var acc = 0u64;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let ch = dsh_u8_at(ptr, i, len);
+        if !dsh_is_digit(ch) { break; }
+        let d = u64_from_u8(ch - 48u8);
+        acc = acc * 10u64 + d;
+        i = i + 1u32;
+    }
+    if i > len { i = len; }
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        if !dsh_is_ws(dsh_u8_at(ptr, i, len)) { break; }
+        i = i + 1u32;
+    }
+    if i != len { return 0i64; }
+    if out_ok != 0usize {
+        dsh_u32_set(out_ok, 0u32, 1u32, 1u32);
+    }
+    let res_u = if neg { 0u64 - acc } else { acc };
+    i64_from_u64_bits(res_u)
+}
+
+// ============================================================================
+// Flat Scheduled Tape Pool Accessors
+// ============================================================================
+
+pub fn dsh_tape_hdr_get(tape: USize, idx: U32) -> U32 {
+    returns(_ => true)
+    if tape == 0usize || idx >= 8u32 { return 0u32; }
+    dsh_u32_at(tape, idx, DSH_TAPE_WORDS_LEN)
+}
+
+pub fn dsh_tape_hdr_set(tape: USize, idx: U32, v: U32) -> Unit {
+    returns(_ => true)
+    if tape == 0usize || idx >= 8u32 { return; }
+    dsh_u32_set(tape, idx, DSH_TAPE_WORDS_LEN, v);
+}
+
+pub fn dsh_tape_code_get(tape: USize, pc: U32) -> U32 {
+    returns(_ => true)
+    if tape == 0usize || pc >= DSH_MAX_CODE_WORDS { return 0u32; }
+    dsh_u32_at(tape, TAPE_OFF_CODE + pc, DSH_TAPE_WORDS_LEN)
+}
+
+pub fn dsh_tape_code_set(tape: USize, pc: U32, v: U32) -> Unit {
+    returns(_ => true)
+    if tape == 0usize || pc >= DSH_MAX_CODE_WORDS { return; }
+    dsh_u32_set(tape, TAPE_OFF_CODE + pc, DSH_TAPE_WORDS_LEN, v);
+}
+
+pub fn dsh_tape_word_off(tape: USize, widx: U32) -> U32 {
+    returns(_ => true)
+    if tape == 0usize || widx >= DSH_MAX_TAPE_WORDS { return 0u32; }
+    dsh_u32_at(tape, TAPE_OFF_WORDS + widx * 2u32, DSH_TAPE_WORDS_LEN)
+}
+
+pub fn dsh_tape_word_lf(tape: USize, widx: U32) -> U32 {
+    returns(_ => true)
+    if tape == 0usize || widx >= DSH_MAX_TAPE_WORDS { return 0u32; }
+    dsh_u32_at(tape, TAPE_OFF_WORDS + widx * 2u32 + 1u32, DSH_TAPE_WORDS_LEN)
+}
+
+pub fn dsh_tape_word_set(tape: USize, widx: U32, off: U32, lf: U32) -> Unit {
+    returns(_ => true)
+    if tape == 0usize || widx >= DSH_MAX_TAPE_WORDS { return; }
+    dsh_u32_set(tape, TAPE_OFF_WORDS + widx * 2u32, DSH_TAPE_WORDS_LEN, off);
+    dsh_u32_set(tape, TAPE_OFF_WORDS + widx * 2u32 + 1u32, DSH_TAPE_WORDS_LEN, lf);
+}
+
+pub fn dsh_tape_redir_get(tape: USize, ridx: U32, field: U32) -> U32 {
+    returns(_ => true)
+    if tape == 0usize || ridx >= DSH_MAX_TAPE_REDIRS || field >= 4u32 { return 0u32; }
+    dsh_u32_at(tape, TAPE_OFF_REDIRS + ridx * 4u32 + field, DSH_TAPE_WORDS_LEN)
+}
+
+pub fn dsh_tape_redir_set(tape: USize, ridx: U32, field: U32, v: U32) -> Unit {
+    returns(_ => true)
+    if tape == 0usize || ridx >= DSH_MAX_TAPE_REDIRS || field >= 4u32 { return; }
+    dsh_u32_set(tape, TAPE_OFF_REDIRS + ridx * 4u32 + field, DSH_TAPE_WORDS_LEN, v);
+}
+
+pub fn dsh_tape_pipe_start(tape: USize, pidx: U32) -> U32 {
+    returns(_ => true)
+    if tape == 0usize || pidx >= DSH_MAX_TAPE_PIPES { return 0u32; }
+    dsh_u32_at(tape, TAPE_OFF_PIPES + pidx * 2u32, DSH_TAPE_WORDS_LEN)
+}
+
+pub fn dsh_tape_pipe_end(tape: USize, pidx: U32) -> U32 {
+    returns(_ => true)
+    if tape == 0usize || pidx >= DSH_MAX_TAPE_PIPES { return 0u32; }
+    dsh_u32_at(tape, TAPE_OFF_PIPES + pidx * 2u32 + 1u32, DSH_TAPE_WORDS_LEN)
+}
+
+pub fn dsh_tape_pipe_set(tape: USize, pidx: U32, s_pc: U32, e_pc: U32) -> Unit {
+    returns(_ => true)
+    if tape == 0usize || pidx >= DSH_MAX_TAPE_PIPES { return; }
+    dsh_u32_set(tape, TAPE_OFF_PIPES + pidx * 2u32, DSH_TAPE_WORDS_LEN, s_pc);
+    dsh_u32_set(tape, TAPE_OFF_PIPES + pidx * 2u32 + 1u32, DSH_TAPE_WORDS_LEN, e_pc);
+}
+
+// Token pool helpers (4 x U32 per token in tok_buf of capacity DSH_MAX_TOKENS * 4 words)
+pub fn dsh_tok_kind(toks: USize, idx: U32) -> U32 {
+    returns(_ => true)
+    if toks == 0usize || idx >= DSH_MAX_TOKENS { return TOK_EOF; }
+    dsh_u32_at(toks, idx * 4u32, DSH_MAX_TOKENS * 4u32)
+}
+
+pub fn dsh_tok_off(toks: USize, idx: U32) -> U32 {
+    returns(_ => true)
+    if toks == 0usize || idx >= DSH_MAX_TOKENS { return 0u32; }
+    dsh_u32_at(toks, idx * 4u32 + 1u32, DSH_MAX_TOKENS * 4u32)
+}
+
+pub fn dsh_tok_len(toks: USize, idx: U32) -> U32 {
+    returns(_ => true)
+    if toks == 0usize || idx >= DSH_MAX_TOKENS { return 0u32; }
+    dsh_u32_at(toks, idx * 4u32 + 2u32, DSH_MAX_TOKENS * 4u32)
+}
+
+pub fn dsh_tok_flags(toks: USize, idx: U32) -> U32 {
+    returns(f => f <= 255u32)
+    if toks == 0usize || idx >= DSH_MAX_TOKENS { return 0u32; }
+    dsh_u32_at(toks, idx * 4u32 + 3u32, DSH_MAX_TOKENS * 4u32) & 255u32
+}
+
+pub fn dsh_tok_line(toks: USize, idx: U32) -> U32 {
+    returns(_ => true)
+    if toks == 0usize || idx >= DSH_MAX_TOKENS { return 0u32; }
+    dsh_u32_at(toks, idx * 4u32 + 3u32, DSH_MAX_TOKENS * 4u32) >> 8u32
+}
+
+pub fn dsh_tok_set(toks: USize, idx: U32, kind: U32, off: U32, len: U32, flags_line: U32) -> Unit {
+    returns(_ => true)
+    if toks == 0usize || idx >= DSH_MAX_TOKENS { return; }
+    dsh_u32_set(toks, idx * 4u32, DSH_MAX_TOKENS * 4u32, kind);
+    dsh_u32_set(toks, idx * 4u32 + 1u32, DSH_MAX_TOKENS * 4u32, off);
+    dsh_u32_set(toks, idx * 4u32 + 2u32, DSH_MAX_TOKENS * 4u32, len);
+    dsh_u32_set(toks, idx * 4u32 + 3u32, DSH_MAX_TOKENS * 4u32, flags_line);
+}

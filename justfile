@@ -84,6 +84,10 @@ test-unit:
     {{DEWTEST}} userspace/dewwm/wl_wire.dew userspace/dewwm/layout.dew userspace/dewui/flex.dew tests/userspace/dewwm_dewui_core_test.dew
     echo "==> dewtest tests/userspace/dewterm_fuzz_test.dew (1 MiB VT100/xterm chaos + oracle)"
     {{DEWTEST}} userspace/dewui/font.dew userspace/dewapps/vt_core.dew tests/userspace/dewterm_fuzz_test.dew
+    echo "==> dewtest tests/userspace/dash_core_test.dew (dash scheduled-tape core + chaos fuzzer)"
+    {{DEWTEST}} userspace/dash/types.dew userspace/dash/arith.dew userspace/dash/pattern.dew userspace/dash/lexer.dew userspace/dash/compile.dew tests/userspace/dash_core_test.dew
+    echo "==> dewtest tests/userspace/dash_state_expand_test.dew (dash state + 8-stage expansion)"
+    {{DEWTEST}} userspace/dash/types.dew userspace/dash/arith.dew userspace/dash/pattern.dew userspace/dash/lexer.dew userspace/dash/compile.dew userspace/dash/sys.dew userspace/dash/state.dew userspace/dash/expand.dew tests/userspace/dash_state_expand_test.dew
 
 # Tier 1: Host-native simulated-hardware kernel tests via dewtest.
 test-sim:
@@ -261,7 +265,46 @@ play-desktop: build-x86_64
 test-dewwm: build-x86_64
     {{PYTHON}} tools/test_dewwm.py
 
-# Launch the live interactive 1280x720 pure-Dew DewWM + DewTerm (/bin/sh) + DewMon desktop in QEMU!
+# Build pure-Dew Bash shell (`dash`, zero-AST scheduled tape, --prove-strict, 0 assume).
+build-dash:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/dash
+    CORE="userspace/dash/types.dew userspace/dash/arith.dew userspace/dash/pattern.dew userspace/dash/lexer.dew userspace/dash/compile.dew"
+    ALL="$CORE userspace/dash/sys.dew userspace/dash/state.dew userspace/dash/expand.dew userspace/dash/builtins.dew userspace/dash/exec.dew userspace/dash/main.dew"
+    {{DEW}} --target=x86_64 --os=none --prove-only --prove-strict $CORE
+    {{DEW}} build --opt release --prove-strict -o build/dash/dash $ALL
+
+# Run full `dash` verification: host unit tests + GNU Bash 5.3 differential suite + live DewOS x86_64 QEMU Ring-3 test!
+test-dash: build-x86_64 build-dash
+    #!/usr/bin/env bash
+    set -euo pipefail
+    CORE="userspace/dash/types.dew userspace/dash/arith.dew userspace/dash/pattern.dew userspace/dash/lexer.dew userspace/dash/compile.dew"
+    {{DEWTEST}} $CORE tests/userspace/dash_core_test.dew
+    {{DEWTEST}} $CORE userspace/dash/sys.dew userspace/dash/state.dew userspace/dash/expand.dew tests/userspace/dash_state_expand_test.dew
+    timeout 120s {{PYTHON}} tools/test_dash_differential.py --fuzz 400
+    timeout 120s {{PYTHON}} tools/test_dash.py
+
+# Launch an interactive DewOS `dash` Bash shell inside DewOS x86_64 over serial console!
+play-dash: build-x86_64 build-dash
+    {{PYTHON}} tools/test_dash.py --interactive
+
+# Run 16-core native C in-process fuzzer (4M+ executions) + 1000-script randomized GNU Bash 5.3 differential fuzzer!
+fuzz-dash: build-dash
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/dash
+    CORE="userspace/dash/types.dew userspace/dash/arith.dew userspace/dash/pattern.dew userspace/dash/lexer.dew userspace/dash/compile.dew"
+    {{DEW}} compile --target=x86_64 --os=none --opt release --prove-strict -o build/dash/dash_core.o $CORE
+    cc -O2 -Wall -Wextra tools/fuzz_dash_core/fuzz_dash.c build/dash/dash_core.o -o build/dash/fuzz_dash
+    timeout 120s build/dash/fuzz_dash 4000000
+    timeout 120s {{PYTHON}} tools/test_dash_differential.py --fuzz 1000
+
+# Benchmark DewOS `dash` vs GNU Bash 5.3 across 8 realistic shell workloads.
+bench-dash: build-dash
+    timeout 120s {{PYTHON}} tools/bench_dash.py
+
+# Launch the live interactive 1280x720 pure-Dew DewWM + DewTerm (`dash`) desktop in QEMU!
 play-dewwm: build-x86_64
     {{PYTHON}} tools/test_dewwm.py --interactive
 

@@ -1,0 +1,2724 @@
+// DewOS Bash (`dash`) — 8-Stage Bash Word Expansion Pipeline.
+// Implements Brace -> Tilde -> Parameter/CmdSub/Arith -> IFS Splitting -> Pathname Globbing -> Quote Removal.
+// Data-oriented flat buffers (`EXP_BUF` + `EXP_QMASK` quote-attribute mask, zero sentinel byte collisions!).
+// 0 unsafe in this module (uses verified bounds-checked accessors from types.dew & sys.dew), 0 assume, --prove-strict.
+
+type CmdSubFn = fn(USize, U32, USize, U32) -> U32
+
+pub fn exp_no_cmdsub(src: USize, slen: U32, out_buf: USize, out_cap: U32) -> U32 {
+    returns(r => r == 0u32)
+    let _ = src; let _ = slen; let _ = out_buf; let _ = out_cap;
+    0u32
+}
+
+// Quote-attribute mask flags per expanded byte (in parallel `EXP_QMASK` array)
+local const QM_NONE: U8 = 0u8       // Unquoted expansion result — eligible for BOTH IFS splitting and globbing
+local const QM_LIT: U8 = 1u8        // Quoted byte ('...', "...", \c, $'...') — do NOT IFS-split or glob!
+local const QM_SEP: U8 = 2u8        // Explicit quoted word boundary (from "$@" / "${arr[@]}")
+local const QM_QUOTED_EMPTY: U8 = 4u8 // Zero-length quoted word marker
+local const QM_NO_SPLIT: U8 = 8u8   // Unquoted literal source byte — do NOT IFS-split, DO allow globbing!
+local const QM_UNQ_SEP: U8 = 16u8   // Unquoted element boundary (from $@ / ${arr[@]}): splits without forcing empty words!
+
+local const EXP_BUF_CAP: U32 = 32768u32
+local const EXP_GLOB_TMP_CAP: U32 = 8192u32
+local const EXP_MAX_DEPTH: U32 = 16u32
+
+// Flat static scratch buffers for expansion (nested depth up to 4 via slice partitioning or save/restore)
+#align(64)
+static mut EXP_BUF: [U8; 32768] = zeroed
+#align(64)
+static mut EXP_QMASK: [U8; 32768] = zeroed
+#align(64)
+static mut EXP_TMP: [U8; 16384] = zeroed
+#align(64)
+static mut EXP_DIR_BUF: [U8; 8192] = zeroed
+#align(64)
+static mut EXP_GLOB_WORDS: [U32; 2048] = zeroed // up to 1024 matched filenames (off, len) in ST_SCRATCH
+#align(64)
+static mut EXP_BRACE_BUF: [U8; 16384] = zeroed // 6 depth levels x 2048B scratch (never aliases ST_SCRATCH output words!)
+#align(16)
+static mut EXP_ASLOTS: [U32; 8192] = zeroed    // non-recursive leaf scratch for st_arr_collect (full ST_ARR_CAP!)
+
+// Expansion flags for `exp_expand_word`
+pub const EXPF_SPLIT: U32 = 1u32
+pub const EXPF_GLOB: U32 = 2u32
+pub const EXPF_BRACE: U32 = 4u32
+pub const EXPF_TILDE: U32 = 8u32
+pub const EXPF_ASSIGN_TILDE: U32 = 16u32
+pub const EXPF_HEREDOC: U32 = 32u32
+pub const EXPF_PATTERN: U32 = 64u32 // keep unquoted glob metas unescaped; escape quoted glob metas!
+pub const EXPF_REGEX: U32 = 128u32  // escape quoted ERE metacharacters for `[[ ... =~ ... ]]`!
+
+// Expansion cursor/output state packed in `[U64; 8]`:
+//   [0] out_len (lo) | had_quoted (hi)
+//   [1] err (lo) | depth (hi)
+//   [2] exp_flags (lo) | reserved (hi)
+//   [3] buf_base (offset into EXP_BUF, supports nested sub-expansions!)
+//   [4] buf_cap  (capacity of this slice in EXP_BUF)
+
+local fn es_len(es: USize) -> U32 {
+    requires es != 0usize
+    returns(_ => true)
+    u32_from_u64_trunc(dsh_u64_at(es, 0u32, 8u32))
+}
+
+local fn es_had_q(es: USize) -> Bool {
+    requires es != 0usize
+    returns(_ => true)
+    (dsh_u64_at(es, 0u32, 8u32) >> 32u64) != 0u64
+}
+
+local fn es_set_had_q(es: USize) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    let l = es_len(es);
+    dsh_u64_set(es, 0u32, 8u32, u64_from_u32(l) | (1u64 << 32u64));
+}
+
+local fn es_err(es: USize) -> U32 {
+    requires es != 0usize
+    returns(_ => true)
+    u32_from_u64_trunc(dsh_u64_at(es, 1u32, 8u32))
+}
+
+local fn es_fail(es: USize, code: U32) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    if es_err(es) == DSH_OK {
+        let d = u32_from_u64_trunc(dsh_u64_at(es, 1u32, 8u32) >> 32u64);
+        dsh_u64_set(es, 1u32, 8u32, u64_from_u32(code) | (u64_from_u32(d) << 32u64));
+    }
+}
+
+local fn es_base(es: USize) -> U32 {
+    requires es != 0usize
+    returns(_ => true)
+    u32_from_u64_trunc(dsh_u64_at(es, 3u32, 8u32))
+}
+
+local fn es_cap(es: USize) -> U32 {
+    requires es != 0usize
+    returns(_ => true)
+    u32_from_u64_trunc(dsh_u64_at(es, 4u32, 8u32))
+}
+
+local fn es_push(es: USize, ch: U8, qm: U8) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    let l = es_len(es);
+    let cap = es_cap(es);
+    let base = es_base(es);
+    if l >= cap || base >= EXP_BUF_CAP || l >= EXP_BUF_CAP - base {
+        es_fail(es, DSH_ERR_OVERFLOW);
+        return;
+    }
+    dsh_u8_set(addr_of_mut(EXP_BUF), base + l, EXP_BUF_CAP, ch);
+    dsh_u8_set(addr_of_mut(EXP_QMASK), base + l, EXP_BUF_CAP, qm);
+    let hq = dsh_u64_at(es, 0u32, 8u32) & 0xFFFF_FFFF_0000_0000u64;
+    dsh_u64_set(es, 0u32, 8u32, u64_from_u32(l + 1u32) | hq);
+}
+
+local fn es_push_bytes(es: USize, ptr: USize, len: U32, qm: U8) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    if ptr == 0usize || len == 0u32 { return; }
+    var i = 0u32;
+    while i < len && es_err(es) == DSH_OK {
+        invariant i <= len
+        decreases len - i
+        es_push(es, dsh_u8_at(ptr, i, len), qm);
+        i = i + 1u32;
+    }
+}
+
+// Push bytes in pattern mode: escape glob metachars if `quoted == true` so quoted `"*"` matches literal `*`!
+local fn es_push_pat_aware(es: USize, ptr: USize, len: U32, qm: U8, pat_mode: Bool) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    if ptr == 0usize || len == 0u32 { return; }
+    let quoted = (qm & QM_LIT) != 0u8;
+    if !pat_mode || !quoted {
+        es_push_bytes(es, ptr, len, qm);
+        return;
+    }
+    var i = 0u32;
+    while i < len && es_err(es) == DSH_OK {
+        invariant i <= len
+        decreases len - i
+        let c = dsh_u8_at(ptr, i, len);
+        if c == 42u8 || c == 63u8 || c == 91u8 || c == 92u8 {
+            es_push(es, 92u8, qm);
+        }
+        es_push(es, c, qm);
+        i = i + 1u32;
+    }
+}
+
+// ============================================================================
+// Helpers: Find Closing Delimiters, Special Params, & ANSI-C `$'...'`
+// ============================================================================
+
+local fn exp_find_matching_brace(src: USize, slen: U32, start: U32) -> U32 {
+    returns(r => r <= slen)
+    if src == 0usize || start >= slen { return slen; }
+    var p = start;
+    var depth = 1u32;
+    var in_sq = false;
+    var in_dq = false;
+    while p < slen && depth > 0u32 {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        if in_sq {
+            if c == 39u8 { in_sq = false; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 92u8 && slen - p >= 2u32 { p = p + 2u32; continue; }
+        if in_dq {
+            if c == 34u8 { in_dq = false; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 39u8 { in_sq = true; p = p + 1u32; continue; }
+        if c == 34u8 { in_dq = true; p = p + 1u32; continue; }
+        if c == 36u8 && slen - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 123u8 {
+            depth = depth + 1u32;
+            p = p + 2u32;
+            continue;
+        }
+        if c == 125u8 {
+            depth = depth - 1u32;
+            if depth == 0u32 { return p; }
+            p = p + 1u32;
+            continue;
+        }
+        p = p + 1u32;
+    }
+    slen
+}
+
+local fn exp_find_matching_dparen(src: USize, slen: U32, start: U32) -> U32 {
+    returns(r => r <= slen)
+    if src == 0usize || start >= slen { return slen; }
+    var p = start;
+    var depth = 0u32;
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        if c == 40u8 { depth = depth + 1u32; p = p + 1u32; continue; }
+        if c == 41u8 {
+            if depth == 0u32 && slen - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 41u8 {
+                return p;
+            }
+            if depth > 0u32 { depth = depth - 1u32; }
+            p = p + 1u32;
+            continue;
+        }
+        p = p + 1u32;
+    }
+    slen
+}
+
+local fn exp_is_word_sep(c: U8) -> Bool {
+    returns(_ => true)
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 59u8 || c == 38u8 || c == 124u8 || c == 40u8 || c == 41u8
+}
+
+local fn exp_scan_ident_end(src: USize, slen: U32, start: U32) -> U32 {
+    returns(r => r <= slen)
+    if src == 0usize || start >= slen { return slen; }
+    var q = start;
+    while q < slen && dsh_is_name_cont(dsh_u8_at(src, q, slen)) {
+        invariant q <= slen
+        decreases slen - q
+        q = q + 1u32;
+    }
+    q
+}
+
+local fn exp_find_matching_paren(src: USize, slen: U32, start: U32) -> U32 {
+    returns(r => r <= slen)
+    if src == 0usize || start >= slen { return slen; }
+    var p = start;
+    var depth = 1u32;
+    var case_dep = 0u32;
+    var in_case_pat = false;
+    var prev_sep = true;
+    var in_sq = false;
+    var in_dq = false;
+    while p < slen && depth > 0u32 {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        if in_sq {
+            if c == 39u8 { in_sq = false; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 92u8 && slen - p >= 2u32 { prev_sep = false; p = p + 2u32; continue; }
+        if in_dq {
+            if c == 34u8 { in_dq = false; }
+            p = p + 1u32;
+            continue;
+        }
+        if c == 39u8 { in_sq = true; prev_sep = false; p = p + 1u32; continue; }
+        if c == 34u8 { in_dq = true; prev_sep = false; p = p + 1u32; continue; }
+        if case_dep > 0u32 && c == 59u8 && slen - p >= 2u32 {
+            let nc1 = dsh_u8_at(src, p + 1u32, slen);
+            if nc1 == 59u8 || nc1 == 38u8 {
+                in_case_pat = true;
+                prev_sep = true;
+                if slen - p >= 3u32 && nc1 == 59u8 && dsh_u8_at(src, p + 2u32, slen) == 38u8 {
+                    p = p + 3u32;
+                    continue;
+                }
+                p = p + 2u32;
+                continue;
+            }
+        }
+        if c == 40u8 {
+            if !(case_dep > 0u32 && in_case_pat) {
+                depth = depth + 1u32;
+            }
+            prev_sep = true;
+            p = p + 1u32;
+            continue;
+        }
+        if c == 41u8 {
+            if case_dep > 0u32 && in_case_pat {
+                in_case_pat = false;
+                prev_sep = true;
+                p = p + 1u32;
+                continue;
+            }
+            depth = depth - 1u32;
+            if depth == 0u32 { return p; }
+            prev_sep = true;
+            p = p + 1u32;
+            continue;
+        }
+        if prev_sep && dsh_is_alpha(c) {
+            let q = exp_scan_ident_end(src, slen, p + 1u32);
+            if q > p && q <= slen {
+                let wl = q - p;
+                let after_ok = q >= slen || exp_is_word_sep(dsh_u8_at(src, q, slen));
+                if after_ok {
+                    if wl == 4u32 && dsh_bytes_eq(src + usize_from_u32(p), 4u32, bytes_ptr(b"case"), 4u32) {
+                        case_dep = case_dep + 1u32;
+                        in_case_pat = false;
+                    } else if case_dep > 0u32 && wl == 2u32 && dsh_bytes_eq(src + usize_from_u32(p), 2u32, bytes_ptr(b"in"), 2u32) {
+                        in_case_pat = true;
+                    } else if case_dep > 0u32 && wl == 4u32 && dsh_bytes_eq(src + usize_from_u32(p), 4u32, bytes_ptr(b"esac"), 4u32) {
+                        case_dep = case_dep - 1u32;
+                        in_case_pat = false;
+                    }
+                }
+                prev_sep = false;
+                p = q;
+                continue;
+            }
+        }
+        prev_sep = exp_is_word_sep(c);
+        p = p + 1u32;
+    }
+    slen
+}
+
+// Decode ANSI-C `$'...'` starting right after `$'` into `es` with `QM_LIT`; returns index after closing `'`.
+local fn exp_decode_ansic(src: USize, slen: U32, start: U32, es: USize) -> U32 {
+    requires es != 0usize
+    returns(r => r <= slen)
+    if src == 0usize || start >= slen { return slen; }
+    es_set_had_q(es);
+    var p = start;
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        if c == 39u8 { return p + 1u32; }
+        if c == 92u8 && slen - p >= 2u32 {
+            let e = dsh_u8_at(src, p + 1u32, slen);
+            if e == 110u8 { es_push(es, 10u8, QM_LIT); p = p + 2u32; continue; }
+            if e == 116u8 { es_push(es, 9u8, QM_LIT); p = p + 2u32; continue; }
+            if e == 114u8 { es_push(es, 13u8, QM_LIT); p = p + 2u32; continue; }
+            if e == 97u8 { es_push(es, 7u8, QM_LIT); p = p + 2u32; continue; }
+            if e == 98u8 { es_push(es, 8u8, QM_LIT); p = p + 2u32; continue; }
+            if e == 102u8 { es_push(es, 12u8, QM_LIT); p = p + 2u32; continue; }
+            if e == 118u8 { es_push(es, 11u8, QM_LIT); p = p + 2u32; continue; }
+            if e == 101u8 || e == 69u8 { es_push(es, 27u8, QM_LIT); p = p + 2u32; continue; }
+            if e == 120u8 && slen - p >= 3u32 && dsh_hex_val(dsh_u8_at(src, p + 2u32, slen)) < 16u32 {
+                var hv = dsh_hex_val(dsh_u8_at(src, p + 2u32, slen));
+                if slen - p >= 4u32 && dsh_hex_val(dsh_u8_at(src, p + 3u32, slen)) < 16u32 {
+                    hv = (hv << 4u32) | dsh_hex_val(dsh_u8_at(src, p + 3u32, slen));
+                    es_push(es, u8_from_u32_trunc(hv), QM_LIT);
+                    p = p + 4u32;
+                    continue;
+                }
+                es_push(es, u8_from_u32_trunc(hv), QM_LIT);
+                p = p + 3u32;
+                continue;
+            }
+            if e >= 48u8 && e <= 55u8 {
+                var ov = u32_from_u8(e - 48u8);
+                var adv = 2u32;
+                if slen - p >= 3u32 {
+                    let o1 = dsh_u8_at(src, p + 2u32, slen);
+                    if o1 >= 48u8 && o1 <= 55u8 {
+                        ov = (ov << 3u32) | u32_from_u8(o1 - 48u8);
+                        adv = 3u32;
+                        if slen - p >= 4u32 {
+                            let o2 = dsh_u8_at(src, p + 3u32, slen);
+                            if o2 >= 48u8 && o2 <= 55u8 {
+                                ov = (ov << 3u32) | u32_from_u8(o2 - 48u8);
+                                adv = 4u32;
+                            }
+                        }
+                    }
+                }
+                es_push(es, u8_from_u32_trunc(ov), QM_LIT);
+                if adv <= slen - p { p = p + adv; continue; }
+                p = slen;
+                continue;
+            }
+            es_push(es, e, QM_LIT);
+            p = p + 2u32;
+            continue;
+        }
+        es_push(es, c, QM_LIT);
+        p = p + 1u32;
+    }
+    slen
+}
+
+// Get first byte of `$IFS` for joining `$*` / `${arr[*]}` (returns 32 if IFS unset, 0 if IFS empty!)
+local fn exp_ifs_join_byte() -> U32 {
+    returns(_ => true)
+    var pl: [U64; 2] = zeroed;
+    if !st_var_get(bytes_ptr(b"IFS"), 3u32, addr_of_mut(pl)) {
+        return 32u32; // default space
+    }
+    let ip = usize_from_u64(dsh_u64_at(addr_of(pl), 0u32, 2u32));
+    let il = u32_from_u64_trunc(dsh_u64_at(addr_of(pl), 1u32, 2u32));
+    if il == 0u32 || ip == 0usize { return 0x100u32; } // empty IFS -> join with NO separator!
+    u32_from_u8(dsh_u8_at(ip, 0u32, il))
+}
+
+// Format current `$-` option flags string into `dst[0..16]`, returns length
+local fn exp_fmt_opt_flags(dst: USize) -> U32 {
+    returns(n => n <= 16u32)
+    if dst == 0usize { return 0u32; }
+    var n = 0u32;
+    if st_opt_is(OPT_HASHALL) { dsh_u8_set(dst, n, 16u32, 104u8); n = n + 1u32; } // h
+    if st_opt_is(OPT_INTERACTIVE) { dsh_u8_set(dst, n, 16u32, 105u8); n = n + 1u32; } // i
+    if st_opt_is(OPT_BRACEEXPAND) { dsh_u8_set(dst, n, 16u32, 66u8); n = n + 1u32; } // B
+    if st_opt_is(OPT_ERREXIT) { dsh_u8_set(dst, n, 16u32, 101u8); n = n + 1u32; } // e
+    if st_opt_is(OPT_NOUNSET) { dsh_u8_set(dst, n, 16u32, 117u8); n = n + 1u32; } // u
+    if st_opt_is(OPT_XTRACE) { dsh_u8_set(dst, n, 16u32, 120u8); n = n + 1u32; } // x
+    if st_opt_is(OPT_NOGLOB) { dsh_u8_set(dst, n, 16u32, 102u8); n = n + 1u32; } // f
+    if st_opt_is(OPT_ALLEXPORT) { dsh_u8_set(dst, n, 16u32, 97u8); n = n + 1u32; } // a
+    if st_opt_is(OPT_NOEXEC) { dsh_u8_set(dst, n, 16u32, 110u8); n = n + 1u32; } // n
+    if st_opt_is(OPT_NOCLOBBER) { dsh_u8_set(dst, n, 16u32, 67u8); n = n + 1u32; } // C
+    n
+}
+
+// Look up a single special/positional/named parameter into `out_pl` (`[U64; 2]` = ptr, len).
+// Note: uses `ST_SCRATCH` for formatted numbers (caller preserves/resets scratch mark!).
+// Returns true if set, false if unset.
+local fn exp_lookup_param(name: USize, nlen: U32, out_pl: USize) -> Bool {
+    requires out_pl != 0usize
+    returns(_ => true)
+    dsh_u64_set(out_pl, 0u32, 2u32, 0u64);
+    dsh_u64_set(out_pl, 1u32, 2u32, 0u64);
+    if name == 0usize || nlen == 0u32 { return false; }
+
+    if nlen == 1u32 {
+        let c = dsh_u8_at(name, 0u32, 1u32);
+        if c == 63u8 { // $?
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(st_status())), st_scratch_ptr() + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(st_scratch_ptr() + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if c == 36u8 { // $$
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(st_meta_get(STM_SHELL_PID)), st_scratch_ptr() + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(st_scratch_ptr() + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if c == 33u8 { // $!
+            let bg = st_meta_get32(STM_LAST_BG_PID);
+            if bg == 0u32 { return false; }
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(bg)), st_scratch_ptr() + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(st_scratch_ptr() + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if c == 35u8 { // $#
+            let off = st_scratch_alloc(24u32);
+            if off < ST_SCRATCH_CAP {
+                let n = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(st_pos_count())), st_scratch_ptr() + usize_from_u32(off), 24u32);
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(st_scratch_ptr() + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if c == 45u8 { // $-
+            let off = st_scratch_alloc(16u32);
+            if off < ST_SCRATCH_CAP {
+                let n = exp_fmt_opt_flags(st_scratch_ptr() + usize_from_u32(off));
+                dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(st_scratch_ptr() + usize_from_u32(off)));
+                dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+                return true;
+            }
+            return false;
+        }
+        if c >= 48u8 && c <= 57u8 {
+            return st_pos_get(u32_from_u8(c - 48u8), out_pl);
+        }
+    }
+
+    // Multi-digit positional `${10}`
+    var all_dig = true;
+    var di = 0u32;
+    while di < nlen {
+        invariant di <= nlen
+        decreases nlen - di
+        if !dsh_is_digit(dsh_u8_at(name, di, nlen)) { all_dig = false; break; }
+        di = di + 1u32;
+    }
+    if all_dig {
+        var ok_p: U32 = 0u32;
+        let idx = dsh_parse_i64_strict(name, nlen, addr_of_mut(ok_p));
+        if ok_p != 0u32 && idx >= 0i64 && idx <= 1024i64 {
+            return st_pos_get(u32_from_u64_trunc(u64_from_i64_bits(idx)), out_pl);
+        }
+        return false;
+    }
+
+    // Special built-in array element 0 lookups (`$BASH_REMATCH`, `$PIPESTATUS`, `$FUNCNAME`)
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"BASH_REMATCH"), 12u32) {
+        return st_rematch_get(0u32, out_pl);
+    }
+    if dsh_bytes_eq(name, nlen, bytes_ptr(b"PIPESTATUS"), 10u32) {
+        if st_meta_get32(STM_PIPESTATUS_CNT) == 0u32 { return false; }
+        let off = st_scratch_alloc(24u32);
+        if off < ST_SCRATCH_CAP {
+            let n = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(st_pipestatus_get(0u32))), st_scratch_ptr() + usize_from_u32(off), 24u32);
+            dsh_u64_set(out_pl, 0u32, 2u32, u64_from_usize(st_scratch_ptr() + usize_from_u32(off)));
+            dsh_u64_set(out_pl, 1u32, 2u32, u64_from_u32(n));
+            return true;
+        }
+        return false;
+    }
+
+    st_var_get(name, nlen, out_pl)
+}
+
+// Push `$@` or `$*` into `es` (honoring exact Bash `"$@"` / `"$*"` / `$@` / `$*` semantics!)
+local fn exp_push_pos_all(es: USize, is_at: Bool, in_dq: Bool, pat_mode: Bool) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    let cnt = st_pos_count();
+    if cnt == 0u32 { return; }
+    let sep = exp_ifs_join_byte();
+    let qm = if in_dq { QM_LIT } else { QM_NONE };
+    var idx = 0u32;
+    while idx < cnt && es_err(es) == DSH_OK {
+        invariant idx <= cnt
+        decreases cnt - idx
+        if idx > 0u32 {
+            if is_at && in_dq {
+                es_push(es, 0u8, QM_SEP);
+            } else if !in_dq {
+                es_push(es, 0u8, QM_UNQ_SEP);
+            } else if sep < 256u32 {
+                es_push(es, u8_from_u32_trunc(sep), QM_LIT);
+            }
+        }
+        var pl: [U64; 2] = zeroed;
+        if st_pos_get(idx + 1u32, addr_of_mut(pl)) {
+            let vp = usize_from_u64(dsh_u64_at(addr_of(pl), 0u32, 2u32));
+            let vl = u32_from_u64_trunc(dsh_u64_at(addr_of(pl), 1u32, 2u32));
+            if in_dq && vl == 0u32 && is_at { es_set_had_q(es); }
+            es_push_pat_aware(es, vp, vl, qm, pat_mode);
+        }
+        idx = idx + 1u32;
+    }
+}
+
+// ============================================================================
+// Core Recursive-Free Parameter, Arithmetic & Command Substitution Expander
+// ============================================================================
+
+local fn exp_handle_single_quote(src: USize, slen: U32, start: U32, es: USize, pat_mode: Bool) -> U32 {
+    requires es != 0usize
+    returns(r => r <= slen)
+    if start >= slen { return slen; }
+    es_set_had_q(es);
+    var p = start;
+    while p < slen && dsh_u8_at(src, p, slen) != 39u8 {
+        invariant p <= slen
+        decreases slen - p
+        let sc = dsh_u8_at(src, p, slen);
+        if pat_mode && (sc == 42u8 || sc == 63u8 || sc == 91u8 || sc == 92u8) {
+            es_push(es, 92u8, QM_LIT);
+        }
+        es_push(es, sc, QM_LIT);
+        p = p + 1u32;
+    }
+    if p < slen { return p + 1u32; }
+    slen
+}
+
+local fn exp_handle_backtick(src: USize, slen: U32, bt_start: U32, es: USize, cur_dq: Bool, cmdsub_fn: CmdSubFn) -> U32 {
+    requires es != 0usize
+    returns(r => r <= slen)
+    if bt_start >= slen { return slen; }
+    let pat_mode = (u32_from_u64_trunc(dsh_u64_at(es, 2u32, 8u32)) & EXPF_PATTERN) != 0u32;
+    let qm = if cur_dq { QM_LIT } else { QM_NONE };
+    var q = bt_start;
+    var cmd_len = 0u32;
+    let tbuf = addr_of_mut(EXP_TMP);
+    while q < slen {
+        invariant q <= slen
+        decreases slen - q
+        let bc = dsh_u8_at(src, q, slen);
+        if bc == 96u8 { break; }
+        if bc == 92u8 && slen - q >= 2u32 {
+            let nb = dsh_u8_at(src, q + 1u32, slen);
+            if nb == 36u8 || nb == 96u8 || nb == 92u8 || (cur_dq && nb == 34u8) {
+                if cmd_len < 8192u32 { dsh_u8_set(tbuf, cmd_len, 16384u32, nb); cmd_len = cmd_len + 1u32; }
+                q = q + 2u32;
+                continue;
+            }
+        }
+        if cmd_len < 8192u32 { dsh_u8_set(tbuf, cmd_len, 16384u32, bc); cmd_len = cmd_len + 1u32; }
+        q = q + 1u32;
+    }
+    let out_base = 8192u32;
+    let n = cmdsub_fn(tbuf, cmd_len, tbuf + usize_from_u32(out_base), 8192u32);
+    var rn = if n > 8192u32 { 8192u32 } else { n };
+    while rn > 0u32 && dsh_u8_at(tbuf, out_base + rn - 1u32, 16384u32) == 10u8 {
+        invariant rn <= 8192u32
+        decreases rn
+        rn = rn - 1u32;
+    }
+    es_push_pat_aware(es, tbuf + usize_from_u32(out_base), rn, qm, pat_mode);
+    if q < slen { return q + 1u32; }
+    slen
+}
+
+local fn exp_handle_cmdsub(src: USize, slen: U32, body_s: U32, es: USize, cur_dq: Bool, cmdsub_fn: CmdSubFn) -> U32 {
+    requires es != 0usize
+    returns(r => r <= slen)
+    if body_s >= slen { return slen; }
+    let pat_mode = (u32_from_u64_trunc(dsh_u64_at(es, 2u32, 8u32)) & EXPF_PATTERN) != 0u32;
+    let qm = if cur_dq { QM_LIT } else { QM_NONE };
+    let body_e = exp_find_matching_paren(src, slen, body_s);
+    let out_mark = st_scratch_mark();
+    let cap_avail = if out_mark < ST_SCRATCH_CAP { ST_SCRATCH_CAP - out_mark } else { 0u32 };
+    let max_cap = if cap_avail > 16384u32 { 16384u32 } else { cap_avail };
+    if max_cap > 0u32 && body_e >= body_s {
+        let n = cmdsub_fn(src + usize_from_u32(body_s), body_e - body_s, st_scratch_ptr() + usize_from_u32(out_mark), max_cap);
+        var rn = if n > max_cap { max_cap } else { n };
+        while rn > 0u32 && dsh_u8_at(st_scratch_ptr(), out_mark + rn - 1u32, ST_SCRATCH_CAP) == 10u8 {
+            invariant rn <= max_cap
+            decreases rn
+            rn = rn - 1u32;
+        }
+        es_push_pat_aware(es, st_scratch_ptr() + usize_from_u32(out_mark), rn, qm, pat_mode);
+    }
+    st_scratch_reset(out_mark);
+    if body_e < slen { return body_e + 1u32; }
+    slen
+}
+
+local fn exp_handle_plain_var(src: USize, slen: U32, ns: U32, es: USize, cur_dq: Bool, pat_mode: Bool) -> U32 {
+    requires es != 0usize
+    returns(r => r <= slen)
+    if ns >= slen { return slen; }
+    let qm = if cur_dq { QM_LIT } else { QM_NONE };
+    var ne = ns + 1u32;
+    while ne < slen && dsh_is_name_cont(dsh_u8_at(src, ne, slen)) {
+        invariant ne <= slen
+        decreases slen - ne
+        ne = ne + 1u32;
+    }
+    let sm = st_scratch_mark();
+    var pl: [U64; 2] = zeroed;
+    if exp_lookup_param(src + usize_from_u32(ns), ne - ns, addr_of_mut(pl)) {
+        let vp = usize_from_u64(dsh_u64_at(addr_of(pl), 0u32, 2u32));
+        let vl = u32_from_u64_trunc(dsh_u64_at(addr_of(pl), 1u32, 2u32));
+        es_push_pat_aware(es, vp, vl, qm, pat_mode);
+    } else if st_opt_is(OPT_NOUNSET) {
+        es_fail(es, DSH_ERR_UNBOUND);
+    }
+    st_scratch_reset(sm);
+    ne
+}
+
+// Helper: expand a sub-expression string (e.g. default word in `${x:-word}`, or arith body `$((...))`)
+// into a caller-provided slice of `EXP_BUF` starting at `sub_base`, returning written length.
+// Uses bounded depth (max 16) — called for `${x:-word}`, `${x/p/r}`, `$((...))`.
+local recursive fn exp_expand_into_slice(src: USize, slen: U32, es: USize, in_dq: Bool, cmdsub_fn: CmdSubFn) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    if src == 0usize || slen == 0u32 { return; }
+    let dep = u32_from_u64_trunc(dsh_u64_at(es, 1u32, 8u32) >> 32u64);
+    if dep >= EXP_MAX_DEPTH { es_fail(es, DSH_ERR_DEPTH); return; }
+    let eflags = u32_from_u64_trunc(dsh_u64_at(es, 2u32, 8u32));
+    let pat_mode = (eflags & EXPF_PATTERN) != 0u32;
+    let is_hd = (eflags & EXPF_HEREDOC) != 0u32;
+
+    var p = 0u32;
+    let outer_dq = in_dq;
+    var inner_dq = false;
+    var dq_start_len = 0u32;
+    var dq_saw_empty_at = false;
+    while p < slen && es_err(es) == DSH_OK {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        let cur_dq = outer_dq || inner_dq;
+        let qm = if cur_dq { QM_LIT } else { QM_NONE };
+
+        // Single quotes `'...'` (ignored inside `"..."` and heredocs)
+        if c == 39u8 && !cur_dq && !is_hd {
+            let np = exp_handle_single_quote(src, slen, p + 1u32, es, pat_mode);
+            if np > p && np <= slen { p = np; continue; }
+            p = slen;
+            continue;
+        }
+
+        // Double quotes `"..."` (ignored inside heredocs)
+        // Track `inner_dq` separately from `outer_dq` so `"${x:-"a b"}"` never unquotes the outer string!
+        if c == 34u8 && !is_hd {
+            if !inner_dq {
+                inner_dq = true;
+                dq_start_len = es_len(es);
+                dq_saw_empty_at = false;
+            } else {
+                inner_dq = false;
+                if !dq_saw_empty_at || es_len(es) > dq_start_len {
+                    es_set_had_q(es);
+                }
+            }
+            p = p + 1u32;
+            continue;
+        }
+
+        // Backslash escape
+        if c == 92u8 && slen - p >= 2u32 {
+            let nx = dsh_u8_at(src, p + 1u32, slen);
+            if nx == 10u8 { p = p + 2u32; continue; } // line continuation stripped!
+            if cur_dq || is_hd {
+                if nx == 36u8 || nx == 96u8 || nx == 92u8 || (!is_hd && nx == 34u8) {
+                    if pat_mode && (nx == 42u8 || nx == 63u8 || nx == 91u8 || nx == 92u8) {
+                        es_push(es, 92u8, QM_LIT);
+                    }
+                    es_push(es, nx, QM_LIT);
+                    p = p + 2u32;
+                    continue;
+                }
+                es_push(es, 92u8, qm);
+                p = p + 1u32;
+                continue;
+            }
+            es_set_had_q(es);
+            if pat_mode && (nx == 42u8 || nx == 63u8 || nx == 91u8 || nx == 92u8) {
+                es_push(es, 92u8, QM_LIT);
+            }
+            es_push(es, nx, QM_LIT);
+            p = p + 2u32;
+            continue;
+        }
+
+        // Backtick command substitution `` `...` ``
+        if c == 96u8 {
+            let np = exp_handle_backtick(src, slen, p + 1u32, es, cur_dq, cmdsub_fn);
+            if np > p && np <= slen { p = np; continue; }
+            p = slen;
+            continue;
+        }
+
+        // `$` expansions
+        if c == 36u8 && slen - p >= 2u32 {
+            let c1 = dsh_u8_at(src, p + 1u32, slen);
+
+            // ANSI-C `$'...'` (outside double quotes and heredocs)
+            if c1 == 39u8 && !cur_dq && !is_hd {
+                let np = exp_decode_ansic(src, slen, p + 2u32, es);
+                if np > p && np <= slen { p = np; continue; }
+                p = slen;
+                continue;
+            }
+
+            // Locale `$"..."` -> treat like `"..."`
+            if c1 == 34u8 && !cur_dq && !is_hd {
+                inner_dq = true;
+                dq_start_len = es_len(es);
+                dq_saw_empty_at = false;
+                p = p + 2u32;
+                continue;
+            }
+
+            // Arithmetic expansion `$((...))`
+            if c1 == 40u8 && slen - p >= 3u32 && dsh_u8_at(src, p + 2u32, slen) == 40u8 {
+                let body_s = p + 3u32;
+                let body_e = exp_find_matching_dparen(src, slen, body_s);
+                let sub_base = es_base(es) + es_len(es);
+                let sub_cap = if sub_base < EXP_BUF_CAP { EXP_BUF_CAP - sub_base } else { 0u32 };
+                var sub_es: [U64; 8] = zeroed;
+                let ses = addr_of_mut(sub_es);
+                dsh_u64_set(ses, 1u32, 8u32, u64_from_u32(dep + 1u32) << 32u64);
+                dsh_u64_set(ses, 2u32, 8u32, u64_from_u32(EXPF_HEREDOC));
+                dsh_u64_set(ses, 3u32, 8u32, u64_from_u32(sub_base));
+                dsh_u64_set(ses, 4u32, 8u32, u64_from_u32(sub_cap));
+                if body_e > body_s {
+                    exp_expand_into_slice(src + usize_from_u32(body_s), body_e - body_s, ses, true, cmdsub_fn);
+                }
+                if es_err(ses) != DSH_OK { es_fail(es, es_err(ses)); break; }
+                let expr_len = es_len(ses);
+                var aerr: U32 = DSH_OK;
+                let aval = st_eval_arith(addr_of(EXP_BUF) + usize_from_u32(sub_base), expr_len, addr_of_mut(aerr));
+                if aerr != DSH_OK { es_fail(es, aerr); break; }
+                var nbuf: [U8; 32] = zeroed;
+                let nl = dsh_fmt_i64(aval, addr_of_mut(nbuf), 32u32);
+                es_push_bytes(es, addr_of(nbuf), nl, qm);
+                if body_e >= body_s && body_e <= slen {
+                    if slen - body_e >= 2u32 { p = body_e + 2u32; continue; }
+                }
+                p = slen;
+                continue;
+            }
+
+            // Command substitution `$(...)`
+            if c1 == 40u8 {
+                let np = exp_handle_cmdsub(src, slen, p + 2u32, es, cur_dq, cmdsub_fn);
+                if np > p && np <= slen { p = np; continue; }
+                p = slen;
+                continue;
+            }
+
+            // Braced parameter expansion `${...}`
+            if c1 == 123u8 {
+                let body_s = p + 2u32;
+                let body_e = exp_find_matching_brace(src, slen, body_s);
+                if body_e < body_s { es_fail(es, DSH_ERR_SYNTAX); break; }
+                if body_e >= slen { es_fail(es, DSH_ERR_SYNTAX); break; }
+                let before_l = es_len(es);
+                let before_hq = es_had_q(es);
+                exp_expand_braced_param(src + usize_from_u32(body_s), body_e - body_s, es, cur_dq, cmdsub_fn);
+                if inner_dq && es_len(es) == before_l && !before_hq && !es_had_q(es) {
+                    let bl = body_e - body_s;
+                    if (bl == 1u32 && dsh_u8_at(src, body_s, slen) == 64u8) ||
+                       (bl >= 4u32 && dsh_u8_at(src, body_e - 1u32, slen) == 93u8 && dsh_u8_at(src, body_e - 2u32, slen) == 64u8) {
+                        dq_saw_empty_at = true;
+                    }
+                }
+                p = body_e + 1u32;
+                continue;
+            }
+
+            // `$@` and `$*`
+            if c1 == 64u8 || c1 == 42u8 {
+                if inner_dq && c1 == 64u8 && st_pos_count() == 0u32 {
+                    dq_saw_empty_at = true;
+                }
+                exp_push_pos_all(es, c1 == 64u8, cur_dq, pat_mode);
+                p = p + 2u32;
+                continue;
+            }
+
+            // Special 1-char params: `$?`, `$$`, `$!`, `$#`, `$-`, `$0..$9`
+            if c1 == 63u8 || c1 == 36u8 || c1 == 33u8 || c1 == 35u8 || c1 == 45u8 || (c1 >= 48u8 && c1 <= 57u8) {
+                let sm = st_scratch_mark();
+                var pl: [U64; 2] = zeroed;
+                if exp_lookup_param(src + usize_from_u32(p + 1u32), 1u32, addr_of_mut(pl)) {
+                    let vp = usize_from_u64(dsh_u64_at(addr_of(pl), 0u32, 2u32));
+                    let vl = u32_from_u64_trunc(dsh_u64_at(addr_of(pl), 1u32, 2u32));
+                    es_push_pat_aware(es, vp, vl, qm, pat_mode);
+                } else if st_opt_is(OPT_NOUNSET) && c1 >= 49u8 && c1 <= 57u8 {
+                    es_fail(es, DSH_ERR_UNBOUND);
+                }
+                st_scratch_reset(sm);
+                p = p + 2u32;
+                continue;
+            }
+
+            // Plain named variable `$NAME`
+            if dsh_is_name_start(c1) {
+                let np = exp_handle_plain_var(src, slen, p + 1u32, es, cur_dq, pat_mode);
+                if np > p && np <= slen { p = np; continue; }
+                p = slen;
+                continue;
+            }
+        }
+
+        // Literal byte (POSIX: unquoted literal bytes are NEVER IFS-split, but remain glob-eligible!)
+        es_push(es, c, if cur_dq { QM_LIT } else { QM_NO_SPLIT });
+        p = p + 1u32;
+    }
+}
+
+// ============================================================================
+// Full `${...}` Braced Parameter Expansion Engine
+// ============================================================================
+
+local fn exp_find_slice_colon(body: USize, blen: U32, start: U32) -> U32 {
+    returns(r => r <= blen)
+    if start >= blen { return blen; }
+    var ci = start;
+    var pdep = 0u32;
+    while ci < blen {
+        invariant ci <= blen
+        decreases blen - ci
+        let ch = dsh_u8_at(body, ci, blen);
+        if ch == 40u8 { pdep = pdep + 1u32; }
+        else if ch == 41u8 && pdep > 0u32 { pdep = pdep - 1u32; }
+        else if ch == 58u8 && pdep == 0u32 { return ci; }
+        ci = ci + 1u32;
+    }
+    blen
+}
+
+local fn exp_emit_prefix_names(es: USize, nptr: USize, nlen: U32, use_at_dq_pat: U32) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    let use_at = (use_at_dq_pat & 1u32) != 0u32;
+    let in_dq = (use_at_dq_pat & 2u32) != 0u32;
+    let pat_mode = (use_at_dq_pat & 4u32) != 0u32;
+    let qm = if in_dq { QM_LIT } else { QM_NONE };
+    let sep = exp_ifs_join_byte();
+    let slots = addr_of_mut(EXP_ASLOTS);
+    var mcnt = 0u32;
+    var vi = 0u32;
+    while vi < ST_VAR_CAP && mcnt < 512u32 {
+        invariant vi <= ST_VAR_CAP && mcnt <= 512u32
+        decreases ST_VAR_CAP - vi
+        if st_var_is_set(vi) {
+            let vno = st_var_name_off(vi);
+            let vnl = st_var_name_len(vi);
+            if vnl >= nlen && vno < ST_VAR_HEAP_CAP && vnl <= ST_VAR_HEAP_CAP - vno {
+                let vnp = st_var_heap_ptr() + usize_from_u32(vno);
+                if dsh_bytes_eq(vnp, nlen, nptr, nlen) {
+                    dsh_u32_set(slots, mcnt, 512u32, vi);
+                    mcnt = mcnt + 1u32;
+                }
+            }
+        }
+        vi = vi + 1u32;
+    }
+    if mcnt == 0u32 { return; }
+    var si = 1u32;
+    while si < mcnt {
+        invariant si <= mcnt && mcnt <= 512u32
+        decreases mcnt - si
+        let key_slot = dsh_u32_at(slots, si, 512u32);
+        let kno = st_var_name_off(key_slot);
+        let knl = st_var_name_len(key_slot);
+        var sj = si;
+        while sj > 0u32 {
+            invariant sj <= si && mcnt <= 512u32
+            decreases sj
+            let prev_slot = dsh_u32_at(slots, sj - 1u32, 512u32);
+            let pno = st_var_name_off(prev_slot);
+            let pnl = st_var_name_len(prev_slot);
+            var gt = false;
+            if pno < ST_VAR_HEAP_CAP && pnl <= ST_VAR_HEAP_CAP - pno &&
+               kno < ST_VAR_HEAP_CAP && knl <= ST_VAR_HEAP_CAP - kno {
+                gt = dsh_bytes_cmp(st_var_heap_ptr() + usize_from_u32(pno), pnl,
+                                   st_var_heap_ptr() + usize_from_u32(kno), knl) > 0i32;
+            }
+            if !gt { break; }
+            dsh_u32_set(slots, sj, 512u32, prev_slot);
+            sj = sj - 1u32;
+        }
+        dsh_u32_set(slots, sj, 512u32, key_slot);
+        si = si + 1u32;
+    }
+    var ei = 0u32;
+    while ei < mcnt && es_err(es) == DSH_OK {
+        invariant ei <= mcnt && mcnt <= 512u32
+        decreases mcnt - ei
+        let vslot = dsh_u32_at(slots, ei, 512u32);
+        let vno = st_var_name_off(vslot);
+        let vnl = st_var_name_len(vslot);
+        if vno < ST_VAR_HEAP_CAP && vnl <= ST_VAR_HEAP_CAP - vno {
+            if ei > 0u32 {
+                if use_at || !in_dq { es_push(es, 0u8, QM_SEP); }
+                else if sep < 256u32 { es_push(es, u8_from_u32_trunc(sep), QM_LIT); }
+            }
+            es_push_pat_aware(es, st_var_heap_ptr() + usize_from_u32(vno), vnl, qm, pat_mode);
+        }
+        ei = ei + 1u32;
+    }
+}
+
+local recursive fn exp_expand_braced_param(body: USize, blen: U32, es: USize, in_dq: Bool, cmdsub_fn: CmdSubFn) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    if body == 0usize || blen == 0u32 { es_fail(es, DSH_ERR_SYNTAX); return; }
+    let dep = u32_from_u64_trunc(dsh_u64_at(es, 1u32, 8u32) >> 32u64);
+    if dep >= EXP_MAX_DEPTH { es_fail(es, DSH_ERR_DEPTH); return; }
+    let eflags = u32_from_u64_trunc(dsh_u64_at(es, 2u32, 8u32));
+    let pat_mode = (eflags & EXPF_PATTERN) != 0u32;
+    let qm = if in_dq { QM_LIT } else { QM_NONE };
+
+    var p = 0u32;
+    let c0 = dsh_u8_at(body, 0u32, blen);
+
+    // 1. `${#...}` length operator (except `${#}` itself which is `$#`!)
+    var is_len = false;
+    var is_bang = false;
+    if c0 == 35u8 && blen > 1u32 {
+        let c1 = dsh_u8_at(body, 1u32, blen);
+        if c1 != 45u8 && c1 != 43u8 && c1 != 61u8 && c1 != 63u8 && c1 != 58u8 && c1 != 35u8 && c1 != 37u8 && c1 != 47u8 {
+            is_len = true;
+            p = 1u32;
+        }
+    } else if c0 == 33u8 && blen > 1u32 {
+        let c1 = dsh_u8_at(body, 1u32, blen);
+        if dsh_is_name_start(c1) || c1 == 64u8 || c1 == 42u8 {
+            is_bang = true;
+            p = 1u32;
+        }
+    }
+
+    // Parse parameter name
+    let name_s = p;
+    var name_e = p;
+    let nc = dsh_u8_at(body, p, blen);
+    if nc == 64u8 || nc == 42u8 || nc == 63u8 || nc == 36u8 || nc == 33u8 || nc == 35u8 || nc == 45u8 {
+        name_e = p + 1u32;
+    } else if dsh_is_digit(nc) {
+        while name_e < blen && dsh_is_digit(dsh_u8_at(body, name_e, blen)) {
+            invariant name_e <= blen
+            decreases blen - name_e
+            name_e = name_e + 1u32;
+        }
+    } else if dsh_is_name_start(nc) {
+        while name_e < blen && dsh_is_name_cont(dsh_u8_at(body, name_e, blen)) {
+            invariant name_e <= blen
+            decreases blen - name_e
+            name_e = name_e + 1u32;
+        }
+    } else {
+        es_fail(es, DSH_ERR_SYNTAX);
+        return;
+    }
+    let nptr = body + usize_from_u32(name_s);
+    let nlen = name_e - name_s;
+    p = name_e;
+
+    // Optional array subscript `[sub]`
+    var has_sub = false;
+    var sub_s = 0u32;
+    var sub_e = 0u32;
+    if p < blen && dsh_u8_at(body, p, blen) == 91u8 {
+        has_sub = true;
+        sub_s = p + 1u32;
+        var q = sub_s;
+        var bdep = 1u32;
+        while q < blen && bdep > 0u32 {
+            invariant q <= blen
+            decreases blen - q
+            let bc = dsh_u8_at(body, q, blen);
+            if bc == 91u8 { bdep = bdep + 1u32; }
+            else if bc == 93u8 {
+                bdep = bdep - 1u32;
+                if bdep == 0u32 { break; }
+            }
+            q = q + 1u32;
+        }
+        if bdep != 0u32 { es_fail(es, DSH_ERR_SYNTAX); return; }
+        sub_e = q;
+        p = q + 1u32;
+    }
+
+    let is_arr_all = has_sub && sub_e == sub_s + 1u32 &&
+                     (dsh_u8_at(body, sub_s, blen) == 64u8 || dsh_u8_at(body, sub_s, blen) == 42u8);
+    let is_arr_at = is_arr_all && dsh_u8_at(body, sub_s, blen) == 64u8;
+
+    // Handle `${!prefix*}` / `${!prefix@}` (list matching variable names, lexicographically sorted!)
+    if is_bang && !has_sub && p + 1u32 == blen &&
+       (dsh_u8_at(body, p, blen) == 42u8 || dsh_u8_at(body, p, blen) == 64u8) {
+        let fbits = (if dsh_u8_at(body, p, blen) == 64u8 { 1u32 } else { 0u32 }) |
+                    (if in_dq { 2u32 } else { 0u32 }) |
+                    (if pat_mode { 4u32 } else { 0u32 });
+        exp_emit_prefix_names(es, nptr, nlen, fbits);
+        return;
+    }
+
+    // Handle `${#arr[@]}` / `${#arr[*]}` / `${!arr[@]}` / `${arr[@]}` / `${arr[*]}` + slicing/defaults
+    if is_arr_all && (p == blen || (p < blen && dsh_u8_at(body, p, blen) == 58u8) ||
+                      (p < blen && (dsh_u8_at(body, p, blen) == 45u8 || dsh_u8_at(body, p, blen) == 43u8))) {
+        let has_op = p < blen;
+        let aop0 = if has_op { dsh_u8_at(body, p, blen) } else { 0u8 };
+        let aop1 = if has_op && blen - p >= 2u32 { dsh_u8_at(body, p + 1u32, blen) } else { 0u8 };
+        let is_arr_def = has_op && ((aop0 == 58u8 && (aop1 == 45u8 || aop1 == 43u8)) || aop0 == 45u8 || aop0 == 43u8);
+        let is_arr_slice = has_op && aop0 == 58u8 && !is_arr_def;
+        // Special built-in arrays: BASH_REMATCH, PIPESTATUS
+        if !has_op && dsh_bytes_eq(nptr, nlen, bytes_ptr(b"BASH_REMATCH"), 12u32) {
+            let cnt = st_meta_get32(STM_REMATCH_CNT);
+            if is_len {
+                var nb: [U8; 24] = zeroed;
+                let nl = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(cnt)), addr_of_mut(nb), 24u32);
+                es_push_bytes(es, addr_of(nb), nl, qm);
+                return;
+            }
+            let sep = exp_ifs_join_byte();
+            var ri = 0u32;
+            while ri < cnt && ri < 16u32 {
+                invariant ri <= cnt && ri <= 16u32
+                decreases 16u32 - ri
+                var pl: [U64; 2] = zeroed;
+                if st_rematch_get(ri, addr_of_mut(pl)) {
+                    if ri > 0u32 {
+                        if is_arr_at && in_dq { es_push(es, 0u8, QM_SEP); }
+                        else if !in_dq { es_push(es, 0u8, QM_UNQ_SEP); }
+                        else if sep < 256u32 { es_push(es, u8_from_u32_trunc(sep), QM_LIT); }
+                    }
+                    if is_bang {
+                        var nb: [U8; 24] = zeroed;
+                        let nl = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(ri)), addr_of_mut(nb), 24u32);
+                        es_push_bytes(es, addr_of(nb), nl, qm);
+                    } else {
+                        es_push_pat_aware(es, usize_from_u64(dsh_u64_at(addr_of(pl), 0u32, 2u32)),
+                                          u32_from_u64_trunc(dsh_u64_at(addr_of(pl), 1u32, 2u32)), qm, pat_mode);
+                    }
+                }
+                ri = ri + 1u32;
+            }
+            return;
+        }
+        if !has_op && dsh_bytes_eq(nptr, nlen, bytes_ptr(b"PIPESTATUS"), 10u32) {
+            let cnt = st_meta_get32(STM_PIPESTATUS_CNT);
+            if is_len {
+                var nb: [U8; 24] = zeroed;
+                let nl = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(cnt)), addr_of_mut(nb), 24u32);
+                es_push_bytes(es, addr_of(nb), nl, qm);
+                return;
+            }
+            let sep = exp_ifs_join_byte();
+            var pi = 0u32;
+            while pi < cnt && pi < 64u32 {
+                invariant pi <= 64u32
+                decreases 64u32 - pi
+                if pi > 0u32 {
+                    if is_arr_at && in_dq { es_push(es, 0u8, QM_SEP); }
+                    else if !in_dq { es_push(es, 0u8, QM_UNQ_SEP); }
+                    else if sep < 256u32 { es_push(es, u8_from_u32_trunc(sep), QM_LIT); }
+                }
+                var nb: [U8; 24] = zeroed;
+                let v = if is_bang { pi } else { st_pipestatus_get(pi) };
+                let nl = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(v)), addr_of_mut(nb), 24u32);
+                es_push_bytes(es, addr_of(nb), nl, qm);
+                pi = pi + 1u32;
+            }
+            return;
+        }
+
+        let vslot = st_var_resolve_ref(st_var_find(nptr, nlen));
+        if vslot >= ST_VAR_CAP {
+            if is_len { es_push(es, 48u8, qm); return; }
+            if is_arr_def {
+                let mch = if aop0 == 58u8 { aop1 } else { aop0 };
+                let w_s = if aop0 == 58u8 { p + 2u32 } else { p + 1u32 };
+                if mch == 45u8 && w_s < blen {
+                    exp_expand_into_slice(body + usize_from_u32(w_s), blen - w_s, es, in_dq, cmdsub_fn);
+                }
+            }
+            return;
+        }
+        let vfl = st_var_flags(vslot);
+        if (vfl & (VAR_FL_ARRAY | VAR_FL_ASSOC)) == 0u32 {
+            if !st_var_is_set(vslot) {
+                if is_len { es_push(es, 48u8, qm); return; }
+                if is_arr_def {
+                    let mch = if aop0 == 58u8 { aop1 } else { aop0 };
+                    let w_s = if aop0 == 58u8 { p + 2u32 } else { p + 1u32 };
+                    if mch == 45u8 && w_s < blen {
+                        exp_expand_into_slice(body + usize_from_u32(w_s), blen - w_s, es, in_dq, cmdsub_fn);
+                    }
+                }
+                return;
+            }
+            if is_len { es_push(es, 49u8, qm); return; }
+            if is_bang { es_push(es, 48u8, qm); return; }
+            let vo = st_var_val_off(vslot);
+            let vl = st_var_val_len(vslot);
+            if vo < ST_VAR_HEAP_CAP && vl <= ST_VAR_HEAP_CAP - vo {
+                es_push_pat_aware(es, st_var_heap_ptr() + usize_from_u32(vo), vl, qm, pat_mode);
+            }
+            return;
+        }
+        if is_len {
+            let total_cnt = st_arr_count(vslot);
+            var nb: [U8; 24] = zeroed;
+            let nl = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(total_cnt)), addr_of_mut(nb), 24u32);
+            es_push_bytes(es, addr_of(nb), nl, qm);
+            return;
+        }
+        let aslots_p = addr_of_mut(EXP_ASLOTS);
+        let acnt_raw = st_arr_collect(vslot, aslots_p, 8192u32);
+        let acnt = if acnt_raw > 8192u32 { 8192u32 } else { acnt_raw };
+        if is_arr_def {
+            let mch = if aop0 == 58u8 { aop1 } else { aop0 };
+            let w_s = if aop0 == 58u8 { p + 2u32 } else { p + 1u32 };
+            if mch == 43u8 {
+                if acnt > 0u32 && w_s < blen {
+                    exp_expand_into_slice(body + usize_from_u32(w_s), blen - w_s, es, in_dq, cmdsub_fn);
+                }
+                return;
+            }
+            if acnt == 0u32 {
+                if w_s < blen {
+                    exp_expand_into_slice(body + usize_from_u32(w_s), blen - w_s, es, in_dq, cmdsub_fn);
+                }
+                return;
+            }
+        }
+        var slice_start = 0u32;
+        var slice_end = acnt;
+        if is_arr_slice {
+            let s_start = p + 1u32;
+            let colon2 = exp_find_slice_colon(body, blen, s_start);
+            var aerr: U32 = DSH_OK;
+            let off_len = if colon2 >= s_start { colon2 - s_start } else { 0u32 };
+            var off_i = st_eval_arith(body + usize_from_u32(s_start), off_len, addr_of_mut(aerr));
+            if aerr != DSH_OK { es_fail(es, aerr); return; }
+            let ac_i = i64_from_u64_bits(u64_from_u32(acnt));
+            if off_i < 0i64 { off_i = ac_i + off_i; }
+            if off_i < 0i64 || off_i >= ac_i { return; }
+            slice_start = u32_from_u64_trunc(u64_from_i64_bits(off_i));
+            if slice_start > acnt { slice_start = acnt; }
+            if colon2 < blen {
+                let len_i = st_eval_arith(body + usize_from_u32(colon2 + 1u32), blen - (colon2 + 1u32), addr_of_mut(aerr));
+                if aerr != DSH_OK { es_fail(es, aerr); return; }
+                if len_i <= 0i64 { return; }
+                let target = off_i + len_i;
+                if target < ac_i { slice_end = u32_from_u64_trunc(u64_from_i64_bits(target)); }
+            }
+            if slice_end > acnt { slice_end = acnt; }
+            if slice_start > slice_end { return; }
+        }
+        if slice_end > 8192u32 { return; }
+        if slice_start > slice_end { return; }
+        let is_assoc = (vfl & VAR_FL_ASSOC) != 0u32;
+        let sep = exp_ifs_join_byte();
+        var ai = slice_start;
+        while ai < slice_end && es_err(es) == DSH_OK {
+            invariant ai <= slice_end
+            decreases slice_end - ai
+            if ai > slice_start {
+                if is_arr_at && in_dq { es_push(es, 0u8, QM_SEP); }
+                else if !in_dq { es_push(es, 0u8, QM_UNQ_SEP); }
+                else if sep < 256u32 { es_push(es, u8_from_u32_trunc(sep), QM_LIT); }
+            }
+            let as_ = dsh_u32_at(aslots_p, ai, 8192u32);
+            if is_bang {
+                if is_assoc {
+                    let ko = st_arr_slot_key_off(as_);
+                    let kl = st_arr_slot_key_len(as_);
+                    if ko < ST_VAR_HEAP_CAP && kl <= ST_VAR_HEAP_CAP - ko {
+                        es_push_pat_aware(es, st_var_heap_ptr() + usize_from_u32(ko), kl, qm, pat_mode);
+                    }
+                } else {
+                    var nb: [U8; 32] = zeroed;
+                    let nl = dsh_fmt_i64(st_arr_slot_idx(as_), addr_of_mut(nb), 32u32);
+                    es_push_bytes(es, addr_of(nb), nl, qm);
+                }
+            } else {
+                let vo = st_arr_slot_val_off(as_);
+                let vl = st_arr_slot_val_len(as_);
+                if vo < ST_VAR_HEAP_CAP && vl <= ST_VAR_HEAP_CAP - vo {
+                    if in_dq && vl == 0u32 && is_arr_at { es_set_had_q(es); }
+                    es_push_pat_aware(es, st_var_heap_ptr() + usize_from_u32(vo), vl, qm, pat_mode);
+                }
+            }
+            ai = ai + 1u32;
+        }
+        return;
+    }
+
+    // Handle `${@}` / `${*}` / `${#@}` / `${#*}` + `${@:off[:len]}` + `${@:-def}`
+    if !has_sub && nlen == 1u32 && (nc == 64u8 || nc == 42u8) {
+        if p == blen {
+            if is_len {
+                var nb: [U8; 24] = zeroed;
+                let nl = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(st_pos_count())), addr_of_mut(nb), 24u32);
+                es_push_bytes(es, addr_of(nb), nl, qm);
+                return;
+            }
+            exp_push_pos_all(es, nc == 64u8, in_dq, pat_mode);
+            return;
+        }
+        let pop0 = dsh_u8_at(body, p, blen);
+        let pop1 = if blen - p >= 2u32 { dsh_u8_at(body, p + 1u32, blen) } else { 0u8 };
+        let is_pdef = (pop0 == 58u8 && (pop1 == 45u8 || pop1 == 43u8)) || pop0 == 45u8 || pop0 == 43u8;
+        if is_pdef {
+            let mch = if pop0 == 58u8 { pop1 } else { pop0 };
+            let w_s = if pop0 == 58u8 { p + 2u32 } else { p + 1u32 };
+            let pcnt = st_pos_count();
+            if mch == 43u8 {
+                if pcnt > 0u32 && w_s < blen {
+                    exp_expand_into_slice(body + usize_from_u32(w_s), blen - w_s, es, in_dq, cmdsub_fn);
+                }
+                return;
+            }
+            if pcnt == 0u32 {
+                if w_s < blen {
+                    exp_expand_into_slice(body + usize_from_u32(w_s), blen - w_s, es, in_dq, cmdsub_fn);
+                }
+                return;
+            }
+            exp_push_pos_all(es, nc == 64u8, in_dq, pat_mode);
+            return;
+        }
+        if pop0 == 58u8 {
+            // `${@:off[:len]}`: 1-based positional slice (`0` includes `$0`!)
+            let s_start = p + 1u32;
+            let colon2 = exp_find_slice_colon(body, blen, s_start);
+            var aerr: U32 = DSH_OK;
+            let off_len = if colon2 >= s_start { colon2 - s_start } else { 0u32 };
+            var off_i = st_eval_arith(body + usize_from_u32(s_start), off_len, addr_of_mut(aerr));
+            if aerr != DSH_OK { es_fail(es, aerr); return; }
+            let pcnt = st_pos_count();
+            let pc_i = i64_from_u64_bits(u64_from_u32(pcnt));
+            if off_i < 0i64 { off_i = pc_i + 1i64 + off_i; }
+            if off_i < 0i64 || off_i > pc_i { return; }
+            let start_u = u32_from_u64_trunc(u64_from_i64_bits(off_i));
+            var end_u = pcnt + 1u32;
+            if colon2 < blen {
+                let len_i = st_eval_arith(body + usize_from_u32(colon2 + 1u32), blen - (colon2 + 1u32), addr_of_mut(aerr));
+                if aerr != DSH_OK { es_fail(es, aerr); return; }
+                if len_i <= 0i64 { return; }
+                let target = off_i + len_i;
+                if target <= pc_i { end_u = u32_from_u64_trunc(u64_from_i64_bits(target)); }
+            }
+            if start_u > end_u { return; }
+            let sep = exp_ifs_join_byte();
+            var pi = start_u;
+            while pi < end_u && es_err(es) == DSH_OK {
+                invariant pi <= end_u
+                decreases end_u - pi
+                if pi > start_u {
+                    if nc == 64u8 && in_dq { es_push(es, 0u8, QM_SEP); }
+                    else if !in_dq { es_push(es, 0u8, QM_UNQ_SEP); }
+                    else if sep < 256u32 { es_push(es, u8_from_u32_trunc(sep), QM_LIT); }
+                }
+                var ppl: [U64; 2] = zeroed;
+                if st_pos_get(pi, addr_of_mut(ppl)) {
+                    let vp = usize_from_u64(dsh_u64_at(addr_of(ppl), 0u32, 2u32));
+                    let vl = u32_from_u64_trunc(dsh_u64_at(addr_of(ppl), 1u32, 2u32));
+                    if in_dq && vl == 0u32 && nc == 64u8 { es_set_had_q(es); }
+                    es_push_pat_aware(es, vp, vl, qm, pat_mode);
+                }
+                pi = pi + 1u32;
+            }
+            return;
+        }
+    }
+
+    // Lookup scalar or single array element value into `val_ptr`, `val_len`, `is_set`
+    let sm = st_scratch_mark();
+    var pl: [U64; 2] = zeroed;
+    var is_set = false;
+    var eff_name_ptr = nptr;
+    var eff_name_len = nlen;
+
+    if has_sub {
+        // Expand subscript expression first
+        let sub_base = es_base(es) + es_len(es);
+        let sub_cap = if sub_base < EXP_BUF_CAP { EXP_BUF_CAP - sub_base } else { 0u32 };
+        var sub_es: [U64; 8] = zeroed;
+        let ses = addr_of_mut(sub_es);
+        dsh_u64_set(ses, 1u32, 8u32, u64_from_u32(dep + 1u32) << 32u64);
+        dsh_u64_set(ses, 2u32, 8u32, 0u64);
+        dsh_u64_set(ses, 3u32, 8u32, u64_from_u32(sub_base));
+        dsh_u64_set(ses, 4u32, 8u32, u64_from_u32(sub_cap));
+        exp_expand_into_slice(body + usize_from_u32(sub_s), sub_e - sub_s, ses, false, cmdsub_fn);
+        if es_err(ses) != DSH_OK { es_fail(es, es_err(ses)); st_scratch_reset(sm); return; }
+        let sk_ptr = addr_of(EXP_BUF) + usize_from_u32(sub_base);
+        let sk_len = es_len(ses);
+
+        if dsh_bytes_eq(nptr, nlen, bytes_ptr(b"BASH_REMATCH"), 12u32) {
+            var aerr: U32 = 0u32;
+            let idx = st_eval_arith(sk_ptr, sk_len, addr_of_mut(aerr));
+            if aerr == DSH_OK && idx >= 0i64 && idx < 16i64 {
+                is_set = st_rematch_get(u32_from_u64_trunc(u64_from_i64_bits(idx)), addr_of_mut(pl));
+            }
+        } else if dsh_bytes_eq(nptr, nlen, bytes_ptr(b"PIPESTATUS"), 10u32) {
+            var aerr: U32 = 0u32;
+            let idx = st_eval_arith(sk_ptr, sk_len, addr_of_mut(aerr));
+            let pcnt = st_meta_get32(STM_PIPESTATUS_CNT);
+            if aerr == DSH_OK && idx >= 0i64 && u64_from_i64_bits(idx) < u64_from_u32(pcnt) {
+                let off = st_scratch_alloc(24u32);
+                if off < ST_SCRATCH_CAP {
+                    let v = st_pipestatus_get(u32_from_u64_trunc(u64_from_i64_bits(idx)));
+                    let nl = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(v)), st_scratch_ptr() + usize_from_u32(off), 24u32);
+                    dsh_u64_set(addr_of_mut(pl), 0u32, 2u32, u64_from_usize(st_scratch_ptr() + usize_from_u32(off)));
+                    dsh_u64_set(addr_of_mut(pl), 1u32, 2u32, u64_from_u32(nl));
+                    is_set = true;
+                }
+            }
+        } else {
+            let vslot = st_var_resolve_ref(st_var_find(nptr, nlen));
+            if vslot < ST_VAR_CAP {
+                let vfl = st_var_flags(vslot);
+                if (vfl & VAR_FL_ASSOC) != 0u32 {
+                    is_set = st_arr_get_assoc(vslot, sk_ptr, sk_len, addr_of_mut(pl));
+                } else {
+                    var aerr: U32 = 0u32;
+                    let idx = st_eval_arith(sk_ptr, sk_len, addr_of_mut(aerr));
+                    if aerr != DSH_OK { es_fail(es, aerr); st_scratch_reset(sm); return; }
+                    if (vfl & VAR_FL_ARRAY) != 0u32 {
+                        is_set = st_arr_get_idx(vslot, idx, addr_of_mut(pl));
+                    } else if idx == 0i64 {
+                        is_set = exp_lookup_param(nptr, nlen, addr_of_mut(pl));
+                    }
+                }
+            }
+        }
+    } else if is_bang {
+        // Indirect expansion `${!ref}` -> lookup value of `ref`, then lookup variable named by that value!
+        var rpl: [U64; 2] = zeroed;
+        if exp_lookup_param(nptr, nlen, addr_of_mut(rpl)) {
+            let rp = usize_from_u64(dsh_u64_at(addr_of(rpl), 0u32, 2u32));
+            let rl = u32_from_u64_trunc(dsh_u64_at(addr_of(rpl), 1u32, 2u32));
+            if rl > 0u32 && rp != 0usize {
+                eff_name_ptr = rp;
+                eff_name_len = rl;
+                is_set = exp_lookup_param(rp, rl, addr_of_mut(pl));
+            }
+        }
+    } else {
+        is_set = exp_lookup_param(nptr, nlen, addr_of_mut(pl));
+    }
+
+    let val_ptr = usize_from_u64(dsh_u64_at(addr_of(pl), 0u32, 2u32));
+    let val_len = u32_from_u64_trunc(dsh_u64_at(addr_of(pl), 1u32, 2u32));
+
+    // `${#var}`
+    if is_len {
+        if !is_set && st_opt_is(OPT_NOUNSET) { es_fail(es, DSH_ERR_UNBOUND); st_scratch_reset(sm); return; }
+        var nb: [U8; 24] = zeroed;
+        let nl = dsh_fmt_i64(i64_from_u64_bits(u64_from_u32(val_len)), addr_of_mut(nb), 24u32);
+        es_push_bytes(es, addr_of(nb), nl, qm);
+        st_scratch_reset(sm);
+        return;
+    }
+
+    // Plain `${var}` (no operator)
+    if p >= blen {
+        if !is_set {
+            if st_opt_is(OPT_NOUNSET) { es_fail(es, DSH_ERR_UNBOUND); }
+            st_scratch_reset(sm);
+            return;
+        }
+        es_push_pat_aware(es, val_ptr, val_len, qm, pat_mode);
+        st_scratch_reset(sm);
+        return;
+    }
+
+    // Operator dispatch at `body[p..blen)`
+    let op0 = dsh_u8_at(body, p, blen);
+    let op1 = if blen - p >= 2u32 { dsh_u8_at(body, p + 1u32, blen) } else { 0u8 };
+
+    // A. Default/Assign/Error/Alt: `:-`, `-`, `:=`, `=`, `:?`, `?`, `:+`, `+`
+    let has_colon = op0 == 58u8 && (op1 == 45u8 || op1 == 61u8 || op1 == 63u8 || op1 == 43u8);
+    let is_mod_op = has_colon || op0 == 45u8 || op0 == 61u8 || op0 == 63u8 || op0 == 43u8;
+    if is_mod_op {
+        let mch = if has_colon { op1 } else { op0 };
+        let w_s = if has_colon { p + 2u32 } else { p + 1u32 };
+        let is_null_or_unset = !is_set || (has_colon && val_len == 0u32);
+        if mch == 43u8 { // `+` / `:+`
+            if !is_null_or_unset && w_s < blen {
+                exp_expand_into_slice(body + usize_from_u32(w_s), blen - w_s, es, in_dq, cmdsub_fn);
+            }
+            st_scratch_reset(sm);
+            return;
+        }
+        if !is_null_or_unset {
+            es_push_pat_aware(es, val_ptr, val_len, qm, pat_mode);
+            st_scratch_reset(sm);
+            return;
+        }
+        if mch == 45u8 { // `-` / `:-`
+            if w_s < blen {
+                exp_expand_into_slice(body + usize_from_u32(w_s), blen - w_s, es, in_dq, cmdsub_fn);
+            }
+            st_scratch_reset(sm);
+            return;
+        }
+        // Expand replacement into sub-slice for `:=` / `:?`
+        let sub_base = es_base(es) + es_len(es);
+        let sub_cap = if sub_base < EXP_BUF_CAP { EXP_BUF_CAP - sub_base } else { 0u32 };
+        var sub_es: [U64; 8] = zeroed;
+        let ses = addr_of_mut(sub_es);
+        dsh_u64_set(ses, 1u32, 8u32, u64_from_u32(dep + 1u32) << 32u64);
+        dsh_u64_set(ses, 2u32, 8u32, 0u64);
+        dsh_u64_set(ses, 3u32, 8u32, u64_from_u32(sub_base));
+        dsh_u64_set(ses, 4u32, 8u32, u64_from_u32(sub_cap));
+        if w_s < blen {
+            exp_expand_into_slice(body + usize_from_u32(w_s), blen - w_s, ses, in_dq, cmdsub_fn);
+        }
+        if es_err(ses) != DSH_OK { es_fail(es, es_err(ses)); st_scratch_reset(sm); return; }
+        let rptr = addr_of(EXP_BUF) + usize_from_u32(sub_base);
+        let rlen = es_len(ses);
+        if mch == 61u8 { // `=` / `:=`
+            let sr = st_var_set(eff_name_ptr, eff_name_len, rptr, rlen);
+            if sr != DSH_OK { es_fail(es, sr); st_scratch_reset(sm); return; }
+            // Copy out of EXP_BUF before `es_push_pat_aware` so `pat_mode` escaping never self-overlaps!
+            let rcopy = st_scratch_push(rptr, rlen);
+            if rcopy < ST_SCRATCH_CAP {
+                es_push_pat_aware(es, st_scratch_ptr() + usize_from_u32(rcopy), rlen, qm, pat_mode);
+            }
+            st_scratch_reset(sm);
+            return;
+        }
+        // `?` / `:?`: print error to stderr and fail expansion
+        dsys_err_bytes(bytes_ptr(b"dash: "), 6u32);
+        dsys_err_bytes(eff_name_ptr, eff_name_len);
+        dsys_err_bytes(bytes_ptr(b": "), 2u32);
+        if rlen > 0u32 { dsys_err_bytes(rptr, rlen); } else { dsys_err_bytes(bytes_ptr(b"parameter null or not set"), 25u32); }
+        dsys_err_byte(10u8);
+        es_fail(es, DSH_ERR_UNBOUND);
+        st_scratch_reset(sm);
+        return;
+    }
+
+    // Check `set -u` (`OPT_NOUNSET`) for all remaining operators (`:off`, `#`, `%`, `/`, `^`, `@`)
+    if !is_set && st_opt_is(OPT_NOUNSET) {
+        es_fail(es, DSH_ERR_UNBOUND);
+        st_scratch_reset(sm);
+        return;
+    }
+
+    // Copy value to ST_SCRATCH before further sub-expansions (so ST_VAR_HEAP compaction or EXP_BUF writes are safe!)
+    let vcopy_off = st_scratch_push(val_ptr, val_len);
+    let vcopy_ptr = if vcopy_off < ST_SCRATCH_CAP { st_scratch_ptr() + usize_from_u32(vcopy_off) } else { 0usize };
+
+    // B. Substring slicing `${var:offset}` / `${var:offset:length}`
+    if op0 == 58u8 {
+        let s_start = p + 1u32;
+        let colon2 = exp_find_slice_colon(body, blen, s_start);
+        // Expand offset expression (supports `${var:$i:$n}`) before arithmetic evaluation
+        let sub_base = es_base(es) + es_len(es);
+        let sub_cap = if sub_base < EXP_BUF_CAP { EXP_BUF_CAP - sub_base } else { 0u32 };
+        var off_es: [U64; 8] = zeroed;
+        let oes = addr_of_mut(off_es);
+        dsh_u64_set(oes, 1u32, 8u32, u64_from_u32(dep + 1u32) << 32u64);
+        dsh_u64_set(oes, 2u32, 8u32, u64_from_u32(EXPF_HEREDOC));
+        dsh_u64_set(oes, 3u32, 8u32, u64_from_u32(sub_base));
+        dsh_u64_set(oes, 4u32, 8u32, u64_from_u32(sub_cap));
+        if colon2 > s_start {
+            exp_expand_into_slice(body + usize_from_u32(s_start), colon2 - s_start, oes, false, cmdsub_fn);
+        }
+        if es_err(oes) != DSH_OK { es_fail(es, es_err(oes)); st_scratch_reset(sm); return; }
+        var aerr: U32 = DSH_OK;
+        var off_i = st_eval_arith(addr_of(EXP_BUF) + usize_from_u32(sub_base), es_len(oes), addr_of_mut(aerr));
+        if aerr != DSH_OK { es_fail(es, aerr); st_scratch_reset(sm); return; }
+        let vl_i = i64_from_u64_bits(u64_from_u32(val_len));
+        if off_i < 0i64 { off_i = vl_i + off_i; }
+        if off_i < 0i64 || off_i >= vl_i { st_scratch_reset(sm); return; }
+        let start_u = u32_from_u64_trunc(u64_from_i64_bits(off_i));
+        var end_u = val_len;
+        if colon2 < blen {
+            var len_es: [U64; 8] = zeroed;
+            let les = addr_of_mut(len_es);
+            dsh_u64_set(les, 1u32, 8u32, u64_from_u32(dep + 1u32) << 32u64);
+            dsh_u64_set(les, 2u32, 8u32, u64_from_u32(EXPF_HEREDOC));
+            dsh_u64_set(les, 3u32, 8u32, u64_from_u32(sub_base));
+            dsh_u64_set(les, 4u32, 8u32, u64_from_u32(sub_cap));
+            if colon2 + 1u32 < blen {
+                exp_expand_into_slice(body + usize_from_u32(colon2 + 1u32), blen - (colon2 + 1u32), les, false, cmdsub_fn);
+            }
+            if es_err(les) != DSH_OK { es_fail(es, es_err(les)); st_scratch_reset(sm); return; }
+            let len_i = st_eval_arith(addr_of(EXP_BUF) + usize_from_u32(sub_base), es_len(les), addr_of_mut(aerr));
+            if aerr != DSH_OK { es_fail(es, aerr); st_scratch_reset(sm); return; }
+            if len_i < 0i64 {
+                let target = vl_i + len_i;
+                if target <= off_i { st_scratch_reset(sm); return; }
+                end_u = u32_from_u64_trunc(u64_from_i64_bits(target));
+            } else {
+                let target = off_i + len_i;
+                if target < vl_i { end_u = u32_from_u64_trunc(u64_from_i64_bits(target)); }
+            }
+        }
+        if end_u > start_u && vcopy_ptr != 0usize {
+            es_push_pat_aware(es, vcopy_ptr + usize_from_u32(start_u), end_u - start_u, qm, pat_mode);
+        }
+        st_scratch_reset(sm);
+        return;
+    }
+
+    // C. Prefix/Suffix pattern strip: `#`, `##`, `%`, `%%`
+    if op0 == 35u8 || op0 == 37u8 {
+        let is_prefix = op0 == 35u8;
+        let longest = op1 == op0;
+        let pat_s = if longest { p + 2u32 } else { p + 1u32 };
+        let sub_base = es_base(es) + es_len(es);
+        let sub_cap = if sub_base < EXP_BUF_CAP { EXP_BUF_CAP - sub_base } else { 0u32 };
+        var sub_es: [U64; 8] = zeroed;
+        let ses = addr_of_mut(sub_es);
+        dsh_u64_set(ses, 1u32, 8u32, u64_from_u32(dep + 1u32) << 32u64);
+        dsh_u64_set(ses, 2u32, 8u32, u64_from_u32(EXPF_PATTERN));
+        dsh_u64_set(ses, 3u32, 8u32, u64_from_u32(sub_base));
+        dsh_u64_set(ses, 4u32, 8u32, u64_from_u32(sub_cap));
+        if pat_s < blen {
+            exp_expand_into_slice(body + usize_from_u32(pat_s), blen - pat_s, ses, false, cmdsub_fn);
+        }
+        if es_err(ses) != DSH_OK { es_fail(es, es_err(ses)); st_scratch_reset(sm); return; }
+        let pptr = addr_of(EXP_BUF) + usize_from_u32(sub_base);
+        let plen = es_len(ses);
+        let pflags = (if st_shopt_is(SHOPT_EXTGLOB) { DSH_PAT_EXTGLOB } else { 0u32 }) |
+                     (if st_shopt_is(SHOPT_NOCASEMATCH) { DSH_PAT_NOCASE } else { 0u32 });
+        if is_prefix {
+            let cut = dsh_pat_strip_prefix(pptr, plen, vcopy_ptr, val_len, longest, pflags);
+            if cut > 0u32 && cut - 1u32 <= val_len && vcopy_ptr != 0usize {
+                let st_o = cut - 1u32;
+                es_push_pat_aware(es, vcopy_ptr + usize_from_u32(st_o), val_len - st_o, qm, pat_mode);
+            } else {
+                es_push_pat_aware(es, vcopy_ptr, val_len, qm, pat_mode);
+            }
+        } else {
+            let cut = dsh_pat_strip_suffix(pptr, plen, vcopy_ptr, val_len, longest, pflags);
+            if cut > 0u32 && cut - 1u32 <= val_len && vcopy_ptr != 0usize {
+                es_push_pat_aware(es, vcopy_ptr, cut - 1u32, qm, pat_mode);
+            } else {
+                es_push_pat_aware(es, vcopy_ptr, val_len, qm, pat_mode);
+            }
+        }
+        st_scratch_reset(sm);
+        return;
+    }
+
+    // D. Pattern substitution: `${var/pat/rep}`, `//`, `/#`, `/%`
+    if op0 == 47u8 {
+        var mode = 0u32; // 0=first, 1=all, 2=prefix, 3=suffix
+        var pat_s = p + 1u32;
+        if op1 == 47u8 { mode = 1u32; pat_s = p + 2u32; }
+        else if op1 == 35u8 { mode = 2u32; pat_s = p + 2u32; }
+        else if op1 == 37u8 { mode = 3u32; pat_s = p + 2u32; }
+        if pat_s > blen { pat_s = blen; }
+        // Find unescaped, unquoted `/` separating pat and rep (handles `${x/"/"/-}`, `[a/b]`, `${a/b}`)
+        var slash = blen;
+        var si = pat_s;
+        var psq = false;
+        var pdq = false;
+        var pbr = 0u32;
+        var pbc = false;
+        while si < blen {
+            invariant si <= blen
+            decreases blen - si
+            let sc = dsh_u8_at(body, si, blen);
+            if psq { if sc == 39u8 { psq = false; } si = si + 1u32; continue; }
+            if sc == 92u8 && blen - si >= 2u32 { si = si + 2u32; continue; }
+            if pdq { if sc == 34u8 { pdq = false; } si = si + 1u32; continue; }
+            if pbc { if sc == 93u8 { pbc = false; } si = si + 1u32; continue; }
+            if sc == 39u8 { psq = true; si = si + 1u32; continue; }
+            if sc == 34u8 { pdq = true; si = si + 1u32; continue; }
+            if sc == 91u8 && pbr == 0u32 { pbc = true; si = si + 1u32; continue; }
+            if sc == 36u8 && blen - si >= 2u32 && dsh_u8_at(body, si + 1u32, blen) == 123u8 { pbr = pbr + 1u32; si = si + 2u32; continue; }
+            if sc == 125u8 && pbr > 0u32 { pbr = pbr - 1u32; si = si + 1u32; continue; }
+            if sc == 47u8 && pbr == 0u32 { slash = si; break; }
+            si = si + 1u32;
+        }
+        let sub_base = es_base(es) + es_len(es);
+        let sub_cap = if sub_base < EXP_BUF_CAP { EXP_BUF_CAP - sub_base } else { 0u32 };
+        var pat_es: [U64; 8] = zeroed;
+        let pes = addr_of_mut(pat_es);
+        dsh_u64_set(pes, 1u32, 8u32, u64_from_u32(dep + 1u32) << 32u64);
+        dsh_u64_set(pes, 2u32, 8u32, u64_from_u32(EXPF_PATTERN));
+        dsh_u64_set(pes, 3u32, 8u32, u64_from_u32(sub_base));
+        dsh_u64_set(pes, 4u32, 8u32, u64_from_u32(sub_cap));
+        if slash > pat_s {
+            exp_expand_into_slice(body + usize_from_u32(pat_s), slash - pat_s, pes, false, cmdsub_fn);
+        }
+        let plen = es_len(pes);
+        let pcopy_off = st_scratch_push(addr_of(EXP_BUF) + usize_from_u32(sub_base), plen);
+        let pptr = if pcopy_off < ST_SCRATCH_CAP { st_scratch_ptr() + usize_from_u32(pcopy_off) } else { 0usize };
+
+        var rep_es: [U64; 8] = zeroed;
+        let res = addr_of_mut(rep_es);
+        dsh_u64_set(res, 1u32, 8u32, u64_from_u32(dep + 1u32) << 32u64);
+        dsh_u64_set(res, 2u32, 8u32, 0u64);
+        dsh_u64_set(res, 3u32, 8u32, u64_from_u32(sub_base));
+        dsh_u64_set(res, 4u32, 8u32, u64_from_u32(sub_cap));
+        if slash + 1u32 < blen {
+            exp_expand_into_slice(body + usize_from_u32(slash + 1u32), blen - (slash + 1u32), res, false, cmdsub_fn);
+        }
+        let rlen = es_len(res);
+        let rcopy_off = st_scratch_push(addr_of(EXP_BUF) + usize_from_u32(sub_base), rlen);
+        let rptr = if rcopy_off < ST_SCRATCH_CAP { st_scratch_ptr() + usize_from_u32(rcopy_off) } else { 0usize };
+
+        let pflags = (if st_shopt_is(SHOPT_EXTGLOB) { DSH_PAT_EXTGLOB } else { 0u32 }) |
+                     (if st_shopt_is(SHOPT_NOCASEMATCH) { DSH_PAT_NOCASE } else { 0u32 });
+
+        if mode == 2u32 { // `/#` prefix
+            let cut = dsh_pat_strip_prefix(pptr, plen, vcopy_ptr, val_len, true, pflags);
+            if cut > 0u32 && cut - 1u32 <= val_len {
+                es_push_pat_aware(es, rptr, rlen, qm, pat_mode);
+                let st_o = cut - 1u32;
+                es_push_pat_aware(es, vcopy_ptr + usize_from_u32(st_o), val_len - st_o, qm, pat_mode);
+            } else {
+                es_push_pat_aware(es, vcopy_ptr, val_len, qm, pat_mode);
+            }
+            st_scratch_reset(sm);
+            return;
+        }
+        if mode == 3u32 { // `/%` suffix
+            let cut = dsh_pat_strip_suffix(pptr, plen, vcopy_ptr, val_len, true, pflags);
+            if cut > 0u32 && cut - 1u32 <= val_len {
+                es_push_pat_aware(es, vcopy_ptr, cut - 1u32, qm, pat_mode);
+                es_push_pat_aware(es, rptr, rlen, qm, pat_mode);
+            } else {
+                es_push_pat_aware(es, vcopy_ptr, val_len, qm, pat_mode);
+            }
+            st_scratch_reset(sm);
+            return;
+        }
+        // First (`/`) or All (`//`)
+        if plen == 0u32 || vcopy_ptr == 0usize {
+            es_push_pat_aware(es, vcopy_ptr, val_len, qm, pat_mode);
+            st_scratch_reset(sm);
+            return;
+        }
+        var cur = 0u32;
+        var rep_guard = 0u32;
+        while cur <= val_len && rep_guard < 4096u32 && es_err(es) == DSH_OK {
+            invariant cur <= val_len && rep_guard <= 4096u32
+            decreases 4096u32 - rep_guard
+            rep_guard = rep_guard + 1u32;
+            let hit = dsh_pat_find(pptr, plen, vcopy_ptr + usize_from_u32(cur), val_len - cur, pflags);
+            if (hit >> 63u64) == 0u64 {
+                es_push_pat_aware(es, vcopy_ptr + usize_from_u32(cur), val_len - cur, qm, pat_mode);
+                break;
+            }
+            let ms = u32_from_u64_trunc((hit >> 32u64) & 0x7FFF_FFFFu64);
+            let me = u32_from_u64_trunc(hit);
+            if ms > val_len - cur || me > val_len - cur || me < ms { break; }
+            if ms > 0u32 { es_push_pat_aware(es, vcopy_ptr + usize_from_u32(cur), ms, qm, pat_mode); }
+            es_push_pat_aware(es, rptr, rlen, qm, pat_mode);
+            let next_cur = cur + me;
+            if mode == 0u32 {
+                if next_cur < val_len { es_push_pat_aware(es, vcopy_ptr + usize_from_u32(next_cur), val_len - next_cur, qm, pat_mode); }
+                break;
+            }
+            if me == ms {
+                // Zero-length match: advance 1 byte to guarantee progress
+                if next_cur < val_len {
+                    es_push_pat_aware(es, vcopy_ptr + usize_from_u32(next_cur), 1u32, qm, pat_mode);
+                    cur = next_cur + 1u32;
+                } else {
+                    break;
+                }
+            } else {
+                cur = next_cur;
+            }
+        }
+        st_scratch_reset(sm);
+        return;
+    }
+
+    // E. Case modification: `^`, `^^`, `,`, `,,`
+    if op0 == 94u8 || op0 == 44u8 {
+        let to_up = op0 == 94u8;
+        let all_ch = op1 == op0;
+        var i = 0u32;
+        while i < val_len && vcopy_ptr != 0usize {
+            invariant i <= val_len
+            decreases val_len - i
+            var ch = dsh_u8_at(vcopy_ptr, i, val_len);
+            if all_ch || i == 0u32 {
+                ch = if to_up { dsh_to_upper(ch) } else { dsh_to_lower(ch) };
+            }
+            es_push(es, ch, qm);
+            i = i + 1u32;
+        }
+        st_scratch_reset(sm);
+        return;
+    }
+
+    // F. Bash 5 Transformation `${var@Q/@U/@u/@L/@a}`
+    if op0 == 64u8 && blen - p >= 2u32 {
+        if op1 == 81u8 { // @Q shell-quoted
+            es_push(es, 39u8, qm);
+            var i = 0u32;
+            while i < val_len && vcopy_ptr != 0usize {
+                invariant i <= val_len
+                decreases val_len - i
+                let ch = dsh_u8_at(vcopy_ptr, i, val_len);
+                if ch == 39u8 { es_push_bytes(es, bytes_ptr(b"'\\''"), 4u32, qm); }
+                else { es_push(es, ch, qm); }
+                i = i + 1u32;
+            }
+            es_push(es, 39u8, qm);
+            st_scratch_reset(sm);
+            return;
+        }
+        if op1 == 85u8 || op1 == 117u8 || op1 == 76u8 { // @U, @u, @L
+            var i = 0u32;
+            while i < val_len && vcopy_ptr != 0usize {
+                invariant i <= val_len
+                decreases val_len - i
+                var ch = dsh_u8_at(vcopy_ptr, i, val_len);
+                if op1 == 85u8 || (op1 == 117u8 && i == 0u32) { ch = dsh_to_upper(ch); }
+                else if op1 == 76u8 { ch = dsh_to_lower(ch); }
+                es_push(es, ch, qm);
+                i = i + 1u32;
+            }
+            st_scratch_reset(sm);
+            return;
+        }
+        if op1 == 97u8 { // @a attributes
+            let vs = st_var_find(eff_name_ptr, eff_name_len);
+            if vs < ST_VAR_CAP {
+                let fl = st_var_flags(vs);
+                if (fl & VAR_FL_ARRAY) != 0u32 { es_push(es, 97u8, qm); }
+                if (fl & VAR_FL_ASSOC) != 0u32 { es_push(es, 65u8, qm); }
+                if (fl & VAR_FL_INT) != 0u32 { es_push(es, 105u8, qm); }
+                if (fl & VAR_FL_LOWER) != 0u32 { es_push(es, 108u8, qm); }
+                if (fl & VAR_FL_NAMEREF) != 0u32 { es_push(es, 110u8, qm); }
+                if (fl & VAR_FL_READONLY) != 0u32 { es_push(es, 114u8, qm); }
+                if (fl & VAR_FL_UPPER) != 0u32 { es_push(es, 117u8, qm); }
+                if (fl & VAR_FL_EXPORT) != 0u32 { es_push(es, 120u8, qm); }
+            }
+            st_scratch_reset(sm);
+            return;
+        }
+    }
+
+    es_fail(es, DSH_ERR_SYNTAX);
+    st_scratch_reset(sm);
+}
+
+// ============================================================================
+// Stage 6: Exact POSIX/Bash IFS Word Splitting
+// ============================================================================
+
+local fn exp_byte_in(ch: U8, set_ptr: USize, set_len: U32) -> Bool {
+    returns(_ => true)
+    if set_ptr == 0usize || set_len == 0u32 { return false; }
+    var i = 0u32;
+    while i < set_len {
+        invariant i <= set_len
+        decreases set_len - i
+        if dsh_u8_at(set_ptr, i, set_len) == ch { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+local fn exp_is_ifs_ws(ch: U8, ifs_p: USize, ifs_l: U32) -> Bool {
+    returns(_ => true)
+    (ch == 32u8 || ch == 9u8 || ch == 10u8) && exp_byte_in(ch, ifs_p, ifs_l)
+}
+
+// Split `EXP_BUF[0..blen)` (with `EXP_QMASK[0..blen)`) into words pushed onto `ST_SCRATCH`/`ST_WORDS`.
+// Also runs Stage 7 pathname globbing on each resulting word if `do_glob == true`!
+local fn exp_emit_field(base_off: U32, flen: U32, had_q: Bool, do_glob: Bool, out_err: USize) -> Unit {
+    returns(_ => true)
+    if flen == 0u32 && !had_q { return; }
+    // Check if field contains any UNQUOTED glob metacharacters
+    var has_glob = false;
+    if do_glob && !st_opt_is(OPT_NOGLOB) && flen > 0u32 {
+        let extglob = st_shopt_is(SHOPT_EXTGLOB);
+        var i = 0u32;
+        while i < flen && base_off + i < EXP_BUF_CAP {
+            invariant i <= flen
+            decreases flen - i
+            let qm = dsh_u8_at(addr_of(EXP_QMASK), base_off + i, EXP_BUF_CAP);
+            if (qm & QM_LIT) == 0u8 {
+                let c = dsh_u8_at(addr_of(EXP_BUF), base_off + i, EXP_BUF_CAP);
+                if c == 42u8 || c == 63u8 || c == 91u8 { has_glob = true; break; }
+                if extglob && flen - i >= 2u32 && base_off + i + 1u32 < EXP_BUF_CAP &&
+                   (c == 64u8 || c == 43u8 || c == 33u8) &&
+                   dsh_u8_at(addr_of(EXP_BUF), base_off + i + 1u32, EXP_BUF_CAP) == 40u8 &&
+                   (dsh_u8_at(addr_of(EXP_QMASK), base_off + i + 1u32, EXP_BUF_CAP) & QM_LIT) == 0u8 {
+                    has_glob = true;
+                    break;
+                }
+            }
+            i = i + 1u32;
+        }
+    }
+    if has_glob {
+        if exp_glob_field(base_off, flen, out_err) { return; }
+    }
+    // Push literal field into ST_SCRATCH + ST_WORDS
+    let off = st_scratch_alloc(flen);
+    if off >= ST_SCRATCH_CAP {
+        if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_OVERFLOW); }
+        return;
+    }
+    if flen > 0u32 && base_off + flen <= EXP_BUF_CAP {
+        dsh_memcpy(st_scratch_ptr() + usize_from_u32(off), addr_of(EXP_BUF) + usize_from_u32(base_off), flen);
+    }
+    let _ = st_word_push(off, flen);
+}
+
+// ============================================================================
+// Stage 7: Pathname Globbing (`getdents64`, sorted, nullglob/dotglob/failglob!)
+// ============================================================================
+
+local fn exp_glob_parse_dirents(nbytes: U32, pat_len: U32, base_off: U32, pfx_len: U32, pflags: U32, cur_mcnt: U32) -> U32 {
+    returns(r => r <= 1024u32)
+    if cur_mcnt >= 1024u32 || nbytes > EXP_GLOB_TMP_CAP { return if cur_mcnt > 1024u32 { 1024u32 } else { cur_mcnt }; }
+    let tmp = addr_of(EXP_TMP);
+    var mcnt = cur_mcnt;
+    var pos = 0u32;
+    while nbytes - pos > 19u32 && mcnt < 1024u32 {
+        invariant pos <= nbytes && mcnt <= 1024u32
+        decreases nbytes - pos
+        let rl_lo = u32_from_u8(dsh_u8_at(addr_of(EXP_DIR_BUF), pos + 16u32, EXP_GLOB_TMP_CAP));
+        let rl_hi = u32_from_u8(dsh_u8_at(addr_of(EXP_DIR_BUF), pos + 17u32, EXP_GLOB_TMP_CAP));
+        let reclen = rl_lo | (rl_hi << 8u32);
+        if reclen < 20u32 || reclen > nbytes - pos { break; }
+        let name_off = pos + 19u32;
+        let max_nl = reclen - 19u32;
+        var nl = 0u32;
+        while nl < max_nl && dsh_u8_at(addr_of(EXP_DIR_BUF), name_off + nl, EXP_GLOB_TMP_CAP) != 0u8 {
+            invariant nl <= max_nl
+            decreases max_nl - nl
+            nl = nl + 1u32;
+        }
+        let nptr = addr_of(EXP_DIR_BUF) + usize_from_u32(name_off);
+        let is_dot = (nl == 1u32 && dsh_u8_at(nptr, 0u32, nl) == 46u8) ||
+                     (nl == 2u32 && dsh_u8_at(nptr, 0u32, nl) == 46u8 && dsh_u8_at(nptr, 1u32, nl) == 46u8);
+        if !is_dot && nl > 0u32 && dsh_pat_match(tmp + 4096usize, pat_len, nptr, nl, pflags) {
+            let tot = pfx_len + nl;
+            let soff = st_scratch_alloc(tot);
+            if soff < ST_SCRATCH_CAP && tot <= ST_SCRATCH_CAP - soff {
+                if pfx_len > 0u32 && base_off < EXP_BUF_CAP && pfx_len <= EXP_BUF_CAP - base_off {
+                    dsh_memcpy(st_scratch_ptr() + usize_from_u32(soff), addr_of(EXP_BUF) + usize_from_u32(base_off), pfx_len);
+                }
+                dsh_memcpy(st_scratch_ptr() + usize_from_u32(soff + pfx_len), nptr, nl);
+                dsh_u32_set(addr_of_mut(EXP_GLOB_WORDS), mcnt * 2u32, 2048u32, soff);
+                dsh_u32_set(addr_of_mut(EXP_GLOB_WORDS), mcnt * 2u32 + 1u32, 2048u32, tot);
+                mcnt = mcnt + 1u32;
+            }
+        }
+        pos = pos + reclen;
+    }
+    mcnt
+}
+
+local fn exp_glob_sort_and_push(mcnt: U32) -> Unit {
+    returns(_ => true)
+    let cnt = if mcnt > 1024u32 { 1024u32 } else { mcnt };
+    if cnt == 0u32 { return; }
+    var a = 1u32;
+    while a < cnt {
+        invariant a <= cnt && cnt <= 1024u32
+        decreases cnt - a
+        let co = dsh_u32_at(addr_of(EXP_GLOB_WORDS), a * 2u32, 2048u32);
+        let cl = dsh_u32_at(addr_of(EXP_GLOB_WORDS), a * 2u32 + 1u32, 2048u32);
+        var j = a;
+        while j > 0u32 {
+            invariant j <= a
+            decreases j
+            let po = dsh_u32_at(addr_of(EXP_GLOB_WORDS), (j - 1u32) * 2u32, 2048u32);
+            let pl = dsh_u32_at(addr_of(EXP_GLOB_WORDS), (j - 1u32) * 2u32 + 1u32, 2048u32);
+            if dsh_bytes_cmp(st_scratch_ptr() + usize_from_u32(po), pl, st_scratch_ptr() + usize_from_u32(co), cl) <= 0i32 {
+                break;
+            }
+            dsh_u32_set(addr_of_mut(EXP_GLOB_WORDS), j * 2u32, 2048u32, po);
+            dsh_u32_set(addr_of_mut(EXP_GLOB_WORDS), j * 2u32 + 1u32, 2048u32, pl);
+            j = j - 1u32;
+        }
+        dsh_u32_set(addr_of_mut(EXP_GLOB_WORDS), j * 2u32, 2048u32, co);
+        dsh_u32_set(addr_of_mut(EXP_GLOB_WORDS), j * 2u32 + 1u32, 2048u32, cl);
+        a = a + 1u32;
+    }
+    var mi = 0u32;
+    while mi < cnt {
+        invariant mi <= cnt
+        decreases cnt - mi
+        let _ = st_word_push(dsh_u32_at(addr_of(EXP_GLOB_WORDS), mi * 2u32, 2048u32),
+                             dsh_u32_at(addr_of(EXP_GLOB_WORDS), mi * 2u32 + 1u32, 2048u32));
+        mi = mi + 1u32;
+    }
+}
+
+// Returns true if globbing handled emission (matched >= 1 files, or nullglob/failglob consumed it).
+// Returns false to fall back to emitting the unexpanded literal word.
+local fn exp_glob_field(base_off: U32, flen: U32, out_err: USize) -> Bool {
+    returns(_ => true)
+    if base_off >= EXP_BUF_CAP || flen == 0u32 || flen > EXP_BUF_CAP - base_off { return false; }
+
+    var last_slash = flen;
+    var i = 0u32;
+    while i < flen {
+        invariant i <= flen && last_slash <= flen
+        decreases flen - i
+        if dsh_u8_at(addr_of(EXP_BUF), base_off + i, EXP_BUF_CAP) == 47u8 { last_slash = i; }
+        i = i + 1u32;
+    }
+    if last_slash < flen {
+        var di = 0u32;
+        while di < last_slash {
+            invariant di <= last_slash && last_slash < flen
+            decreases last_slash - di
+            if (dsh_u8_at(addr_of(EXP_QMASK), base_off + di, EXP_BUF_CAP) & QM_LIT) == 0u8 {
+                let dc = dsh_u8_at(addr_of(EXP_BUF), base_off + di, EXP_BUF_CAP);
+                if dc == 42u8 || dc == 63u8 || dc == 91u8 { return false; }
+            }
+            di = di + 1u32;
+        }
+    }
+
+    let dir_len = if last_slash >= flen { 0u32 } else if last_slash == 0u32 { 1u32 } else { last_slash };
+    let pfx_len = if last_slash >= flen { 0u32 } else { last_slash + 1u32 };
+    let pat_start = pfx_len;
+    if pat_start > flen { return false; }
+
+    let tmp = addr_of_mut(EXP_TMP);
+    if dir_len == 0u32 {
+        dsh_u8_set(tmp, 0u32, 16384u32, 46u8);
+        dsh_u8_set(tmp, 1u32, 16384u32, 0u8);
+    } else {
+        if dir_len >= 4096u32 { return false; }
+        dsh_memcpy(tmp, addr_of(EXP_BUF) + usize_from_u32(base_off), dir_len);
+        dsh_u8_set(tmp, dir_len, 16384u32, 0u8);
+    }
+
+    var pat_len = 0u32;
+    var pi = pat_start;
+    while pi < flen && pat_len < 4094u32 {
+        invariant pi <= flen && pat_len <= 4096u32
+        decreases flen - pi
+        let ch = dsh_u8_at(addr_of(EXP_BUF), base_off + pi, EXP_BUF_CAP);
+        let qm = dsh_u8_at(addr_of(EXP_QMASK), base_off + pi, EXP_BUF_CAP);
+        if (qm & QM_LIT) != 0u8 && (ch == 42u8 || ch == 63u8 || ch == 91u8 || ch == 92u8) {
+            dsh_u8_set(tmp, 4096u32 + pat_len, 16384u32, 92u8);
+            dsh_u8_set(tmp, 4096u32 + pat_len + 1u32, 16384u32, ch);
+            pat_len = pat_len + 2u32;
+            pi = pi + 1u32;
+            continue;
+        }
+        dsh_u8_set(tmp, 4096u32 + pat_len, 16384u32, ch);
+        pat_len = pat_len + 1u32;
+        pi = pi + 1u32;
+    }
+
+    let dfd_i64 = dsys_openat(tmp, DO_RDONLY | DO_DIRECTORY | DO_CLOEXEC, 0u64);
+    if dfd_i64 < 0i64 {
+        if st_shopt_is(SHOPT_NULLGLOB) { return true; }
+        if st_shopt_is(SHOPT_FAILGLOB) {
+            if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_SYNTAX); }
+            return true;
+        }
+        return false;
+    }
+    let dfd = i32_from_i64_trunc(dfd_i64);
+    let pflags = DSH_PAT_PATHNAME |
+                 (if st_shopt_is(SHOPT_DOTGLOB) { 0u32 } else { DSH_PAT_PERIOD }) |
+                 (if st_shopt_is(SHOPT_NOCASEGLOB) { DSH_PAT_NOCASE } else { 0u32 }) |
+                 (if st_shopt_is(SHOPT_EXTGLOB) { DSH_PAT_EXTGLOB } else { 0u32 });
+
+    var mcnt = 0u32;
+    var read_guard = 0u32;
+    while read_guard < 128u32 && mcnt < 1024u32 {
+        invariant read_guard <= 128u32 && mcnt <= 1024u32
+        decreases 128u32 - read_guard
+        read_guard = read_guard + 1u32;
+        let nr = dsys_getdents64(dfd, addr_of_mut(EXP_DIR_BUF), EXP_GLOB_TMP_CAP);
+        if nr <= 0i64 { break; }
+        let nbytes_u = u32_from_u64_trunc(u64_from_i64_bits(nr));
+        let nbytes = if nbytes_u > EXP_GLOB_TMP_CAP { EXP_GLOB_TMP_CAP } else { nbytes_u };
+        mcnt = exp_glob_parse_dirents(nbytes, pat_len, base_off, pfx_len, pflags, mcnt);
+    }
+    let _ = dsys_close(dfd);
+
+    if mcnt == 0u32 {
+        if st_shopt_is(SHOPT_NULLGLOB) { return true; }
+        if st_shopt_is(SHOPT_FAILGLOB) {
+            if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, DSH_ERR_SYNTAX); }
+            return true;
+        }
+        return false;
+    }
+
+    exp_glob_sort_and_push(mcnt);
+    true
+}
+
+local fn exp_skip_ifs_ws(base: U32, start: U32, len: U32, ifs_p: USize, ifs_l: U32) -> U32 {
+    returns(r => r <= len)
+    if start >= len { return len; }
+    var p = start;
+    while p < len && base + p < EXP_BUF_CAP {
+        invariant p <= len
+        decreases len - p
+        let qm = dsh_u8_at(addr_of(EXP_QMASK), base + p, EXP_BUF_CAP);
+        let ch = dsh_u8_at(addr_of(EXP_BUF), base + p, EXP_BUF_CAP);
+        if qm == QM_NONE && exp_is_ifs_ws(ch, ifs_p, ifs_l) {
+            p = p + 1u32;
+            continue;
+        }
+        break;
+    }
+    p
+}
+
+local fn exp_split_and_emit(es: USize, do_split: Bool, do_glob: Bool, out_err: USize) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    let base = es_base(es);
+    let len = es_len(es);
+    let had_q = es_had_q(es);
+
+    if len == 0u32 {
+        if had_q {
+            let off = st_scratch_alloc(0u32);
+            if off < ST_SCRATCH_CAP { let _ = st_word_push(off, 0u32); }
+        }
+        return;
+    }
+
+    // Lookup IFS
+    var ifs_pl: [U64; 2] = zeroed;
+    var ifs_p = bytes_ptr(b" \t\n");
+    var ifs_l = 3u32;
+    if st_var_get(bytes_ptr(b"IFS"), 3u32, addr_of_mut(ifs_pl)) {
+        ifs_p = usize_from_u64(dsh_u64_at(addr_of(ifs_pl), 0u32, 2u32));
+        ifs_l = u32_from_u64_trunc(dsh_u64_at(addr_of(ifs_pl), 1u32, 2u32));
+    }
+
+    if !do_split || ifs_l == 0u32 {
+        // Still honor explicit `QM_SEP` boundaries from `"$@"` / `"${arr[@]}"`!
+        var cur_s = 0u32;
+        var i = 0u32;
+        while i < len && base + i < EXP_BUF_CAP {
+            invariant i <= len
+            decreases len - i
+            let qm = dsh_u8_at(addr_of(EXP_QMASK), base + i, EXP_BUF_CAP);
+            if (qm & (QM_SEP | QM_UNQ_SEP)) != 0u8 {
+                let force_empty = (qm & QM_SEP) != 0u8;
+                exp_emit_field(base + cur_s, i - cur_s, force_empty, do_glob, out_err);
+                cur_s = i + 1u32;
+            }
+            i = i + 1u32;
+        }
+        exp_emit_field(base + cur_s, len - cur_s, had_q || cur_s > 0u32, do_glob, out_err);
+        return;
+    }
+
+    // Exact POSIX/Bash IFS word splitting with `QM_LIT`, `QM_SEP`, and `QM_UNQ_SEP` awareness
+    var p = exp_skip_ifs_ws(base, 0u32, len, ifs_p, ifs_l);
+    if p >= len {
+        if had_q {
+            let off = st_scratch_alloc(0u32);
+            if off < ST_SCRATCH_CAP { let _ = st_word_push(off, 0u32); }
+        }
+        return;
+    }
+
+    var guard_n = 0u32;
+    var trailing_sep = false;
+    while p < len && base + p < EXP_BUF_CAP && guard_n < 4096u32 {
+        invariant p <= len && guard_n <= 4096u32
+        decreases 4096u32 - guard_n
+        guard_n = guard_n + 1u32;
+        trailing_sep = false;
+        let f_start = p;
+        var f_has_q = false;
+        while p < len && base + p < EXP_BUF_CAP {
+            invariant p <= len
+            decreases len - p
+            let qm = dsh_u8_at(addr_of(EXP_QMASK), base + p, EXP_BUF_CAP);
+            let ch = dsh_u8_at(addr_of(EXP_BUF), base + p, EXP_BUF_CAP);
+            if (qm & (QM_SEP | QM_UNQ_SEP)) != 0u8 { break; }
+            if (qm & (QM_LIT | QM_NO_SPLIT)) != 0u8 {
+                if (qm & QM_LIT) != 0u8 { f_has_q = true; }
+                p = p + 1u32;
+                continue;
+            }
+            if exp_byte_in(ch, ifs_p, ifs_l) { break; }
+            p = p + 1u32;
+        }
+        // Check if stopped on `QM_UNQ_SEP`: unquoted empty element does NOT emit an empty word!
+        let at_unq_sep = p < len && base < EXP_BUF_CAP && p < EXP_BUF_CAP - base &&
+                         (dsh_u8_at(addr_of(EXP_QMASK), base + p, EXP_BUF_CAP) & QM_UNQ_SEP) != 0u8;
+        let emit_empty = f_has_q || (!at_unq_sep && p == f_start);
+        exp_emit_field(base + f_start, p - f_start, emit_empty, do_glob, out_err);
+
+        if p >= len { break; }
+        if base >= EXP_BUF_CAP || p >= EXP_BUF_CAP - base { break; }
+        let sep_qm = dsh_u8_at(addr_of(EXP_QMASK), base + p, EXP_BUF_CAP);
+        if (sep_qm & QM_SEP) != 0u8 {
+            trailing_sep = true;
+            p = p + 1u32;
+            continue;
+        }
+        if (sep_qm & QM_UNQ_SEP) != 0u8 {
+            p = exp_skip_ifs_ws(base, p + 1u32, len, ifs_p, ifs_l);
+            if p > len { p = len; }
+            continue;
+        }
+        // Skip IFS whitespace after field
+        p = exp_skip_ifs_ws(base, p, len, ifs_p, ifs_l);
+        if p >= len { break; }
+        // Consume at most ONE non-whitespace IFS delimiter + trailing IFS whitespace
+        if base < EXP_BUF_CAP && p < EXP_BUF_CAP - base {
+            let qm = dsh_u8_at(addr_of(EXP_QMASK), base + p, EXP_BUF_CAP);
+            let ch = dsh_u8_at(addr_of(EXP_BUF), base + p, EXP_BUF_CAP);
+            if qm == QM_NONE && exp_byte_in(ch, ifs_p, ifs_l) && !exp_is_ifs_ws(ch, ifs_p, ifs_l) {
+                p = exp_skip_ifs_ws(base, p + 1u32, len, ifs_p, ifs_l);
+                if p > len { p = len; }
+                continue;
+            }
+        }
+    }
+    if trailing_sep {
+        exp_emit_field(base, 0u32, true, false, out_err);
+    }
+}
+
+// ============================================================================
+// Stage 2 (Tilde) & Stage 1 (Brace Expansion) + Public Entry Points
+// ============================================================================
+
+local fn exp_expand_tilde_seg(src: USize, slen: U32, seg_s: U32, seg_e: U32, es: USize, cmdsub_fn: CmdSubFn) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    if src == 0usize || seg_s >= seg_e || seg_e > slen { return; }
+    var sub_s = seg_s;
+    if dsh_u8_at(src, sub_s, slen) == 126u8 {
+        var tend = sub_s + 1u32;
+        while tend < seg_e && dsh_u8_at(src, tend, slen) != 47u8 {
+            invariant tend <= seg_e && seg_e <= slen
+            decreases seg_e - tend
+            tend = tend + 1u32;
+        }
+        var tpl: [U64; 2] = zeroed;
+        let tl = tend - sub_s;
+        if tl == 1u32 {
+            if st_var_get(bytes_ptr(b"HOME"), 4u32, addr_of_mut(tpl)) {
+                es_push_bytes(es, usize_from_u64(dsh_u64_at(addr_of(tpl), 0u32, 2u32)),
+                              u32_from_u64_trunc(dsh_u64_at(addr_of(tpl), 1u32, 2u32)), QM_LIT);
+                sub_s = sub_s + 1u32;
+            }
+        } else if tl == 2u32 && dsh_u8_at(src, sub_s + 1u32, slen) == 43u8 {
+            if st_var_get(bytes_ptr(b"PWD"), 3u32, addr_of_mut(tpl)) {
+                es_push_bytes(es, usize_from_u64(dsh_u64_at(addr_of(tpl), 0u32, 2u32)),
+                              u32_from_u64_trunc(dsh_u64_at(addr_of(tpl), 1u32, 2u32)), QM_LIT);
+                sub_s = sub_s + 2u32;
+            }
+        } else if tl == 2u32 && dsh_u8_at(src, sub_s + 1u32, slen) == 45u8 {
+            if st_var_get(bytes_ptr(b"OLDPWD"), 6u32, addr_of_mut(tpl)) {
+                es_push_bytes(es, usize_from_u64(dsh_u64_at(addr_of(tpl), 0u32, 2u32)),
+                              u32_from_u64_trunc(dsh_u64_at(addr_of(tpl), 1u32, 2u32)), QM_LIT);
+                sub_s = sub_s + 2u32;
+            }
+        }
+    }
+    if sub_s < seg_e {
+        exp_expand_into_slice(src + usize_from_u32(sub_s), seg_e - sub_s, es, false, cmdsub_fn);
+    }
+}
+
+local fn exp_is_ere_meta(c: U8) -> Bool {
+    returns(_ => true)
+    c == 46u8 || c == 94u8 || c == 36u8 || c == 42u8 || c == 43u8 || c == 63u8 ||
+    c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 ||
+    c == 124u8 || c == 92u8
+}
+
+local fn exp_emit_regex_word(es: USize) -> Unit {
+    requires es != 0usize
+    returns(_ => true)
+    let base = es_base(es);
+    let len = es_len(es);
+    let bp = addr_of(EXP_BUF);
+    let qp = addr_of(EXP_QMASK);
+    var out_n = 0u32;
+    var i = 0u32;
+    while i < len {
+        invariant i <= len
+        decreases len - i
+        let qm = dsh_u8_at(qp, base + i, EXP_BUF_CAP);
+        if qm == QM_QUOTED_EMPTY { i = i + 1u32; continue; }
+        if qm == QM_SEP || qm == QM_UNQ_SEP {
+            if out_n < ST_SCRATCH_CAP { out_n = out_n + 1u32; }
+            i = i + 1u32;
+            continue;
+        }
+        let ch = dsh_u8_at(bp, base + i, EXP_BUF_CAP);
+        if (qm & QM_LIT) != 0u8 && exp_is_ere_meta(ch) {
+            if out_n + 2u32 <= ST_SCRATCH_CAP { out_n = out_n + 2u32; }
+        } else {
+            if out_n + 1u32 <= ST_SCRATCH_CAP { out_n = out_n + 1u32; }
+        }
+        i = i + 1u32;
+    }
+    let dst_off = st_scratch_alloc(out_n);
+    if dst_off >= ST_SCRATCH_CAP { return; }
+    let sp = st_scratch_ptr();
+    var cur = 0u32;
+    var j = 0u32;
+    while j < len && cur < out_n {
+        invariant j <= len && cur <= out_n
+        decreases len - j
+        let qm = dsh_u8_at(qp, base + j, EXP_BUF_CAP);
+        if qm == QM_QUOTED_EMPTY { j = j + 1u32; continue; }
+        if qm == QM_SEP || qm == QM_UNQ_SEP {
+            dsh_u8_set(sp, dst_off + cur, ST_SCRATCH_CAP, 32u8);
+            cur = cur + 1u32;
+            j = j + 1u32;
+            continue;
+        }
+        let ch = dsh_u8_at(bp, base + j, EXP_BUF_CAP);
+        if (qm & QM_LIT) != 0u8 && exp_is_ere_meta(ch) && out_n - cur >= 2u32 {
+            dsh_u8_set(sp, dst_off + cur, ST_SCRATCH_CAP, 92u8);
+            dsh_u8_set(sp, dst_off + cur + 1u32, ST_SCRATCH_CAP, ch);
+            cur = cur + 2u32;
+        } else {
+            dsh_u8_set(sp, dst_off + cur, ST_SCRATCH_CAP, ch);
+            cur = cur + 1u32;
+        }
+        j = j + 1u32;
+    }
+    let _ = st_word_push(dst_off, cur);
+}
+
+local fn exp_expand_single_piece(src: USize, slen: U32, flags: U32, cmdsub_fn: CmdSubFn, out_err: USize) -> Unit {
+    returns(_ => true)
+    var es_buf: [U64; 8] = zeroed;
+    let es = addr_of_mut(es_buf);
+    dsh_u64_set(es, 2u32, 8u32, u64_from_u32(flags));
+    dsh_u64_set(es, 3u32, 8u32, 0u64);
+    dsh_u64_set(es, 4u32, 8u32, u64_from_u32(EXP_BUF_CAP));
+
+    var start = 0u32;
+    // Stage 2: Tilde expansion (`~`, `~/...`, `~+`, `~-`), plus after `:` when `EXPF_ASSIGN_TILDE` is set
+    if (flags & EXPF_ASSIGN_TILDE) != 0u32 && src != 0usize && slen > 0u32 {
+        var seg_s = 0u32;
+        var pos = 0u32;
+        var in_sq = false;
+        var in_dq = false;
+        while pos < slen && es_err(es) == DSH_OK {
+            invariant pos <= slen
+            decreases slen - pos
+            let ch = dsh_u8_at(src, pos, slen);
+            if in_sq { if ch == 39u8 { in_sq = false; } pos = pos + 1u32; continue; }
+            if ch == 92u8 && slen - pos >= 2u32 { pos = pos + 2u32; continue; }
+            if in_dq { if ch == 34u8 { in_dq = false; } pos = pos + 1u32; continue; }
+            if ch == 39u8 { in_sq = true; pos = pos + 1u32; continue; }
+            if ch == 34u8 { in_dq = true; pos = pos + 1u32; continue; }
+            if ch == 58u8 {
+                exp_expand_tilde_seg(src, slen, seg_s, pos, es, cmdsub_fn);
+                es_push(es, 58u8, QM_NO_SPLIT);
+                seg_s = pos + 1u32;
+            }
+            pos = pos + 1u32;
+        }
+        if es_err(es) == DSH_OK && seg_s < slen {
+            exp_expand_tilde_seg(src, slen, seg_s, slen, es, cmdsub_fn);
+        }
+        start = slen;
+    } else if (flags & EXPF_TILDE) != 0u32 && src != 0usize && slen > 0u32 && dsh_u8_at(src, 0u32, slen) == 126u8 {
+        var tend = 1u32;
+        while tend < slen && dsh_u8_at(src, tend, slen) != 47u8 {
+            invariant tend <= slen
+            decreases slen - tend
+            tend = tend + 1u32;
+        }
+        var tpl: [U64; 2] = zeroed;
+        if tend == 1u32 {
+            if st_var_get(bytes_ptr(b"HOME"), 4u32, addr_of_mut(tpl)) {
+                es_push_bytes(es, usize_from_u64(dsh_u64_at(addr_of(tpl), 0u32, 2u32)),
+                              u32_from_u64_trunc(dsh_u64_at(addr_of(tpl), 1u32, 2u32)), QM_LIT);
+                start = 1u32;
+            }
+        } else if tend == 2u32 && dsh_u8_at(src, 1u32, slen) == 43u8 { // ~+
+            if st_var_get(bytes_ptr(b"PWD"), 3u32, addr_of_mut(tpl)) {
+                es_push_bytes(es, usize_from_u64(dsh_u64_at(addr_of(tpl), 0u32, 2u32)),
+                              u32_from_u64_trunc(dsh_u64_at(addr_of(tpl), 1u32, 2u32)), QM_LIT);
+                start = 2u32;
+            }
+        } else if tend == 2u32 && dsh_u8_at(src, 1u32, slen) == 45u8 { // ~-
+            if st_var_get(bytes_ptr(b"OLDPWD"), 6u32, addr_of_mut(tpl)) {
+                es_push_bytes(es, usize_from_u64(dsh_u64_at(addr_of(tpl), 0u32, 2u32)),
+                              u32_from_u64_trunc(dsh_u64_at(addr_of(tpl), 1u32, 2u32)), QM_LIT);
+                start = 2u32;
+            }
+        }
+    }
+
+    if start < slen && src != 0usize {
+        exp_expand_into_slice(src + usize_from_u32(start), slen - start, es, false, cmdsub_fn);
+    }
+    if es_err(es) != DSH_OK {
+        if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, es_err(es)); }
+        return;
+    }
+    if (flags & EXPF_REGEX) != 0u32 {
+        exp_emit_regex_word(es);
+        return;
+    }
+    exp_split_and_emit(es, (flags & EXPF_SPLIT) != 0u32, (flags & EXPF_GLOB) != 0u32, out_err);
+}
+
+// Helper: find first unquoted top-level `{...}` containing `,` or `..`.
+// Writes `open_p` into `out_info[0]`, `close_p` into `out_info[1]`, `has_comma (0/1)` into `out_info[2]`.
+// Returns true if found.
+local fn exp_find_brace_span(src: USize, slen: U32, out_info: USize) -> Bool {
+    requires out_info != 0usize
+    returns(_ => true)
+    if src == 0usize || slen < 3u32 { return false; }
+    var p = 0u32;
+    var in_sq = false;
+    var in_dq = false;
+    while p < slen {
+        invariant p <= slen
+        decreases slen - p
+        let c = dsh_u8_at(src, p, slen);
+        if in_sq { if c == 39u8 { in_sq = false; } p = p + 1u32; continue; }
+        if c == 92u8 && slen - p >= 2u32 { p = p + 2u32; continue; }
+        if in_dq { if c == 34u8 { in_dq = false; } p = p + 1u32; continue; }
+        if c == 39u8 { in_sq = true; p = p + 1u32; continue; }
+        if c == 34u8 { in_dq = true; p = p + 1u32; continue; }
+        if c == 36u8 && slen - p >= 2u32 && dsh_u8_at(src, p + 1u32, slen) == 123u8 {
+            let be = exp_find_matching_brace(src, slen, p + 2u32);
+            if be >= p + 2u32 && be < slen { p = be + 1u32; continue; }
+            p = slen;
+            continue;
+        }
+        if c == 123u8 {
+            var q = p + 1u32;
+            var bd = 1u32;
+            var fc = false;
+            var fdd = false;
+            var qs = false;
+            var qd = false;
+            while q < slen && bd > 0u32 {
+                invariant q <= slen
+                decreases slen - q
+                let qc = dsh_u8_at(src, q, slen);
+                if qs { if qc == 39u8 { qs = false; } q = q + 1u32; continue; }
+                if qc == 92u8 && slen - q >= 2u32 { q = q + 2u32; continue; }
+                if qd { if qc == 34u8 { qd = false; } q = q + 1u32; continue; }
+                if qc == 39u8 { qs = true; q = q + 1u32; continue; }
+                if qc == 34u8 { qd = true; q = q + 1u32; continue; }
+                if qc == 123u8 { bd = bd + 1u32; q = q + 1u32; continue; }
+                if qc == 125u8 {
+                    bd = bd - 1u32;
+                    if bd == 0u32 { break; }
+                    q = q + 1u32;
+                    continue;
+                }
+                if bd == 1u32 && qc == 44u8 { fc = true; }
+                if bd == 1u32 && qc == 46u8 && slen - q >= 2u32 && dsh_u8_at(src, q + 1u32, slen) == 46u8 { fdd = true; }
+                q = q + 1u32;
+            }
+            if bd == 0u32 && (fc || fdd) {
+                dsh_u32_set(out_info, 0u32, 3u32, p);
+                dsh_u32_set(out_info, 1u32, 3u32, q);
+                dsh_u32_set(out_info, 2u32, 3u32, if fc { 1u32 } else { 0u32 });
+                return true;
+            }
+        }
+        p = p + 1u32;
+    }
+    false
+}
+
+// Stage 1: Brace expansion (`{a,b,c}`, `{1..10..2}`, `{a..z}`, `{01..05}`)
+// Finds first valid top-level `{...}` and expands cleanly, recursing up to depth 6 for nested braces.
+local recursive fn exp_brace_and_expand(src: USize, slen: U32, flags: U32, depth: U32, cmdsub_fn: CmdSubFn, out_err: USize) -> Unit {
+    returns(_ => true)
+    if (flags & EXPF_BRACE) == 0u32 || !st_opt_is(OPT_BRACEEXPAND) || depth >= 6u32 || src == 0usize || slen < 3u32 {
+        exp_expand_single_piece(src, slen, flags, cmdsub_fn, out_err);
+        return;
+    }
+
+    var binfo: [U32; 3] = zeroed;
+    if !exp_find_brace_span(src, slen, addr_of_mut(binfo)) {
+        exp_expand_single_piece(src, slen, flags, cmdsub_fn, out_err);
+        return;
+    }
+    let open_p = dsh_u32_at(addr_of(binfo), 0u32, 3u32);
+    let close_p = dsh_u32_at(addr_of(binfo), 1u32, 3u32);
+    let has_comma = dsh_u32_at(addr_of(binfo), 2u32, 3u32) != 0u32;
+
+    if open_p >= slen {
+        exp_expand_single_piece(src, slen, flags, cmdsub_fn, out_err);
+        return;
+    }
+    if close_p >= slen {
+        exp_expand_single_piece(src, slen, flags, cmdsub_fn, out_err);
+        return;
+    }
+    if close_p <= open_p + 1u32 {
+        exp_expand_single_piece(src, slen, flags, cmdsub_fn, out_err);
+        return;
+    }
+
+    let pfx_len = open_p;
+    let sfx_off = close_p + 1u32;
+    let sfx_len = slen - sfx_off;
+    let body_s = open_p + 1u32;
+    let body_e = close_p;
+
+    if has_comma {
+        // Comma brace list `{a,b,c}` (respecting nested braces and quotes)
+        if body_s > body_e {
+            exp_expand_single_piece(src, slen, flags, cmdsub_fn, out_err);
+            return;
+        }
+        var item_s = body_s;
+        var q = body_s;
+        var bd = 0u32;
+        var csq = false;
+        var cdq = false;
+        var emitted = 0u32;
+        while q < body_e && emitted < 255u32 {
+            invariant q <= body_e && emitted <= 255u32
+            decreases body_e - q
+            let qc = dsh_u8_at(src, q, slen);
+            if csq { if qc == 39u8 { csq = false; } q = q + 1u32; continue; }
+            if qc == 92u8 && body_e - q >= 2u32 { q = q + 2u32; continue; }
+            if cdq { if qc == 34u8 { cdq = false; } q = q + 1u32; continue; }
+            if qc == 39u8 { csq = true; q = q + 1u32; continue; }
+            if qc == 34u8 { cdq = true; q = q + 1u32; continue; }
+            if qc == 123u8 { bd = bd + 1u32; q = q + 1u32; continue; }
+            if qc == 125u8 && bd > 0u32 { bd = bd - 1u32; q = q + 1u32; continue; }
+            if qc == 44u8 && bd == 0u32 {
+                let ilen = if q >= item_s { q - item_s } else { 0u32 };
+                let tot = pfx_len + ilen + sfx_len;
+                let b_off = depth * 2048u32;
+                if tot <= 2048u32 && b_off + tot <= 16384u32 {
+                    let dst = addr_of_mut(EXP_BRACE_BUF) + usize_from_u32(b_off);
+                    if pfx_len > 0u32 { dsh_memcpy(dst, src, pfx_len); }
+                    if ilen > 0u32 { dsh_memcpy(dst + usize_from_u32(pfx_len), src + usize_from_u32(item_s), ilen); }
+                    if sfx_len > 0u32 { dsh_memcpy(dst + usize_from_u32(pfx_len + ilen), src + usize_from_u32(sfx_off), sfx_len); }
+                    exp_brace_and_expand(dst, tot, flags, depth + 1u32, cmdsub_fn, out_err);
+                }
+                emitted = emitted + 1u32;
+                item_s = q + 1u32;
+            }
+            q = q + 1u32;
+        }
+        if emitted < 256u32 && item_s <= body_e {
+            let ilen = body_e - item_s;
+            let tot = pfx_len + ilen + sfx_len;
+            let b_off = depth * 2048u32;
+            if tot <= 2048u32 && b_off + tot <= 16384u32 {
+                let dst = addr_of_mut(EXP_BRACE_BUF) + usize_from_u32(b_off);
+                if pfx_len > 0u32 { dsh_memcpy(dst, src, pfx_len); }
+                if ilen > 0u32 { dsh_memcpy(dst + usize_from_u32(pfx_len), src + usize_from_u32(item_s), ilen); }
+                if sfx_len > 0u32 { dsh_memcpy(dst + usize_from_u32(pfx_len + ilen), src + usize_from_u32(sfx_off), sfx_len); }
+                exp_brace_and_expand(dst, tot, flags, depth + 1u32, cmdsub_fn, out_err);
+            }
+        }
+        return;
+    }
+
+    // Sequence brace expansion `{start..end[..step]}` (numeric or single-char alpha!)
+    if body_s > body_e {
+        exp_expand_single_piece(src, slen, flags, cmdsub_fn, out_err);
+        return;
+    }
+    var dot1 = body_e;
+    var dot2 = body_e;
+    var di = body_s;
+    while body_e - di >= 2u32 {
+        invariant di <= body_e
+        decreases body_e - di
+        if dsh_u8_at(src, di, slen) == 46u8 && dsh_u8_at(src, di + 1u32, slen) == 46u8 {
+            if dot1 == body_e { dot1 = di; di = di + 2u32; continue; }
+            if dot2 == body_e { dot2 = di; di = di + 2u32; continue; }
+            break;
+        }
+        di = di + 1u32;
+    }
+    if dot1 >= body_e || dot1 == body_s {
+        exp_expand_single_piece(src, slen, flags, cmdsub_fn, out_err);
+        return;
+    }
+    let a_s = body_s;
+    let a_l = dot1 - body_s;
+    let b_s = dot1 + 2u32;
+    let b_l = if dot2 < body_e { dot2 - b_s } else { body_e - b_s };
+    var step_i = 1i64;
+    if dot2 < body_e && dot2 + 2u32 < body_e {
+        var ok_st: U32 = 0u32;
+        step_i = dsh_parse_i64_strict(src + usize_from_u32(dot2 + 2u32), body_e - (dot2 + 2u32), addr_of_mut(ok_st));
+        if ok_st == 0u32 || step_i == 0i64 {
+            exp_expand_single_piece(src, slen, flags, cmdsub_fn, out_err);
+            return;
+        }
+        if step_i < 0i64 { step_i = 0i64 - step_i; }
+    }
+
+    // Try integer sequence `{1..5}` / `{01..05}`
+    var ok_a: U32 = 0u32;
+    var ok_b: U32 = 0u32;
+    let ai = dsh_parse_i64_strict(src + usize_from_u32(a_s), a_l, addr_of_mut(ok_a));
+    let bi = dsh_parse_i64_strict(src + usize_from_u32(b_s), b_l, addr_of_mut(ok_b));
+    if ok_a != 0u32 && ok_b != 0u32 {
+        let pad_a = a_l > 1u32 && dsh_u8_at(src, a_s, slen) == 48u8;
+        let pad_b = b_l > 1u32 && dsh_u8_at(src, b_s, slen) == 48u8;
+        let pad_w = if pad_a || pad_b { if a_l > b_l { a_l } else { b_l } } else { 0u32 };
+        let desc = ai > bi;
+        var cur = ai;
+        var cnt = 0u32;
+        while cnt < 512u32 {
+            invariant cnt <= 512u32
+            decreases 512u32 - cnt
+            if (!desc && cur > bi) || (desc && cur < bi) { break; }
+            var nb: [U8; 32] = zeroed;
+            let nl = dsh_fmt_i64(cur, addr_of_mut(nb), 32u32);
+            let zpad = if pad_w > nl && cur >= 0i64 { pad_w - nl } else { 0u32 };
+            let tot = pfx_len + zpad + nl + sfx_len;
+            let b_off = depth * 2048u32;
+            if tot <= 2048u32 && b_off + tot <= 16384u32 {
+                let dst = addr_of_mut(EXP_BRACE_BUF) + usize_from_u32(b_off);
+                if pfx_len > 0u32 { dsh_memcpy(dst, src, pfx_len); }
+                if zpad > 0u32 { dsh_memset(dst + usize_from_u32(pfx_len), 48u8, zpad); }
+                dsh_memcpy(dst + usize_from_u32(pfx_len + zpad), addr_of(nb), nl);
+                if sfx_len > 0u32 { dsh_memcpy(dst + usize_from_u32(pfx_len + zpad + nl), src + usize_from_u32(sfx_off), sfx_len); }
+                exp_brace_and_expand(dst, tot, flags, depth + 1u32, cmdsub_fn, out_err);
+            }
+            cnt = cnt + 1u32;
+            cur = if desc { cur - step_i } else { cur + step_i };
+        }
+        return;
+    }
+
+    // Try single-character alpha sequence `{a..z}`
+    if a_l == 1u32 && b_l == 1u32 {
+        let ca = dsh_u8_at(src, a_s, slen);
+        let cb = dsh_u8_at(src, b_s, slen);
+        if dsh_is_alpha(ca) && dsh_is_alpha(cb) {
+            let desc = ca > cb;
+            let step_u = if step_i > 255i64 { 255u32 } else { u32_from_u64_trunc(u64_from_i64_bits(step_i)) };
+            var cur = u32_from_u8(ca);
+            let target = u32_from_u8(cb);
+            var cnt = 0u32;
+            while cnt < 128u32 {
+                invariant cnt <= 128u32
+                decreases 128u32 - cnt
+                if (!desc && cur > target) || (desc && cur < target) { break; }
+                let tot = pfx_len + 1u32 + sfx_len;
+                let b_off = depth * 2048u32;
+                if tot <= 2048u32 && b_off + tot <= 16384u32 {
+                    let dst = addr_of_mut(EXP_BRACE_BUF) + usize_from_u32(b_off);
+                    if pfx_len > 0u32 { dsh_memcpy(dst, src, pfx_len); }
+                    dsh_u8_set(dst, pfx_len, tot, u8_from_u32_trunc(cur));
+                    if sfx_len > 0u32 { dsh_memcpy(dst + usize_from_u32(pfx_len + 1u32), src + usize_from_u32(sfx_off), sfx_len); }
+                    exp_brace_and_expand(dst, tot, flags, depth + 1u32, cmdsub_fn, out_err);
+                }
+                cnt = cnt + 1u32;
+                if desc {
+                    if cur < step_u { break; }
+                    cur = cur - step_u;
+                } else {
+                    cur = cur + step_u;
+                }
+            }
+            return;
+        }
+    }
+
+    // Invalid sequence: treat literally!
+    exp_expand_single_piece(src, slen, flags, cmdsub_fn, out_err);
+}
+
+// ============================================================================
+// Public Expansion Entry Points
+// ============================================================================
+
+// Expand one raw word into 0..N words pushed onto `ST_SCRATCH` / `ST_WORDS`.
+pub fn exp_expand_word(src: USize, slen: U32, flags: U32, cmdsub_fn: CmdSubFn, out_err: USize) -> Unit {
+    returns(_ => true)
+    if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, DSH_OK); }
+    exp_brace_and_expand(src, slen, flags, 0u32, cmdsub_fn, out_err);
+}
+
+// Expand one raw word into a single NUL-terminated string in `ST_SCRATCH` (no brace/split/glob!).
+// Writes `(off << 32) | len` into `out_span[0]`.
+pub fn exp_expand_one(src: USize, slen: U32, flags: U32, cmdsub_fn: CmdSubFn, out_span: USize, out_err: USize) -> Bool {
+    returns(_ => true)
+    if out_err != 0usize { dsh_u32_set(out_err, 0u32, 1u32, DSH_OK); }
+    let wmark = st_word_mark();
+    let efl = flags & (0xFFFF_FFFFu32 ^ (EXPF_SPLIT | EXPF_GLOB | EXPF_BRACE));
+    exp_expand_single_piece(src, slen, efl, cmdsub_fn, out_err);
+    if out_err != 0usize && dsh_u32_at(out_err, 0u32, 1u32) != DSH_OK {
+        st_word_reset(wmark);
+        return false;
+    }
+    let wtop = st_word_mark();
+    if wtop <= wmark {
+        let off = st_scratch_alloc(0u32);
+        if out_span != 0usize { dsh_u64_set(out_span, 0u32, 1u32, u64_from_u32(off) << 32u64); }
+        return true;
+    }
+    if wtop == wmark + 1u32 {
+        let off = st_word_off(wmark);
+        let len = st_word_len(wmark);
+        st_word_reset(wmark);
+        if out_span != 0usize { dsh_u64_set(out_span, 0u32, 1u32, (u64_from_u32(off) << 32u64) | u64_from_u32(len)); }
+        return true;
+    }
+    // Join multiple words (e.g. `x="${arr[@]}"` / `x="$@"`) with single `' '` per Bash semantics!
+    var tot = 0u32;
+    var wi = wmark;
+    while wi < wtop {
+        invariant wi <= wtop
+        decreases wtop - wi
+        if wi > wmark && tot < ST_SCRATCH_CAP { tot = tot + 1u32; }
+        let wl = st_word_len(wi);
+        if wl < ST_SCRATCH_CAP - tot { tot = tot + wl; } else { tot = ST_SCRATCH_CAP; break; }
+        wi = wi + 1u32;
+    }
+    let dst_off = st_scratch_alloc(tot);
+    if dst_off < ST_SCRATCH_CAP {
+        let sp = st_scratch_ptr();
+        var cur = 0u32;
+        var cj = wmark;
+        while cj < wtop && cur < tot {
+            invariant cj <= wtop && cur <= tot
+            decreases wtop - cj
+            if cj > wmark && cur < tot {
+                dsh_u8_set(sp, dst_off + cur, ST_SCRATCH_CAP, 32u8);
+                cur = cur + 1u32;
+            }
+            let wo = st_word_off(cj);
+            let wl = st_word_len(cj);
+            let cp = if wl <= tot - cur { wl } else { tot - cur };
+            if cp > 0u32 && wo < ST_SCRATCH_CAP && cp <= ST_SCRATCH_CAP - wo && dst_off + cur + cp <= ST_SCRATCH_CAP {
+                dsh_memcpy(sp + usize_from_u32(dst_off + cur), sp + usize_from_u32(wo), cp);
+                cur = cur + cp;
+            }
+            cj = cj + 1u32;
+        }
+        st_word_reset(wmark);
+        if out_span != 0usize { dsh_u64_set(out_span, 0u32, 1u32, (u64_from_u32(dst_off) << 32u64) | u64_from_u32(cur)); }
+        return true;
+    }
+    let off = st_word_off(wmark);
+    let len = st_word_len(wmark);
+    st_word_reset(wmark);
+    if out_span != 0usize { dsh_u64_set(out_span, 0u32, 1u32, (u64_from_u32(off) << 32u64) | u64_from_u32(len)); }
+    true
+}
