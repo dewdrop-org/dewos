@@ -7,6 +7,7 @@
 - Exact RIP-referenced literal-pool filtering (never blinds reachable code after `int3`)
 - ELF64 format + W^X program-header check (zero RWE PT_LOAD segments)
 - Non-empty .dew_extable (__start_dew_extable < __stop_dew_extable)
+- RV64 kernel and boot stack fit below the first user mapping
 """
 
 from __future__ import annotations
@@ -333,6 +334,19 @@ def check_phdrs_wx(elf: str) -> list[str]:
     return errs
 
 
+def check_rv64_stack(symbols: str) -> list[str]:
+    # dewlink places a downward-growing stack immediately after .bss.
+    # Sv39 maps the kernel at 0x80200000 and user space at 0x80400000.
+    for line in symbols.splitlines():
+        match = SYM_LINE_RE.match(line.strip())
+        if match and match[2] == "__stack_top":
+            top = int(match[1], 16)
+            if 0x80200000 < top <= 0x80400000:
+                return []
+            return [f"RV64 __stack_top {top:#x} outside kernel window (0x80200000, 0x80400000]"]
+    return ["missing RV64 __stack_top symbol"]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", required=True, choices=["x86_64", "riscv64", "aarch64"])
@@ -344,6 +358,8 @@ def main() -> int:
 
     # 1. Zero undefined dd_* or libc symbols in final linked ELF + verify .dew_extable non-empty
     syms = run(["llvm-objdump", "-t", args.elf])
+    if args.arch == "riscv64":
+        errors.extend(check_rv64_stack(syms))
     extable_start: int | None = None
     extable_stop: int | None = None
     for line in syms.splitlines():

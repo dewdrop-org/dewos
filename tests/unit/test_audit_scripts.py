@@ -408,6 +408,14 @@ def test_audit_lock_order() -> None:
 def test_check_elf_kernel() -> None:
     mod = load_check_elf_module()
 
+    # The top is exclusive. A larger initramfs once moved the RV64 stack
+    # into the first user page and boot stopped before the selftest marker.
+    stack = "00000000{:08x} g       *ABS*\t0000000000000000 __stack_top\n"
+    assert not mod.check_rv64_stack(stack.format(0x80400000))
+    assert mod.check_rv64_stack(stack.format(0x80400010))
+    assert mod.check_rv64_stack(stack.format(0x804006C0))
+    assert mod.check_rv64_stack("")
+
     # 1. Catch unreferenced SIMD after `retq; int3; int3;` (closes `in_literal_pool` blind spot!)
     dis_unref = (
         "0000000000000100 <sneaky_simd>:\n"
