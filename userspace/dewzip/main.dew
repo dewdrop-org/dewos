@@ -1,0 +1,1526 @@
+// DewZip Dual-Mode CLI Entrypoint (`zip` & `unzip`, Info-ZIP 3.0 / 6.00 compatible)
+// (`userspace/dewzip/main.dew`).
+// Pure Dew, zero libc, statically linked, --prove-strict verified, 0 assume, 0 vacuous returns.
+// Supports:
+//   - argv[0] basename dispatch (`unzip` / `dewunzip` -> unzip mode; `zip` / `dewzip` -> zip mode)
+//   - Explicit subcommand / flag dispatch (`dewzip unzip ...`, `dewzip zip ...`, `dewzip -u ...`)
+//   - Untruncated arbitrary-length CLI args via DzBuf
+//   - Atomic temp-file + renameat archive updates, stdin/stdout `-`, `/dev/full` error propagation
+
+local const DZ_MODE_ZIP: U32 = 0u32
+local const DZ_MODE_UNZIP: U32 = 1u32
+
+#align(16)
+static mut DZ_MAIN_STAT: [U64; 14] = zeroed
+#align(16)
+static mut DZ_ARGV0_BUF: [U8; 4096] = zeroed
+
+// ============================================================================
+// Byte Slice Comparison Helpers
+// ============================================================================
+
+local fn dz_eq_lit(ptr: USize, len: USize, lit: StrView) -> Bool {
+    returns(ok => !ok || len == 0usize || ptr != 0usize)
+    let llen = usize_from_u32(lit.len);
+    if len != llen { return false; }
+    if len == 0usize { return true; }
+    if ptr == 0usize { return false; }
+    var i = 0u32;
+    while i < lit.len {
+        invariant i <= lit.len && ptr != 0usize
+        decreases lit.len - i
+        let off = usize_from_u32(i);
+        prove ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: len == lit.len and i < lit.len => off < len inside caller ptr.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only CLI arg buffer.
+        // Context: Comparing CLI arg against literal keyword.
+        // Proof: ptr != 0 proved above.
+        let b = unsafe { raw_read::<U8>(ptr + off) };
+        if b != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+local fn dz_ends_with_zip(ptr: USize, len: USize) -> Bool {
+    returns(ok => !ok || (ptr != 0usize && len >= 4usize))
+    if ptr == 0usize || len < 4usize { return false; }
+    let base = len - 4usize;
+    prove base < len && ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: len >= 4 => base..base+3 < len inside caller path buffer.
+    // Alignment: 1-byte U8 loads.
+    // Aliasing: Read-only path buffer.
+    // Context: Checking whether archive path ends with ".zip" (case-insensitive).
+    // Proof: base + 3 < len && ptr != 0 proved above.
+    let c0 = unsafe { raw_read::<U8>(ptr + base) };
+    let b1 = base + 1usize;
+    let b2 = base + 2usize;
+    let b3 = base + 3usize;
+    if b3 >= len { return false; }
+    prove b1 < len && ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: b1 < b3 < len inside caller path buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only path buffer.
+    // Context: Checking 'z'/'Z' of ".zip" suffix.
+    // Proof: b1 < len && ptr != 0 proved above.
+    let c1 = unsafe { raw_read::<U8>(ptr + b1) };
+    prove b2 < len && ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: b2 < b3 < len inside caller path buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only path buffer.
+    // Context: Checking 'i'/'I' of ".zip" suffix.
+    // Proof: b2 < len && ptr != 0 proved above.
+    let c2 = unsafe { raw_read::<U8>(ptr + b2) };
+    prove b3 < len && ptr != 0usize;
+    // SAFETY:
+    // Validity/Bounds: b3 < len inside caller path buffer.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Read-only path buffer.
+    // Context: Checking 'p'/'P' of ".zip" suffix.
+    // Proof: b3 < len && ptr != 0 proved above.
+    let c3 = unsafe { raw_read::<U8>(ptr + b3) };
+    c0 == b'.' && dz_ascii_lower(c1) == b'z' && dz_ascii_lower(c2) == b'i' && dz_ascii_lower(c3) == b'p'
+}
+
+local fn dz_basename_has_dot(ptr: USize, len: USize) -> Bool {
+    if ptr == 0usize || len == 0usize { return false; }
+    var start = 0usize;
+    var i = 0usize;
+    while i < len {
+        invariant i <= len && ptr != 0usize
+        decreases len - i
+        prove i < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < len inside caller path buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only path buffer.
+        // Context: Locating basename start after last '/'.
+        // Proof: i < len && ptr != 0 proved above.
+        if unsafe { raw_read::<U8>(ptr + i) } == b'/' {
+            start = i + 1usize;
+        }
+        i = i + 1usize;
+    }
+    var j = start;
+    if j > len { return false; }
+    while j < len {
+        invariant j <= len && ptr != 0usize
+        decreases len - j
+        prove j < len && ptr != 0usize;
+        // SAFETY:
+        // Validity/Bounds: j < len inside caller path buffer.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Read-only path buffer.
+        // Context: Checking for '.' in archive basename.
+        // Proof: j < len && ptr != 0 proved above.
+        if unsafe { raw_read::<U8>(ptr + j) } == b'.' { return true; }
+        j = j + 1usize;
+    }
+    false
+}
+
+local fn dz_print_info(show_ver: Bool) -> Unit {
+    if show_ver {
+        prove show_ver;
+        dz_out_str("dewzip 1.0 (PKWARE APPNOTE 6.3.10, RFC 1951 DEFLATE/INFLATE, ZIP64, AVX2+SWAR)\n");
+    } else {
+        prove !show_ver;
+        dz_out_str("DewZip 1.0 (PKWARE APPNOTE 6.3.10 ZIP & ZIP64 archiver, pure Dew)\n");
+        dz_out_str("Usage:\n");
+        dz_out_str("  dewzip [zip]   [-0..-9] [-rjyqufd] [-x pat...] archive.zip file...\n");
+        dz_out_str("  dewzip unzip   [-lvtpconufjqC] [-d dir] archive.zip [file...] [-x pat...]\n");
+        dz_out_str("  dewzip -u      [unzip-options] archive.zip [file...]\n");
+        dz_out_str("  unzip / dewunzip [unzip-options] archive.zip [file...]\n");
+    }
+    let _ = dz_out_flush();
+}
+
+// ============================================================================
+// Mode Auto-Detection (argv[0] basename + subcommand / `dewzip -u` heuristic)
+// ============================================================================
+
+// Returns packed U64: (mode << 32) | start_arg_idx
+local fn dz_detect_mode(argc: U32) -> U64 {
+    let a0_buf = addr_of_mut(DZ_ARGV0_BUF);
+    if a0_buf == 0usize { return 1u64; }
+    let a0_len = dz_args_copy_to_buf(0u32, a0_buf, 4096usize);
+    var bstart = 0usize;
+    var i = 0usize;
+    while i < a0_len && i < 4096usize {
+        invariant i <= 4096usize && a0_buf != 0usize
+        decreases 4096usize - i
+        prove i < 4096usize && a0_buf != 0usize;
+        // SAFETY:
+        // Validity/Bounds: i < a0_len <= 4096 == DZ_ARGV0_BUF.len.
+        // Alignment: 1-byte U8 load.
+        // Aliasing: Single-threaded startup.
+        // Context: Finding argv[0] basename for zip/unzip dispatch.
+        // Proof: i < 4096 && a0_buf != 0 proved above.
+        if unsafe { raw_read::<U8>(a0_buf + i) } == b'/' {
+            bstart = i + 1usize;
+        }
+        i = i + 1usize;
+    }
+    let blen = if bstart <= a0_len { a0_len - bstart } else { 0usize };
+    let bptr = a0_buf + bstart;
+
+    if dz_eq_lit(bptr, blen, "unzip") || dz_eq_lit(bptr, blen, "dewunzip") {
+        return (u64_from_u32(DZ_MODE_UNZIP) << 32u64) | 1u64;
+    }
+    let is_plain_zip = dz_eq_lit(bptr, blen, "zip");
+    if is_plain_zip {
+        return (u64_from_u32(DZ_MODE_ZIP) << 32u64) | 1u64;
+    }
+
+    // Invoked as `dewzip`: check argv[1] for explicit subcommand or `-u` unzip shortcut
+    if argc >= 2u32 {
+        var a1: DzBuf = zeroed;
+        let a1p = addr_of_mut(a1);
+        if dz_args_read_into_buf(1u32, a1p) {
+            let p1 = dz_buf_ptr(a1p);
+            let l1 = dz_buf_len(a1p);
+            if dz_eq_lit(p1, l1, "unzip") || dz_eq_lit(p1, l1, "--unzip") {
+                dz_buf_free(a1p);
+                return (u64_from_u32(DZ_MODE_UNZIP) << 32u64) | 2u64;
+            }
+            if dz_eq_lit(p1, l1, "zip") || dz_eq_lit(p1, l1, "--zip") {
+                dz_buf_free(a1p);
+                return (u64_from_u32(DZ_MODE_ZIP) << 32u64) | 2u64;
+            }
+            if dz_eq_lit(p1, l1, "-u") {
+                // Disambiguate `dewzip -u <archive> [unzip flags]` vs `dewzip -u <archive> <diskfile>`
+                var has_zip_flag = false;
+                var has_unzip_flag = false;
+                var pos_cnt = 0u32;
+                var skip_next = false;
+                var in_excl = false;
+                var k = 2u32;
+                var tmpa: DzBuf = zeroed;
+                let tp = addr_of_mut(tmpa);
+                while k < argc {
+                    invariant k <= argc
+                    decreases argc - k
+                    if dz_args_read_into_buf(k, tp) {
+                        let pk = dz_buf_ptr(tp);
+                        let lk = dz_buf_len(tp);
+                        if skip_next {
+                            skip_next = false;
+                        } else if lk >= 2usize && pk != 0usize {
+                            prove pk != 0usize;
+                            // SAFETY:
+                            // Validity/Bounds: lk >= 2 => offset 0 < lk inside live DzBuf.
+                            // Alignment: 1-byte U8 load.
+                            // Aliasing: Local arg buffer.
+                            // Context: Inspecting flag prefix during `-u` mode disambiguation.
+                            // Proof: pk != 0 proved above.
+                            let c0 = unsafe { raw_read::<U8>(pk) };
+                            if c0 == b'-' {
+                                in_excl = false;
+                                if dz_eq_lit(pk, lk, "-d") {
+                                    has_unzip_flag = true;
+                                    skip_next = true;
+                                } else if dz_eq_lit(pk, lk, "-x") {
+                                    in_excl = true;
+                                } else {
+                                    var ci = 1usize;
+                                    while ci < lk {
+                                        invariant ci <= lk && pk != 0usize
+                                        decreases lk - ci
+                                        prove ci < lk && pk != 0usize;
+                                        // SAFETY:
+                                        // Validity/Bounds: ci < lk inside live DzBuf.
+                                        // Alignment: 1-byte U8 load.
+                                        // Aliasing: Local arg buffer.
+                                        // Context: Inspecting flag characters for zip vs unzip disambiguation.
+                                        // Proof: ci < lk && pk != 0 proved above.
+                                        let fc = unsafe { raw_read::<U8>(pk + ci) };
+                                        if fc == b'r' || fc == b'y' || (fc >= b'0' && fc <= b'9') {
+                                            has_zip_flag = true;
+                                        }
+                                        if fc == b'l' || fc == b'v' || fc == b't' || fc == b'p' ||
+                                           fc == b'c' || fc == b'o' || fc == b'n' || fc == b'C' {
+                                            has_unzip_flag = true;
+                                        }
+                                        ci = ci + 1usize;
+                                    }
+                                }
+                            } else if !in_excl {
+                                pos_cnt = pos_cnt + 1u32;
+                            }
+                        } else if !in_excl {
+                            pos_cnt = pos_cnt + 1u32;
+                        }
+                    }
+                    k = k + 1u32;
+                }
+                dz_buf_free(tp);
+                dz_buf_free(a1p);
+                if !has_zip_flag && (has_unzip_flag || pos_cnt <= 1u32) {
+                    return (u64_from_u32(DZ_MODE_UNZIP) << 32u64) | 2u64;
+                }
+                return (u64_from_u32(DZ_MODE_ZIP) << 32u64) | 1u64;
+            }
+        }
+        dz_buf_free(a1p);
+    }
+
+    (u64_from_u32(DZ_MODE_ZIP) << 32u64) | 1u64
+}
+
+// ============================================================================
+// Archive File Loader (zero-copy mmap for regular files, fallback read for stdin/pipes)
+// ============================================================================
+
+// Returns 0 on success: sets out_info[0]=ptr, [1]=len, [2]=is_mmap(1=mmap, 0=DzBuf)
+local fn dz_load_archive_file(
+    path_cstr: USize,
+    path_len: USize,
+    try_zip_ext: Bool,
+    fallback_buf: USize,
+    out_info: USize,
+) -> I32 {
+    if path_cstr == 0usize || fallback_buf == 0usize || out_info == 0usize { return -1i32; }
+    let statp = addr_of_mut(DZ_MAIN_STAT);
+    if statp == 0usize { return -1i32; }
+
+    // Stdin "-"
+    if dz_eq_lit(path_cstr, path_len, "-") {
+        if !dz_read_fd_into_buf(0i64, fallback_buf, 0usize) { return -2i32; }
+        prove out_info != 0usize;
+        // SAFETY:
+        // Validity/Bounds: out_info points to caller [U64; 3] (24 bytes).
+        // Alignment: 8-byte aligned U64 slots.
+        // Aliasing: Exclusive output descriptor.
+        // Context: Returning stdin archive buffer slice.
+        // Proof: out_info != 0 proved above.
+        unsafe {
+            raw_write::<U64>(out_info + 0usize, u64_from_usize(dz_buf_ptr(fallback_buf)));
+            raw_write::<U64>(out_info + 8usize, u64_from_usize(dz_buf_len(fallback_buf)));
+            raw_write::<U64>(out_info + 16usize, 0u64);
+        }
+        return 0i32;
+    }
+
+    var fd = dz_openat(DZ_AT_FDCWD, path_cstr, DZ_O_RDONLY | DZ_O_CLOEXEC, 0u64);
+    if fd < 0i64 && try_zip_ext && !dz_ends_with_zip(path_cstr, path_len) {
+        var alt: DzBuf = zeroed;
+        let ap = addr_of_mut(alt);
+        if dz_buf_push_bytes(ap, path_cstr, path_len) &&
+           dz_buf_push_u8(ap, b'.') && dz_buf_push_u8(ap, b'z') &&
+           dz_buf_push_u8(ap, b'i') && dz_buf_push_u8(ap, b'p') &&
+           dz_buf_push_u8(ap, 0u8) {
+            fd = dz_openat(DZ_AT_FDCWD, dz_buf_ptr(ap), DZ_O_RDONLY | DZ_O_CLOEXEC, 0u64);
+        }
+        dz_buf_free(ap);
+    }
+    if fd < 0i64 { return -2i32; }
+
+    var loaded = false;
+    if dz_fstat(fd, statp) == 0i64 {
+        prove statp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offsets 24, 48 < 112 inside [U64; 14] DZ_MAIN_STAT.
+        // Alignment: #align(16) [U64; 14].
+        // Aliasing: Single-threaded stat scratch.
+        // Context: Checking whether archive fd is a regular file eligible for zero-copy mmap.
+        // Proof: statp != 0 proved above.
+        let mode = u32_from_u64_trunc(unsafe { raw_read::<U64>(statp + 24usize) });
+        prove statp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offset 48 < 112 inside DZ_MAIN_STAT.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Single-threaded stat scratch.
+        // Context: Reading regular archive file size.
+        // Proof: statp != 0 proved above.
+        let fsz = usize_from_u64(unsafe { raw_read::<U64>(statp + 48usize) });
+        if (mode & DZ_S_IFMT) == DZ_S_IFREG && fsz > 0usize {
+            let mp = dz_mmap_file_ro(fd, fsz);
+            if mp != 0usize {
+                prove out_info != 0usize;
+                // SAFETY:
+                // Validity/Bounds: out_info points to caller [U64; 3] (24 bytes).
+                // Alignment: 8-byte aligned U64 slots.
+                // Aliasing: Exclusive output descriptor.
+                // Context: Returning zero-copy mmap archive descriptor.
+                // Proof: out_info != 0 proved above.
+                unsafe {
+                    raw_write::<U64>(out_info + 0usize, u64_from_usize(mp));
+                    raw_write::<U64>(out_info + 8usize, u64_from_usize(fsz));
+                    raw_write::<U64>(out_info + 16usize, 1u64);
+                }
+                loaded = true;
+            }
+        }
+    }
+
+    if !loaded {
+        if !dz_read_fd_into_buf(fd, fallback_buf, 0usize) {
+            let _ = dz_close(fd);
+            return -3i32;
+        }
+        prove out_info != 0usize;
+        // SAFETY:
+        // Validity/Bounds: out_info points to caller [U64; 3] (24 bytes).
+        // Alignment: 8-byte aligned U64 slots.
+        // Aliasing: Exclusive output descriptor.
+        // Context: Returning read-buffered archive descriptor.
+        // Proof: out_info != 0 proved above.
+        unsafe {
+            raw_write::<U64>(out_info + 0usize, u64_from_usize(dz_buf_ptr(fallback_buf)));
+            raw_write::<U64>(out_info + 8usize, u64_from_usize(dz_buf_len(fallback_buf)));
+            raw_write::<U64>(out_info + 16usize, 0u64);
+        }
+    }
+
+    let _ = dz_close(fd);
+    0i32
+}
+
+// ============================================================================
+// UNZIP Mode Driver
+// ============================================================================
+
+local fn dz_run_unzip_cli(argc: U32, start_idx: U32) -> U32 {
+    var opts: DzOpts = zeroed;
+    let op = addr_of_mut(opts);
+    dz_opts_init(op);
+
+    var arch_buf: DzBuf = zeroed;
+    var dest_buf: DzBuf = zeroed;
+    var arg_buf: DzBuf = zeroed;
+    let archp = addr_of_mut(arch_buf);
+    let destp = addr_of_mut(dest_buf);
+    let argp = addr_of_mut(arg_buf);
+
+    var have_arch = false;
+    var in_excl = false;
+    var take_dest = false;
+    var end_opts = false;
+    if start_idx > argc {
+        dz_opts_free(op);
+        dz_buf_free(archp);
+        dz_buf_free(destp);
+        dz_buf_free(argp);
+        return 10u32;
+    }
+    var i = start_idx;
+
+    while i < argc {
+        invariant i <= argc
+        decreases argc - i
+        if !dz_args_read_into_buf(i, argp) {
+            i = i + 1u32;
+            continue;
+        }
+        let ptr = dz_buf_ptr(argp);
+        let len = dz_buf_len(argp);
+
+        if take_dest {
+            dz_buf_set_len(destp, 0usize);
+            let _ = dz_buf_push_bytes(destp, ptr, len);
+            let _ = dz_buf_push_u8(destp, 0u8);
+            if dz_buf_len(destp) > 0usize { dz_buf_set_len(destp, dz_buf_len(destp) - 1usize); }
+            take_dest = false;
+            i = i + 1u32;
+            continue;
+        }
+
+        if !end_opts && dz_eq_lit(ptr, len, "--") {
+            end_opts = true;
+            in_excl = false;
+            i = i + 1u32;
+            continue;
+        }
+
+        if !end_opts && len >= 2usize && ptr != 0usize {
+            prove ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: len >= 2 => offset 0 < len inside live arg DzBuf.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Local arg buffer.
+            // Context: Checking '-' option prefix in unzip CLI parser.
+            // Proof: ptr != 0 proved above.
+            let c0 = unsafe { raw_read::<U8>(ptr) };
+            if c0 == b'-' {
+                in_excl = false;
+                if dz_eq_lit(ptr, len, "--help") || dz_eq_lit(ptr, len, "-h") {
+                    dz_print_info(false);
+                    dz_opts_free(op);
+                    dz_buf_free(archp);
+                    dz_buf_free(destp);
+                    dz_buf_free(argp);
+                    return 0u32;
+                }
+                if dz_eq_lit(ptr, len, "--version") || dz_eq_lit(ptr, len, "-V") {
+                    dz_print_info(true);
+                    dz_opts_free(op);
+                    dz_buf_free(archp);
+                    dz_buf_free(destp);
+                    dz_buf_free(argp);
+                    return 0u32;
+                }
+
+                // Parse short flag cluster (supports -d<dir>, -d <dir>, -x<pat>, -x <pat>..., -qq, -oj, etc.)
+                var ci = 1usize;
+                var bad_flag = false;
+                while ci < len {
+                    invariant ci <= len && ptr != 0usize
+                    decreases len - ci
+                    prove ci < len && ptr != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: ci < len inside live arg DzBuf.
+                    // Alignment: 1-byte U8 load.
+                    // Aliasing: Local arg buffer.
+                    // Context: Parsing unzip short option character.
+                    // Proof: ci < len && ptr != 0 proved above.
+                    let fc = unsafe { raw_read::<U8>(ptr + ci) };
+                    if fc == b'l' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 15 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting unzip action to -l list.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 15usize, 1u8); }
+                    } else if fc == b'v' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 15 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting unzip action to -v verbose list.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 15usize, 2u8); }
+                    } else if fc == b't' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 15 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting unzip action to -t test.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 15usize, 3u8); }
+                    } else if fc == b'p' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 15 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting unzip action to -p pipe stdout.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 15usize, 4u8); }
+                    } else if fc == b'c' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 15 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting unzip action to -c stdout with headers.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 15usize, 5u8); }
+                    } else if fc == b'o' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offsets 10, 11 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 stores.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -o overwrite flag.
+                        // Proof: op != 0 proved above.
+                        unsafe {
+                            raw_write::<U8>(op + 10usize, 1u8);
+                            raw_write::<U8>(op + 11usize, 0u8);
+                        }
+                    } else if fc == b'n' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offsets 10, 11 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 stores.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -n never-overwrite flag.
+                        // Proof: op != 0 proved above.
+                        unsafe {
+                            raw_write::<U8>(op + 11usize, 1u8);
+                            raw_write::<U8>(op + 10usize, 0u8);
+                        }
+                    } else if fc == b'u' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 8 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -u update flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 8usize, 1u8); }
+                    } else if fc == b'f' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 9 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -f freshen flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 9usize, 1u8); }
+                    } else if fc == b'j' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 5 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -j junk paths flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 5usize, 1u8); }
+                    } else if fc == b'q' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 7 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 load/store.
+                        // Aliasing: Local options struct.
+                        // Context: Incrementing -q quiet verbosity level.
+                        // Proof: op != 0 proved above.
+                        unsafe {
+                            let q = raw_read::<U8>(op + 7usize);
+                            if q < 2u8 { raw_write::<U8>(op + 7usize, q + 1u8); }
+                        }
+                    } else if fc == b'C' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 12 < 120 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -C case-insensitive matching flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 12usize, 1u8); }
+                    } else if fc == b'd' {
+                        dz_buf_set_len(destp, 0usize);
+                        if ci + 1usize < len {
+                            let rem = len - (ci + 1usize);
+                            let _ = dz_buf_push_bytes(destp, ptr + ci + 1usize, rem);
+                            let _ = dz_buf_push_u8(destp, 0u8);
+                            if dz_buf_len(destp) > 0usize { dz_buf_set_len(destp, dz_buf_len(destp) - 1usize); }
+                            break;
+                        } else if i + 1u32 < argc {
+                            take_dest = true;
+                            break;
+                        } else {
+                            bad_flag = true;
+                            break;
+                        }
+                    } else if fc == b'x' {
+                        if ci + 1usize < len {
+                            let rem = len - (ci + 1usize);
+                            let _ = dz_opts_add_pattern(op, true, ptr + ci + 1usize, rem);
+                            break;
+                        } else {
+                            in_excl = true;
+                            break;
+                        }
+                    } else if fc == b'a' || fc == b'L' || fc == b'X' || fc == b'K' || fc == b'D' {
+                        // Accepted no-op compatibility flags
+                    } else {
+                        bad_flag = true;
+                        break;
+                    }
+                    ci = ci + 1usize;
+                }
+                if bad_flag {
+                    dz_err_str("dewzip: invalid unzip option: ");
+                    dz_err_bytes(ptr, len);
+                    dz_err_str("\n");
+                    dz_opts_free(op);
+                    dz_buf_free(archp);
+                    dz_buf_free(destp);
+                    dz_buf_free(argp);
+                    return 10u32;
+                }
+                i = i + 1u32;
+                continue;
+            }
+        }
+
+        if in_excl {
+            let _ = dz_opts_add_pattern(op, true, ptr, len);
+            if !have_arch { in_excl = false; }
+        } else if !have_arch {
+            dz_buf_set_len(archp, 0usize);
+            let _ = dz_buf_push_bytes(archp, ptr, len);
+            let _ = dz_buf_push_u8(archp, 0u8);
+            if dz_buf_len(archp) > 0usize { dz_buf_set_len(archp, dz_buf_len(archp) - 1usize); }
+            have_arch = true;
+        } else {
+            let _ = dz_opts_add_pattern(op, false, ptr, len);
+        }
+        i = i + 1u32;
+    }
+
+    if !have_arch {
+        dz_print_info(false);
+        dz_opts_free(op);
+        dz_buf_free(archp);
+        dz_buf_free(destp);
+        dz_buf_free(argp);
+        return 10u32;
+    }
+
+    // Wire -d destination directory into opts
+    if dz_buf_len(destp) > 0usize {
+        prove op != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offsets 16, 24 < 120 inside local DzOpts.
+        // Alignment: 8-byte aligned USize fields.
+        // Aliasing: Local options struct.
+        // Context: Setting -d destination directory pointer and length.
+        // Proof: op != 0 proved above.
+        unsafe {
+            raw_write::<USize>(op + 16usize, dz_buf_ptr(destp));
+            raw_write::<USize>(op + 24usize, dz_buf_len(destp));
+        }
+    }
+
+    var fb_buf: DzBuf = zeroed;
+    var load_info: [U64; 3] = zeroed;
+    let fbp = addr_of_mut(fb_buf);
+    let lip = addr_of_mut(load_info);
+
+    let lrc = dz_load_archive_file(dz_buf_ptr(archp), dz_buf_len(archp), true, fbp, lip);
+    if lrc != 0i32 {
+        dz_err_str("dewzip: cannot find or open ");
+        dz_err_bytes(dz_buf_ptr(archp), dz_buf_len(archp));
+        dz_err_str("\n");
+        dz_buf_free(fbp);
+        dz_opts_free(op);
+        dz_buf_free(archp);
+        dz_buf_free(destp);
+        dz_buf_free(argp);
+        return 9u32;
+    }
+
+    prove lip != 0usize;
+    // SAFETY:
+    // Validity/Bounds: lip points to local [U64; 3] (24 bytes).
+    // Alignment: 8-byte aligned U64 slots.
+    // Aliasing: Local buffer.
+    // Context: Reading loaded archive pointer, length, and mmap flag.
+    // Proof: lip != 0 proved above.
+    let data_ptr = usize_from_u64(unsafe { raw_read::<U64>(lip + 0usize) });
+    prove lip != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset 8 < 24 inside local [U64; 3].
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Local buffer.
+    // Context: Reading loaded archive byte length.
+    // Proof: lip != 0 proved above.
+    let data_len = usize_from_u64(unsafe { raw_read::<U64>(lip + 8usize) });
+    prove lip != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset 16 < 24 inside local [U64; 3].
+    // Alignment: 8-byte aligned U64.
+    // Aliasing: Local buffer.
+    // Context: Reading mmap indicator flag.
+    // Proof: lip != 0 proved above.
+    let is_mmap = unsafe { raw_read::<U64>(lip + 16usize) } != 0u64;
+
+    var arch: DzArchive = zeroed;
+    let ap = addr_of_mut(arch);
+    let prc = dz_archive_parse(ap, data_ptr, data_len);
+    var rc = 0u32;
+    if prc != 0i32 {
+        dz_err_str("dewzip: end-of-central-directory signature not found or corrupt archive: ");
+        dz_err_bytes(dz_buf_ptr(archp), dz_buf_len(archp));
+        dz_err_str("\n");
+        rc = 9u32;
+    } else {
+        rc = dz_unzip_run(ap, dz_buf_ptr(archp), dz_buf_len(archp), op);
+    }
+
+    dz_archive_free(ap);
+    if is_mmap && data_ptr != 0usize && data_len > 0usize {
+        dz_munmap(data_ptr, data_len);
+    }
+    dz_buf_free(fbp);
+    dz_opts_free(op);
+    dz_buf_free(archp);
+    dz_buf_free(destp);
+    dz_buf_free(argp);
+    rc
+}
+
+// Read archive comment from stdin for `zip -z`, stopping on EOF or a lone `.` line (Info-ZIP convention).
+local fn dz_read_zip_comment_stdin(out_buf: USize) -> Bool {
+    returns(ok => !ok || out_buf != 0usize)
+    if out_buf == 0usize { return false; }
+    dz_buf_set_len(out_buf, 0usize);
+    var raw: DzBuf = zeroed;
+    let rawp = addr_of_mut(raw);
+    let _ = dz_read_fd_into_buf(0i64, rawp, 131072usize);
+    let rptr = dz_buf_ptr(rawp);
+    let rlen = dz_buf_len(rawp);
+    if rptr == 0usize || rlen == 0usize {
+        dz_buf_free(rawp);
+        return true;
+    }
+
+    var pos = 0usize;
+    var lines_added = 0usize;
+    while pos < rlen {
+        invariant pos <= rlen && rptr != 0usize
+        decreases rlen - pos
+        let start_pos = pos;
+        var eol = start_pos;
+        while eol < rlen {
+            invariant eol <= rlen && rptr != 0usize
+            decreases rlen - eol
+            prove eol < rlen && rptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: eol < rlen inside live stdin comment DzBuf.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Local buffer.
+            // Context: Scanning line terminator for `zip -z` comment input.
+            // Proof: eol < rlen && rptr != 0 proved above.
+            if unsafe { raw_read::<U8>(rptr + eol) } == b'\n' { break; }
+            eol = eol + 1usize;
+        }
+        var line_end = eol;
+        if line_end > start_pos {
+            let prev = line_end - 1usize;
+            if prev < rlen {
+                prove prev < rlen && rptr != 0usize;
+                // SAFETY:
+                // Validity/Bounds: prev = line_end - 1 < rlen inside live stdin comment DzBuf.
+                // Alignment: 1-byte U8 load.
+                // Aliasing: Local buffer.
+                // Context: Stripping CR before LF in `zip -z` comment line.
+                // Proof: prev < rlen && rptr != 0 proved above.
+                if unsafe { raw_read::<U8>(rptr + prev) } == b'\r' {
+                    line_end = prev;
+                }
+            }
+        }
+        let line_len = if line_end >= start_pos { line_end - start_pos } else { 0usize };
+        if line_len == 1usize {
+            prove start_pos < rlen && rptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: start_pos < rlen inside live stdin comment DzBuf.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Local buffer.
+            // Context: Checking Info-ZIP '.' comment terminator line.
+            // Proof: start_pos < rlen && rptr != 0 proved above.
+            if unsafe { raw_read::<U8>(rptr + start_pos) } == b'.' {
+                break;
+            }
+        }
+        let cur_len = dz_buf_len(out_buf);
+        if lines_added > 0usize {
+            if cur_len + 2usize <= 65535usize {
+                let _ = dz_buf_push_u8(out_buf, b'\r');
+                let _ = dz_buf_push_u8(out_buf, b'\n');
+            }
+        }
+        let cur2 = dz_buf_len(out_buf);
+        if cur2 < 65535usize && line_len > 0usize {
+            let rem = 65535usize - cur2;
+            let take = if line_len < rem { line_len } else { rem };
+            let _ = dz_buf_push_bytes(out_buf, rptr + start_pos, take);
+        }
+        lines_added = lines_added + 1usize;
+        let next_pos = if eol < rlen { eol + 1usize } else { rlen };
+        if next_pos <= start_pos || next_pos > rlen { break; }
+        pos = next_pos;
+    }
+
+    dz_buf_free(rawp);
+    true
+}
+
+// ============================================================================
+// ZIP Mode Driver
+// ============================================================================
+
+local fn dz_run_zip_cli(argc: U32, start_idx: U32) -> U32 {
+    var opts: DzOpts = zeroed;
+    let op = addr_of_mut(opts);
+    dz_opts_init(op);
+
+    var arch_buf: DzBuf = zeroed;
+    var inputs_idx: DzBuf = zeroed;
+    var inputs_arena: DzBuf = zeroed;
+    var arg_buf: DzBuf = zeroed;
+    let archp = addr_of_mut(arch_buf);
+    let iip = addr_of_mut(inputs_idx);
+    let iap = addr_of_mut(inputs_arena);
+    let argp = addr_of_mut(arg_buf);
+
+    var have_arch = false;
+    var read_comment = false;
+    var n_inputs = 0usize;
+    var in_excl = false;
+    var end_opts = false;
+    if start_idx > argc {
+        dz_opts_free(op);
+        dz_buf_free(archp);
+        dz_buf_free(iip);
+        dz_buf_free(iap);
+        dz_buf_free(argp);
+        return 16u32;
+    }
+    var i = start_idx;
+
+    while i < argc {
+        invariant i <= argc
+        decreases argc - i
+        if !dz_args_read_into_buf(i, argp) {
+            i = i + 1u32;
+            continue;
+        }
+        let ptr = dz_buf_ptr(argp);
+        let len = dz_buf_len(argp);
+
+        if !end_opts && dz_eq_lit(ptr, len, "--") {
+            end_opts = true;
+            in_excl = false;
+            i = i + 1u32;
+            continue;
+        }
+
+        if !end_opts && len >= 2usize && ptr != 0usize {
+            prove ptr != 0usize;
+            // SAFETY:
+            // Validity/Bounds: len >= 2 => offset 0 < len inside live arg DzBuf.
+            // Alignment: 1-byte U8 load.
+            // Aliasing: Local arg buffer.
+            // Context: Checking '-' option prefix in zip CLI parser.
+            // Proof: ptr != 0 proved above.
+            let c0 = unsafe { raw_read::<U8>(ptr) };
+            if c0 == b'-' {
+                in_excl = false;
+                if dz_eq_lit(ptr, len, "--help") || dz_eq_lit(ptr, len, "-h") {
+                    dz_print_info(false);
+                    dz_opts_free(op);
+                    dz_buf_free(archp);
+                    dz_buf_free(iip);
+                    dz_buf_free(iap);
+                    dz_buf_free(argp);
+                    return 0u32;
+                }
+                if dz_eq_lit(ptr, len, "--version") || dz_eq_lit(ptr, len, "-V") {
+                    dz_print_info(true);
+                    dz_opts_free(op);
+                    dz_buf_free(archp);
+                    dz_buf_free(iip);
+                    dz_buf_free(iap);
+                    dz_buf_free(argp);
+                    return 0u32;
+                }
+                if dz_eq_lit(ptr, len, "--zip64") {
+                    prove op != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: Offset 13 < 152 inside local DzOpts.
+                    // Alignment: 1-byte U8 store.
+                    // Aliasing: Local options struct.
+                    // Context: Setting --zip64 force flag.
+                    // Proof: op != 0 proved above.
+                    unsafe { raw_write::<U8>(op + 13usize, 1u8); }
+                    i = i + 1u32;
+                    continue;
+                }
+
+                var ci = 1usize;
+                var bad_flag = false;
+                while ci < len {
+                    invariant ci <= len && ptr != 0usize
+                    decreases len - ci
+                    prove ci < len && ptr != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: ci < len inside live arg DzBuf.
+                    // Alignment: 1-byte U8 load.
+                    // Aliasing: Local arg buffer.
+                    // Context: Parsing zip short option character.
+                    // Proof: ci < len && ptr != 0 proved above.
+                    let fc = unsafe { raw_read::<U8>(ptr + ci) };
+                    if fc >= b'0' && fc <= b'9' {
+                        let lvl = u32_from_u8(fc - b'0');
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 0 < 152 inside local DzOpts.
+                        // Alignment: 4-byte aligned U32.
+                        // Aliasing: Local options struct.
+                        // Context: Setting compression level 0..9.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U32>(op + 0usize, lvl); }
+                    } else if fc == b'r' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 4 < 152 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -r recursive flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 4usize, 1u8); }
+                    } else if fc == b'j' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 5 < 152 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -j junk paths flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 5usize, 1u8); }
+                    } else if fc == b'y' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 6 < 152 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -y store symlinks flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 6usize, 1u8); }
+                    } else if fc == b'q' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 7 < 152 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -q quiet flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 7usize, 1u8); }
+                    } else if fc == b'u' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 8 < 152 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -u update flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 8usize, 1u8); }
+                    } else if fc == b'f' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 9 < 152 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -f freshen flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 9usize, 1u8); }
+                    } else if fc == b'd' {
+                        prove op != 0usize;
+                        // SAFETY:
+                        // Validity/Bounds: Offset 14 < 152 inside local DzOpts.
+                        // Alignment: 1-byte U8 store.
+                        // Aliasing: Local options struct.
+                        // Context: Setting -d delete-entries flag.
+                        // Proof: op != 0 proved above.
+                        unsafe { raw_write::<U8>(op + 14usize, 1u8); }
+                    } else if fc == b'z' {
+                        read_comment = true;
+                    } else if fc == b'x' {
+                        if ci + 1usize < len {
+                            let rem = len - (ci + 1usize);
+                            let _ = dz_opts_add_pattern(op, true, ptr + ci + 1usize, rem);
+                            break;
+                        } else {
+                            in_excl = true;
+                            break;
+                        }
+                    } else if fc == b'X' || fc == b'D' || fc == b'S' {
+                        // Compatibility no-op flags
+                    } else {
+                        bad_flag = true;
+                        break;
+                    }
+                    ci = ci + 1usize;
+                }
+                if bad_flag {
+                    dz_err_str("dewzip: invalid zip option: ");
+                    dz_err_bytes(ptr, len);
+                    dz_err_str("\n");
+                    dz_opts_free(op);
+                    dz_buf_free(archp);
+                    dz_buf_free(iip);
+                    dz_buf_free(iap);
+                    dz_buf_free(argp);
+                    return 16u32;
+                }
+                i = i + 1u32;
+                continue;
+            }
+        }
+
+        if in_excl {
+            let _ = dz_opts_add_pattern(op, true, ptr, len);
+            // If archive not specified yet, only consume 1 exclude pattern
+            if !have_arch || n_inputs == 0usize { in_excl = false; }
+        } else if !have_arch {
+            dz_buf_set_len(archp, 0usize);
+            let _ = dz_buf_push_bytes(archp, ptr, len);
+            let _ = dz_buf_push_u8(archp, 0u8);
+            if dz_buf_len(archp) > 0usize { dz_buf_set_len(archp, dz_buf_len(archp) - 1usize); }
+            have_arch = true;
+        } else {
+            let off = dz_buf_len(iap);
+            if dz_buf_push_bytes(iap, ptr, len) && dz_buf_push_u8(iap, 0u8) &&
+               dz_buf_push_u64_le(iip, u64_from_usize(off)) &&
+               dz_buf_push_u64_le(iip, u64_from_usize(len)) {
+                n_inputs = n_inputs + 1usize;
+            }
+        }
+        i = i + 1u32;
+    }
+
+    if !have_arch {
+        dz_print_info(false);
+        dz_opts_free(op);
+        dz_buf_free(archp);
+        dz_buf_free(iip);
+        dz_buf_free(iap);
+        dz_buf_free(argp);
+        return 16u32;
+    }
+
+    prove op != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offsets 8, 9, 14 < 152 inside local DzOpts.
+    // Alignment: 1-byte U8 loads.
+    // Aliasing: Local options struct.
+    // Context: Reading update, freshen, and delete_mode flags.
+    // Proof: op != 0 proved above.
+    let upd_mode = unsafe { raw_read::<U8>(op + 8usize) } != 0u8;
+    prove op != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset 9 < 152 inside local DzOpts.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Local options struct.
+    // Context: Reading freshen flag.
+    // Proof: op != 0 proved above.
+    let fresh_mode = unsafe { raw_read::<U8>(op + 9usize) } != 0u8;
+    prove op != 0usize;
+    // SAFETY:
+    // Validity/Bounds: Offset 14 < 152 inside local DzOpts.
+    // Alignment: 1-byte U8 load.
+    // Aliasing: Local options struct.
+    // Context: Reading delete_mode flag.
+    // Proof: op != 0 proved above.
+    let del_mode = unsafe { raw_read::<U8>(op + 14usize) } != 0u8;
+    let to_stdout = dz_eq_lit(dz_buf_ptr(archp), dz_buf_len(archp), "-");
+
+    // P0 #1: Reject `zip -d archive.zip` with no member patterns BEFORE touching the archive!
+    if del_mode && n_inputs == 0usize {
+        dz_err_str("dewzip: zip error: Nothing to do! (-d requires member patterns)\n");
+        dz_opts_free(op);
+        dz_buf_free(archp);
+        dz_buf_free(iip);
+        dz_buf_free(iap);
+        dz_buf_free(argp);
+        return 12u32;
+    }
+
+    // Auto-append `.zip` if archive doesn't exist and basename has no `.` (Info-ZIP convention)
+    let statp = addr_of_mut(DZ_MAIN_STAT);
+    if !to_stdout && statp != 0usize {
+        let cur_p = dz_buf_ptr(archp);
+        let cur_l = dz_buf_len(archp);
+        if dz_fstatat(DZ_AT_FDCWD, cur_p, statp, 0u64) == DZ_ENOENT && !dz_basename_has_dot(cur_p, cur_l) {
+            if dz_buf_push_u8(archp, b'.') && dz_buf_push_u8(archp, b'z') &&
+               dz_buf_push_u8(archp, b'i') && dz_buf_push_u8(archp, b'p') &&
+               dz_buf_push_u8(archp, 0u8) {
+                if dz_buf_len(archp) > 0usize { dz_buf_set_len(archp, dz_buf_len(archp) - 1usize); }
+            }
+        }
+    }
+
+    // Load existing archive if present; P0 #2: NEVER silently overwrite an unreadable/corrupt existing file!
+    var old_fb: DzBuf = zeroed;
+    var old_info: [U64; 3] = zeroed;
+    var old_arch: DzArchive = zeroed;
+    let old_fbp = addr_of_mut(old_fb);
+    let old_ip = addr_of_mut(old_info);
+    let old_ap = addr_of_mut(old_arch);
+    var have_old = false;
+    var is_chardev = false;
+    var existing_mode = 0x1A4u32;
+    var existing_dev = 0u64;
+    var existing_ino = 0u64;
+    var old_ptr = 0usize;
+    var old_len = 0usize;
+    var old_is_mmap = false;
+    var load_err = 0u32;
+
+    if !to_stdout && statp != 0usize {
+        let st_rc = dz_fstatat(DZ_AT_FDCWD, dz_buf_ptr(archp), statp, 0u64);
+        if st_rc == 0i64 {
+            prove statp != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Offsets 0, 8, 24 < 112 inside [U64; 14] DZ_MAIN_STAT.
+            // Alignment: #align(16) [U64; 14].
+            // Aliasing: Single-threaded stat scratch.
+            // Context: Reading existing archive dev, ino, and file mode.
+            // Proof: statp != 0 proved above.
+            existing_dev = unsafe { raw_read::<U64>(statp + 0usize) };
+            prove statp != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Offset 8 < 112 inside DZ_MAIN_STAT.
+            // Alignment: 8-byte aligned U64.
+            // Aliasing: Single-threaded stat scratch.
+            // Context: Reading existing archive inode.
+            // Proof: statp != 0 proved above.
+            existing_ino = unsafe { raw_read::<U64>(statp + 8usize) };
+            prove statp != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Offset 24 == DZ_ST_MODE * 8 < 112 inside DZ_MAIN_STAT.
+            // Alignment: 8-byte aligned U64.
+            // Aliasing: Single-threaded stat scratch.
+            // Context: Validating existing archive file type and preserving permissions.
+            // Proof: statp != 0 proved above.
+            let ex_mode = u32_from_u64_trunc(unsafe { raw_read::<U64>(statp + 24usize) });
+            let ex_type = ex_mode & DZ_S_IFMT;
+            if ex_type == DZ_S_IFCHR {
+                is_chardev = true;
+            } else if ex_type == DZ_S_IFREG {
+                existing_mode = ex_mode & 0x1FFu32;
+                if dz_load_archive_file(dz_buf_ptr(archp), dz_buf_len(archp), false, old_fbp, old_ip) != 0i32 {
+                    dz_err_str("dewzip: error reading existing archive (preserved untouched)\n");
+                    load_err = 12u32;
+                } else {
+                    prove old_ip != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: old_ip points to local [U64; 3] (24 bytes).
+                    // Alignment: 8-byte aligned U64 slots.
+                    // Aliasing: Local buffer.
+                    // Context: Reading existing archive buffer slice for update/freshen/delete.
+                    // Proof: old_ip != 0 proved above.
+                    old_ptr = usize_from_u64(unsafe { raw_read::<U64>(old_ip + 0usize) });
+                    prove old_ip != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: Offset 8 < 24 inside local [U64; 3].
+                    // Alignment: 8-byte aligned U64.
+                    // Aliasing: Local buffer.
+                    // Context: Reading existing archive byte length.
+                    // Proof: old_ip != 0 proved above.
+                    old_len = usize_from_u64(unsafe { raw_read::<U64>(old_ip + 8usize) });
+                    prove old_ip != 0usize;
+                    // SAFETY:
+                    // Validity/Bounds: Offset 16 < 24 inside local [U64; 3].
+                    // Alignment: 8-byte aligned U64.
+                    // Aliasing: Local buffer.
+                    // Context: Reading existing archive mmap flag.
+                    // Proof: old_ip != 0 proved above.
+                    old_is_mmap = unsafe { raw_read::<U64>(old_ip + 16usize) } != 0u64;
+                    if dz_archive_parse(old_ap, old_ptr, old_len) != 0i32 {
+                        dz_err_str("dewzip: existing archive is corrupt or not a valid ZIP (preserved untouched)\n");
+                        load_err = 12u32;
+                    } else {
+                        have_old = true;
+                    }
+                }
+            } else {
+                dz_err_str("dewzip: target archive exists and is not a regular file\n");
+                load_err = 15u32;
+            }
+        } else if st_rc != DZ_ENOENT {
+            dz_err_str("dewzip: cannot stat target archive\n");
+            load_err = 15u32;
+        }
+    }
+
+    if load_err != 0u32 {
+        dz_archive_free(old_ap);
+        if old_is_mmap && old_ptr != 0usize && old_len > 0usize { dz_munmap(old_ptr, old_len); }
+        dz_buf_free(old_fbp);
+        dz_opts_free(op);
+        dz_buf_free(archp);
+        dz_buf_free(iip);
+        dz_buf_free(iap);
+        dz_buf_free(argp);
+        return load_err;
+    }
+
+    // Reject empty-work / invalid invocations BEFORE creating any temp or output archive!
+    let implicit_refresh = !del_mode && n_inputs == 0usize && (upd_mode || fresh_mode) && have_old;
+    if (del_mode && !have_old) ||
+       (fresh_mode && !have_old) ||
+       (!del_mode && !implicit_refresh && n_inputs == 0usize && !(read_comment && have_old)) {
+        dz_err_str("dewzip: zip error: Nothing to do!\n");
+        dz_archive_free(old_ap);
+        if old_is_mmap && old_ptr != 0usize && old_len > 0usize { dz_munmap(old_ptr, old_len); }
+        dz_buf_free(old_fbp);
+        dz_opts_free(op);
+        dz_buf_free(archp);
+        dz_buf_free(iip);
+        dz_buf_free(iap);
+        dz_buf_free(argp);
+        return 12u32;
+    }
+
+    // P1 #3: Open output destination (stdout, chardev like /dev/full, or EXCLUSIVE unique temp file — zero destructive fallback!)
+    var tmp_path: DzBuf = zeroed;
+    let tmpp = addr_of_mut(tmp_path);
+    var used_temp = false;
+    var out_fd = 1i64;
+    if !to_stdout {
+        if is_chardev {
+            out_fd = dz_openat(DZ_AT_FDCWD, dz_buf_ptr(archp), DZ_O_WRONLY | DZ_O_CLOEXEC, 0u64);
+        } else {
+            let open_mode = if have_old { u64_from_u32(existing_mode) } else { 0x1A4u64 };
+            out_fd = dz_open_unique_temp(dz_buf_ptr(archp), dz_buf_len(archp), b't', open_mode, tmpp);
+            if out_fd >= 0i64 {
+                used_temp = true;
+                // P2 #13: Explicitly preserve existing archive permissions (bypassing process umask)
+                if have_old {
+                    let _ = dz_fchmod(out_fd, u64_from_u32(existing_mode));
+                }
+            }
+        }
+        if out_fd < 0i64 {
+            dz_err_str("dewzip: cannot create output archive ");
+            dz_err_bytes(dz_buf_ptr(archp), dz_buf_len(archp));
+            dz_err_str("\n");
+            dz_archive_free(old_ap);
+            if old_is_mmap && old_ptr != 0usize && old_len > 0usize { dz_munmap(old_ptr, old_len); }
+            dz_buf_free(old_fbp);
+            dz_buf_free(tmpp);
+            dz_opts_free(op);
+            dz_buf_free(archp);
+            dz_buf_free(iip);
+            dz_buf_free(iap);
+            dz_buf_free(argp);
+            return 15u32;
+        }
+    }
+
+    // P1 #6: Register existing target archive and staging temp file (st_dev, st_ino) to skip during `-r`
+    if have_old {
+        dz_opts_set_skip_file(op, 0u32, existing_dev, existing_ino);
+    }
+    if used_temp && statp != 0usize && dz_fstat(out_fd, statp) == 0i64 {
+        prove statp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offsets 0, 8 < 112 inside DZ_MAIN_STAT.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Single-threaded stat scratch.
+        // Context: Recording staging temp file st_dev/st_ino to skip during -r.
+        // Proof: statp != 0 proved above.
+        let tdev = unsafe { raw_read::<U64>(statp + 0usize) };
+        prove statp != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offset 8 < 112 inside DZ_MAIN_STAT.
+        // Alignment: 8-byte aligned U64.
+        // Aliasing: Single-threaded stat scratch.
+        // Context: Recording staging temp file st_ino to skip during -r.
+        // Proof: statp != 0 proved above.
+        let tino = unsafe { raw_read::<U64>(statp + 8usize) };
+        dz_opts_set_skip_file(op, 1u32, tdev, tino);
+    }
+
+    var writer: DzZipWriter = zeroed;
+    let wp = addr_of_mut(writer);
+    dz_writer_init(wp, out_fd, to_stdout, op);
+
+    // P2 #12: Read new archive comment (`-z`) or preserve existing archive comment across updates
+    var cmt_buf: DzBuf = zeroed;
+    let cmtp = addr_of_mut(cmt_buf);
+    if read_comment {
+        if dz_read_zip_comment_stdin(cmtp) {
+            let _ = dz_writer_set_arch_comment(wp, dz_buf_ptr(cmtp), dz_buf_len(cmtp));
+        }
+    } else if have_old {
+        prove old_ap != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offsets 104, 112 < 120 inside local DzArchive.
+        // Alignment: 8-byte aligned USize.
+        // Aliasing: Local archive struct.
+        // Context: Preserving existing archive comment across updates.
+        // Proof: old_ap != 0 proved above.
+        let ac_off = unsafe { raw_read::<USize>(old_ap + 104usize) };
+        prove old_ap != 0usize;
+        // SAFETY:
+        // Validity/Bounds: Offset 112 < 120 inside local DzArchive.
+        // Alignment: 8-byte aligned USize.
+        // Aliasing: Local archive struct.
+        // Context: Reading existing archive comment length.
+        // Proof: old_ap != 0 proved above.
+        let ac_len = unsafe { raw_read::<USize>(old_ap + 112usize) };
+        if ac_len > 0usize && ac_off <= old_len && ac_len <= old_len - ac_off && old_ptr != 0usize {
+            let _ = dz_writer_set_arch_comment(wp, old_ptr + ac_off, ac_len);
+        }
+    }
+
+    var add_err = 0u32;
+    var copy_ok = true;
+    var deleted_cnt = 0usize;
+    let old_arg = if have_old { old_ap } else { 0usize };
+
+    if del_mode {
+        // Move input args into include filter patterns so dz_zip_copy_retained_old deletes matching entries
+        var k = 0usize;
+        while k < n_inputs {
+            invariant k <= n_inputs
+            decreases n_inputs - k
+            let roff = k << 4usize;
+            if roff + 16usize <= dz_buf_len(iip) {
+                let ioff = usize_from_u64(dz_rd_u64_le(dz_buf_ptr(iip), roff));
+                let ilen = usize_from_u64(dz_rd_u64_le(dz_buf_ptr(iip), roff + 8usize));
+                if ioff <= dz_buf_len(iap) && ilen <= dz_buf_len(iap) - ioff {
+                    let _ = dz_opts_add_pattern(op, false, dz_buf_ptr(iap) + ioff, ilen);
+                }
+            }
+            k = k + 1usize;
+        }
+        copy_ok = dz_zip_copy_retained_old(wp, old_ap, op, true, addr_of_mut(deleted_cnt));
+    } else if implicit_refresh {
+        // P2 #10 & Round-2 P2 #7: Implicit `zip -u archive.zip` / `zip -f archive.zip` with 0 input args.
+        // If zero files were newer on disk (and not updating comment via -z), exit 12 without rewriting archive!
+        let rrc = dz_zip_refresh_existing(wp, op, old_ap);
+        if rrc != 0u32 { add_err = rrc; }
+        if add_err == 0u32 {
+            prove wp != 0usize;
+            // SAFETY:
+            // Validity/Bounds: Offset 24 < 176 inside local DzZipWriter.
+            // Alignment: 8-byte aligned USize.
+            // Aliasing: Local writer struct.
+            // Context: Checking count of refreshed entries for implicit -u/-f no-op detection.
+            // Proof: wp != 0 proved above.
+            let refreshed = unsafe { raw_read::<USize>(wp + 24usize) };
+            if refreshed == 0usize && !read_comment {
+                add_err = 12u32;
+            } else {
+                copy_ok = dz_zip_copy_retained_old(wp, old_ap, op, false, 0usize);
+            }
+        }
+    } else {
+        // Add each requested input (file, directory tree, or stdin "-")
+        var k = 0usize;
+        while k < n_inputs {
+            invariant k <= n_inputs
+            decreases n_inputs - k
+            let roff = k << 4usize;
+            if roff + 16usize <= dz_buf_len(iip) {
+                let ioff = usize_from_u64(dz_rd_u64_le(dz_buf_ptr(iip), roff));
+                let ilen = usize_from_u64(dz_rd_u64_le(dz_buf_ptr(iip), roff + 8usize));
+                if ioff <= dz_buf_len(iap) && ilen <= dz_buf_len(iap) - ioff {
+                    let in_cstr = dz_buf_ptr(iap) + ioff;
+                    if dz_eq_lit(in_cstr, ilen, "-") {
+                        var sbuf: DzBuf = zeroed;
+                        let sbp = addr_of_mut(sbuf);
+                        if !dz_read_fd_into_buf(0i64, sbp, 0usize) {
+                            if add_err == 0u32 { add_err = 1u32; }
+                        } else {
+                            var m5: [U64; 5] = zeroed;
+                            let m5p = addr_of_mut(m5);
+                            let now = dz_clock_realtime_sec();
+                            prove m5p != 0usize;
+                            // SAFETY:
+                            // Validity/Bounds: m5p points to local [U64; 5] (40 bytes).
+                            // Alignment: 8-byte aligned U64 slots.
+                            // Aliasing: Local buffer.
+                            // Context: Packing stdin '-' entry metadata.
+                            // Proof: m5p != 0 proved above.
+                            unsafe {
+                                raw_write::<U64>(m5p + 0usize, u64_from_u32((DZ_S_IFREG | 0x1A4u32) << 16u32));
+                                raw_write::<U64>(m5p + 8usize, u64_from_i64_bits(now));
+                                raw_write::<U64>(m5p + 16usize, 0u64);
+                                raw_write::<U64>(m5p + 24usize, 0u64);
+                                raw_write::<U64>(m5p + 32usize, 0u64);
+                            }
+                            // R3-P2: Carry over existing per-member comment when replacing `-` from stdin
+                            if have_old {
+                                let _ = dz_archive_member_comment(old_ap, in_cstr, ilen, m5p + 24usize);
+                            }
+                            if !dz_writer_add_mem(wp, in_cstr, ilen, dz_buf_ptr(sbp), dz_buf_len(sbp), m5p) {
+                                if add_err == 0u32 { add_err = 1u32; }
+                            }
+                        }
+                        dz_buf_free(sbp);
+                    } else {
+                        let trc = dz_zip_add_tree(wp, op, old_arg, in_cstr, ilen);
+                        if trc == 16u32 {
+                            add_err = 16u32;
+                        } else if trc != 0u32 && add_err == 0u32 {
+                            add_err = trc;
+                        }
+                    }
+                }
+            }
+            k = k + 1usize;
+        }
+        // Copy any unchanged entries from existing archive (only if inputs succeeded cleanly)
+        if have_old && add_err == 0u32 {
+            copy_ok = dz_zip_copy_retained_old(wp, old_ap, op, false, 0usize);
+        }
+    }
+
+    // P1 #4 & P3 #16: Only finalize and commit temp archive when ALL additions/copies/deletions succeeded!
+    let work_ok = copy_ok && add_err == 0u32 && (!del_mode || deleted_cnt > 0usize);
+    let fin_ok = if work_ok { dz_writer_finish(wp) } else { false };
+    let out_ok = if to_stdout { true } else { dz_out_flush() };
+    var rc = 0u32;
+
+    if !to_stdout {
+        let crc = dz_close(out_fd);
+        if !work_ok {
+            if used_temp {
+                let _ = dz_unlinkat(DZ_AT_FDCWD, dz_buf_ptr(tmpp), 0u64);
+            }
+            if add_err == 16u32 {
+                rc = 16u32;
+            } else {
+                rc = 12u32;
+            }
+        } else if !fin_ok || crc < 0i64 {
+            if used_temp {
+                let _ = dz_unlinkat(DZ_AT_FDCWD, dz_buf_ptr(tmpp), 0u64);
+            }
+            dz_err_str("dewzip: I/O error writing output archive\n");
+            rc = 14u32;
+        } else if used_temp {
+            let rrc = dz_renameat(DZ_AT_FDCWD, dz_buf_ptr(tmpp), DZ_AT_FDCWD, dz_buf_ptr(archp));
+            if rrc < 0i64 {
+                let _ = dz_unlinkat(DZ_AT_FDCWD, dz_buf_ptr(tmpp), 0u64);
+                dz_err_str("dewzip: failed to replace target archive\n");
+                rc = 14u32;
+            }
+        }
+    } else if !work_ok {
+        rc = if add_err == 16u32 { 16u32 } else { 12u32 };
+    } else if !fin_ok {
+        dz_err_str("dewzip: I/O error writing archive to stdout\n");
+        rc = 14u32;
+    }
+
+    if rc == 0u32 && !out_ok { rc = 14u32; }
+
+    dz_buf_free(cmtp);
+    dz_writer_free(wp);
+    dz_archive_free(old_ap);
+    if old_is_mmap && old_ptr != 0usize && old_len > 0usize { dz_munmap(old_ptr, old_len); }
+    dz_buf_free(old_fbp);
+    dz_buf_free(tmpp);
+    dz_opts_free(op);
+    dz_buf_free(archp);
+    dz_buf_free(iip);
+    dz_buf_free(iap);
+    dz_buf_free(argp);
+    rc
+}
+
+// ============================================================================
+// Main Entrypoint
+// ============================================================================
+
+pub fn main() -> U32 {
+    // Ignore SIGXFSZ so hitting RLIMIT_FSIZE yields -EFBIG to write(2), allowing clean staging temp cleanup!
+    dz_ignore_sigxfsz();
+    let argc = dz_args_count();
+    prove argc <= 0x0FFF_FFFFu32;
+    let mode_and_idx = dz_detect_mode(argc);
+    let mode = u32_from_u64_trunc(mode_and_idx >> 32u64);
+    let start_idx = u32_from_u64_trunc(mode_and_idx & 0xFFFF_FFFFu64);
+    if mode == DZ_MODE_UNZIP {
+        dz_run_unzip_cli(argc, start_idx)
+    } else {
+        dz_run_zip_cli(argc, start_idx)
+    }
+}
