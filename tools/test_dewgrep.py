@@ -356,12 +356,12 @@ def main() -> None:
         # R5 P1: alternating short/long (>16 KiB) lines must not reuse stale static dead-cache gen!
         alt_lines = b"x\nx\n" + (b"x" * 16385) + b"\na\n" + (b"y" * 20000) + b"\naa\n"
         assert_same("R5 P1: alternating short/long -Eno a+", ["-Eno", "a+"], ["-no", "a+"], stdin_bytes=alt_lines)
-        # R5 P2.2: 4,020B and >4,096B (exceeding Linux PATH_MAX!) directory paths under -r (TMPDIR-length independent!)
+        # R5 P2.2: 4,020B and >4,096B (exceeding Linux PATH_MAX!) directory paths under -r (byte-length safe for multibyte TMPDIR!)
         long_root = tdir / "long_dir_root"
         cur_ld = long_root
-        while len(str(cur_ld)) + 201 < 4020:
+        while len(os.fsencode(str(cur_ld))) + 201 < 4020:
             cur_ld = cur_ld / ("d" * 200)
-        rem_len = max(1, 4020 - len(str(cur_ld)) - 1)
+        rem_len = max(1, 4020 - len(os.fsencode(str(cur_ld))) - 1)
         cur_ld = cur_ld / ("e" * min(rem_len, 200))
         cur_ld.mkdir(parents=True)
         (cur_ld / "hit.txt").write_bytes(b"LONG_DIR_MATCH_4020\n")
@@ -371,8 +371,7 @@ def main() -> None:
         TEST_COUNT += 1
         print("  [ok] R5 P2.2: 4,020-byte directory path searched cleanly under -r")
 
-        # R6 P2.1: >4,096B path (past Linux PATH_MAX) via component-wise openat fallback!
-        # Create deeper directory using dir_fd relative mkdir/open so Python doesn't hit PATH_MAX either.
+        # R6/R7 P2: >4,096B path (past PATH_MAX) through 0111 execute-only ancestor, trailing-slash file error, & 4096-component cap
         pfd = os.open(str(cur_ld), os.O_RDONLY | os.O_DIRECTORY)
         try:
             for seg in ["p" * 150, "q" * 150]:
@@ -390,6 +389,31 @@ def main() -> None:
         assert d_rc == g_rc == 0 and d_out == g_out and d_err == b"", f"R6 P2.1 >4096B dir mismatch: rc={d_rc}/{g_rc}, out={d_out!r}, err={d_err!r}"
         TEST_COUNT += 1
         print("  [ok] R6 P2.1: >4,096-byte (past PATH_MAX) directory path matched cleanly via openat")
+
+        # R7 P2.1: execute-only 0111 ancestor above >4096B descendant
+        os.chmod(str(long_root), 0o111)
+        try:
+            sub_start = long_root / ("d" * 200)
+            d_rc, d_out, d_err = run_cmd([str(DEWGREP), "-rh", "DEEP_PATH_MAX_4320", str(sub_start)])
+            g_rc, g_out, _ = run_cmd(["grep", "-Erh", "DEEP_PATH_MAX_4320", str(sub_start)])
+            assert d_rc == g_rc == 0 and d_out == g_out and d_err == b"", f"R7 P2.1 0111 ancestor mismatch: rc={d_rc}/{g_rc}, err={d_err!r}"
+            TEST_COUNT += 1
+            print("  [ok] R7 P2.1: execute-only (0111) ancestor traversal past PATH_MAX")
+        finally:
+            os.chmod(str(long_root), 0o755)
+
+        # R7 P2.2 & P2.3: >4096 components error + trailing slash on regular file error
+        reg_ex = tdir / "example_reg.txt"
+        reg_ex.write_bytes(b"REGULAR_FILE_DATA\n")
+        long_slash_path = ("./" * 2048) + str(reg_ex.relative_to(tdir)) + "/"
+        p_slash = subprocess.run([str(DEWGREP), "REGULAR", long_slash_path], cwd=str(tdir), capture_output=True, env=ENV_C)
+        assert p_slash.returncode == 2 and p_slash.stdout == b"" and len(p_slash.stderr) > 0, f"R7 P2.3 trailing slash fail: rc={p_slash.returncode}"
+        TEST_COUNT += 1
+        long_comp_path = ("./" * 4096) + "no_such_path"
+        p_comp = subprocess.run([str(DEWGREP), "x", long_comp_path], cwd=str(tdir), capture_output=True, env=ENV_C)
+        assert p_comp.returncode == 2 and p_comp.stdout == b"" and len(p_comp.stderr) > 0, f"R7 P2.2 4096-comp fail: rc={p_comp.returncode}"
+        TEST_COUNT += 1
+        print("  [ok] R7 P2.2/P2.3: trailing-slash regular file & 4096-component exhaustion reject cleanly with exit 2")
 
         # Recursive directory walk test (compare sorted output lines vs grep -rn)
         d_rc, d_out, _ = run_cmd([str(DEWGREP), "-rn", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])
