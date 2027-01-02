@@ -268,6 +268,47 @@ def main() -> None:
         TEST_COUNT += 1
         print("  [ok] R2 P2.1: -R dangling symlink reports error + exit 2")
 
+        # === Astra Round 3 P1/P2 Regression Tests ===
+        print("==> Running Astra Round 3 P1/P2 regression tests")
+        # R3 P1.1: repeated -o 'a|a+b', -o -e '' -e 'a+b', -co, -qo linear time on 16 KiB
+        data16k = (b"a" * 16384) + b"\n"
+        for lbl, r3_args in [
+            ("R3 P1.1: 16KiB -o a|a+b", ["-o", "a|a+b"]),
+            ("R3 P1.1: 16KiB -o -e '' -e a+b", ["-o", "-e", "", "-e", "a+b"]),
+            ("R3 P1.1: 16KiB -co a|a+b", ["-co", "a|a+b"]),
+            ("R3 P1.1: 16KiB -qo a|a+b", ["-qo", "a|a+b"]),
+        ]:
+            t0 = time.perf_counter()
+            d_rc, d_out, _ = run_cmd([str(DEWGREP), *r3_args], stdin_bytes=data16k)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            g_rc, g_out, _ = run_cmd(["grep", "-E", *r3_args], stdin_bytes=data16k)
+            assert d_rc == g_rc and d_out == g_out and dt_ms < 250.0, f"{lbl} fail: rc={d_rc}/{g_rc}, {dt_ms:.1f}ms"
+            TEST_COUNT += 1
+            print(f"  [ok] {lbl} ({dt_ms:.2f} ms)")
+        # R3 P1.2: literal brace prefilter x{[0-9]+}
+        assert_same("R3 P1.2: x{[0-9]+} match", ["x{[0-9]+}"], ["x{[0-9]+}"], stdin_bytes=b"x{3}\n")
+        assert_same("R3 P1.2: x{[0-9]+} miss", ["x{[0-9]+}"], ["x{[0-9]+}"], stdin_bytes=b"x3\n")
+        # R3 P2.1: -R sibling directory alias prints both paths without loop warning
+        alias_dir = tdir / "aliasdir"
+        (alias_dir / "real").mkdir(parents=True)
+        (alias_dir / "real" / "data").write_bytes(b"ALIAS_HIT\n")
+        os.symlink("real", alias_dir / "link")
+        d_rc, d_out, d_err = run_cmd([str(DEWGREP), "-R", "ALIAS_HIT", str(alias_dir)])
+        g_rc, g_out, _ = run_cmd(["grep", "-ER", "ALIAS_HIT", str(alias_dir)])
+        assert d_rc == g_rc == 0 and sorted(d_out.splitlines()) == sorted(g_out.splitlines()) and d_err == b"", (
+            f"-R alias mismatch: {d_out!r} vs {g_out!r}, err={d_err!r}"
+        )
+        TEST_COUNT += 1
+        print("  [ok] R3 P2.1: -R sibling directory alias visited cleanly without false loop warning")
+        # R3 P2.2: 4096B + empty in -Fio / -Fo / ERE + 33 distinct 64B literals
+        assert_same("R3 P2.2: -Fio -e '' -e 4096B", ["-Fio", "-e", "", "-e", p4096], ["-io", "-e", "", "-e", p4096], stdin_bytes=(p4096 + "\n").encode(), fixed=True)
+        assert_same("R3 P2.2: -o -e '' -e 4096B ERE", ["-o", "-e", "", "-e", p4096], ["-o", "-e", "", "-e", p4096], stdin_bytes=(p4096 + "\n").encode())
+        args33 = [x for i in range(33) for x in ("-e", f"PAT_{i:02d}_" + "x" * 57)]
+        assert_same("R3 P2.2: 33x64B literals", ["-F", *args33], args33, stdin_bytes=(f"PAT_32_" + "x" * 57 + "\n").encode(), fixed=True)
+        # R3 P2.3: -Fiow and -Eiow adjacent punctuation
+        assert_same("R3 P2.3: -Fiow -e a -e - on A-", ["-Fiow", "-e", "a", "-e", "-"], ["-iow", "-e", "a", "-e", "-"], stdin_bytes=b"A-\n", fixed=True)
+        assert_same("R3 P2.3: -Eiow a|- on A-", ["-Eiow", "a|-"], ["-iow", "a|-"], stdin_bytes=b"A-\n")
+
         # Recursive directory walk test (compare sorted output lines vs grep -rn)
         d_rc, d_out, _ = run_cmd([str(DEWGREP), "-rn", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])
         g_rc, g_out, _ = run_cmd(["grep", "-Ern", "dg_memmem_avx2", str(ROOT / "userspace" / "dewgrep")])

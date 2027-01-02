@@ -10,7 +10,7 @@ pub const DG_MODE_MULTI_LIT: U32 = 4u32
 pub const DG_MODE_REGEX: U32 = 5u32
 
 pub const DG_MAX_PAT: USize = 65536usize
-pub const DG_MAX_ALTS: U32 = 32u32
+pub const DG_MAX_ALTS: U32 = 1024u32
 pub const DG_MAX_NFA: U32 = 2048u32
 pub const DG_MAX_CCLASS: U32 = 64u32
 
@@ -57,6 +57,8 @@ local const MS_ALT_PAIR_OK: USize = 25usize
 local const MS_ALT_TEDDY_OK: USize = 26usize
 local const MS_ALT_TEDDY_OFF: USize = 27usize
 local const MS_ALT_ICASE: USize = 28usize
+local const MS_DEAD_GEN: USize = 29usize
+local const MS_ALT_HAS_EMPTY: USize = 30usize
 
 // English + source-code byte frequency table (0 = rarest, 255 = most common).
 local const DG_BYTE_RANK: [U8; 256] = [
@@ -95,15 +97,15 @@ local const DG_BYTE_RANK: [U8; 256] = [
 ]
 
 #align(16)
-static mut DG_MSTATE: [U64; 29] = zeroed
+static mut DG_MSTATE: [U64; 31] = zeroed
 #align(16)
 static mut DG_PAT_BUF: [U8; 65536] = zeroed
 #align(16)
 static mut DG_PAT_LO: [U8; 65536] = zeroed
 #align(16)
-static mut DG_ALT_OFF: [U32; 32] = zeroed
+static mut DG_ALT_OFF: [U32; 1024] = zeroed
 #align(16)
-static mut DG_ALT_LEN: [U32; 32] = zeroed
+static mut DG_ALT_LEN: [U32; 1024] = zeroed
 #align(8)
 static mut DG_ALT_FIRST_B: [U8; 4] = zeroed
 #align(16)
@@ -138,33 +140,103 @@ static mut DG_SEEN_GEN: [U32; 2048] = zeroed
 static mut DG_NFA_CLONE_MAP: [U16; 2048] = zeroed
 #align(16)
 static mut DG_RE_SCRATCH: [U8; 65536] = zeroed
+// Direct-mapped dead-(state, pos) memoization table for linear-time repeated `-o` regex spans
+#align(16)
+static mut DG_DEAD_KEY: [U64; 131072] = zeroed
+#align(16)
+static mut DG_STEP_LOG: [U64; 65536] = zeroed
 
 #inline
 local fn ms_get(idx: USize) -> U64 {
     returns(_ => true)
-    if idx >= 29usize { return 0u64; }
-    prove idx < 29usize;
+    if idx >= 31usize { return 0u64; }
+    prove idx < 31usize;
     // SAFETY:
-    // Validity/Bounds: idx < 29 == DG_MSTATE.len.
-    // Alignment: #align(16) [U64; 29]; idx * 8 preserves 8-byte alignment.
+    // Validity/Bounds: idx < 31 == DG_MSTATE.len.
+    // Alignment: #align(16) [U64; 31]; idx * 8 preserves 8-byte alignment.
     // Aliasing: Single-threaded matcher state.
     // Context: Reading matcher metadata slot.
-    // Proof: idx < 29 proved above.
+    // Proof: idx < 31 proved above.
     unsafe { raw_read::<U64>(addr_of(DG_MSTATE) + (idx << 3usize)) }
 }
 
 #inline
 local fn ms_set(idx: USize, val: U64) -> Unit {
     returns(_ => true)
-    if idx >= 29usize { return; }
-    prove idx < 29usize;
+    if idx >= 31usize { return; }
+    prove idx < 31usize;
     // SAFETY:
-    // Validity/Bounds: idx < 29 == DG_MSTATE.len.
-    // Alignment: #align(16) [U64; 29]; idx * 8 preserves 8-byte alignment.
+    // Validity/Bounds: idx < 31 == DG_MSTATE.len.
+    // Alignment: #align(16) [U64; 31]; idx * 8 preserves 8-byte alignment.
     // Aliasing: Single-threaded matcher state.
     // Context: Writing matcher metadata slot.
-    // Proof: idx < 29 proved above.
+    // Proof: idx < 31 proved above.
     unsafe { raw_write::<U64>(addr_of_mut(DG_MSTATE) + (idx << 3usize), val); }
+}
+
+pub fn dg_nfa_dead_reset_line() -> Unit {
+    returns(_ => true)
+    var g = u32_from_u64_trunc(ms_get(MS_DEAD_GEN)) + 1u32;
+    if g == 0u32 || g >= 65535u32 {
+        // SAFETY:
+        // Validity/Bounds: 1048576 bytes == 131072 * sizeof(U64) == DG_DEAD_KEY size.
+        // Alignment: Byte memset.
+        // Aliasing: Single-threaded NFA simulation.
+        // Context: Clearing dead-state cache on 16-bit generation wrap.
+        // Proof: Constant 1048576 == array byte size.
+        unsafe { raw_mem_set(addr_of_mut(DG_DEAD_KEY), 0u8, 1048576usize); }
+        g = 1u32;
+    }
+    ms_set(MS_DEAD_GEN, u64_from_u32(g));
+}
+
+#inline
+local fn dg_dead_slot(st: U32, off: USize) -> USize {
+    returns(r => r < 131072usize)
+    let h = (u64_from_usize(off) * 2654435761u64) ^ (u64_from_u32(st) * 40503u64);
+    let idx = usize_from_u64((h ^ (h >> 17u64)) & 131071u64);
+    if idx < 131072usize { idx } else { 0usize }
+}
+
+#inline
+local fn dg_dead_pack(dgen: U32, st: U32, off: USize) -> U64 {
+    returns(_ => true)
+    let g64 = u64_from_u32(dgen & 0xFFFFu32) << 48u64;
+    let s64 = u64_from_u32(st & 0xFFFu32) << 36u64;
+    let o64 = u64_from_usize(off) & 0x000F_FFFF_FFFFu64;
+    g64 | s64 | o64
+}
+
+#inline
+local fn dg_dead_test(dgen: U32, st: U32, off: USize) -> Bool {
+    returns(_ => true)
+    if dgen == 0u32 || off >= 0x10_0000_0000usize { return false; }
+    let slot = dg_dead_slot(st, off);
+    let key = dg_dead_pack(dgen, st, off);
+    prove slot < 131072usize;
+    // SAFETY:
+    // Validity/Bounds: slot < 131072 == DG_DEAD_KEY.len.
+    // Alignment: 8-byte aligned U64 load.
+    // Aliasing: Single-threaded NFA simulation.
+    // Context: Checking whether (st, off) is proven dead on this line.
+    // Proof: slot < 131072 proved above.
+    unsafe { raw_read::<U64>(addr_of(DG_DEAD_KEY) + (slot << 3usize)) } == key
+}
+
+#inline
+local fn dg_dead_mark(dgen: U32, st: U32, off: USize) -> Unit {
+    returns(_ => true)
+    if dgen == 0u32 || off >= 0x10_0000_0000usize { return; }
+    let slot = dg_dead_slot(st, off);
+    let key = dg_dead_pack(dgen, st, off);
+    prove slot < 131072usize;
+    // SAFETY:
+    // Validity/Bounds: slot < 131072 == DG_DEAD_KEY.len.
+    // Alignment: 8-byte aligned U64 store.
+    // Aliasing: Single-threaded NFA simulation.
+    // Context: Recording proven-dead (st, off) for linear-time repeated -o matching.
+    // Proof: slot < 131072 proved above.
+    unsafe { raw_write::<U64>(addr_of_mut(DG_DEAD_KEY) + (slot << 3usize), key); }
 }
 
 #inline
@@ -263,7 +335,7 @@ local fn dg_pick_rare_pair(buf: USize, len: USize, out_r0: USize, out_r1: USize)
 
 local fn dg_try_compile_multi_lit_sep(pat: USize, plen: USize, sep: U8, icase: Bool, check_meta: Bool) -> Bool {
     returns(_ => true)
-    if pat == 0usize || plen < 3usize || plen >= DG_MAX_PAT { return false; }
+    if pat == 0usize || plen < 2usize || plen >= DG_MAX_PAT { return false; }
     var has_sep = false;
     var i = 0usize;
     while i < plen {
@@ -286,6 +358,7 @@ local fn dg_try_compile_multi_lit_sep(pat: USize, plen: USize, sep: U8, icase: B
     let alt_off_p = addr_of_mut(DG_ALT_OFF);
     let alt_len_p = addr_of_mut(DG_ALT_LEN);
     var alt_cnt = 0u32;
+    var has_empty = false;
     var start = 0usize;
     let plen1 = plen + 1usize;
     var k = 0usize;
@@ -304,25 +377,31 @@ local fn dg_try_compile_multi_lit_sep(pat: USize, plen: USize, sep: U8, icase: B
         };
         if is_sep {
             let blen = if k >= start { k - start } else { 0usize };
-            if blen == 0usize || alt_cnt >= DG_MAX_ALTS { return false; }
-            let aoff = usize_from_u32(alt_cnt) << 2usize;
-            prove alt_cnt < 32u32;
-            // SAFETY:
-            // Validity/Bounds: alt_cnt < 32 => aoff + 4 <= 128 == DG_ALT_OFF/LEN size.
-            // Alignment: #align(16) [U32; 32], 4-byte aligned.
-            // Aliasing: Single-threaded compile.
-            // Context: Recording alternation branch slice.
-            // Proof: alt_cnt < 32 proved above.
-            unsafe {
-                raw_write::<U32>(alt_off_p + aoff, u32_from_usize_trunc(start));
-                raw_write::<U32>(alt_len_p + aoff, u32_from_usize_trunc(blen));
+            if blen == 0usize {
+                if sep != b'\n' { return false; }
+                has_empty = true;
+            } else {
+                if alt_cnt >= DG_MAX_ALTS { return false; }
+                let aoff = usize_from_u32(alt_cnt) << 2usize;
+                prove alt_cnt < 1024u32;
+                // SAFETY:
+                // Validity/Bounds: alt_cnt < 1024 => aoff + 4 <= 4096 == DG_ALT_OFF/LEN size.
+                // Alignment: #align(16) [U32; 1024], 4-byte aligned.
+                // Aliasing: Single-threaded compile.
+                // Context: Recording alternation branch slice.
+                // Proof: alt_cnt < 1024 proved above.
+                unsafe {
+                    raw_write::<U32>(alt_off_p + aoff, u32_from_usize_trunc(start));
+                    raw_write::<U32>(alt_len_p + aoff, u32_from_usize_trunc(blen));
+                }
+                alt_cnt = alt_cnt + 1u32;
             }
-            alt_cnt = alt_cnt + 1u32;
             start = k + 1usize;
         }
         k = k + 1usize;
     }
-    if alt_cnt < 2u32 { return false; }
+    if alt_cnt == 0u32 { return false; }
+    if !has_empty && alt_cnt < 2u32 { return false; }
 
     let fmap_p = addr_of_mut(DG_ALT_FIRST_MAP);
     let fb_p = addr_of_mut(DG_ALT_FIRST_B);
@@ -337,11 +416,11 @@ local fn dg_try_compile_multi_lit_sep(pat: USize, plen: USize, sep: U8, icase: B
     var distinct = 0u32;
     var a = 0u32;
     while a < alt_cnt && a < DG_MAX_ALTS {
-        invariant a <= alt_cnt && a <= 32u32
-        decreases 32u32 - a
-        prove a < 32u32;
+        invariant a <= alt_cnt && a <= 1024u32
+        decreases 1024u32 - a
+        prove a < 1024u32;
         // SAFETY:
-        // Validity/Bounds: a < 32 == DG_ALT_OFF.len; fbi < 256; distinct < 3 < 4 == DG_ALT_FIRST_B.len.
+        // Validity/Bounds: a < 1024 == DG_ALT_OFF.len; fbi < 256; distinct < 3 < 4 == DG_ALT_FIRST_B.len.
         // Alignment: Natural alignment.
         // Aliasing: Single-threaded init.
         // Context: Collecting distinct first bytes for AVX2+SWAR memchr3.
@@ -426,21 +505,15 @@ local fn dg_try_compile_multi_lit_sep(pat: USize, plen: USize, sep: U8, icase: B
     // Build 2-byte SIMD Teddy LUTs for 4..32 case-sensitive branches where every branch has len >= 2!
     var teddy_ok = 0u64;
     var teddy_off = 0usize;
-    if !icase && pair_ok == 0u64 && alt_cnt >= 4u32 && alt_cnt <= DG_MAX_ALTS {
+    if !icase && pair_ok == 0u64 && alt_cnt >= 4u32 && alt_cnt <= 32u32 {
         var min_blen = DG_MAX_PAT;
         var all_ge2 = true;
         var ta = 0u32;
-        while ta < alt_cnt && ta < DG_MAX_ALTS {
+        while ta < alt_cnt && ta < 32u32 {
             invariant ta <= alt_cnt && ta <= 32u32
             decreases 32u32 - ta
             let aoff = usize_from_u32(ta) << 2usize;
             prove ta < 32u32;
-            // SAFETY:
-            // Validity/Bounds: ta < 32 == DG_ALT_OFF/LEN.len.
-            // Alignment: 4-byte aligned U32 loads.
-            // Aliasing: Single-threaded compile.
-            // Context: Finding minimum branch length for 2-byte Teddy window selection.
-            // Proof: ta < 32 proved above.
             let off = usize_from_u32(unsafe { raw_read::<U32>(alt_off_p + aoff) });
             let blen = usize_from_u32(unsafe { raw_read::<U32>(alt_len_p + aoff) });
             if blen < 2usize || off + blen > plen {
@@ -451,7 +524,6 @@ local fn dg_try_compile_multi_lit_sep(pat: USize, plen: USize, sep: U8, icase: B
             ta = ta + 1u32;
         }
         if all_ge2 && min_blen >= 2usize {
-            // Search up to min(min_blen - 1, 32) candidate offsets for lowest worst-case pair rank.
             let max_try = if min_blen - 1usize < 32usize { min_blen - 1usize } else { 32usize };
             var best_score = 1000000u32;
             var cand_off = 0usize;
@@ -461,17 +533,11 @@ local fn dg_try_compile_multi_lit_sep(pat: USize, plen: USize, sep: U8, icase: B
                 var worst_pair = 0u32;
                 var sum_pair = 0u32;
                 var k2 = 0u32;
-                while k2 < alt_cnt && k2 < DG_MAX_ALTS {
+                while k2 < alt_cnt && k2 < 32u32 {
                     invariant k2 <= alt_cnt && k2 <= 32u32
                     decreases 32u32 - k2
                     let aoff = usize_from_u32(k2) << 2usize;
                     prove k2 < 32u32;
-                    // SAFETY:
-                    // Validity/Bounds: k2 < 32; off + cand_off + 1 < off + min_blen <= plen.
-                    // Alignment: Natural alignment.
-                    // Aliasing: Read-only pattern.
-                    // Context: Scoring 2-byte Teddy window offset by byte-frequency rank.
-                    // Proof: k2 < 32 proved above; bounds checked before read.
                     let off = usize_from_u32(unsafe { raw_read::<U32>(alt_off_p + aoff) });
                     if off + cand_off + 2usize <= plen {
                         let c0 = unsafe { raw_read::<U8>(pat + off + cand_off) };
@@ -493,25 +559,13 @@ local fn dg_try_compile_multi_lit_sep(pat: USize, plen: USize, sep: U8, icase: B
             }
 
             let luts_p = addr_of_mut(DG_TEDDY_LUTS);
-            // SAFETY:
-            // Validity/Bounds: 64 bytes == DG_TEDDY_LUTS.len.
-            // Alignment: Byte memset.
-            // Aliasing: Single-threaded compile.
-            // Context: Zeroing 2-byte Teddy nibble tables.
-            // Proof: Constant 64 == array size.
             unsafe { raw_mem_set(luts_p, 0u8, 64usize); }
             var tb = 0u32;
-            while tb < alt_cnt && tb < DG_MAX_ALTS {
+            while tb < alt_cnt && tb < 32u32 {
                 invariant tb <= alt_cnt && tb <= 32u32
                 decreases 32u32 - tb
                 let aoff = usize_from_u32(tb) << 2usize;
                 prove tb < 32u32;
-                // SAFETY:
-                // Validity/Bounds: tb < 32; off + teddy_off + 2 <= plen checked before read; nibble < 16.
-                // Alignment: Natural alignment.
-                // Aliasing: Single-threaded compile.
-                // Context: Populating rarest-window 2-byte Teddy nibble bitmasks for branch `tb`.
-                // Proof: tb < 32 proved above; bounds checked below.
                 let off = usize_from_u32(unsafe { raw_read::<U32>(alt_off_p + aoff) });
                 if off + teddy_off + 2usize <= plen {
                     let b0 = u32_from_u8(unsafe { raw_read::<U8>(pat + off + teddy_off) });
@@ -536,6 +590,7 @@ local fn dg_try_compile_multi_lit_sep(pat: USize, plen: USize, sep: U8, icase: B
     ms_set(MS_ALT_TEDDY_OK, teddy_ok);
     ms_set(MS_ALT_TEDDY_OFF, u64_from_usize(teddy_off));
     ms_set(MS_ALT_ICASE, if icase { 1u64 } else { 0u64 });
+    ms_set(MS_ALT_HAS_EMPTY, if has_empty { 1u64 } else { 0u64 });
     ms_set(MS_ALT_CNT, u64_from_u32(alt_cnt));
     ms_set(MS_ALT_FIRST_CNT, u64_from_u32(distinct));
     ms_set(MS_MODE, u64_from_u32(DG_MODE_MULTI_LIT));
@@ -1329,18 +1384,35 @@ local fn dg_extract_regex_prefilter(pat: USize, plen: USize) -> Unit {
             cur_len = 0usize;
         } else if ch == b'{' {
             cur_len = 0usize;
-            // Skip `{m,n}` interval quantifier digits so they are never extracted as literals!
+            // Only skip `{...}` if it is a valid `{m[,n]}` interval quantifier; otherwise
+            // consume ONLY `{` so patterns like `x{[0-9]+}` do not swallow the opening `[`!
             var qj = i + 1usize;
+            var saw_dig = false;
+            var saw_comma = false;
+            var valid_q = false;
             while qj < plen {
                 invariant qj <= plen && pat != 0usize
                 decreases plen - qj
                 prove qj < plen && pat != 0usize;
                 let qc = unsafe { raw_read::<U8>(pat + qj) };
-                qj = qj + 1usize;
-                if qc == b'}' { break; }
-                if (qc < b'0' || qc > b'9') && qc != b',' { break; }
+                if qc == b'}' {
+                    if saw_dig {
+                        qj = qj + 1usize;
+                        valid_q = true;
+                    }
+                    break;
+                }
+                if qc >= b'0' && qc <= b'9' {
+                    saw_dig = true;
+                    qj = qj + 1usize;
+                } else if qc == b',' && saw_dig && !saw_comma {
+                    saw_comma = true;
+                    qj = qj + 1usize;
+                } else {
+                    break;
+                }
             }
-            next_i = qj;
+            if valid_q { next_i = qj; }
         } else if paren == 0u32 && !dg_is_regex_meta(ch) {
             let rem_p = plen - i;
             let next_opt = if rem_p > 1usize {
@@ -1456,7 +1528,7 @@ pub fn dg_compile_pattern(pat_ptr: USize, pat_len: USize, fixed: Bool, icase: Bo
             ms_set(MS_MODE, u64_from_u32(DG_MODE_EMPTY));
             return true;
         }
-        if !has_empty_sub && (fixed || !has_meta) {
+        if fixed || !has_meta {
             if dg_try_compile_multi_lit_sep(addr_of(DG_PAT_BUF), pat_len, b'\n', icase, !fixed) {
                 return true;
             }
@@ -1668,16 +1740,16 @@ pub fn dg_multi_lit_at(pos: USize, end: USize, line_start: USize, line_end: USiz
     var best_len = 0usize;
     var a = 0u32;
     while a < cnt && a < DG_MAX_ALTS {
-        invariant a <= cnt && a <= 32u32
-        decreases 32u32 - a
+        invariant a <= cnt && a <= 1024u32
+        decreases 1024u32 - a
         let aoff = usize_from_u32(a) << 2usize;
-        prove a < 32u32;
+        prove a < 1024u32;
         // SAFETY:
-        // Validity/Bounds: a < 32 => aoff + 4 <= 128 == DG_ALT_OFF/LEN byte size.
+        // Validity/Bounds: a < 1024 => aoff + 4 <= 4096 == DG_ALT_OFF/LEN byte size.
         // Alignment: 4-byte aligned U32 loads.
         // Aliasing: Read-only compiled alternation table.
         // Context: Testing multi-literal candidate for longest valid match (POSIX leftmost-longest).
-        // Proof: a < 32 proved above.
+        // Proof: a < 1024 proved above.
         let off = usize_from_u32(unsafe { raw_read::<U32>(alt_off_p + aoff) });
         let blen = usize_from_u32(unsafe { raw_read::<U32>(alt_len_p + aoff) });
         if blen > best_len && blen <= rem && off + blen <= DG_MAX_PAT {
@@ -2097,6 +2169,10 @@ pub fn dg_nfa_find_span(
         }
     }
 
+    let dgen = u32_from_u64_trunc(ms_get(MS_DEAD_GEN));
+    let log_p = addr_of_mut(DG_STEP_LOG);
+    var log_cnt = 0usize;
+
     let rem = line_end - from_pos;
     var off = 0usize;
     while off < rem {
@@ -2111,6 +2187,7 @@ pub fn dg_nfa_find_span(
         let ch = unsafe { raw_read::<U8>(pos) };
         let ch_lo = dg_ascii_lower(ch);
         let next_pos = pos + 1usize;
+        let pos_off = if pos >= line_start { pos - line_start } else { 0usize };
 
         gen = gen + 1u32;
         if gen == 0u32 || gen >= 0xFFFF_0000u32 {
@@ -2134,6 +2211,19 @@ pub fn dg_nfa_find_span(
             if found && tag > best_start { break; }
             let st = u32_from_u16(unsafe { raw_read::<U16>(cur_p + (iu << 1usize)) });
             if st < DG_MAX_NFA {
+                if want_span && dgen != 0u32 && dg_dead_test(dgen, st, pos_off) {
+                    i = i + 1u32;
+                    continue;
+                }
+                if want_span && dgen != 0u32 && pos_off < 0x10_0000_0000usize {
+                    let lslot = log_cnt & 65535usize;
+                    if lslot < 65536usize {
+                        prove lslot < 65536usize;
+                        let entry = (u64_from_u32(st) << 36u64) | (u64_from_usize(pos_off) & 0x000F_FFFF_FFFFu64);
+                        unsafe { raw_write::<U64>(log_p + (lslot << 3usize), entry); }
+                        log_cnt = log_cnt + 1usize;
+                    }
+                }
                 let st_u = usize_from_u32(st);
                 prove st < 2048u32;
                 let op = unsafe { raw_read::<U8>(op_p + st_u) };
@@ -2192,6 +2282,26 @@ pub fn dg_nfa_find_span(
         }
         ms_set(MS_CUR_LEN, u64_from_u32(nxt_len));
         off = off + 1usize;
+    }
+
+    // Memoize every actually-stepped state at pos >= cut_off as proven dead on this line!
+    if want_span && dgen != 0u32 && log_cnt > 0usize {
+        let cut_pos = if found { best_end } else { from_pos };
+        let cut_off = if cut_pos >= line_start { cut_pos - line_start } else { 0usize };
+        let n_rec = if log_cnt < 65536usize { log_cnt } else { 65536usize };
+        var li = 0usize;
+        while li < n_rec {
+            invariant li <= n_rec && n_rec <= 65536usize
+            decreases n_rec - li
+            prove li < 65536usize;
+            let entry = unsafe { raw_read::<U64>(log_p + (li << 3usize)) };
+            let e_st = u32_from_u64_trunc((entry >> 36u64) & 0xFFFu64);
+            let e_off = usize_from_u64(entry & 0x000F_FFFF_FFFFu64);
+            if e_off >= cut_off {
+                dg_dead_mark(dgen, e_st, e_off);
+            }
+            li = li + 1usize;
+        }
     }
 
     ms_set(MS_GEN_CTR, u64_from_u32(gen));
@@ -2389,6 +2499,19 @@ pub fn dg_match_line(line_start: USize, line_end: USize) -> Bool {
         return false;
     }
     if mode == DG_MODE_MULTI_LIT {
+        if ms_get(MS_ALT_HAS_EMPTY) != 0u64 {
+            if !word { return true; }
+            if line_start == 0usize || line_start >= line_end { return true; }
+            let span = (line_end - line_start) + 1usize;
+            var k = 0usize;
+            while k < span {
+                invariant k <= span
+                decreases span - k
+                let p0 = line_start + k;
+                if dg_check_word_bounds(line_start, line_end, p0, p0) { return true; }
+                k = k + 1usize;
+            }
+        }
         var mlen = 0usize;
         var p = line_start;
         while p < line_end {
@@ -2403,6 +2526,8 @@ pub fn dg_match_line(line_start: USize, line_end: USize) -> Bool {
     }
     dg_nfa_match_line(line_start, line_end)
 }
+
+pub fn dg_get_alt_has_empty() -> U32 { returns(_ => true) u32_from_u64_trunc(ms_get(MS_ALT_HAS_EMPTY)) }
 
 pub fn dg_get_mode() -> U32 { returns(_ => true) u32_from_u64_trunc(ms_get(MS_MODE)) }
 pub fn dg_get_pat_ptr() -> USize { returns(_ => true) addr_of(DG_PAT_BUF) }
